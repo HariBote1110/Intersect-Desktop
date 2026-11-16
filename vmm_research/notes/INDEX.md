@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v2-pcie-virtio-blk.md](v2-pcie-virtio-blk.md) — V2 成功: PCIe + virtio-blk で md5 一致・書き込み確認、WFI は HVF 内で処理（アイドル時の CPU 使用率 0.1%）
 - [v2-design.md](v2-design.md) — V2 設計: PCIe（ECAM）+ virtio-pci + virtio-blk、メモリ配置の改訂
 - [v2-interfaces.md](v2-interfaces.md) — V2 部品間インターフェース（固定）
 - [v1-linux-boot.md](v1-linux-boot.md) — V1 成功: 自作 VMM で Linux 6.18 がシェルまで起動（委託 1 回・差し戻し 0）
