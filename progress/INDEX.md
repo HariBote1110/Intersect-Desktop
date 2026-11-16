@@ -1,5 +1,7 @@
 # progress 索引
 
+- [qemu-backend.md](qemu-backend.md) — QEMU バックエンド: 起動計画の組み立て・バンドル準備・QMP クライアント
+- [research-qemu-windows-arm.md](research-qemu-windows-arm.md) — 調査: QEMU で Windows 11 ARM を動かす構成（GLM）
 - [windows-backend-decision.md](windows-backend-decision.md) — 決定: Windows ゲストは QEMU（HVF）、Linux は VZ
 - [research-windows-arm-guest.md](research-windows-arm-guest.md) — 調査: VZ 上の Windows 11 ARM（VirtIO・SPICE・TPM）
 - [vz-configuration.md](vz-configuration.md) — VMBundle から VZ 構成を組み立てる IntersectVZ
