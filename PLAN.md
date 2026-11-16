@@ -77,6 +77,10 @@ Intersect Desktop は、macOS（Apple Silicon）向けの軽量な仮想マシ�
 - **X2**: Linux ゲスト内でのユーザーモード変換（FEX 等の既存 OSS）の調査と統合可否の判断
 - **X3**: 自作の動的バイナリ変換（DBT）の試作。最小目標は、小さな x86-64 ELF バイナリを自作トランスレータで実行すること。実用速度は目標にしない
 
+### トラック V — 自作 VMM
+
+QEMU の代わりに Hypervisor.framework 上の自作 VMM で Windows 11 ARM を動かせるかを、段階的に試す（2026-11-17 追加）。本線は QEMU のまま進め、この結果に依存させない。計画と判断基準は `vmm_research/notes/plan.md`。見込みが無ければ中止し、必要に応じてライセンスを GPL v2 に変えて QEMU の組み込みを検討する。
+
 ## 8. ライセンス・運用
 
 - **ライセンス**: GPL-3.0
@@ -85,6 +89,7 @@ Intersect Desktop は、macOS（Apple Silicon）向けの軽量な仮想マシ�
 
 ## 9. 改訂履歴
 
+- 2026-11-17: 実験トラック V（自作 VMM）を追加（§7）。
 - 2026-11-17: Windows 11 ARM ゲストを VZ から QEMU（HVF）バックエンドへ移した（§3, §4）。VZ の公開 API では起動できないことを調査で確認したため。
 
 ## 10. 未決定事項
