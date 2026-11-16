@@ -3,7 +3,7 @@
 import Foundation
 import Testing
 import IntersectCore
-import IntersectQEMU
+@testable import IntersectQEMU
 
 // MARK: - Helpers
 
@@ -319,6 +319,208 @@ struct QEMUBundlePreparerTPMTests {
 
         #expect(isDirectory(tpmDirectory(bundle)))
         #expect(try text(at: state) == "tpm-state")
+    }
+}
+
+// MARK: - Wrong kinds of bundle items
+
+@Suite("QEMUBundlePreparer bundle item kinds")
+struct QEMUBundlePreparerItemKindTests {
+
+    @Test("a qemu/uuid directory throws corruptUUID and nothing is written")
+    func prepareThrowsOnUUIDDirectory() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        try FileManager.default.createDirectory(at: uuidFile(bundle), withIntermediateDirectories: true)
+
+        #expect(throws: QEMUBackendError.corruptUUID) {
+            try QEMUBundlePreparer.prepare(bundle: bundle, tools: makeToolPaths(template: try makeTemplate(in: base)))
+        }
+
+        #expect(isDirectory(uuidFile(bundle)), "the directory must be left as it was")
+        #expect(!exists(firmwareVarsFile(bundle)))
+        #expect(!exists(tpmDirectory(bundle)))
+    }
+
+    @Test("a qemu/uuid larger than 1024 bytes throws corruptUUID and is not rewritten")
+    func prepareThrowsOnOversizedUUID() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        try FileManager.default.createDirectory(at: qemuDirectory(bundle), withIntermediateDirectories: true)
+        let stored = Data(repeating: UInt8(ascii: " "), count: 1025)
+        try stored.write(to: uuidFile(bundle))
+
+        #expect(throws: QEMUBackendError.corruptUUID) {
+            try QEMUBundlePreparer.prepare(bundle: bundle, tools: makeToolPaths(template: try makeTemplate(in: base)))
+        }
+
+        #expect(try Data(contentsOf: uuidFile(bundle)) == stored, "the oversized file must not be rewritten")
+    }
+
+    @Test("a qemu/uuid that is not UTF-8 throws corruptUUID and is not rewritten")
+    func prepareThrowsOnInvalidUTF8UUID() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        try FileManager.default.createDirectory(at: qemuDirectory(bundle), withIntermediateDirectories: true)
+        let stored = Data([0xFF, 0xFE, 0xFD, 0x0A])
+        try stored.write(to: uuidFile(bundle))
+
+        #expect(throws: QEMUBackendError.corruptUUID) {
+            try QEMUBundlePreparer.prepare(bundle: bundle, tools: makeToolPaths(template: try makeTemplate(in: base)))
+        }
+
+        #expect(try Data(contentsOf: uuidFile(bundle)) == stored)
+    }
+
+    @Test("qemu/efi-vars.fd as a directory throws invalidBundleItem")
+    func prepareThrowsOnFirmwareVarsDirectory() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        try FileManager.default.createDirectory(at: firmwareVarsFile(bundle), withIntermediateDirectories: true)
+
+        #expect(throws: QEMUBackendError.invalidBundleItem("qemu/efi-vars.fd")) {
+            try QEMUBundlePreparer.prepare(bundle: bundle, tools: makeToolPaths(template: try makeTemplate(in: base)))
+        }
+
+        #expect(isDirectory(firmwareVarsFile(bundle)))
+    }
+
+    @Test("a broken symlink at qemu/efi-vars.fd throws invalidBundleItem")
+    func prepareThrowsOnBrokenFirmwareVarsSymlink() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        try FileManager.default.createDirectory(at: qemuDirectory(bundle), withIntermediateDirectories: true)
+        let missing = base.appendingPathComponent("no-such-template.fd")
+        try FileManager.default.createSymbolicLink(at: firmwareVarsFile(bundle), withDestinationURL: missing)
+
+        #expect(throws: QEMUBackendError.invalidBundleItem("qemu/efi-vars.fd")) {
+            try QEMUBundlePreparer.prepare(bundle: bundle, tools: makeToolPaths(template: try makeTemplate(in: base)))
+        }
+
+        #expect(!exists(missing), "the broken link must not be replaced by a copy")
+    }
+
+    @Test("qemu as a file throws invalidBundleItem")
+    func prepareThrowsOnQemuFile() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        try Data("not-a-directory".utf8).write(to: qemuDirectory(bundle))
+
+        #expect(throws: QEMUBackendError.invalidBundleItem("qemu")) {
+            try QEMUBundlePreparer.prepare(bundle: bundle, tools: makeToolPaths(template: try makeTemplate(in: base)))
+        }
+
+        #expect(try text(at: qemuDirectory(bundle)) == "not-a-directory")
+    }
+
+    @Test("qemu/tpm as a file throws invalidBundleItem")
+    func prepareThrowsOnTPMFile() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        try FileManager.default.createDirectory(at: qemuDirectory(bundle), withIntermediateDirectories: true)
+        try Data("not-a-directory".utf8).write(to: tpmDirectory(bundle))
+
+        #expect(throws: QEMUBackendError.invalidBundleItem("qemu/tpm")) {
+            try QEMUBundlePreparer.prepare(bundle: bundle, tools: makeToolPaths(template: try makeTemplate(in: base)))
+        }
+
+        #expect(try text(at: tpmDirectory(bundle)) == "not-a-directory")
+    }
+}
+
+// MARK: - readStoredUUID
+
+@Suite("QEMUBundlePreparer readStoredUUID")
+struct QEMUBundlePreparerReadStoredUUIDTests {
+
+    private func makeFile(in base: URL, bytes: Data) throws -> URL {
+        let url = base.appendingPathComponent("uuid")
+        try bytes.write(to: url)
+        return url
+    }
+
+    @Test("a UUID surrounded by whitespace is read back")
+    func readsUUIDWithSurroundingWhitespace() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let expected = UUID(uuidString: "3F2B1C4A-5D6E-4F70-8A9B-0C1D2E3F4A5B")!
+        let url = try makeFile(in: base, bytes: Data(" \n \(expected.uuidString)\t\n".utf8))
+
+        #expect(try QEMUBundlePreparer.readStoredUUID(at: url) == expected)
+    }
+
+    @Test("a directory throws corruptUUID")
+    func rejectsDirectory() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let url = base.appendingPathComponent("uuid", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+
+        #expect(throws: QEMUBackendError.corruptUUID) {
+            _ = try QEMUBundlePreparer.readStoredUUID(at: url)
+        }
+    }
+
+    @Test("more than 1024 bytes throws corruptUUID")
+    func rejectsOversizedFile() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let url = try makeFile(in: base, bytes: Data(repeating: UInt8(ascii: "a"), count: 1025))
+
+        #expect(throws: QEMUBackendError.corruptUUID) {
+            _ = try QEMUBundlePreparer.readStoredUUID(at: url)
+        }
+    }
+
+    @Test("bytes that are not UTF-8 throw corruptUUID")
+    func rejectsInvalidUTF8() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let url = try makeFile(in: base, bytes: Data([0xC3, 0x28, 0x0A]))
+
+        #expect(throws: QEMUBackendError.corruptUUID) {
+            _ = try QEMUBundlePreparer.readStoredUUID(at: url)
+        }
+    }
+
+    @Test("text that is not a UUID throws corruptUUID")
+    func rejectsNonUUIDText() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let url = try makeFile(in: base, bytes: Data("not-a-uuid\n".utf8))
+
+        #expect(throws: QEMUBackendError.corruptUUID) {
+            _ = try QEMUBundlePreparer.readStoredUUID(at: url)
+        }
+    }
+
+    @Test("a missing file throws corruptUUID")
+    func rejectsMissingFile() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        #expect(throws: QEMUBackendError.corruptUUID) {
+            _ = try QEMUBundlePreparer.readStoredUUID(at: base.appendingPathComponent("absent"))
+        }
     }
 }
 

@@ -98,6 +98,16 @@ private func planError(
     }
 }
 
+/// Reads a stored property by label.
+///
+/// `swtpmWorkingDirectory` is added in the implementation stage, so the test reads it
+/// through the mirror: a missing property then fails this test instead of the whole build.
+private func storedProperty<T>(_ name: String, of value: Any, as type: T.Type) -> T? {
+    Mirror(reflecting: value).children
+        .first { $0.label == name }
+        .flatMap { $0.value as? T }
+}
+
 // MARK: - Checks
 
 @Suite("QEMULaunchPlanner checks")
@@ -114,7 +124,7 @@ struct QEMULaunchPlannerCheckTests {
             url: base.appendingPathComponent("absent.intersectvm", isDirectory: true),
             definition: definition
         )
-        let options = QEMULaunchOptions(socketDirectory: longSocketDirectory(fittingLongestPath: 200))
+        let options = QEMULaunchOptions(socketDirectory: try longSocketDirectory(fittingLongestPath: 200))
 
         let error = planError(bundle: bundle, options: options)
 
@@ -131,7 +141,7 @@ struct QEMULaunchPlannerCheckTests {
             url: base.appendingPathComponent("absent.intersectvm", isDirectory: true),
             definition: definition
         )
-        let options = QEMULaunchOptions(socketDirectory: longSocketDirectory(fittingLongestPath: 200))
+        let options = QEMULaunchOptions(socketDirectory: try longSocketDirectory(fittingLongestPath: 200))
 
         let error = planError(bundle: bundle, options: options)
 
@@ -148,7 +158,7 @@ struct QEMULaunchPlannerCheckTests {
             url: base.appendingPathComponent("absent.intersectvm", isDirectory: true),
             definition: makeDefinition()
         )
-        let socketDirectory = longSocketDirectory(fittingLongestPath: 200)
+        let socketDirectory = try longSocketDirectory(fittingLongestPath: 200)
         let options = QEMULaunchOptions(socketDirectory: socketDirectory)
 
         let error = planError(bundle: bundle, options: options)
@@ -165,7 +175,7 @@ struct QEMULaunchPlannerCheckTests {
         defer { try? FileManager.default.removeItem(at: base) }
 
         let bundle = try makeBundle(in: base)
-        let socketDirectory = socketDirectory(fittingSwtpmPath: 103)
+        let socketDirectory = try socketDirectory(fittingSwtpmPath: 103)
         #expect(socketDirectory.appendingPathComponent("swtpm.sock").path.utf8.count == 103)
         #expect(socketDirectory.appendingPathComponent("qmp.sock").path.utf8.count == 101)
 
@@ -184,7 +194,7 @@ struct QEMULaunchPlannerCheckTests {
         defer { try? FileManager.default.removeItem(at: base) }
 
         let bundle = try makeBundle(in: base)
-        let socketDirectory = socketDirectory(fittingSwtpmPath: 104)
+        let socketDirectory = try socketDirectory(fittingSwtpmPath: 104)
         let swtpmPath = socketDirectory.appendingPathComponent("swtpm.sock").path
         #expect(swtpmPath.utf8.count == 104)
 
@@ -200,7 +210,7 @@ struct QEMULaunchPlannerCheckTests {
 
         let bundle = try makeBundle(in: base)
         // swtpm.sock is always two bytes longer than qmp.sock, so both are over the limit here.
-        let socketDirectory = socketDirectory(fittingSwtpmPath: 106)
+        let socketDirectory = try socketDirectory(fittingSwtpmPath: 106)
         let qmpPath = socketDirectory.appendingPathComponent("qmp.sock").path
         let swtpmPath = socketDirectory.appendingPathComponent("swtpm.sock").path
         #expect(qmpPath.utf8.count == 104)
@@ -290,6 +300,121 @@ struct QEMULaunchPlannerCheckTests {
         #expect(error as? QEMUBackendError == .notPrepared("qemu/efi-vars.fd"))
     }
 
+    @Test("a comma in the socket directory is reported after the length checks")
+    func commaInSocketDirectoryIsReported() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        // A short path with a comma, so the length checks pass and only the comma is left.
+        let socketDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("s,\(UUID().uuidString.prefix(8))", isDirectory: true)
+
+        let error = planError(bundle: bundle, options: QEMULaunchOptions(socketDirectory: socketDirectory))
+
+        #expect(error as? QEMUBackendError == .unsupportedPathCharacter(socketDirectory.path))
+        // The reported failure is the comma, not the UUID checks further down.
+        #expect(socketDirectory.path.utf8.count + "/swtpm.sock".utf8.count <= 103)
+    }
+
+    @Test("a comma in the socket directory loses to an over-long socket path")
+    func socketLengthComesBeforeComma() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        let socketDirectory = try socketDirectory(fittingSwtpmPath: 200)
+        let withComma = socketDirectory.appendingPathComponent("with,comma", isDirectory: true)
+
+        let error = planError(bundle: bundle, options: QEMULaunchOptions(socketDirectory: withComma))
+        let qmpPath = withComma.appendingPathComponent("qmp.sock").path
+        let swtpmPath = withComma.appendingPathComponent("swtpm.sock").path
+
+        // qmp.sock is checked first, so it is the one reported.
+        #expect(error as? QEMUBackendError == .socketPathTooLong(qmpPath)
+            || error as? QEMUBackendError == .socketPathTooLong(swtpmPath))
+        #expect(error as? QEMUBackendError != .unsupportedPathCharacter(withComma.path))
+    }
+
+    @Test("qemu/uuid that is a directory is reported as corrupt")
+    func directoryUUIDIsCorrupt() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base, uuid: nil)
+        let uuidURL = bundle.url.appendingPathComponent("qemu/uuid", isDirectory: true)
+        try FileManager.default.createDirectory(at: uuidURL, withIntermediateDirectories: true)
+
+        let error = planError(bundle: bundle, options: QEMULaunchOptions(socketDirectory: makeSocketDirectory()))
+
+        #expect(error as? QEMUBackendError == .corruptUUID)
+    }
+
+    @Test("qemu/uuid longer than 1024 bytes is reported as corrupt")
+    func oversizedUUIDIsCorrupt() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base, uuid: nil)
+        let padded = standardUUID + String(repeating: " ", count: 2000)
+        #expect(padded.utf8.count > 1024)
+        try Data(padded.utf8).write(to: bundle.url.appendingPathComponent("qemu/uuid"))
+
+        let error = planError(bundle: bundle, options: QEMULaunchOptions(socketDirectory: makeSocketDirectory()))
+
+        #expect(error as? QEMUBackendError == .corruptUUID)
+    }
+
+    @Test("qemu/uuid that is not UTF-8 is reported as corrupt")
+    func nonUTF8UUIDIsCorrupt() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base, uuid: nil)
+        try Data([0xff, 0xfe, 0xfd]).write(to: bundle.url.appendingPathComponent("qemu/uuid"))
+
+        let error = planError(bundle: bundle, options: QEMULaunchOptions(socketDirectory: makeSocketDirectory()))
+
+        #expect(error as? QEMUBackendError == .corruptUUID)
+    }
+
+    @Test("qemu/efi-vars.fd that is a directory is an invalid bundle item")
+    func directoryEFIVariablesIsInvalid() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base, efiVars: false)
+        try FileManager.default.createDirectory(
+            at: bundle.url.appendingPathComponent("qemu/efi-vars.fd", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+
+        let error = planError(bundle: bundle, options: QEMULaunchOptions(socketDirectory: makeSocketDirectory()))
+
+        #expect(error as? QEMUBackendError == .invalidBundleItem("qemu/efi-vars.fd"))
+    }
+
+    @Test("qemu/efi-vars.fd that is a symbolic link is an invalid bundle item")
+    func symlinkEFIVariablesIsInvalid() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base, efiVars: false)
+        let target = base.appendingPathComponent("real-efi-vars.fd")
+        try Data("vars".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(
+            at: bundle.url.appendingPathComponent("qemu/efi-vars.fd"),
+            withDestinationURL: target
+        )
+        #expect(FileManager.default.fileExists(
+            atPath: bundle.url.appendingPathComponent("qemu/efi-vars.fd").path
+        ))
+
+        let error = planError(bundle: bundle, options: QEMULaunchOptions(socketDirectory: makeSocketDirectory()))
+
+        #expect(error as? QEMUBackendError == .invalidBundleItem("qemu/efi-vars.fd"))
+    }
+
     @Test("a prepared bundle with short sockets produces a plan")
     func preparedBundleProducesAPlan() throws {
         let base = try makeBaseDirectory()
@@ -311,7 +436,7 @@ struct QEMULaunchPlannerCheckTests {
 /// Builds a socket directory whose `swtpm.sock` path is exactly `length` UTF-8 bytes.
 ///
 /// `swtpm.sock` is two bytes longer than `qmp.sock`, so it is always the longer of the two.
-private func socketDirectory(fittingSwtpmPath length: Int) -> URL {
+private func socketDirectory(fittingSwtpmPath length: Int) throws -> URL {
     var path = FileManager.default.temporaryDirectory.path
     if !path.hasSuffix("/") { path += "/" }
     path += "s"
@@ -320,12 +445,16 @@ private func socketDirectory(fittingSwtpmPath length: Int) -> URL {
     if path.utf8.count < needed {
         path += String(repeating: "p", count: needed - path.utf8.count)
     }
+
+    // Fail loudly rather than silently overshooting when the temporary directory is
+    // already longer than the requested path.
+    try #require(path.utf8.count + "/swtpm.sock".utf8.count == length)
     return URL(fileURLWithPath: path, isDirectory: true)
 }
 
 /// A socket directory far beyond the limit.
-private func longSocketDirectory(fittingLongestPath length: Int) -> URL {
-    socketDirectory(fittingSwtpmPath: length)
+private func longSocketDirectory(fittingLongestPath length: Int) throws -> URL {
+    try socketDirectory(fittingSwtpmPath: length)
 }
 
 // MARK: - swtpm
@@ -349,17 +478,40 @@ struct QEMULaunchPlannerSwtpmTests {
         )
 
         let swtpmSocket = socketDirectory.appendingPathComponent("swtpm.sock")
-        let tpmState = bundle.url.appendingPathComponent("qemu/tpm")
+        let qemuDirectory = bundle.url.appendingPathComponent("qemu")
 
         #expect(plan.swtpmExecutable.path == tools.swtpm.path)
         #expect(plan.swtpmSocket.path == swtpmSocket.path)
+        let workingDirectory = try #require(storedProperty("swtpmWorkingDirectory", of: plan, as: URL.self))
+        #expect(workingDirectory.path == qemuDirectory.path)
         #expect(plan.swtpmArguments == [
             "socket",
             "--tpm2",
-            "--tpmstate", "dir=\(tpmState.path)",
+            "--tpmstate", "dir=tpm",
             "--ctrl", "type=unixio,path=\(swtpmSocket.path),terminate",
             "--log", "level=1"
         ])
+    }
+
+    @Test("swtpm keeps the relative state directory and works inside qemu/ even with commas")
+    func swtpmUnaffectedByBundleCommas() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        // A comma in the root directory puts one into every path inside the bundle.
+        let bundle = try makeBundle(in: base.appendingPathComponent("root,with,commas", isDirectory: true))
+        #expect(bundle.url.path.contains(","))
+
+        let plan = try QEMULaunchPlanner.makePlan(
+            bundle: bundle,
+            tools: makeTools(),
+            options: QEMULaunchOptions(socketDirectory: makeSocketDirectory())
+        )
+
+        let workingDirectory = try #require(storedProperty("swtpmWorkingDirectory", of: plan, as: URL.self))
+        #expect(workingDirectory.path == bundle.url.appendingPathComponent("qemu").path)
+        #expect(plan.swtpmArguments.contains("dir=tpm"))
+        #expect(!plan.swtpmArguments.contains { $0.hasPrefix("dir=") && $0 != "dir=tpm" })
     }
 
     @Test("the socket paths are qmp.sock and swtpm.sock inside the given directory")
@@ -445,7 +597,8 @@ struct QEMULaunchPlannerArgumentTests {
             "-display", "cocoa",
             "-netdev", "user,id=net0",
             "-device", "virtio-net-pci,netdev=net0,mac=\(standardMAC)",
-            "-qmp", "unix:\(qmpSocket.path),server=on,wait=off",
+            "-chardev", "socket,id=qmp,path=\(qmpSocket.path),server=on,wait=off",
+            "-mon", "chardev=qmp,mode=control",
             "-S"
         ])
     }
@@ -602,8 +755,10 @@ struct QEMULaunchPlannerArgumentTests {
         )
 
         let args = plan.qemuArguments
+        let chardevIndex = try #require(args.firstIndex(of: "file,id=serial0,path=\(logURL.path)"))
+        #expect(args[chardevIndex - 1] == "-chardev")
         let serialIndex = try #require(args.firstIndex(of: "-serial"))
-        #expect(args[serialIndex + 1] == "file:\(logURL.path)")
+        #expect(args[serialIndex + 1] == "chardev:serial0")
     }
 
     @Test("no serial argument is added when the console is off")
@@ -642,7 +797,7 @@ struct QEMULaunchPlannerArgumentTests {
             options: QEMULaunchOptions(socketDirectory: makeSocketDirectory(), startPaused: false)
         )
         #expect(!running.qemuArguments.contains("-S"))
-        #expect(running.qemuArguments.last?.hasPrefix("unix:") == true)
+        #expect(running.qemuArguments.last == "chardev=qmp,mode=control")
     }
 
     @Test("the MAC address is derived from the first three bytes of the UUID")
@@ -659,6 +814,90 @@ struct QEMULaunchPlannerArgumentTests {
         )
 
         #expect(plan.qemuArguments.contains("virtio-net-pci,netdev=net0,mac=52:54:00:00:ff:0a"))
+    }
+
+    @Test("commas in the VM name become double commas in -name")
+    func commaInNameIsEscaped() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base, definition: makeDefinition(name: "win,11"))
+
+        let plan = try QEMULaunchPlanner.makePlan(
+            bundle: bundle,
+            tools: makeTools(),
+            options: QEMULaunchOptions(socketDirectory: makeSocketDirectory())
+        )
+
+        let args = plan.qemuArguments
+        let nameIndex = try #require(args.firstIndex(of: "-name"))
+        #expect(args[nameIndex + 1] == "win,,11")
+    }
+
+    @Test("commas in disk, media and bundle paths are escaped inside option values")
+    func commasInPathsAreEscaped() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        // A comma in the root directory puts one into the bundle path, the disk file,
+        // the UEFI variables file, the serial log and the firmware paths.
+        let root = base.appendingPathComponent("root,one", isDirectory: true)
+        let definition = makeDefinition(
+            name: "comma,bundle",
+            disks: [DiskDefinition(path: "disks/a,b.img", sizeGiB: 1)],
+            serialConsole: true
+        )
+        let bundle = try makeBundle(in: root, definition: definition)
+
+        let mediaDirectory = base.appendingPathComponent("media,two", isDirectory: true)
+        let media = mediaDirectory.appendingPathComponent("win,11.iso")
+        let socketDirectory = makeSocketDirectory()
+        let efiVars = bundle.url.appendingPathComponent("qemu/efi-vars.fd")
+        let logURL = bundle.url.appendingPathComponent("qemu/serial.log")
+        let diskURL = bundle.diskURL(for: definition.disks[0])
+        let firmwareCode = makeTools().firmwareCode
+        #expect(media.path.contains(","))
+        #expect(diskURL.path.contains(","))
+        #expect(logURL.path.contains(","))
+
+        let plan = try QEMULaunchPlanner.makePlan(
+            bundle: bundle,
+            tools: makeTools(),
+            options: QEMULaunchOptions(socketDirectory: socketDirectory, installMedia: [media])
+        )
+
+        let args = plan.qemuArguments
+        func escaped(_ value: String) -> String { value.replacingOccurrences(of: ",", with: ",,") }
+
+        #expect(args.contains("if=pflash,format=raw,readonly=on,unit=0,file=\(escaped(firmwareCode.path))"))
+        #expect(args.contains("if=pflash,format=raw,unit=1,file=\(escaped(efiVars.path))"))
+        #expect(args.contains("if=none,id=disk0,format=raw,file=\(escaped(diskURL.path)),discard=unmap,detect-zeroes=unmap"))
+        #expect(args.contains("if=none,id=media0,media=cdrom,format=raw,readonly=on,file=\(escaped(media.path))"))
+        #expect(args.contains("file,id=serial0,path=\(escaped(logURL.path))"))
+        #expect(!args.contains { $0.contains(bundle.url.path) || $0.contains(diskURL.path) })
+    }
+
+    @Test("the QMP endpoint uses -chardev plus -mon, not -qmp")
+    func qmpIsAChardev() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        let socketDirectory = makeSocketDirectory()
+        let qmpSocket = socketDirectory.appendingPathComponent("qmp.sock")
+
+        let plan = try QEMULaunchPlanner.makePlan(
+            bundle: bundle,
+            tools: makeTools(),
+            options: QEMULaunchOptions(socketDirectory: socketDirectory)
+        )
+
+        let args = plan.qemuArguments
+        #expect(!args.contains("-qmp"))
+        #expect(args.contains("socket,id=qmp,path=\(qmpSocket.path),server=on,wait=off"))
+        #expect(args.contains("chardev=qmp,mode=control"))
+        let monIndex = try #require(args.lastIndex(of: "-mon"))
+        #expect(args[monIndex + 1] == "chardev=qmp,mode=control")
     }
 
     @Test("every option together keeps the documented order")
@@ -719,8 +958,10 @@ struct QEMULaunchPlannerArgumentTests {
             "-device", "virtio-serial-pci",
             "-chardev", "qemu-vdagent,id=vdagent,clipboard=on",
             "-device", "virtserialport,chardev=vdagent,name=com.redhat.spice.0",
-            "-serial", "file:\(logURL.path)",
-            "-qmp", "unix:\(qmpSocket.path),server=on,wait=off"
+            "-chardev", "file,id=serial0,path=\(logURL.path)",
+            "-serial", "chardev:serial0",
+            "-chardev", "socket,id=qmp,path=\(qmpSocket.path),server=on,wait=off",
+            "-mon", "chardev=qmp,mode=control"
         ])
     }
 }

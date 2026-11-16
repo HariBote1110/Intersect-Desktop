@@ -53,6 +53,12 @@ private func openListeningSocket(path: String) throws -> Int32 {
     return descriptor
 }
 
+/// Stops a write to a closed peer from raising SIGPIPE in the test process.
+private func disableSigPipe(fd: Int32) {
+    var isOn: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &isOn, socklen_t(MemoryLayout<Int32>.size))
+}
+
 private func writeAll(fd: Int32, data: Data) -> Bool {
     let bytes = [UInt8](data)
     var offset = 0
@@ -114,6 +120,19 @@ private final class RequestLog: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return entries
+    }
+}
+
+/// Counts accepted connections, from any thread.
+private final class ConnectionCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
     }
 }
 
@@ -185,6 +204,7 @@ private final class FakeQMPServer: @unchecked Sendable {
             while true {
                 let connection = accept(descriptor, nil, nil)
                 if connection < 0 { break }
+                disableSigPipe(fd: connection)
                 handler(connection)
                 Darwin.close(connection)
             }
@@ -476,6 +496,321 @@ struct QMPClientTransportTests {
         }
 
         #expect((thrown as? QMPError) == .connectionFailed(errno: ENOENT))
+    }
+}
+
+// MARK: - deadlines
+
+@Suite("QMPClient deadlines")
+struct QMPClientDeadlineTests {
+
+    @Test("a server that never answers makes connect fail with disconnected near the timeout")
+    func silentServerTimesOut() throws {
+        let path = makeSocketPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        // Accept the connection and stay silent, so the greeting never arrives.
+        let server = try FakeQMPServer(path: path) { connection in
+            while true {
+                var byte: UInt8 = 0
+                let count = Darwin.read(connection, &byte, 1)
+                if count <= 0 && !(count < 0 && errno == EINTR) { break }
+            }
+        }
+        defer { server.stop() }
+
+        let client = QMPClient(socketPath: URL(fileURLWithPath: path), timeout: 0.5)
+        defer { client.close() }
+
+        let started = Date()
+        var thrown: (any Error)?
+        do {
+            try client.connect()
+        } catch {
+            thrown = error
+        }
+        let elapsed = Date().timeIntervalSince(started)
+
+        #expect((thrown as? QMPError) == .disconnected)
+        #expect(elapsed >= 0.4)
+        #expect(elapsed < 3.0)
+    }
+
+    @Test("a server trickling harmless bytes still ends the whole call near the timeout")
+    func tricklingServerStillTimesOut() throws {
+        let path = makeSocketPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        // One byte every 20 ms, far shorter than the timeout, but never a newline.
+        let server = try FakeQMPServer(path: path) { connection in
+            for _ in 0..<400 {
+                var byte = UInt8(ascii: " ")
+                let written = Darwin.write(connection, &byte, 1)
+                if written <= 0 { return }
+                usleep(20_000)
+            }
+        }
+        defer { server.stop() }
+
+        let client = QMPClient(socketPath: URL(fileURLWithPath: path), timeout: 0.5)
+        defer { client.close() }
+
+        let started = Date()
+        var thrown: (any Error)?
+        do {
+            try client.connect()
+        } catch {
+            thrown = error
+        }
+        let elapsed = Date().timeIntervalSince(started)
+
+        #expect((thrown as? QMPError) == .disconnected)
+        #expect(elapsed >= 0.4)
+        #expect(elapsed < 3.0)
+    }
+}
+
+// MARK: - line limit
+
+@Suite("QMPClient line limit")
+struct QMPClientLineLimitTests {
+
+    @Test("a line longer than 1 MiB without a newline violates the protocol")
+    func oversizedLineIsProtocolViolation() throws {
+        let path = makeSocketPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let requests = RequestLog()
+        let server = try FakeQMPServer(path: path) { connection in
+            var session = FakeSession(fd: connection, log: requests)
+            session.send(#"{"QMP": {}}"#)
+            guard let capabilities = session.readRequest() else { return }
+            session.reply(to: capabilities, value: [String: Any]())
+            guard let command = session.readRequest() else { return }
+            _ = command
+
+            // 1 MiB plus a little, with no newline anywhere.
+            let junk = Data(repeating: UInt8(ascii: "x"), count: 1_048_640)
+            guard writeAll(fd: connection, data: junk) else { return }
+
+            // Keep the connection open so a timeout cannot be mistaken for the answer.
+            var byte: UInt8 = 0
+            while true {
+                let count = Darwin.read(connection, &byte, 1)
+                if count <= 0 && !(count < 0 && errno == EINTR) { break }
+            }
+        }
+        defer { server.stop() }
+
+        let client = QMPClient(socketPath: URL(fileURLWithPath: path), timeout: 5)
+        defer { client.close() }
+
+        try client.connect()
+
+        var thrown: (any Error)?
+        do {
+            _ = try client.execute("query-status")
+        } catch {
+            thrown = error
+        }
+
+        guard case .protocolViolation = (thrown as? QMPError) else {
+            Issue.record("expected a protocol violation, got \(String(describing: thrown))")
+            return
+        }
+    }
+}
+
+// MARK: - reply matching
+
+@Suite("QMPClient reply matching")
+struct QMPClientReplyMatchingTests {
+
+    @Test("an error reply for another id is skipped and the matching return is used")
+    func strayErrorIsDiscarded() throws {
+        let path = makeSocketPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let requests = RequestLog()
+        let server = try FakeQMPServer(path: path) { connection in
+            var session = FakeSession(fd: connection, log: requests)
+            session.send(#"{"QMP": {}}"#)
+            guard let capabilities = session.readRequest() else { return }
+            session.reply(to: capabilities, value: [String: Any]())
+            guard let command = session.readRequest() else { return }
+
+            var stray: [String: Any] = ["error": ["class": "GenericError", "desc": "stale"]]
+            if let identifier = command["id"] as? NSNumber {
+                stray["id"] = NSNumber(value: identifier.intValue + 1000)
+            }
+            if let line = jsonLine(stray) {
+                session.send(line)
+            }
+            session.reply(to: command, value: "fresh")
+        }
+        defer { server.stop() }
+
+        let client = QMPClient(socketPath: URL(fileURLWithPath: path), timeout: 5)
+        defer { client.close() }
+
+        try client.connect()
+        let result = try client.execute("query-status")
+
+        #expect(result == .string("fresh"))
+    }
+
+    @Test("an error reply without an id fails the current command")
+    func errorWithoutIdentifierFails() throws {
+        let path = makeSocketPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let requests = RequestLog()
+        let server = try FakeQMPServer(path: path) { connection in
+            var session = FakeSession(fd: connection, log: requests)
+            session.send(#"{"QMP": {}}"#)
+            guard let capabilities = session.readRequest() else { return }
+            session.reply(to: capabilities, value: [String: Any]())
+            guard let command = session.readRequest() else { return }
+            _ = command
+            session.send(#"{"error": {"class": "GenericError", "desc": "parse error"}}"#)
+        }
+        defer { server.stop() }
+
+        let client = QMPClient(socketPath: URL(fileURLWithPath: path), timeout: 5)
+        defer { client.close() }
+
+        try client.connect()
+
+        var thrown: (any Error)?
+        do {
+            _ = try client.execute("query-status")
+        } catch {
+            thrown = error
+        }
+
+        #expect((thrown as? QMPError) == .commandFailed(class: "GenericError", desc: "parse error"))
+    }
+}
+
+// MARK: - recovery
+
+@Suite("QMPClient recovery")
+struct QMPClientRecoveryTests {
+
+    @Test("after a disconnection, connect reattaches and the next execute succeeds")
+    func reconnectsAfterDisconnection() throws {
+        let path = makeSocketPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let requests = RequestLog()
+        let connections = ConnectionCounter()
+        let server = try FakeQMPServer(path: path) { connection in
+            var session = FakeSession(fd: connection, log: requests)
+            session.send(#"{"QMP": {}}"#)
+            guard let capabilities = session.readRequest() else { return }
+            session.reply(to: capabilities, value: [String: Any]())
+            guard let command = session.readRequest() else { return }
+
+            if connections.next() == 1 {
+                // Drop the first connection without answering.
+                return
+            }
+            session.reply(to: command, value: "second")
+        }
+        defer { server.stop() }
+
+        let client = QMPClient(socketPath: URL(fileURLWithPath: path), timeout: 5)
+        defer { client.close() }
+
+        try client.connect()
+
+        var thrown: (any Error)?
+        do {
+            _ = try client.execute("query-status")
+        } catch {
+            thrown = error
+        }
+        #expect((thrown as? QMPError) == .disconnected)
+
+        try client.connect()
+        let result = try client.execute("query-status")
+        #expect(result == .string("second"))
+    }
+
+    @Test("after commandFailed the connection stays usable")
+    func connectionSurvivesCommandFailure() throws {
+        let path = makeSocketPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let requests = RequestLog()
+        let server = try FakeQMPServer(path: path) { connection in
+            var session = FakeSession(fd: connection, log: requests)
+            session.send(#"{"QMP": {}}"#)
+            guard let capabilities = session.readRequest() else { return }
+            session.reply(to: capabilities, value: [String: Any]())
+            guard let failing = session.readRequest() else { return }
+            session.replyError(to: failing, errorClass: "GenericError", description: "no such device")
+            guard let command = session.readRequest() else { return }
+            session.reply(to: command, value: "still here")
+        }
+        defer { server.stop() }
+
+        let client = QMPClient(socketPath: URL(fileURLWithPath: path), timeout: 5)
+        defer { client.close() }
+
+        try client.connect()
+
+        var thrown: (any Error)?
+        do {
+            _ = try client.execute("device_del", arguments: ["id": .string("nope")])
+        } catch {
+            thrown = error
+        }
+        #expect((thrown as? QMPError) == .commandFailed(class: "GenericError", desc: "no such device"))
+
+        let result = try client.execute("query-status")
+        #expect(result == .string("still here"))
+    }
+}
+
+// MARK: - non-finite arguments
+
+@Suite("QMPClient non-finite arguments")
+struct QMPClientNonFiniteArgumentTests {
+
+    @Test("NaN and infinity arguments are rejected without sending anything")
+    func nonFiniteNumbersAreRejected() throws {
+        for value in [Double.nan, Double.infinity, -Double.infinity] {
+            let path = makeSocketPath()
+            defer { try? FileManager.default.removeItem(atPath: path) }
+
+            let requests = RequestLog()
+            let server = try FakeQMPServer(path: path) { connection in
+                var session = FakeSession(fd: connection, log: requests)
+                session.send(#"{"QMP": {}}"#)
+                guard let capabilities = session.readRequest() else { return }
+                session.reply(to: capabilities, value: [String: Any]())
+                guard let command = session.readRequest() else { return }
+                session.reply(to: command, value: true)
+            }
+            defer { server.stop() }
+
+            let client = QMPClient(socketPath: URL(fileURLWithPath: path), timeout: 5)
+            defer { client.close() }
+
+            try client.connect()
+
+            var thrown: (any Error)?
+            do {
+                _ = try client.execute("set-value", arguments: ["value": .number(value)])
+            } catch {
+                thrown = error
+            }
+
+            #expect((thrown as? QMPError) == .protocolViolation("non-finite number"))
+            // Only the capabilities negotiation reached the server.
+            #expect(requests.lines.count == 1)
+        }
     }
 }
 
