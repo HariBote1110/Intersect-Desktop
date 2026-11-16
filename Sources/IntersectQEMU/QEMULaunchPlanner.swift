@@ -101,6 +101,10 @@ public enum QEMUBackendError: Error, Equatable, Sendable {
     /// Relative path of a file the bundle is missing, such as `qemu/efi-vars.fd`.
     case notPrepared(String)
     case corruptUUID
+    /// A path that cannot be passed to swtpm because it contains a comma.
+    case unsupportedPathCharacter(String)
+    /// Relative path of a bundle item of the wrong kind, such as a directory at `qemu/efi-vars.fd`.
+    case invalidBundleItem(String)
 }
 
 public enum QEMULaunchPlanner {

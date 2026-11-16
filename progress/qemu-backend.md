@@ -26,6 +26,14 @@ QEMU 用のファイルはすべて `<bundle>/qemu/` に置く（VZ の `efi-var
 
 UNIX ソケットのパスは 104 バイト未満という OS の制限があり、バンドルのパスは長くなりうる。そのためソケットはバンドルに置かず、呼び出し側が渡す短いディレクトリ `socketDirectory` に `qmp.sock` と `swtpm.sock` を置く。どちらかのパスが UTF-8 で 103 バイトを超えたら `.socketPathTooLong(path)`。
 
+起動単位（次の単位）は、swtpm と QEMU を起動する前に両ソケットのパスに残っている古いファイルを `unlink` する（SIGKILL された前回の QEMU が残したソケットがあると `bind` が `EADDRINUSE` で失敗するため）。同じバンドルを同時に 2 回起動・準備しないことも起動単位が保証する（`QEMUBundlePreparer` 自体は排他しない）。
+
+### オプション値のカンマ（2026-11-17 の GLM 5.3 レビューで追加）
+
+- QEMU のオプション文字列（`key=value,key=value`）では値の中のカンマを `,,` と書く。**ユーザー由来の文字列（パス・VM 名）を QEMU のオプション値に入れるときは、必ず `,` を `,,` に置き換える。** 対象は `-name`、pflash の `file=`、`-chardev` の `path=`、ディスク・媒体の `file=`。
+- `-serial file:...` と `-qmp unix:...` の旧形式は値の扱いが一貫しないので使わず、`-chardev` + `-serial chardev:` / `-mon` の形にする（下の表 17・18）。
+- swtpm のオプション解析には `,,` のような逃がし方が無い。そこで swtpm は作業ディレクトリ `<bundle>/qemu` で起動し、状態ディレクトリは相対パス `dir=tpm` で渡す（バンドルのパスにカンマがあっても困らない）。ソケットのパスだけは絶対パスなので、`socketDirectory` のパスにカンマがあれば `.unsupportedPathCharacter(path)`（ソケット長の検査の直後）。
+
 ### API
 
 ```swift
@@ -58,6 +66,7 @@ public struct QEMULaunchPlan: Sendable, Equatable {
     public var qemuArguments: [String]
     public var qmpSocket: URL
     public var swtpmSocket: URL
+    public var swtpmWorkingDirectory: URL     // <bundle>/qemu。swtpm はここを作業ディレクトリにして起動する
     public var warnings: [String]             // 無視した設定（共有フォルダ等）の説明（英語）
 }
 
@@ -66,6 +75,8 @@ public enum QEMUBackendError: Error, Equatable, Sendable {
     case socketPathTooLong(String)
     case notPrepared(String)                  // 必要なファイルの相対パス（"qemu/efi-vars.fd" 等）
     case corruptUUID
+    case unsupportedPathCharacter(String)     // swtpm に渡せない文字（カンマ）を含むパス
+    case invalidBundleItem(String)            // 種類の違うものがある（qemu/efi-vars.fd がディレクトリ等）。相対パス
 }
 
 public enum QEMULaunchPlanner {
@@ -83,15 +94,16 @@ public enum QEMUBundlePreparer {
 
 1. `bundle.definition.validate()`
 2. `guest != .windowsARM` → `.unsupportedGuest`
-3. ソケットパスの長さ → `.socketPathTooLong`
-4. `qemu/uuid` が無い → `.notPrepared("qemu/uuid")`、読めても UUID として解釈できない → `.corruptUUID`
-5. `qemu/efi-vars.fd` が無い → `.notPrepared("qemu/efi-vars.fd")`
+3. ソケットパスの長さ → `.socketPathTooLong`（qmp.sock、swtpm.sock の順）
+4. `socketDirectory` のパスにカンマ → `.unsupportedPathCharacter(socketDirectory.path)`
+5. `qemu/uuid` が無い → `.notPrepared("qemu/uuid")`。あるが、通常ファイルでない（ディレクトリ等）・1024 バイトを超える・UTF-8 として読めない・前後の空白を除いて UUID として解釈できない → `.corruptUUID`
+6. `qemu/efi-vars.fd` が無い → `.notPrepared("qemu/efi-vars.fd")`。あるが通常ファイルでない（ディレクトリ・シンボリックリンク等。リンクは辿らずに判定）→ `.invalidBundleItem("qemu/efi-vars.fd")`
 
 ### swtpm の引数（この順）
 
-`socket`, `--tpm2`, `--tpmstate`, `dir=<bundle>/qemu/tpm`, `--ctrl`, `type=unixio,path=<swtpmSocket>,terminate`, `--log`, `level=1`
+`socket`, `--tpm2`, `--tpmstate`, `dir=tpm`, `--ctrl`, `type=unixio,path=<swtpmSocket>,terminate`, `--log`, `level=1`（作業ディレクトリは `swtpmWorkingDirectory` = `<bundle>/qemu`）
 
-### qemu の引数（この順。値の中のパスは `URL.path`）
+### qemu の引数（この順。値の中のパスは `URL.path`。`<…>` のうちパスと VM 名は `,` → `,,` に置き換えたもの）
 
 | 順 | 引数 | 条件 |
 | :--- | :--- | :--- |
@@ -109,10 +121,10 @@ public enum QEMUBundlePreparer {
 | 12 | インストール媒体ごと（j = 0, 1, ...）: `-device`, `usb-storage,drive=media<j>,removable=on[,bootindex=1]`、`-drive`, `if=none,id=media<j>,media=cdrom,format=raw,readonly=on,file=<path>` | bootindex は j = 0 のみ |
 | 13 | `-device`, `ramfb` または `-device`, `virtio-gpu-pci` | graphics |
 | 14 | `-display`, `cocoa` | |
-| 15 | `-netdev`, `user,id=net0`, `-device`, `virtio-net-pci,netdev=net0,mac=<MAC>` | network.mode == .nat（常に） |
+| 15 | `-netdev`, `user,id=net0`, `-device`, `virtio-net-pci,netdev=net0,mac=<MAC>` | network.mode == .nat（常に）。`switch` で網羅的に書き、モードが増えたらコンパイルエラーになるようにする |
 | 16 | `-device`, `virtio-serial-pci`, `-chardev`, `qemu-vdagent,id=vdagent,clipboard=on`, `-device`, `virtserialport,chardev=vdagent,name=com.redhat.spice.0` | clipboard |
-| 17 | `-serial`, `file:<bundle>/qemu/serial.log` | serialConsole |
-| 18 | `-qmp`, `unix:<qmpSocket>,server=on,wait=off` | |
+| 17 | `-chardev`, `file,id=serial0,path=<bundle>/qemu/serial.log`, `-serial`, `chardev:serial0` | serialConsole |
+| 18 | `-chardev`, `socket,id=qmp,path=<qmpSocket>,server=on,wait=off`, `-mon`, `chardev=qmp,mode=control` | |
 | 19 | `-S` | startPaused |
 
 MAC は `52:54:00:` + UUID の先頭 3 バイト（16 進小文字、`:` 区切り）。
@@ -121,16 +133,20 @@ MAC は `52:54:00:` + UUID の先頭 3 バイト（16 進小文字、`:` 区切�
 
 ### QEMUBundlePreparer.prepare
 
-1. `qemu/` が無ければ作る
-2. `qemu/uuid` が無ければ `UUID().uuidString.lowercased() + "\n"` を atomic に書く。あれば読み、前後の空白を除いて `UUID(uuidString:)` で解釈できなければ `.corruptUUID`
-3. `qemu/efi-vars.fd` が無ければ `firmwareVarsTemplate` をコピー（クローンでなくてよい）
-4. `qemu/tpm/` が無ければ作る
+種類の判定はシンボリックリンクを辿らない（`attributesOfItem` の `.type`）。
+
+1. `qemu/` が無ければ作る。あるがディレクトリでない → `.invalidBundleItem("qemu")`
+2. `qemu/uuid` が無ければ `UUID().uuidString.lowercased() + "\n"` を atomic に書く。あれば makePlan の検査 5 と同じ規則で読み、だめなら `.corruptUUID`
+3. `qemu/efi-vars.fd` が無ければ `firmwareVarsTemplate` をコピー（クローンでなくてよい）。あるが通常ファイルでない（壊れたシンボリックリンクを含む）→ `.invalidBundleItem("qemu/efi-vars.fd")`
+4. `qemu/tpm/` が無ければ作る。あるがディレクトリでない → `.invalidBundleItem("qemu/tpm")`
+
+uuid の読み取り規則（最大 1024 バイト、通常ファイルのみ、UTF-8、空白除去、`UUID(uuidString:)`）は planner と preparer で 1 つの internal 関数を共有する（置き場所は `QEMUBundlePreparer.swift`）。
 
 ### QMPClient
 
 ```swift
 public final class QMPClient: @unchecked Sendable {
-    public init(socketPath: URL)
+    public init(socketPath: URL, timeout: TimeInterval = 10)
     /// 接続し、greeting（{"QMP": {...}}）を読み、qmp_capabilities を送って {"return": {}} を待つ
     public func connect() throws
     /// {"execute": command, "arguments": arguments?, "id": <連番>} を送り、同じ id の応答を待つ。
@@ -154,7 +170,12 @@ public enum QMPError: Error, Equatable, Sendable {
 ```
 
 - 同期 API（ブロッキング）。1 行 = 1 JSON（QMP は改行区切り）。受信は行単位にバッファリングする
-- タイムアウトは `connect` と `execute` で各 10 秒（`SO_RCVTIMEO`）。超えたら `.disconnected`
+- タイムアウトは `connect` と `execute` の 1 回ごとの**合計**時間（既定 10 秒、`timeout` 引数で変えられる。テストでは短くする）。読み書きそれぞれに `SO_RCVTIMEO` / `SO_SNDTIMEO` を設定し、さらに呼び出し全体の期限を見る（1 バイトずつ送り続ける相手でも期限で止まる）。超えたら `.disconnected`
+- 1 行の上限は 1 MiB。超えたら `.protocolViolation`
+- 応答の照合: `id` が今の要求と一致するもの、または `id` の無い `error`（QEMU は解析エラーに id を付けない）だけを今の要求の応答とする。他の id の応答は `return` でも `error` でも読み捨てる
+- `execute` が `.disconnected` / `.protocolViolation` で失敗したら接続を閉じる（再度 `connect()` できる状態にする）。`.commandFailed` では閉じない
+- 有限でない数（NaN・無限大）を含む引数は送らずに `.protocolViolation("non-finite number")`
+- 何も実行していない間に届いたイベントを読む API（`SHUTDOWN` の監視など）は起動単位で必要になったときに足す
 - テストは、テスト内でスレッドを立てて UNIX ソケットの偽 QMP サーバを動かして行う（実際の QEMU は使わない）
 
 ## Alternatives considered
@@ -169,3 +190,11 @@ public enum QMPError: Error, Equatable, Sendable {
 - `virtio-net-pci` はインストール直後はドライバが無く、NetKVM の導入まで通信できない（OOBE はネット無しで進める）。
 - HVF を使う QEMU を子プロセスとして起動するには、QEMU 側に `com.apple.security.hypervisor` が必要（Homebrew の QEMU は署名済み）。
 - M4/M5 で Windows が起動途中で止まる報告がある（UTM #7850）。実機確認まで「どの Apple Silicon でも動く」とは言わない。
+
+### 2026-11-17 GLM 5.3 実装レビューで採らなかったもの
+
+- `tpm-tis-device` に `ppi=on`: `ppi` プロパティは ISA の `tpm-tis` と `tpm-crb` のもので、Arm の sysbus 版 `tpm-tis-device` には無いと判断（付けると QEMU が起動しない）。QEMU を入れた環境で `-device tpm-tis-device,help` を見て確かめる（未確認）。
+- コードの pflash に `file.locking=off`: 読み取り専用の共有ロック同士は衝突しないので、複数 VM が同じファームウェアを開いても困らない。問題が出たら足す。
+- 起動前のメモリ・CPU の上限検査: 起動単位でホストの値と比べる（VZ の組み立てと同じ考え方）。
+- `connect(2)` の EINTR 再試行: AF_UNIX で実害が出る場面がほぼ無い。
+- テスト用偽サーバのスレッドが `accept` で止まったまま残る、という指摘: レビュー自身の試験で `close` 後に `accept` が `ECONNABORTED` で戻ることを確認しており、当たらない。
