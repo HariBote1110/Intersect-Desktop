@@ -323,6 +323,73 @@ struct VMStoreCreateTests {
         }
     }
 
+    @Test("disk paths that normalise to reserved names are rejected and nothing is written")
+    func createRejectsReservedDiskPaths() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let invalidPaths = [
+            "vm.json",
+            "machine-id",
+            "./machine-id",
+            "efi-vars.fd",
+            "./efi-vars.fd"
+        ]
+
+        for (index, path) in invalidPaths.enumerated() {
+            let root = base.appendingPathComponent("reserved-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+            let definition = makeDefinition(disks: [DiskDefinition(path: path, sizeGiB: 1)])
+
+            #expect(throws: VMStoreError.invalidDiskPath(path)) {
+                try store.create(definition)
+            }
+            #expect(!exists(root), "root must not be created for disk path \(path)")
+        }
+    }
+
+    @Test("disk paths whose first element is snapshots are rejected and nothing is written")
+    func createRejectsDiskPathsInsideSnapshots() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let invalidPaths = [
+            "snapshots/a.img",
+            "./snapshots/x/y.img"
+        ]
+
+        for (index, path) in invalidPaths.enumerated() {
+            let root = base.appendingPathComponent("snapshots-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+            let definition = makeDefinition(disks: [DiskDefinition(path: path, sizeGiB: 1)])
+
+            #expect(throws: VMStoreError.invalidDiskPath(path)) {
+                try store.create(definition)
+            }
+            #expect(!exists(root), "root must not be created for disk path \(path)")
+        }
+    }
+
+    @Test("disk paths that merely resemble reserved names are accepted")
+    func createAcceptsReservedLookalikeDiskPaths() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let acceptedPaths = ["snapshot.img", "a/snapshots/b.img"]
+
+        for (index, path) in acceptedPaths.enumerated() {
+            let root = base.appendingPathComponent("lookalike-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+            let definition = makeDefinition(disks: [DiskDefinition(path: path, sizeGiB: 1)])
+
+            let bundle = try store.create(definition)
+
+            let diskURL = bundle.url.appendingPathComponent(path)
+            #expect(exists(diskURL), "disk \(path) must be created")
+            #expect(try fileSize(diskURL) == 1_073_741_824)
+        }
+    }
+
     @Test("duplicate disk paths are reported at the second path")
     func createRejectsDuplicateNormalisedDiskPaths() throws {
         let base = try makeBaseDirectory()

@@ -222,6 +222,25 @@ struct CommandRunnerUsageErrorTests {
         }
     }
 
+    @Test("a --root with an empty value is a usage error")
+    func emptyRootValueIsUsageError() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let environment = ["HOME": base.path]
+
+        for arguments in [
+            ["--root", "", "list"],
+            ["list", "--root", ""],
+            ["create", "--root", "", "definition.json"]
+        ] {
+            let result = run(arguments, environment: environment)
+
+            #expect(result.exitCode == 64, "arguments: \(arguments)")
+            #expect(result.standardError.hasPrefix("error: "), "arguments: \(arguments)")
+            #expect(result.standardError.hasSuffix("\n"), "arguments: \(arguments)")
+        }
+    }
+
     @Test("a usage error writes the error line first, then the usage")
     func usageErrorOrdersErrorThenUsage() throws {
         let base = try makeBaseDirectory()
@@ -235,6 +254,58 @@ struct CommandRunnerUsageErrorTests {
         #expect(lines.first?.hasPrefix("error: ") == true, "the error line must come first")
         #expect(lines.dropFirst().contains { !$0.isEmpty }, "the usage must follow the error line")
         #expect(result.standardError.hasSuffix("\n"))
+    }
+}
+
+// MARK: - double dash
+
+@Suite("CommandRunner double dash")
+struct CommandRunnerDoubleDashTests {
+
+    @Test("arguments after -- are operands even when they start with a dash")
+    func doubleDashMakesDashNamesOperands() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let environment = ["HOME": base.path]
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let definitionFile = try writeDefinitionFile(makeDefinition(name: "-x"), in: base)
+
+        let created = run(["--root", root.path, "create", "--", definitionFile.path], environment: environment)
+        #expect(created.exitCode == 0, "stderr: \(created.standardError)")
+        #expect(exists(root.appendingPathComponent("-x.intersectvm/vm.json")))
+
+        let shown = run(["--root", root.path, "show", "--", "-x"], environment: environment)
+        #expect(shown.exitCode == 0, "stderr: \(shown.standardError)")
+        #expect(shown.standardOutput
+            == String(decoding: try makeDefinition(name: "-x").encoded(), as: UTF8.self) + "\n")
+
+        let deleted = run(
+            ["--root", root.path, "delete", "--permanent", "--", "-x"],
+            environment: environment
+        )
+        #expect(deleted.exitCode == 0, "stderr: \(deleted.standardError)")
+        #expect(deleted.standardOutputChunks.isEmpty)
+        #expect(!exists(root.appendingPathComponent("-x.intersectvm")))
+    }
+
+    @Test("a --root after -- is a positional argument")
+    func rootAfterDoubleDashIsOperand() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let environment = ["HOME": base.path]
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+
+        // `--root` が位置引数（VM 名）になるので、使い方の誤りではなく notFound になる。
+        let shown = run(["--root", root.path, "show", "--", "--root"], environment: environment)
+        #expect(shown.exitCode == 1, "stderr: \(shown.standardError)")
+        #expect(shown.standardError == "error: no VM named '--root'\n")
+
+        // `--` 自体は取り除かれ、位置引数として数えられない。
+        let listed = run(["--root", root.path, "list", "--"], environment: environment)
+        #expect(listed.exitCode == 0, "stderr: \(listed.standardError)")
+        #expect(listed.standardOutput.isEmpty)
     }
 }
 

@@ -232,13 +232,12 @@ struct VMSnapshotCreateTests {
         let manager = VMSnapshotManager(bundle: bundle)
         let uuid = try #require(UUID(uuidString: "33333333-3333-3333-3333-333333333333"))
         let id = uuid.uuidString.lowercased()
-
         let directory = snapshotsDirectory(bundle).appendingPathComponent(id, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // Occupying the clone destination makes clonefile(2) fail with EEXIST.
-        try Data([0x00]).write(to: directory.appendingPathComponent("disk.img"))
 
-        #expect(throws: VMSnapshotError.cloneFailed(path: "disk.img", errno: EEXIST)) {
+        // A missing source disk makes clonefile(2) fail with ENOENT.
+        try FileManager.default.removeItem(at: bundle.url.appendingPathComponent("disk.img"))
+
+        #expect(throws: VMSnapshotError.cloneFailed(path: "disk.img", errno: ENOENT)) {
             try manager.create(name: "clash", id: uuid)
         }
         #expect(!snapshotExists(directory))
@@ -259,6 +258,110 @@ struct VMSnapshotCreateTests {
 
         #expect(first.id != second.id)
         #expect(try manager.list().map { $0.name } == ["作業前", "作業前"])
+    }
+
+    @Test("an existing id throws snapshotAlreadyExists and removes nothing")
+    func createRejectsExistingID() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let manager = VMSnapshotManager(bundle: bundle)
+        let uuid = try #require(UUID(uuidString: "44444444-4444-4444-4444-444444444444"))
+        let id = uuid.uuidString.lowercased()
+
+        let existing = try manager.create(name: "first", date: Date(timeIntervalSince1970: 1_000), id: uuid)
+        let directory = snapshotsDirectory(bundle).appendingPathComponent(id, isDirectory: true)
+        let marker = directory.appendingPathComponent("marker.txt")
+        try Data("keep".utf8).write(to: marker)
+
+        #expect(throws: VMSnapshotError.snapshotAlreadyExists(id)) {
+            _ = try manager.create(name: "second", date: Date(timeIntervalSince1970: 2_000), id: uuid)
+        }
+
+        #expect(snapshotExists(marker), "the existing snapshot must be left untouched")
+        #expect(try manager.list() == [existing])
+    }
+
+    @Test("a dangling symbolic link at the id throws snapshotAlreadyExists and is not removed")
+    func createRejectsDanglingSymlinkAtID() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let manager = VMSnapshotManager(bundle: bundle)
+        let uuid = try #require(UUID(uuidString: "55555555-5555-5555-5555-555555555555"))
+        let id = uuid.uuidString.lowercased()
+
+        let snapshots = snapshotsDirectory(bundle)
+        try FileManager.default.createDirectory(at: snapshots, withIntermediateDirectories: true)
+        let link = snapshots.appendingPathComponent(id, isDirectory: true)
+        let missingTarget = base.appendingPathComponent("nowhere", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: missingTarget)
+
+        #expect(throws: VMSnapshotError.snapshotAlreadyExists(id)) {
+            _ = try manager.create(name: "clash", id: uuid)
+        }
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: link.path)
+        #expect((attributes[.type] as? FileAttributeType) == .typeSymbolicLink)
+    }
+}
+
+// MARK: - create: invalid relative disk paths
+
+@Suite("VMSnapshotManager create disk path validation")
+struct VMSnapshotCreateDiskPathTests {
+
+    @Test("a relative disk path that escapes the bundle throws invalidDiskPath and writes nothing")
+    func createRejectsEscapingDiskPath() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let definition = makeSnapshotDefinition(disks: [
+            DiskDefinition(path: "disk.img", sizeGiB: 1),
+            DiskDefinition(path: "../x.img", sizeGiB: 1)
+        ])
+        let manager = VMSnapshotManager(
+            bundle: VMBundle(url: bundle.url, definition: definition)
+        )
+
+        #expect(throws: VMSnapshotError.invalidDiskPath("../x.img")) {
+            _ = try manager.create(name: "escape")
+        }
+        #expect(!snapshotExists(snapshotsDirectory(bundle)))
+    }
+
+    @Test("reserved and malformed relative disk paths throw invalidDiskPath")
+    func createRejectsReservedDiskPaths() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+
+        let cases: [[DiskDefinition]] = [
+            [DiskDefinition(path: "", sizeGiB: 1)],
+            [DiskDefinition(path: "vm.json", sizeGiB: 1)],
+            [DiskDefinition(path: "./vm.json", sizeGiB: 1)],
+            [DiskDefinition(path: "disks/", sizeGiB: 1)],
+            [DiskDefinition(path: ".", sizeGiB: 1)],
+            [DiskDefinition(path: "a.img", sizeGiB: 1), DiskDefinition(path: "./a.img", sizeGiB: 1)]
+        ]
+
+        for disks in cases {
+            let manager = VMSnapshotManager(
+                bundle: VMBundle(url: bundle.url, definition: makeSnapshotDefinition(disks: disks))
+            )
+            #expect(throws: VMSnapshotError.invalidDiskPath(disks.last?.path ?? "")) {
+                _ = try manager.create(name: "reserved")
+            }
+        }
+        #expect(!snapshotExists(snapshotsDirectory(bundle)))
     }
 }
 
@@ -398,17 +501,16 @@ struct VMSnapshotCreateValidationTests {
         defer { try? FileManager.default.removeItem(at: base) }
 
         let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
-        let bundle = try store.create(makeSnapshotDefinition())
+        // A disk named `snapshot.json/...` makes the clone create a directory where the
+        // metadata document has to go, so only the write fails.
+        let definition = makeSnapshotDefinition(disks: [
+            DiskDefinition(path: "snapshot.json/inner.img", sizeGiB: 1)
+        ])
+        let bundle = try store.create(definition)
         let manager = VMSnapshotManager(bundle: bundle)
         let uuid = try #require(UUID(uuidString: "22222222-2222-2222-2222-222222222222"))
         let id = uuid.uuidString.lowercased()
-
-        // snapshot.json の場所をディレクトリにしておくと、書き込みだけが失敗する。
         let directory = snapshotsDirectory(bundle).appendingPathComponent(id, isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: directory.appendingPathComponent("snapshot.json", isDirectory: true),
-            withIntermediateDirectories: true
-        )
 
         var thrown: (any Error)?
         do {
@@ -730,6 +832,117 @@ struct VMSnapshotRestoreTests {
             try manager.restore(id: id)
         }
     }
+
+    @Test("restore of an id that is not a canonical UUID throws snapshotNotFound")
+    func restoreRejectsNonCanonicalIDs() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let manager = VMSnapshotManager(bundle: bundle)
+        _ = try manager.create(name: "existing")
+
+        let badIDs = [
+            "../x",
+            "../../etc",
+            "ABCDEF01-2345-6789-ABCD-EF0123456789",
+            "",
+            "11111111-1111-1111-1111-111111111111 ",
+            "{11111111-1111-1111-1111-111111111111}"
+        ]
+        for id in badIDs {
+            #expect(throws: VMSnapshotError.snapshotNotFound(id)) {
+                try manager.restore(id: id)
+            }
+        }
+    }
+
+    @Test("restore with a traversing id never deletes anything outside the snapshot store")
+    func restoreRejectsPathTraversalOutsideStore() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let manager = VMSnapshotManager(bundle: bundle)
+        _ = try manager.create(name: "existing")
+
+        // A sibling of the snapshot directory that a `..`-style id would reach.
+        let victim = bundle.url.appendingPathComponent("victim", isDirectory: true)
+        try FileManager.default.createDirectory(at: victim, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: victim.appendingPathComponent("keep.txt"))
+
+        #expect(throws: VMSnapshotError.snapshotNotFound("../victim")) {
+            try manager.restore(id: "../victim")
+        }
+        #expect(snapshotExists(victim.appendingPathComponent("keep.txt")))
+    }
+
+    @Test("a corrupt snapshot.json throws an error other than snapshotNotFound")
+    func restoreCorruptSnapshotJSONThrowsDecodingError() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let manager = VMSnapshotManager(bundle: bundle)
+
+        let id = "66666666-6666-6666-6666-666666666666"
+        let metadata = snapshotJSONURL(bundle, id: id)
+        try FileManager.default.createDirectory(
+            at: metadata.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("{ not json".utf8).write(to: metadata)
+
+        var thrown: (any Error)?
+        do {
+            try manager.restore(id: id)
+        } catch {
+            thrown = error
+        }
+
+        let error = try #require(thrown)
+        #expect(!(error is VMSnapshotError), "a corrupt document must not be reported as a missing snapshot")
+    }
+
+    @Test("restore rejects a snapshot definition whose disk path escapes the bundle")
+    func restoreRejectsEscapingSnapshotDiskPath() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let manager = VMSnapshotManager(bundle: bundle)
+
+        let id = "77777777-7777-7777-7777-777777777777"
+        let metadata = snapshotJSONURL(bundle, id: id)
+        try FileManager.default.createDirectory(
+            at: metadata.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let tampered = makeSnapshotDefinition(disks: [
+            DiskDefinition(path: "../x.img", sizeGiB: 1)
+        ])
+        let snapshot = VMSnapshot(
+            id: id,
+            name: "tampered",
+            createdAt: Date(timeIntervalSince1970: 1_000),
+            definition: tampered
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(snapshot).write(to: metadata)
+
+        let outsideURL = bundle.url.deletingLastPathComponent().appendingPathComponent("x.img")
+
+        #expect(throws: VMSnapshotError.invalidDiskPath("../x.img")) {
+            try manager.restore(id: id)
+        }
+        #expect(!snapshotExists(outsideURL))
+    }
 }
 
 // MARK: - delete
@@ -806,5 +1019,51 @@ struct VMSnapshotDeleteTests {
         #expect(throws: VMSnapshotError.snapshotNotFound(snapshot.id)) {
             try manager.delete(id: snapshot.id)
         }
+    }
+
+    @Test("delete of an id that is not a canonical UUID throws snapshotNotFound and removes nothing")
+    func deleteRejectsNonCanonicalIDs() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let manager = VMSnapshotManager(bundle: bundle)
+        let snapshot = try manager.create(name: "existing")
+
+        let badIDs = [
+            "../x",
+            "ABCDEF01-2345-6789-ABCD-EF0123456789",
+            ""
+        ]
+        for id in badIDs {
+            #expect(throws: VMSnapshotError.snapshotNotFound(id)) {
+                try manager.delete(id: id)
+            }
+        }
+
+        #expect(snapshotExists(snapshotsDirectory(bundle).appendingPathComponent(snapshot.id)))
+        #expect(try manager.list() == [snapshot])
+    }
+
+    @Test("delete with a traversing id never removes a directory outside the snapshot store")
+    func deleteRejectsPathTraversalOutsideStore() throws {
+        let base = try makeSnapshotBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = VMStore(rootDirectory: base.appendingPathComponent("root", isDirectory: true))
+        let bundle = try store.create(makeSnapshotDefinition())
+        let manager = VMSnapshotManager(bundle: bundle)
+        _ = try manager.create(name: "existing")
+
+        // Outside the snapshot store but still inside the bundle.
+        let victim = bundle.url.appendingPathComponent("victim", isDirectory: true)
+        try FileManager.default.createDirectory(at: victim, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: victim.appendingPathComponent("keep.txt"))
+
+        #expect(throws: VMSnapshotError.snapshotNotFound("../victim")) {
+            try manager.delete(id: "../victim")
+        }
+        #expect(snapshotExists(victim.appendingPathComponent("keep.txt")))
     }
 }

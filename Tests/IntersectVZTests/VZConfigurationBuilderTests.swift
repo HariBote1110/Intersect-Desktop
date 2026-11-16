@@ -328,6 +328,24 @@ struct VZConfigurationBuilderIdentityTests {
         #expect(secondPlatform.machineIdentifier.dataRepresentation == saved)
     }
 
+    @Test("a corrupt machine-id is reported and the file is left untouched")
+    func corruptMachineIdentifierThrows() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        let idURL = bundle.url.appendingPathComponent("machine-id")
+        let corrupt = Data([0x01, 0x02, 0x03])
+        try corrupt.write(to: idURL)
+
+        #expect(throws: VZBuildError.corruptMachineIdentifier) {
+            try VZConfigurationBuilder.makeConfiguration(for: bundle)
+        }
+
+        // 黙って作り直すとゲストからは別のマシンに見えるので、ファイルはそのまま。
+        #expect(try Data(contentsOf: idURL) == corrupt)
+    }
+
     @Test("a second build reuses the existing EFI variable store file")
     func secondBuildReusesEFIVariableStore() throws {
         let base = try makeBaseDirectory()
@@ -404,6 +422,58 @@ struct VZConfigurationBuilderCheckTests {
         let bundle = try makeBundle(in: base)
         let diskURL = bundle.diskURL(for: bundle.definition.disks[0])
         try FileManager.default.removeItem(at: diskURL)
+
+        #expect(throws: VZBuildError.diskImageMissing(diskURL.path)) {
+            try VZConfigurationBuilder.makeConfiguration(for: bundle)
+        }
+    }
+
+    @Test("an invalid definition is rejected by validate() before any host check")
+    func invalidDefinitionThrowsFromValidate() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        // VMStore は検証を通った定義しか作らないので、バンドルを手で組み立てる。
+        let url = base.appendingPathComponent("handmade.intersectvm", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let definition = VMDefinition(
+            name: "handmade",
+            guest: .windowsARM,
+            cpuCount: 0,
+            memoryMiB: 2048,
+            disks: [DiskDefinition(path: "disk.img", sizeGiB: 1)]
+        )
+        let bundle = VMBundle(url: url, definition: definition)
+
+        #expect(throws: VMDefinitionError.invalidCPUCount(0)) {
+            try VZConfigurationBuilder.makeConfiguration(for: bundle)
+        }
+    }
+
+    @Test("a memory size whose byte conversion overflows is reported as exceeding the host")
+    func memoryOverflowThrows() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        // 1024 で割った値は定義の検証を通るが、バイト換算が 64 ビットであふれる。
+        let requested = Int.max / 1024
+        let maximumMiB = Int(VZVirtualMachineConfiguration.maximumAllowedMemorySize / (1024 * 1024))
+        let bundle = try makeBundle(in: base, memoryMiB: requested)
+
+        #expect(throws: VZBuildError.memoryExceedsHost(requestedMiB: requested, maximumMiB: maximumMiB)) {
+            try VZConfigurationBuilder.makeConfiguration(for: bundle)
+        }
+    }
+
+    @Test("a disk path that is a directory is reported as a missing disk image")
+    func diskThatIsADirectoryThrows() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let bundle = try makeBundle(in: base)
+        let diskURL = bundle.diskURL(for: bundle.definition.disks[0])
+        try FileManager.default.removeItem(at: diskURL)
+        try FileManager.default.createDirectory(at: diskURL, withIntermediateDirectories: true)
 
         #expect(throws: VZBuildError.diskImageMissing(diskURL.path)) {
             try VZConfigurationBuilder.makeConfiguration(for: bundle)
