@@ -29,7 +29,7 @@ public enum QMPError: Error, Equatable, Sendable {
     /// A line was not the JSON shape QMP promises.
     case protocolViolation(String)
     case commandFailed(class: String, desc: String)
-    /// The peer closed the connection, or a read timed out.
+    /// The peer closed the connection, or the call ran past its deadline.
     case disconnected
 }
 
@@ -42,10 +42,12 @@ public enum QMPError: Error, Equatable, Sendable {
 /// later with `drainEvents()`.
 public final class QMPClient: @unchecked Sendable {
 
-    /// How long `connect()` and `execute()` may wait for the peer, in seconds.
-    private static let timeout: TimeInterval = 10
+    /// The longest line the client accepts before it gives up on the peer.
+    private static let maximumLineLength = 1 << 20
 
     private let socketPath: URL
+    /// How long one `connect()` or `execute()` call may take in total, in seconds.
+    private let timeout: TimeInterval
 
     private let lock = NSLock()
     private var descriptor: Int32 = -1
@@ -53,8 +55,9 @@ public final class QMPClient: @unchecked Sendable {
     private var pendingEvents: [QMPEvent] = []
     private var nextIdentifier = 1
 
-    public init(socketPath: URL) {
+    public init(socketPath: URL, timeout: TimeInterval = 10) {
         self.socketPath = socketPath
+        self.timeout = timeout
     }
 
     deinit {
@@ -71,41 +74,60 @@ public final class QMPClient: @unchecked Sendable {
 
         guard descriptor < 0 else { return }
 
-        let handle = try openSocket()
+        let deadline = makeDeadline()
+        let handle = try openSocket(deadline: deadline)
         descriptor = handle
         receiveBuffer.removeAll(keepingCapacity: true)
 
         do {
-            let greeting = try readLine()
+            let greeting = try readLine(deadline: deadline)
             try parseGreeting(greeting)
 
             let identifier = takeIdentifier()
-            try write(makeRequest(command: "qmp_capabilities", arguments: nil, identifier: identifier))
+            try write(makeRequest(command: "qmp_capabilities", arguments: nil, identifier: identifier), deadline: deadline)
 
-            let reply = try waitForReply(identifier: identifier)
+            let reply = try waitForReply(identifier: identifier, deadline: deadline)
             guard case .object = reply else {
                 throw QMPError.protocolViolation("return value of qmp_capabilities must be an object")
             }
         } catch {
-            Darwin.close(handle)
-            descriptor = -1
+            closeLocked()
             throw error
         }
     }
 
     /// Sends one command and returns its `return` value, queueing any events that
     /// arrive in the meantime.
+    ///
+    /// The connection is kept when the command is rejected (`.commandFailed`) and
+    /// closed when the transport or the protocol is at fault, so that `connect()`
+    /// can start again from a clean state.
     public func execute(_ command: String, arguments: [String: QMPValue]? = nil) throws -> QMPValue {
         lock.lock()
         defer { lock.unlock() }
 
         guard descriptor >= 0 else { throw QMPError.disconnected }
 
+        if let arguments, let reason = QMPClient.nonFiniteReason(in: .object(arguments)) {
+            throw QMPError.protocolViolation(reason)
+        }
+
+        let deadline = makeDeadline()
         let identifier = takeIdentifier()
         let request = makeRequest(command: command, arguments: arguments, identifier: identifier)
-        try write(request)
 
-        return try waitForReply(identifier: identifier)
+        do {
+            try write(request, deadline: deadline)
+            return try waitForReply(identifier: identifier, deadline: deadline)
+        } catch let error as QMPError {
+            switch error {
+            case .disconnected, .protocolViolation:
+                closeLocked()
+            case .commandFailed, .connectionFailed:
+                break
+            }
+            throw error
+        }
     }
 
     /// Returns the events collected since the last call, oldest first.
@@ -123,6 +145,10 @@ public final class QMPClient: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        closeLocked()
+    }
+
+    private func closeLocked() {
         guard descriptor >= 0 else { return }
         Darwin.shutdown(descriptor, SHUT_RDWR)
         Darwin.close(descriptor)
@@ -130,19 +156,44 @@ public final class QMPClient: @unchecked Sendable {
         receiveBuffer.removeAll()
     }
 
+    // MARK: Deadlines
+
+    /// The instant by which the current call must have finished, in nanoseconds.
+    private func makeDeadline() -> Int64 {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let span = UInt64(max(0, timeout) * 1_000_000_000)
+        guard now < UInt64(Int64.max) - span else { return Int64.max }
+        return Int64(now) + Int64(span)
+    }
+
+    /// The seconds left before `deadline`, or `nil` when it has passed.
+    private func remaining(until deadline: Int64) -> TimeInterval? {
+        let now = Int64(DispatchTime.now().uptimeNanoseconds)
+        let left = deadline - now
+        guard left > 0 else { return nil }
+        return Double(left) / 1_000_000_000
+    }
+
+    /// Asks the kernel to give up on a single read or write once the call's
+    /// remaining time is spent. The deadline check in the loops is what actually
+    /// ends a peer that keeps trickling bytes.
+    private func applySocketTimeouts(_ handle: Int32, remaining: TimeInterval) {
+        let microseconds = max(1, Int32(min(remaining * 1_000_000, Double(Int32.max))))
+        var value = timeval(tv_sec: Int(microseconds / 1_000_000), tv_usec: microseconds % 1_000_000)
+        let size = socklen_t(MemoryLayout<timeval>.size)
+        _ = setsockopt(handle, SOL_SOCKET, SO_RCVTIMEO, &value, size)
+        _ = setsockopt(handle, SOL_SOCKET, SO_SNDTIMEO, &value, size)
+    }
+
     // MARK: Socket plumbing
 
-    private func openSocket() throws -> Int32 {
+    private func openSocket(deadline: Int64) throws -> Int32 {
         let handle = socket(AF_UNIX, SOCK_STREAM, 0)
         guard handle >= 0 else {
             throw QMPError.connectionFailed(errno: errno)
         }
 
-        var timeout = timeval(
-            tv_sec: Int(Self.timeout),
-            tv_usec: Int32((Self.timeout - Double(Int(Self.timeout))) * 1_000_000)
-        )
-        _ = setsockopt(handle, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        applySocketTimeouts(handle, remaining: remaining(until: deadline) ?? 0)
 
         var isOn: Int32 = 1
         _ = setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &isOn, socklen_t(MemoryLayout<Int32>.size))
@@ -180,10 +231,13 @@ public final class QMPClient: @unchecked Sendable {
         return identifier
     }
 
-    private func write(_ line: String) throws {
+    private func write(_ line: String, deadline: Int64) throws {
         let bytes = Array((line + "\n").utf8)
         var offset = 0
         while offset < bytes.count {
+            guard let left = remaining(until: deadline) else { throw QMPError.disconnected }
+            applySocketTimeouts(descriptor, remaining: left)
+
             let written = bytes.withUnsafeBytes { raw -> Int in
                 Darwin.write(descriptor, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
             }
@@ -197,14 +251,25 @@ public final class QMPClient: @unchecked Sendable {
         }
     }
 
-    /// Reads one newline-terminated line, waiting for more bytes as needed.
-    private func readLine() throws -> String {
+    /// Reads one newline-terminated line, waiting for more bytes as needed. The
+    /// line may not grow past `maximumLineLength`.
+    private func readLine(deadline: Int64) throws -> String {
         while true {
             if let end = receiveBuffer.firstIndex(of: 0x0A) {
                 let lineData = receiveBuffer[receiveBuffer.startIndex..<end]
                 receiveBuffer.removeSubrange(receiveBuffer.startIndex...end)
+                guard lineData.count <= Self.maximumLineLength else {
+                    throw QMPError.protocolViolation("line longer than \(Self.maximumLineLength) bytes")
+                }
                 return String(decoding: lineData, as: UTF8.self)
             }
+
+            guard receiveBuffer.count <= Self.maximumLineLength else {
+                throw QMPError.protocolViolation("line longer than \(Self.maximumLineLength) bytes")
+            }
+
+            guard let left = remaining(until: deadline) else { throw QMPError.disconnected }
+            applySocketTimeouts(descriptor, remaining: left)
 
             var chunk = [UInt8](repeating: 0, count: 4096)
             let count = Darwin.read(descriptor, &chunk, chunk.count)
@@ -213,6 +278,8 @@ public final class QMPClient: @unchecked Sendable {
             } else if count < 0 && errno == EINTR {
                 continue
             } else {
+                // A closed peer, a timeout and a hard error all mean the call cannot
+                // finish; the loop above reports the deadline precisely.
                 throw QMPError.disconnected
             }
         }
@@ -238,10 +305,13 @@ public final class QMPClient: @unchecked Sendable {
     }
 
     /// Reads lines until the reply carrying `identifier` arrives, queueing events
-    /// and skipping replies to other identifiers along the way.
-    private func waitForReply(identifier: Int) throws -> QMPValue {
+    /// and discarding replies to other identifiers along the way.
+    ///
+    /// An `error` without an identifier belongs to the current request: QEMU does
+    /// not attach an identifier to errors it raises while parsing a request.
+    private func waitForReply(identifier: Int, deadline: Int64) throws -> QMPValue {
         while true {
-            let line = try readLine()
+            let line = try readLine(deadline: deadline)
             let value = try QMPClient.decode(line)
 
             guard case .object(let object) = value else {
@@ -253,7 +323,11 @@ public final class QMPClient: @unchecked Sendable {
                 continue
             }
 
+            let hasIdentifier = object["id"] != nil
+            let isMine = matches(identifier: identifier, object: object)
+
             if let error = object["error"] {
+                if hasIdentifier && !isMine { continue }
                 guard case .object(let body) = error,
                       case .string(let errorClass)? = body["class"],
                       case .string(let description)? = body["desc"] else {
@@ -265,7 +339,10 @@ public final class QMPClient: @unchecked Sendable {
             guard let returned = object["return"] else {
                 throw QMPError.protocolViolation("expected return or event, got \(line)")
             }
-            guard matches(identifier: identifier, object: object) else { continue }
+            if hasIdentifier && !isMine { continue }
+            guard isMine else {
+                throw QMPError.protocolViolation("return value without a matching id: \(line)")
+            }
             return returned
         }
     }
@@ -281,6 +358,22 @@ public final class QMPClient: @unchecked Sendable {
             throw QMPError.protocolViolation("event name must be a string")
         }
         return QMPEvent(name: eventName, data: object["data"])
+    }
+
+    // MARK: Validation
+
+    /// Explains why a value cannot be written as JSON, or returns `nil` when it can.
+    private static func nonFiniteReason(in value: QMPValue) -> String? {
+        switch value {
+        case .number(let number):
+            return number.isFinite ? nil : "non-finite number"
+        case .array(let elements):
+            return elements.lazy.compactMap { nonFiniteReason(in: $0) }.first
+        case .object(let members):
+            return members.values.lazy.compactMap { nonFiniteReason(in: $0) }.first
+        case .null, .bool, .string:
+            return nil
+        }
     }
 
     // MARK: JSON

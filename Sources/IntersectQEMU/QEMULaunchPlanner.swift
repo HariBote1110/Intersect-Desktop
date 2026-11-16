@@ -71,6 +71,9 @@ public struct QEMULaunchPlan: Sendable, Equatable {
     public var qemuArguments: [String]
     public var qmpSocket: URL
     public var swtpmSocket: URL
+    /// `<bundle>/qemu`; swtpm is started with this as its working directory, so the
+    /// state directory can be the relative `dir=tpm`.
+    public var swtpmWorkingDirectory: URL
     /// Settings that were ignored, explained in English.
     public var warnings: [String]
 
@@ -81,6 +84,7 @@ public struct QEMULaunchPlan: Sendable, Equatable {
         qemuArguments: [String],
         qmpSocket: URL,
         swtpmSocket: URL,
+        swtpmWorkingDirectory: URL,
         warnings: [String]
     ) {
         self.swtpmExecutable = swtpmExecutable
@@ -89,6 +93,7 @@ public struct QEMULaunchPlan: Sendable, Equatable {
         self.qemuArguments = qemuArguments
         self.qmpSocket = qmpSocket
         self.swtpmSocket = swtpmSocket
+        self.swtpmWorkingDirectory = swtpmWorkingDirectory
         self.warnings = warnings
     }
 }
@@ -123,8 +128,9 @@ public enum QEMULaunchPlanner {
     /// bundle's prepared files.
     ///
     /// - Throws: the first of `VMDefinitionError` (from `validate()`),
-    ///   `.unsupportedGuest`, `.socketPathTooLong`, `.notPrepared("qemu/uuid")`,
-    ///   `.corruptUUID` or `.notPrepared("qemu/efi-vars.fd")` that applies.
+    ///   `.unsupportedGuest`, `.socketPathTooLong`, `.unsupportedPathCharacter`,
+    ///   `.notPrepared("qemu/uuid")`, `.corruptUUID`, `.notPrepared("qemu/efi-vars.fd")`
+    ///   or `.invalidBundleItem("qemu/efi-vars.fd")` that applies.
     public static func makePlan(
         bundle: VMBundle,
         tools: QEMUToolPaths,
@@ -140,7 +146,7 @@ public enum QEMULaunchPlanner {
             throw QEMUBackendError.unsupportedGuest(definition.guest.rawValue)
         }
 
-        // 3. Socket paths.
+        // 3. Socket paths, qmp.sock first.
         let qmpSocket = options.socketDirectory.appendingPathComponent("qmp.sock")
         let swtpmSocket = options.socketDirectory.appendingPathComponent("swtpm.sock")
         for socket in [qmpSocket, swtpmSocket] {
@@ -149,29 +155,41 @@ public enum QEMULaunchPlanner {
             }
         }
 
-        // 4. UUID.
+        // 4. swtpm cannot escape commas in its own options, so a comma in the socket
+        //    directory (whose absolute path swtpm must receive) is refused.
+        guard !options.socketDirectory.path.contains(",") else {
+            throw QEMUBackendError.unsupportedPathCharacter(options.socketDirectory.path)
+        }
+
+        // 5. UUID. Presence is judged without following links, so a dangling link counts
+        //    as present-but-unreadable (corrupt) rather than missing.
         let qemuDirectory = bundle.url.appendingPathComponent("qemu", isDirectory: true)
         let uuidURL = qemuDirectory.appendingPathComponent("uuid")
-        guard let uuidData = try? Data(contentsOf: uuidURL),
-              let storedUUID = String(data: uuidData, encoding: .utf8) else {
+        guard (try? FileManager.default.attributesOfItem(atPath: uuidURL.path)) != nil else {
             throw QEMUBackendError.notPrepared("qemu/uuid")
         }
-        let uuidText = storedUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let uuid = UUID(uuidString: uuidText) else {
-            throw QEMUBackendError.corruptUUID
-        }
+        // Present but not a regular file, too large, not UTF-8 or unparsable is corruption;
+        // `readStoredUUID` is the shared rule and reports it.
+        let uuid = try QEMUBundlePreparer.readStoredUUID(at: uuidURL)
+        let uuidText = uuid.uuidString.lowercased()
 
-        // 5. UEFI variable store.
+        // 6. UEFI variable store. Its kind is judged without following symbolic links.
         let efiVariables = qemuDirectory.appendingPathComponent("efi-vars.fd")
-        guard FileManager.default.fileExists(atPath: efiVariables.path) else {
+        guard let efiVariablesKind = try? FileManager.default
+            .attributesOfItem(atPath: efiVariables.path)[.type] as? FileAttributeType
+        else {
             throw QEMUBackendError.notPrepared("qemu/efi-vars.fd")
         }
+        guard efiVariablesKind == .typeRegular else {
+            throw QEMUBackendError.invalidBundleItem("qemu/efi-vars.fd")
+        }
 
-        let swtpmArguments = makeSwtpmArguments(bundle: bundle, swtpmSocket: swtpmSocket)
+        let swtpmWorkingDirectory = qemuDirectory
+        let swtpmArguments = makeSwtpmArguments(swtpmSocket: swtpmSocket)
         let qemuArguments = makeQEMUArguments(
             bundle: bundle,
-            uuidText: uuidText,
             uuid: uuid,
+            uuidText: uuidText,
             tools: tools,
             efiVariables: efiVariables,
             qmpSocket: qmpSocket,
@@ -191,19 +209,28 @@ public enum QEMULaunchPlanner {
             qemuArguments: qemuArguments,
             qmpSocket: qmpSocket,
             swtpmSocket: swtpmSocket,
+            swtpmWorkingDirectory: swtpmWorkingDirectory,
             warnings: warnings
         )
     }
 
+    // MARK: - option values
+
+    /// Escapes a user-supplied string for use inside a QEMU `key=value` option list,
+    /// where a literal comma is written as `,,`.
+    private static func escapedForOptionValue(_ value: String) -> String {
+        value.replacingOccurrences(of: ",", with: ",,")
+    }
+
     // MARK: - swtpm
 
-    private static func makeSwtpmArguments(bundle: VMBundle, swtpmSocket: URL) -> [String] {
-        let tpmState = bundle.url.appendingPathComponent("qemu/tpm", isDirectory: true)
-
-        return [
+    /// swtpm has no escape for commas, so the state directory is relative (`dir=tpm`)
+    /// and the bundle path never appears. Only the socket path is absolute.
+    private static func makeSwtpmArguments(swtpmSocket: URL) -> [String] {
+        [
             "socket",
             "--tpm2",
-            "--tpmstate", "dir=\(tpmState.path)",
+            "--tpmstate", "dir=tpm",
             "--ctrl", "type=unixio,path=\(swtpmSocket.path),terminate",
             "--log", "level=1"
         ]
@@ -213,8 +240,8 @@ public enum QEMULaunchPlanner {
 
     private static func makeQEMUArguments(
         bundle: VMBundle,
-        uuidText: String,
         uuid: UUID,
+        uuidText: String,
         tools: QEMUToolPaths,
         efiVariables: URL,
         qmpSocket: URL,
@@ -224,7 +251,7 @@ public enum QEMULaunchPlanner {
         let definition = bundle.definition
         var arguments: [String] = []
 
-        arguments += ["-name", definition.name]
+        arguments += ["-name", escapedForOptionValue(definition.name)]
         arguments += ["-uuid", uuidText]
         arguments.append("-nodefaults")
         arguments += ["-machine", "virt,gic-version=3"]
@@ -234,11 +261,11 @@ public enum QEMULaunchPlanner {
         arguments += ["-m", String(definition.memoryMiB)]
         arguments += [
             "-drive",
-            "if=pflash,format=raw,readonly=on,unit=0,file=\(tools.firmwareCode.path)"
+            "if=pflash,format=raw,readonly=on,unit=0,file=\(escapedForOptionValue(tools.firmwareCode.path))"
         ]
         arguments += [
             "-drive",
-            "if=pflash,format=raw,unit=1,file=\(efiVariables.path)"
+            "if=pflash,format=raw,unit=1,file=\(escapedForOptionValue(efiVariables.path))"
         ]
 
         arguments += [
@@ -255,7 +282,7 @@ public enum QEMULaunchPlanner {
             arguments += ["-device", device]
 
             var drive = "if=none,id=disk\(index),format=raw,"
-                + "file=\(bundle.diskURL(for: disk).path),"
+                + "file=\(escapedForOptionValue(bundle.diskURL(for: disk).path)),"
                 + "discard=unmap,detect-zeroes=unmap"
             if disk.readOnly {
                 drive += ",readonly=on"
@@ -277,7 +304,8 @@ public enum QEMULaunchPlanner {
             arguments += ["-device", device]
             arguments += [
                 "-drive",
-                "if=none,id=media\(index),media=cdrom,format=raw,readonly=on,file=\(media.path)"
+                "if=none,id=media\(index),media=cdrom,format=raw,readonly=on,"
+                    + "file=\(escapedForOptionValue(media.path))"
             ]
         }
 
@@ -290,11 +318,15 @@ public enum QEMULaunchPlanner {
 
         arguments += ["-display", "cocoa"]
 
-        arguments += ["-netdev", "user,id=net0"]
-        arguments += [
-            "-device",
-            "virtio-net-pci,netdev=net0,mac=\(macAddress(for: uuid))"
-        ]
+        // Exhaustive over NetworkMode, so a new mode fails to compile here.
+        switch definition.network.mode {
+        case .nat:
+            arguments += ["-netdev", "user,id=net0"]
+            arguments += [
+                "-device",
+                "virtio-net-pci,netdev=net0,mac=\(macAddress(for: uuid))"
+            ]
+        }
 
         if options.clipboard {
             arguments += [
@@ -306,10 +338,16 @@ public enum QEMULaunchPlanner {
 
         if definition.serialConsole {
             let log = bundle.url.appendingPathComponent("qemu/serial.log")
-            arguments += ["-serial", "file:\(log.path)"]
+            arguments += [
+                "-chardev", "file,id=serial0,path=\(escapedForOptionValue(log.path))",
+                "-serial", "chardev:serial0"
+            ]
         }
 
-        arguments += ["-qmp", "unix:\(qmpSocket.path),server=on,wait=off"]
+        arguments += [
+            "-chardev", "socket,id=qmp,path=\(qmpSocket.path),server=on,wait=off",
+            "-mon", "chardev=qmp,mode=control"
+        ]
 
         if options.startPaused {
             arguments.append("-S")
