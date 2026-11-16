@@ -260,8 +260,10 @@ public struct VMStore: Sendable {
             let normalised = normalisedRelativeDiskPath(path)
             if normalised.isEmpty { return path }
             if reservedDiskNames.contains(normalised) { return path }
-            // The snapshot store owns this directory, so a disk must not sit inside it.
-            if normalised.split(separator: "/").first == "snapshots" { return path }
+            // The snapshot store and the QEMU layer own these directories, so a disk must not
+            // sit inside them.
+            let firstElement = normalised.split(separator: "/").first
+            if firstElement == "snapshots" || firstElement == "qemu" { return path }
             if !seen.insert(normalised).inserted { return path }
         }
 
