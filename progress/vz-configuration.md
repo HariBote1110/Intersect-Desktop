@@ -4,7 +4,7 @@
 
 - 新しい target `IntersectVZ`（`IntersectCore` と Apple の Virtualization.framework に依存）を作り、`VMBundle` から `VZVirtualMachineConfiguration` を組み立てる部分だけをここに置く。起動・停止の制御は別単位。
 - ファイル: `Sources/IntersectVZ/VZConfigurationBuilder.swift`。テスト: `Tests/IntersectVZTests/VZConfigurationBuilderTests.swift`。
-- 組み立てた構成には最後に `validate()` をかける。これは entitlement 無しでも動く（`VZVirtualMachine` を作って起動するには entitlement と署名が必要。それは起動単位で扱う）。
+- 組み立て処理は `validate()` を**呼ばない**。`VZVirtualMachineConfiguration.validate()` は `com.apple.security.virtualization` entitlement の無いプロセスでは必ず失敗する（`VZErrorDomain` Code=2、macOS 26.6 で確認）ため、検証は署名付きで動く起動単位が行う。これにより組み立て部分は `swift test` で単体テストできる。
 - クリップボード共有は SPICE agent（`VZSpiceAgentPortAttachment`、`sharesClipboard = true`）を使う。ゲスト側は既存の spice-vdagent を入れる（PLAN.md §3「既存の公開エージェントが使える範囲では無理に自作しない」）。
 
 ### API
@@ -58,7 +58,7 @@ public enum VZConfigurationBuilder {
 | 入力 | `VZUSBKeyboardConfiguration` と `VZUSBScreenCoordinatePointingDeviceConfiguration` |
 | その他 | `VZVirtioEntropyDeviceConfiguration`、`VZVirtioTraditionalMemoryBalloonDeviceConfiguration`、`VZVirtioSocketDeviceConfiguration`（将来の自作エージェント用）を各 1 つ |
 
-最後に `configuration.validate()` を呼び、失敗すればそのエラーを投げる。
+`validate()` は呼ばない（上記）。
 
 ## Alternatives considered
 
@@ -66,6 +66,8 @@ public enum VZConfigurationBuilder {
 - **自作のクリップボードエージェント**: SPICE で足りるうちは作らない。Windows ARM で SPICE が使えるかは調査中（`progress/research-windows-arm-guest.md`）。
 
 ## Constraints / Gotchas
+
+- 当初は「`validate()` は entitlement 無しでも動く」と書いていたが誤りだった（2026-11-17、DeepSeek の Green 作業中の報告で判明）。
 
 - `machine-id` と `efi-vars.fd` は初回の組み立てで作られる。2 回目以降は同じものを使う（ゲスト OS がハードウェアの同一性を保つため）。
 - テストでは 1 GiB の疎ファイルのディスクで十分（中身は読まれない）。

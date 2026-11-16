@@ -76,9 +76,6 @@ struct VZConfigurationBuilderContentsTests {
         #expect(configuration.cpuCount == 4)
         #expect(configuration.memorySize == 8192 * 1024 * 1024)
 
-        // 仕様では最後に validate() をかけ、失敗すればそのエラーを投げる。
-        // 検査をすべて通る構成でも無効なら、ここで落ちる。
-        try configuration.validate()
     }
 
     @Test("a generic platform's identifier is persisted to machine-id as its data representation")
