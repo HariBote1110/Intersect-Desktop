@@ -32,6 +32,8 @@ public enum VMSnapshotError: Error, Equatable, Sendable {
     case snapshotNotFound(String)
     case externalDiskNotSupported(String)
     case cloneFailed(path: String, errno: Int32)
+    case invalidDiskPath(String)
+    case snapshotAlreadyExists(String)
 }
 
 /// Creates, lists, restores and deletes bundling snapshots.
@@ -63,9 +65,21 @@ public struct VMSnapshotManager: Sendable {
             throw VMSnapshotError.externalDiskNotSupported(external.path)
         }
 
+        // 3. Relative disk paths follow the store's rules, so a snapshot can never
+        //    write outside the bundle.
+        if let invalidPath = VMStore.firstInvalidRelativeDiskPath(in: bundle.definition.disks) {
+            throw VMSnapshotError.invalidDiskPath(invalidPath)
+        }
+
         let identifier = id.uuidString.lowercased()
         let directory = snapshotDirectory(id: identifier)
         let fileManager = FileManager.default
+
+        // 4. Anything already at the id blocks the snapshot. `attributesOfItem` does not
+        //    follow symlinks, so a dangling link still counts as occupied.
+        guard (try? fileManager.attributesOfItem(atPath: directory.path)) == nil else {
+            throw VMSnapshotError.snapshotAlreadyExists(identifier)
+        }
 
         let snapshot = VMSnapshot(
             id: identifier,
@@ -76,7 +90,7 @@ public struct VMSnapshotManager: Sendable {
         )
 
         do {
-            // 3. Snapshot directory and one clone per relative disk.
+            // 5. Snapshot directory and one clone per relative disk.
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
             for disk in bundle.definition.disks {
                 let relativePath = normalisedSnapshotPath(disk.path)
@@ -92,10 +106,13 @@ public struct VMSnapshotManager: Sendable {
                 )
             }
 
-            // 4. Metadata document.
-            try Self.encode(snapshot).write(to: directory.appendingPathComponent(Self.snapshotFileName))
+            // 6. Metadata document, written atomically so a crash cannot truncate it.
+            try Self.encode(snapshot).write(
+                to: directory.appendingPathComponent(Self.snapshotFileName),
+                options: .atomic
+            )
         } catch {
-            // 5. Roll the partially created snapshot back, then rethrow.
+            // 7. Roll the partially created snapshot back, then rethrow.
             try? fileManager.removeItem(at: directory)
             throw error
         }
@@ -137,13 +154,20 @@ public struct VMSnapshotManager: Sendable {
     // MARK: - restore
 
     public func restore(id: String) throws {
+        try Self.validate(id: id)
         let directory = snapshotDirectory(id: id)
         let metadataURL = directory.appendingPathComponent(Self.snapshotFileName)
         guard let data = try? Data(contentsOf: metadataURL) else {
             throw VMSnapshotError.snapshotNotFound(id)
         }
 
+        // A document that exists but cannot be read is a real failure, not a missing
+        // snapshot: its error passes through untouched.
         let snapshot = try Self.decode(data)
+        if let invalidPath = VMStore.firstInvalidRelativeDiskPath(in: snapshot.definition.disks) {
+            throw VMSnapshotError.invalidDiskPath(invalidPath)
+        }
+
         let fileManager = FileManager.default
 
         for disk in snapshot.definition.disks where !disk.path.hasPrefix("/") {
@@ -170,6 +194,7 @@ public struct VMSnapshotManager: Sendable {
     // MARK: - delete
 
     public func delete(id: String) throws {
+        try Self.validate(id: id)
         let directory = snapshotDirectory(id: id)
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: directory.path) else {
@@ -195,8 +220,16 @@ public struct VMSnapshotManager: Sendable {
         return !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
     }
 
+    /// An id is usable when it is a UUID and already in the canonical lowercased form,
+    /// so it cannot name a directory outside the snapshot store.
+    private static func validate(id: String) throws {
+        guard let uuid = UUID(uuidString: id), uuid.uuidString.lowercased() == id else {
+            throw VMSnapshotError.snapshotNotFound(id)
+        }
+    }
+
     private static func clone(from source: URL, to destination: URL, relativePath: String) throws {
-        let status = clonefile(source.path, destination.path, 0)
+        let status = clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW))
         guard status == 0 else {
             let code = errno
             throw VMSnapshotError.cloneFailed(path: relativePath, errno: code)

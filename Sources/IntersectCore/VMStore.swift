@@ -67,6 +67,9 @@ public struct VMStore: Sendable {
     /// Suffix identifying a bundle directory.
     private static let bundleSuffix = "intersectvm"
 
+    /// Relative disk names the bundle reserves for its own files.
+    private static let reservedDiskNames: Set<String> = ["vm.json", "machine-id", "efi-vars.fd"]
+
     public let rootDirectory: URL
 
     public init(rootDirectory: URL) {
@@ -256,7 +259,9 @@ public struct VMStore: Sendable {
 
             let normalised = normalisedRelativeDiskPath(path)
             if normalised.isEmpty { return path }
-            if normalised == "vm.json" { return path }
+            if reservedDiskNames.contains(normalised) { return path }
+            // The snapshot store owns this directory, so a disk must not sit inside it.
+            if normalised.split(separator: "/").first == "snapshots" { return path }
             if !seen.insert(normalised).inserted { return path }
         }
 

@@ -29,6 +29,17 @@ public struct CommandRunner {
         let message: String
     }
 
+    /// One argument after the global options have been removed.
+    ///
+    /// `isLiteral` is true for arguments that came after `--`: they are operands even when they
+    /// start with a dash.
+    private struct Operand {
+        let text: String
+        let isLiteral: Bool
+
+        var isOption: Bool { text.hasPrefix("-") && !isLiteral }
+    }
+
     // MARK: - Entry point
 
     public static func run(
@@ -61,22 +72,34 @@ public struct CommandRunner {
         environment: [String: String],
         standardOutput: (String) -> Void
     ) throws {
-        var operands: [String] = []
+        var operands: [Operand] = []
         var rootFromFlag: String?
         var index = 0
 
         // `--root` is global and is removed before the command is read; the first one wins.
+        // Everything after `--` is an operand, dashes or not (and `--root` there is just a operand).
         while index < arguments.count {
-            if arguments[index] == "--root" {
+            let argument = arguments[index]
+            if argument == "--" {
+                for literal in arguments[(index + 1)...] {
+                    operands.append(Operand(text: literal, isLiteral: true))
+                }
+                break
+            }
+            if argument == "--root" {
                 guard index + 1 < arguments.count else {
                     throw UsageFailure(message: "option '--root' requires a value")
                 }
+                let value = arguments[index + 1]
+                guard !value.isEmpty else {
+                    throw UsageFailure(message: "option '--root' requires a non-empty value")
+                }
                 if rootFromFlag == nil {
-                    rootFromFlag = arguments[index + 1]
+                    rootFromFlag = value
                 }
                 index += 2
             } else {
-                operands.append(arguments[index])
+                operands.append(Operand(text: argument, isLiteral: false))
                 index += 1
             }
         }
@@ -89,13 +112,13 @@ public struct CommandRunner {
         // Resolve the root before the command text so a bad `--root` is reported either way.
         let store = VMStore(rootDirectory: try rootURL(flag: rootFromFlag, environment: environment))
 
-        switch command {
+        switch command.text {
         case "help", "--help", "-h":
-            try requireNoOperands(commandOperands, command: command)
+            try requireNoOperands(commandOperands, command: command.text)
             standardOutput(usage)
 
         case "list":
-            try requireNoOperands(commandOperands, command: command)
+            try requireNoOperands(commandOperands, command: command.text)
             let listing = try store.list()
             var text = ""
             for bundle in listing.bundles {
@@ -114,11 +137,11 @@ public struct CommandRunner {
             guard commandOperands.count == 1 else {
                 throw UsageFailure(message: "'create' takes exactly one definition file")
             }
-            let path = commandOperands[0]
-            guard !path.hasPrefix("-") else {
-                throw UsageFailure(message: "unknown option '\(path)'")
+            let operand = commandOperands[0]
+            guard !operand.isOption else {
+                throw UsageFailure(message: "unknown option '\(operand.text)'")
             }
-            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            let data = try Data(contentsOf: URL(fileURLWithPath: operand.text))
             let definition = try VMDefinition.decode(from: data)
             let bundle = try store.create(definition)
             standardOutput(bundle.url.path + "\n")
@@ -127,11 +150,11 @@ public struct CommandRunner {
             guard commandOperands.count == 1 else {
                 throw UsageFailure(message: "'show' takes exactly one VM name")
             }
-            let name = commandOperands[0]
-            guard !name.hasPrefix("-") else {
-                throw UsageFailure(message: "unknown option '\(name)'")
+            let operand = commandOperands[0]
+            guard !operand.isOption else {
+                throw UsageFailure(message: "unknown option '\(operand.text)'")
             }
-            let bundle = try store.load(named: name)
+            let bundle = try store.load(named: operand.text)
             let definition = String(decoding: try bundle.definition.encoded(), as: UTF8.self)
             standardOutput(definition + "\n")
 
@@ -139,12 +162,12 @@ public struct CommandRunner {
             var names: [String] = []
             var permanent = false
             for operand in commandOperands {
-                if operand == "--permanent" {
+                if operand.text == "--permanent" && !operand.isLiteral {
                     permanent = true
-                } else if operand.hasPrefix("-") {
-                    throw UsageFailure(message: "unknown option '\(operand)'")
+                } else if operand.isOption {
+                    throw UsageFailure(message: "unknown option '\(operand.text)'")
                 } else {
-                    names.append(operand)
+                    names.append(operand.text)
                 }
             }
             guard names.count == 1 else {
@@ -153,23 +176,23 @@ public struct CommandRunner {
             try store.delete(named: names[0], mode: permanent ? .permanent : .moveToTrash)
 
         default:
-            throw UsageFailure(message: "unknown command '\(command)'")
+            throw UsageFailure(message: "unknown command '\(command.text)'")
         }
     }
 
     // MARK: - Argument helpers
 
-    private static func requireNoOperands(_ commandOperands: [String], command: String) throws {
+    private static func requireNoOperands(_ commandOperands: [Operand], command: String) throws {
         guard let operand = commandOperands.first else { return }
-        if operand.hasPrefix("-") {
-            throw UsageFailure(message: "unknown option '\(operand)'")
+        if operand.isOption {
+            throw UsageFailure(message: "unknown option '\(operand.text)'")
         }
         throw UsageFailure(message: "'\(command)' takes no arguments")
     }
 
     /// Root precedence: `--root`, then `INTERSECT_ROOT`, then the user's home directory.
     private static func rootURL(flag: String?, environment: [String: String]) throws -> URL {
-        if let flag, !flag.isEmpty {
+        if let flag {
             return URL(fileURLWithPath: flag, isDirectory: true)
         }
         if let value = environment["INTERSECT_ROOT"], !value.isEmpty {

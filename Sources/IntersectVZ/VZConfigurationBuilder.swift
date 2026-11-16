@@ -21,6 +21,7 @@ public enum VZBuildError: Error, Equatable, Sendable {
     case diskImageMissing(String)
     case sharedFolderMissing(String)
     case serialPortRequired
+    case corruptMachineIdentifier
 }
 
 public enum VZConfigurationBuilder {
@@ -36,6 +37,7 @@ public enum VZConfigurationBuilder {
     ) throws -> VZVirtualMachineConfiguration {
         let definition = bundle.definition
 
+        try definition.validate()
         try checkHostLimits(for: definition)
         try checkDiskImages(for: bundle)
         try checkSharedFolders(for: definition)
@@ -77,8 +79,9 @@ public enum VZConfigurationBuilder {
         }
 
         let maximumMemorySize = VZVirtualMachineConfiguration.maximumAllowedMemorySize
-        let memorySize = UInt64(definition.memoryMiB) * 1024 * 1024
-        guard memorySize <= maximumMemorySize else {
+        // 64 ビットであふれる値でもクラッシュせず、ホスト超過として扱う。
+        let (memorySize, overflowed) = UInt64(definition.memoryMiB).multipliedReportingOverflow(by: 1024 * 1024)
+        guard !overflowed, memorySize <= maximumMemorySize else {
             throw VZBuildError.memoryExceedsHost(
                 requestedMiB: definition.memoryMiB,
                 maximumMiB: Int(maximumMemorySize / (1024 * 1024))
@@ -89,7 +92,10 @@ public enum VZConfigurationBuilder {
     private static func checkDiskImages(for bundle: VMBundle) throws {
         for disk in bundle.definition.disks {
             let url = bundle.diskURL(for: disk)
-            guard FileManager.default.fileExists(atPath: url.path) else {
+            var isDirectory: ObjCBool = false
+            // 存在しない、またはディレクトリなら通常ファイルとして無い。
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else {
                 throw VZBuildError.diskImageMissing(url.path)
             }
         }
@@ -111,8 +117,11 @@ public enum VZConfigurationBuilder {
         let identifierURL = bundle.url.appendingPathComponent(machineIdentifierFile)
 
         let identifier: VZGenericMachineIdentifier
-        if let data = try? Data(contentsOf: identifierURL),
-           let restored = VZGenericMachineIdentifier(dataRepresentation: data) {
+        if let data = try? Data(contentsOf: identifierURL) {
+            guard let restored = VZGenericMachineIdentifier(dataRepresentation: data) else {
+                // 黙って作り直すとゲストからは別のマシンに見えるため。
+                throw VZBuildError.corruptMachineIdentifier
+            }
             identifier = restored
         } else {
             let created = VZGenericMachineIdentifier()
