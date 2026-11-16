@@ -244,7 +244,7 @@ public struct VMStore: Sendable {
     /// Returns the first relative disk path that breaks the rules, or `nil` when all are fine.
     ///
     /// Absolute paths are skipped; they are references to images outside the bundle.
-    private static func firstInvalidRelativeDiskPath(in disks: [DiskDefinition]) -> String? {
+    static func firstInvalidRelativeDiskPath(in disks: [DiskDefinition]) -> String? {
         var seen: Set<String> = []
 
         for disk in disks where !disk.path.hasPrefix("/") {

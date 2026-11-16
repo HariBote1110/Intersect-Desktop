@@ -22,6 +22,7 @@ public enum VZBuildError: Error, Equatable, Sendable {
     case diskImageMissing(String)          // 関連値は diskURL(for:).path
     case sharedFolderMissing(String)       // 関連値は hostPath
     case serialPortRequired                // serialConsole が true なのに serialPort が nil
+    case corruptMachineIdentifier          // machine-id があるが VZGenericMachineIdentifier として読めない
 }
 
 public enum VZConfigurationBuilder {
@@ -34,9 +35,10 @@ public enum VZConfigurationBuilder {
 
 ### 検査（構成を作る前、この順）
 
+0. `bundle.definition.validate()`（`VMDefinitionError` をそのまま投げる。手で組み立てた VMBundle の範囲外の値でクラッシュしないため）
 1. `cpuCount > VZVirtualMachineConfiguration.maximumAllowedCPUCount` → `.cpuCountExceedsHost`
-2. `memoryMiB × 1024² > maximumAllowedMemorySize` → `.memoryExceedsHost`（maximumMiB は切り捨て）
-3. 各ディスクのファイルが無い → `.diskImageMissing`（先頭から）
+2. `memoryMiB × 1024² > maximumAllowedMemorySize` → `.memoryExceedsHost`（maximumMiB は切り捨て）。掛け算が 64 ビットであふれる場合も `.memoryExceedsHost`（クラッシュさせない）
+3. 各ディスクが通常ファイルとして無い（無い、またはディレクトリ） → `.diskImageMissing`（先頭から）
 4. 各共有フォルダの `hostPath` がディレクトリとして無い → `.sharedFolderMissing`（先頭から）
 5. `serialConsole == true` かつ `options.serialPort == nil` → `.serialPortRequired`
 
@@ -47,7 +49,7 @@ public enum VZConfigurationBuilder {
 | 項目 | 設定 |
 | :--- | :--- |
 | CPU / メモリ | `cpuCount`、`memoryMiB × 1024²` バイト |
-| プラットフォーム | `VZGenericPlatformConfiguration`。`machineIdentifier` は `<bundle>/machine-id`（`dataRepresentation` をそのまま保存）から読む。無ければ新規に作って保存する |
+| プラットフォーム | `VZGenericPlatformConfiguration`。`machineIdentifier` は `<bundle>/machine-id`（`dataRepresentation` をそのまま保存）から読む。無ければ新規に作って保存する。あるのに読めない（`VZGenericMachineIdentifier(dataRepresentation:)` が nil）なら `.corruptMachineIdentifier`（黙って作り直すとゲストからは別のマシンに見えるため） |
 | ブートローダ | `VZEFIBootLoader`。変数ストアは `<bundle>/efi-vars.fd`。無ければ `VZEFIVariableStore(creatingVariableStoreAt:)` で作る |
 | ストレージ | ディスクごとに `VZVirtioBlockDeviceConfiguration` + `VZDiskImageStorageDeviceAttachment(url: diskURL(for:), readOnly:)`。定義の順 |
 | ネットワーク | `VZVirtioNetworkDeviceConfiguration` + `VZNATNetworkDeviceAttachment` を 1 つ |
@@ -66,6 +68,9 @@ public enum VZConfigurationBuilder {
 - **自作のクリップボードエージェント**: SPICE で足りるうちは作らない。Windows ARM で SPICE が使えるかは調査中（`progress/research-windows-arm-guest.md`）。
 
 ## Constraints / Gotchas
+
+- `machine-id` と `efi-vars.fd` はバンドル内の予約名で、ディスクパスには使えない（`progress/vm-store.md`）。
+- 2026-11-17 の GLM 5.3 実装レビューで、メモリ換算のあふれ・壊れた machine-id の黙った再生成・予約名の衝突を指摘され、上の規則を追加した。
 
 - 当初は「`validate()` は entitlement 無しでも動く」と書いていたが誤りだった（2026-11-17、DeepSeek の Green 作業中の報告で判明）。
 
