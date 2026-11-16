@@ -17,7 +17,7 @@
 import Darwin
 import Foundation
 import Hypervisor
-import V1Core
+import VMMCore
 
 // MARK: - Machine layout (guest physical addresses)
 

@@ -1,5 +1,7 @@
 # vmm_research ノート索引
 
+- [v2-design.md](v2-design.md) — V2 設計: PCIe（ECAM）+ virtio-pci + virtio-blk、メモリ配置の改訂
+- [v2-interfaces.md](v2-interfaces.md) — V2 部品間インターフェース（固定）
 - [v1-linux-boot.md](v1-linux-boot.md) — V1 成功: 自作 VMM で Linux 6.18 がシェルまで起動（委託 1 回・差し戻し 0）
 - [v1-design.md](v1-design.md) — V1 設計: メモリ配置・Device Tree・PSCI・部品分割
 - [v1-interfaces.md](v1-interfaces.md) — V1 部品間インターフェース（固定）

@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 
-@testable import V1Core
+@testable import VMMCore
 
 /// Records the callbacks issued by the UART model.
 private final class Recorder: @unchecked Sendable {

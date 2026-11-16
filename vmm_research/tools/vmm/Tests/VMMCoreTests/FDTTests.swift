@@ -1,6 +1,6 @@
 import Testing
 
-@testable import V1Core
+@testable import VMMCore
 
 // MARK: - Minimal reader used only by the tests
 

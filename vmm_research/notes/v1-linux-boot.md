@@ -8,7 +8,7 @@
 
 - ホスト: Apple Silicon Mac、macOS 26.6.2、Xcode 26.5、Swift 6.3.2
 - ゲスト: `vmm_research/external/alpine-3.24.4-netboot/`（入手元と SHA-256 は `v1-design.md`）
-- 手順: `vmm_research/tools/v1/run.sh`
+- 手順: `vmm_research/tools/vmm/run.sh`
 
 ## 結果
 
