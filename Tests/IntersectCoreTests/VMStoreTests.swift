@@ -251,6 +251,44 @@ struct VMStoreCreateTests {
         }
     }
 
+    @Test("disk paths containing control characters are rejected and nothing is written")
+    func createRejectsControlCharactersInDiskPath() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let invalidPaths = ["a\u{0}b.img", "a\nb.img"]
+
+        for (index, path) in invalidPaths.enumerated() {
+            let root = base.appendingPathComponent("control-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+            let definition = makeDefinition(disks: [DiskDefinition(path: path, sizeGiB: 1)])
+
+            #expect(throws: VMStoreError.invalidDiskPath(path)) {
+                try store.create(definition)
+            }
+            #expect(!exists(root), "root must not be created for disk path \(path.unicodeScalars)")
+        }
+    }
+
+    @Test("disk paths that normalise to nothing are rejected and nothing is written")
+    func createRejectsDiskPathThatNormalisesToEmpty() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let invalidPaths = [".", "./."]
+
+        for (index, path) in invalidPaths.enumerated() {
+            let root = base.appendingPathComponent("empty-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+            let definition = makeDefinition(disks: [DiskDefinition(path: path, sizeGiB: 1)])
+
+            #expect(throws: VMStoreError.invalidDiskPath(path)) {
+                try store.create(definition)
+            }
+            #expect(!exists(root), "root must not be created for disk path \(path)")
+        }
+    }
+
     @Test("a trailing slash disk path is rejected and nothing is written")
     func createRejectsTrailingSlashDiskPath() throws {
         let base = try makeBaseDirectory()
@@ -717,6 +755,32 @@ struct VMStoreListTests {
         #expect(listing.brokenBundleURLs.map(\.lastPathComponent) == ["win11.intersectvm"])
     }
 
+    @Test("a dangling symlink is listed as broken and a link to a file is ignored")
+    func listReportsDanglingSymlinkAndIgnoresFileLink() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = VMStore(rootDirectory: root)
+
+        // リンク切れ。名前が .intersectvm で終わるので broken に入る。
+        let dangling = root.appendingPathComponent("gone.intersectvm", isDirectory: true)
+        let missingTarget = base.appendingPathComponent("missing-target", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: dangling, withDestinationURL: missingTarget)
+
+        // ファイルを指すリンク。ディレクトリではないので無視される。
+        let fileTarget = base.appendingPathComponent("plain.txt")
+        try Data("hello".utf8).write(to: fileTarget)
+        let fileLink = root.appendingPathComponent("file.intersectvm", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: fileLink, withDestinationURL: fileTarget)
+
+        let listing = try store.list()
+
+        #expect(listing.bundles.isEmpty)
+        #expect(listing.brokenBundleURLs.map(\.lastPathComponent) == ["gone.intersectvm"])
+    }
+
     @Test("a symlink named after its target's definition is listed as a bundle")
     func listFollowsSymlinkNamedAfterDefinition() throws {
         let base = try makeBaseDirectory()
@@ -841,5 +905,48 @@ struct VMStoreDeleteTests {
         try store.delete(named: "w11", mode: .permanent)
 
         #expect(!exists(renamed))
+    }
+
+    @Test("a dangling symlink can be deleted and the link itself disappears")
+    func deleteRemovesDanglingSymlink() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = VMStore(rootDirectory: root)
+
+        let linkURL = root.appendingPathComponent("gone.intersectvm", isDirectory: true)
+        let missingTarget = base.appendingPathComponent("missing-target", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: missingTarget)
+
+        try store.delete(named: "gone", mode: .permanent)
+
+        // fileExists はリンクを辿るので、リンク自体は attributesOfItem で確かめる。
+        #expect((try? FileManager.default.attributesOfItem(atPath: linkURL.path)) == nil)
+    }
+
+    @Test("deleting a symlink removes the link but keeps the bundle it points at")
+    func deleteRemovesSymlinkButKeepsTarget() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = VMStore(rootDirectory: root)
+
+        // 実体は base/elsewhere にある正常なバンドル。
+        let elsewhereRoot = base.appendingPathComponent("elsewhere", isDirectory: true)
+        let elsewhereStore = VMStore(rootDirectory: elsewhereRoot)
+        let realBundle = try elsewhereStore.create(makeDefinition())
+
+        let linkURL = root.appendingPathComponent("win11.intersectvm", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: realBundle.url)
+
+        try store.delete(named: "win11", mode: .permanent)
+
+        #expect((try? FileManager.default.attributesOfItem(atPath: linkURL.path)) == nil)
+        #expect(exists(realBundle.url))
+        #expect(exists(realBundle.definitionURL))
     }
 }
