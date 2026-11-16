@@ -226,3 +226,23 @@ PLAN.md §4「VirtIO ドライバ適用までの手順案内と半自動化」�
 - virtio-win の viogpudo が VZ の `VZVirtioGraphicsDeviceConfiguration` に対して正しくロードし、画面が表示されるかは未確認。QEMU/KVM 上での事例しか見つけられていない。
 - Windows 11 ARM64 の `OOBE\BYPASSNRO` が将来の Windows 更新で無効化されない保証はない。
 - Secure Boot を使わない場合の virtio-win ドライバ署名に関する実用上の警告について、Intersect Desktop の使用シナリオで具体的に問題になるかは未検証。
+
+---
+
+## 裏取り（GLM 5.3、2026-11-17）
+
+上のレポート（Kimi K2.7）を別モデルで一次情報と照合した結果。**本節が上の記述より優先する。**
+
+| # | レポートの主張 | 判定 | 要点 |
+| :--- | :--- | :--- | :--- |
+| 1 | 回避策があれば VZ でインストーラが動く | **誤り** | 公開 API だけで Windows 11 ARM が起動した例は無い。Oriel（公開 API のみ）はブートマネージャで黒画面。tart の公式回答も「現状不可能」 |
+| 2 | 動作例は非公開 API（PMU エミュレーション）を使う | **正しい** | `VZGenericPlatformConfiguration` の非公開メソッド `_setPerformanceMonitoringUnitEmulationEnabled:` が必須。独立した 2 プロジェクト（mustafaakin/tart フォーク、openVM）が同じ結論。加えて自作の UEFI フレームバッファドライバと、Windows Setup を使わない DISM 直適用のインストーラが必要（Setup は TPM の後、ディスク構成で失敗し、WinPE は画面も出ない） |
+| 3 | ARM64 版 vdagent も VZ での実例も無い | **誤り** | UTM の Guest Tools が ARM64 版 vdagent / vdservice を配布（ただし QEMU バックエンドでの実例）。VZ では tart フォークが `VZSpiceAgentPortAttachment` + 自作エージェント（`com.redhat.spice.0` を vioserial 経由で開く）でクリップボード共有を実証 |
+| 4 | viogpudo の VZ での動作は未確認 | **動作する** | virtio-win issue #1720（2026-11、macOS 27.2）で VZ 上の表示を確認。解像度変更の不具合は修正 PR が上流で審査中 |
+
+出典: mustafaakin.dev/blog/windows-on-tart（2026-10-01）、github.com/arsh342/openvm、github.com/a-khalid/oriel、tart issue #1123、virtio-win issues #1558 / #1720、UTM issues #7681 / #7937、Apple Developer Forums thread 784051。
+
+### Intersect Desktop への影響
+
+- PLAN.md §4 の完了条件「日常用途の Windows ARM VM が本アプリで起動」は、**公開 API の VZ だけでは満たせない**。選択肢は (a) VZ + 非公開 API（macOS の更新で壊れうる）、(b) Windows は QEMU（HVF）バックエンドで動かす（UTM と同じ方式。swtpm で TPM も用意できる）、(c) Phase A の Windows 対応を見送る。判断はユーザー。
+- Linux ARM ゲストは公開 API の VZ で問題なく動く（非公開 API は Windows のみ必要）。
