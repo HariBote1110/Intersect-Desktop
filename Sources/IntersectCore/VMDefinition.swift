@@ -83,6 +83,9 @@ public struct VMDefinition: Codable, Equatable, Sendable {
     /// Maximum virtio-fs tag length in UTF-8 bytes.
     private static let maximumTagByteCount = 36
 
+    /// Maximum disk size in GiB (64 TiB), keeping byte conversion inside 64-bit integers.
+    private static let maximumDiskSizeGiB = 65536
+
     public var schemaVersion: Int
     public var name: String
     public var guest: GuestOS
@@ -170,7 +173,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
             throw VMDefinitionError.noDisks
         }
 
-        if let disk = disks.first(where: { $0.sizeGiB < 1 }) {
+        if let disk = disks.first(where: { $0.sizeGiB < 1 || $0.sizeGiB > Self.maximumDiskSizeGiB }) {
             throw VMDefinitionError.invalidDiskSize(disk.sizeGiB)
         }
 

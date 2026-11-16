@@ -2,6 +2,14 @@
 
 import Foundation
 
+/// Collapses empty and `.` elements of a relative path (`./a//b.img` → `a/b.img`).
+private func normalisedRelativeDiskPath(_ path: String) -> String {
+    path
+        .split(separator: "/", omittingEmptySubsequences: false)
+        .filter { !$0.isEmpty && $0 != "." }
+        .joined(separator: "/")
+}
+
 /// A VM bundle: a directory holding `vm.json` and its relative disks.
 public struct VMBundle: Equatable, Sendable {
     public let url: URL
@@ -22,7 +30,7 @@ public struct VMBundle: Equatable, Sendable {
         if disk.path.hasPrefix("/") {
             return URL(fileURLWithPath: disk.path)
         }
-        return url.appendingPathComponent(disk.path)
+        return url.appendingPathComponent(normalisedRelativeDiskPath(disk.path))
     }
 }
 
@@ -48,6 +56,7 @@ public enum VMStoreError: Error, Equatable, Sendable {
     case notFound(String)
     case invalidBundleName(String)
     case invalidDiskPath(String)
+    case inconsistentBundle(String)
 }
 
 /// Manages VM bundles beneath a caller-supplied root directory.
@@ -76,10 +85,9 @@ public struct VMStore: Sendable {
             throw VMStoreError.invalidBundleName(name)
         }
 
-        // 3. Relative disk paths.
-        let relativeDisks = definition.disks.filter { !$0.path.hasPrefix("/") }
-        for disk in relativeDisks where !Self.isValidRelativeDiskPath(disk.path) {
-            throw VMStoreError.invalidDiskPath(disk.path)
+        // 3. Relative disk paths (the first offender is reported).
+        if let invalidPath = Self.firstInvalidRelativeDiskPath(in: definition.disks) {
+            throw VMStoreError.invalidDiskPath(invalidPath)
         }
 
         let fileManager = FileManager.default
@@ -88,8 +96,9 @@ public struct VMStore: Sendable {
             isDirectory: true
         )
 
-        // 4. Existing bundle.
-        guard !fileManager.fileExists(atPath: bundleURL.path) else {
+        // 4. Existing bundle. `attributesOfItem` does not follow symlinks, so a dangling
+        //    link still counts as occupied.
+        guard (try? fileManager.attributesOfItem(atPath: bundleURL.path)) == nil else {
             throw VMStoreError.alreadyExists(name)
         }
 
@@ -104,7 +113,7 @@ public struct VMStore: Sendable {
             try definition.encoded().write(to: bundle.definitionURL, options: .atomic)
 
             // 7. Sparse files for relative disks only.
-            for disk in relativeDisks {
+            for disk in definition.disks where !disk.path.hasPrefix("/") {
                 let diskURL = bundle.diskURL(for: disk)
                 let parentURL = diskURL.deletingLastPathComponent()
                 if !fileManager.fileExists(atPath: parentURL.path) {
@@ -124,6 +133,10 @@ public struct VMStore: Sendable {
     // MARK: - load
 
     public func load(named name: String) throws -> VMBundle {
+        guard Self.isValidBundleName(name) else {
+            throw VMStoreError.invalidBundleName(name)
+        }
+
         let bundleURL = self.bundleURL(named: name)
         guard FileManager.default.fileExists(atPath: bundleURL.path) else {
             throw VMStoreError.notFound(name)
@@ -131,6 +144,11 @@ public struct VMStore: Sendable {
 
         let data = try Data(contentsOf: bundleURL.appendingPathComponent("vm.json"))
         let definition = try VMDefinition.decode(from: data)
+
+        guard Self.isConsistent(definition: definition, directoryName: bundleURL.lastPathComponent) else {
+            throw VMStoreError.inconsistentBundle(name)
+        }
+
         return VMBundle(url: bundleURL, definition: definition)
     }
 
@@ -151,12 +169,17 @@ public struct VMStore: Sendable {
         var brokenBundleURLs: [URL] = []
 
         for entry in entries where entry.pathExtension == Self.bundleSuffix {
-            let isDirectory = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            // Directory symlinks are followed for the directory test, but the bundle keeps
+            // the entry URL (the link itself).
+            let resolved = entry.resolvingSymlinksInPath()
+            let isDirectory = (try? resolved.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             guard isDirectory else { continue }
 
             let definitionURL = entry.appendingPathComponent("vm.json")
             if let data = try? Data(contentsOf: definitionURL),
-               let definition = try? VMDefinition.decode(from: data) {
+               let definition = try? VMDefinition.decode(from: data),
+               (try? definition.validate()) != nil,
+               Self.isConsistent(definition: definition, directoryName: entry.lastPathComponent) {
                 bundles.append(VMBundle(url: entry, definition: definition))
             } else {
                 brokenBundleURLs.append(entry)
@@ -172,6 +195,10 @@ public struct VMStore: Sendable {
     // MARK: - delete
 
     public func delete(named name: String, mode: VMDeletionMode) throws {
+        guard Self.isValidBundleName(name) else {
+            throw VMStoreError.invalidBundleName(name)
+        }
+
         let fileManager = FileManager.default
         let bundleURL = self.bundleURL(named: name)
         guard fileManager.fileExists(atPath: bundleURL.path) else {
@@ -196,18 +223,42 @@ public struct VMStore: Sendable {
     }
 
     /// A name is valid when it is already trimmed, has no separators, does not start with
-    /// a dot, and fits within the byte limit.
+    /// a dot, fits within the byte limit, and has no control characters.
     private static func isValidBundleName(_ name: String) -> Bool {
         guard name == name.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         guard !name.contains("/"), !name.contains(":") else { return false }
         guard !name.hasPrefix(".") else { return false }
-        return name.utf8.count <= maximumNameByteCount
+        guard name.utf8.count <= maximumNameByteCount else { return false }
+        return !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
     }
 
-    /// Relative disk paths must be non-empty and must not escape the bundle.
-    private static func isValidRelativeDiskPath(_ path: String) -> Bool {
-        guard !path.isEmpty else { return false }
-        return !path.split(separator: "/").contains("..")
+    /// Returns the first relative disk path that breaks the rules, or `nil` when all are fine.
+    ///
+    /// Absolute paths are skipped; they are references to images outside the bundle.
+    private static func firstInvalidRelativeDiskPath(in disks: [DiskDefinition]) -> String? {
+        var seen: Set<String> = []
+
+        for disk in disks where !disk.path.hasPrefix("/") {
+            let path = disk.path
+            if path.isEmpty { return path }
+            if path.hasSuffix("/") { return path }
+            if path.split(separator: "/", omittingEmptySubsequences: false).contains("..") { return path }
+
+            let normalised = normalisedRelativeDiskPath(path)
+            if normalised == "vm.json" { return path }
+            if !seen.insert(normalised).inserted { return path }
+        }
+
+        return nil
+    }
+
+    /// A bundle is consistent when its stored definition names the directory it sits in and
+    /// every relative disk stays inside it.
+    private static func isConsistent(definition: VMDefinition, directoryName: String) -> Bool {
+        guard isValidBundleName(definition.name) else { return false }
+        guard directoryName == "\(definition.name).\(bundleSuffix)" else { return false }
+        guard firstInvalidRelativeDiskPath(in: definition.disks) == nil else { return false }
+        return true
     }
 
     /// Creates an empty file and extends it sparsely to the requested logical size.
