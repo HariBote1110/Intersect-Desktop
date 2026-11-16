@@ -1,5 +1,11 @@
 import Foundation
+import IntersectCLI
 
-// 中身は IntersectCLI.CommandRunner に置く（CLI 単位の Green で差し替える）。
-FileHandle.standardError.write(Data("intersect: not implemented yet\n".utf8))
-exit(1)
+// Thin entry point: all behaviour lives in IntersectCLI.CommandRunner.
+let status = CommandRunner.run(
+    arguments: Array(CommandLine.arguments.dropFirst()),
+    environment: ProcessInfo.processInfo.environment,
+    standardOutput: { FileHandle.standardOutput.write(Data($0.utf8)) },
+    standardError: { FileHandle.standardError.write(Data($0.utf8)) }
+)
+exit(status)
