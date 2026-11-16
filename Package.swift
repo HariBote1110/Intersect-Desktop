@@ -5,10 +5,17 @@ let package = Package(
     name: "IntersectDesktop",
     platforms: [.macOS(.v14)],
     products: [
-        .library(name: "IntersectCore", targets: ["IntersectCore"])
+        .library(name: "IntersectCore", targets: ["IntersectCore"]),
+        .library(name: "IntersectVZ", targets: ["IntersectVZ"]),
+        .executable(name: "intersect", targets: ["intersect"])
     ],
     targets: [
         .target(name: "IntersectCore"),
-        .testTarget(name: "IntersectCoreTests", dependencies: ["IntersectCore"])
+        .target(name: "IntersectVZ", dependencies: ["IntersectCore"]),
+        .target(name: "IntersectCLI", dependencies: ["IntersectCore"]),
+        .executableTarget(name: "intersect", dependencies: ["IntersectCLI"]),
+        .testTarget(name: "IntersectCoreTests", dependencies: ["IntersectCore"]),
+        .testTarget(name: "IntersectVZTests", dependencies: ["IntersectVZ", "IntersectCore"]),
+        .testTarget(name: "IntersectCLITests", dependencies: ["IntersectCLI", "IntersectCore"])
     ]
 )
