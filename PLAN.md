@@ -1,7 +1,7 @@
 # Intersect Desktop — プロジェクト計画書
 
 作成: 2026-11-16
-状態: 計画段階（Phase A 未着手）
+状態: Phase A 着手（改訂 2026-11-17: Windows ゲストを QEMU バックエンドへ移す）
 
 ## 1. 概要
 
@@ -26,12 +26,13 @@ Intersect Desktop は、macOS（Apple Silicon）向けの軽量な仮想マシ�
 ## 3. アーキテクチャ
 
 - **形態**: Swift ネイティブ macOS アプリケーション（Virtualization.framework の利用に必要な entitlement を付与して署名する）
-- **主バックエンド**: Virtualization.framework（VZ）
-  - ARM ゲスト（Linux ARM / Windows 11 ARM）を対象とする本線
-  - 共有フォルダは virtio-fs、クリップボード等はゲスト側エージェントとの連携で実装する
-- **副バックエンド**: QEMU（HVF 加速 / TCG エミュレーション）
-  - VZ で扱えない用途と実験トラック（§7）の受け皿。本線とは疎結合に保ち、必須の土台にはしない
-- **スナップショット**: ディスクは APFS クローンによるコピーオンライトを基本とする。VZ のマシン状態保存（macOS 14 以降）は「休止」として別概念で扱う
+- **バックエンドはゲスト OS で使い分ける**（どちらも同じ VM 定義ファイルから構成する）
+  - **Linux ARM → Virtualization.framework（VZ）**。共有フォルダは virtio-fs、クリップボードは SPICE agent ポート
+  - **Windows 11 ARM → QEMU（HVF 加速）**。子プロセスとして起動し、QMP で制御する。TPM は swtpm で用意する
+  - 理由: 公開 API の VZ では Windows 11 ARM が起動しない（非公開 API・自作 UEFI ドライバ・独自インストーラが必要。`progress/research-windows-arm-guest.md`）。QEMU なら Windows Setup をそのまま使え、TPM も用意できる
+  - QEMU 側の性能（表示・ディスク・ネットワーク）は動くことを優先し、後から手を入れる
+  - QEMU（TCG エミュレーション）は実験トラック（§7）の受け皿も兼ねる
+- **スナップショット**: ディスクは APFS クローンによるコピーオンライトを基本とする（QEMU でもディスクは raw 形式を基本にして同じ仕組みを使う）。VZ のマシン状態保存（macOS 14 以降）は「休止」として別概念で扱う
 - **ゲスト統合**: ゲスト側に置く小さなエージェント（クリップボード同期、共有フォルダのマウント補助）を自前で持つ。既存の公開エージェント（SPICE vdagent 等）が使える範囲では無理に自作しない
 
 ## 4. Phase A — MVP スコープ
@@ -39,9 +40,9 @@ Intersect Desktop は、macOS（Apple Silicon）向けの軽量な仮想マシ�
 ### 実装するもの
 
 - VM の作成・起動・停止・削除（設定ファイル駆動、GUI + 最低限の CLI）
-- ゲスト OS: Linux ARM、Windows 11 ARM
+- ゲスト OS: Linux ARM（VZ）、Windows 11 ARM（QEMU + HVF）
 - スナップショット（作成・復元・削除・一覧）
-- 共有フォルダ（virtio-fs）
+- 共有フォルダ（Linux は virtio-fs。Windows は QEMU 上で実現できる方式を調査して決める）
 - クリップボード共有（テキスト、ホスト⇄ゲスト双方向）
 - NAT ネットワーク（追加設定なしでゲストから外部へ出られる）
 - シリアルコンソール表示（Linux ゲストのデバッグ用）
@@ -49,7 +50,7 @@ Intersect Desktop は、macOS（Apple Silicon）向けの軽量な仮想マシ�
 
 ### 完了の定義
 
-- 日常用途の Windows ARM VM が本アプリで起動し、共有フォルダとクリップボードが双方向で動作する
+- 日常用途の Windows ARM VM が本アプリ（QEMU バックエンド）で起動し、共有フォルダとクリップボードが双方向で動作する。性能は「日常の操作に支障がない」水準を目安とし、詰めるのは後回しにしてよい
 - 既存環境と並行運用しながら、日常の VM 起動を本アプリへ移行できる状態になる
 
 ## 5. Phase A の対象外
@@ -82,7 +83,11 @@ Intersect Desktop は、macOS（Apple Silicon）向けの軽量な仮想マシ�
 - **リポジトリ**: GitHub `HariBote1110/Intersect-Desktop`（公開）
 - **開発方式**: 仕様駆動で進める。本計画書を仕様の正本とし、変更は本書の改訂として残す
 
-## 9. 未決定事項
+## 9. 改訂履歴
+
+- 2026-11-17: Windows 11 ARM ゲストを VZ から QEMU（HVF）バックエンドへ移した（§3, §4）。VZ の公開 API では起動できないことを調査で確認したため。
+
+## 10. 未決定事項
 
 - リリース形態（署名・公証の要否、配布方法）
-- 設定ファイル形式の詳細（JSON のスキーマ策定は Phase A 着手時）
+- Windows ゲストの共有フォルダ方式（QEMU 上で virtio-fs が使えるか、代替に何を使うか）
