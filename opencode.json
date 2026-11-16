@@ -1,0 +1,43 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "logfare/deepseek-v4.1-flash-1017",
+  "provider": {
+    "logfare": {
+      "models": {
+        "deepseek-v4.1-flash-1017": {
+          "name": "DeepSeek V4.1 Flash 1017 (premium, tools)"
+        },
+        "economy/deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash (economy, tools)"
+        },
+        "gemma-4-31b-it": {
+          "name": "Gemma 4 31B IT (standard, tools)"
+        },
+        "glm-5.2": {
+          "name": "GLM 5.2 (premium, tools)"
+        },
+        "glm-5.3": {
+          "name": "GLM 5.3 (premium, tools)"
+        },
+        "glm-5.3-flash": {
+          "name": "GLM 5.3 Flash (premium, tools)"
+        },
+        "kimi-k2.7-code": {
+          "name": "Kimi K2.7 Code (premium, tools)"
+        },
+        "qwen-3.8-27b": {
+          "name": "Qwen 3.8 27B (standard, tools)"
+        },
+        "gemma-4-26b": {
+          "name": "Gemma 4 26B (slow, careful, tools)"
+        }
+      },
+      "name": "Logfare",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "apiKey": "{env:LOGFARE_API_KEY}",
+        "baseURL": "https://logfare.ai/v1"
+      }
+    }
+  }
+}
