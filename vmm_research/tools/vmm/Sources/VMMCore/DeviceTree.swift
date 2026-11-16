@@ -1,10 +1,11 @@
-// Device tree for the V1 machine.
+// Device tree for the V2 machine (PCIe + virtio-blk on top of V1).
 //
-// Written from the Devicetree Specification v0.4 and the Linux bindings listed
-// in notes/v1-design.md. No code is taken from QEMU or any other VMM; the node
-// layout follows the "Device Tree" section of that design note.
+// Written from the Devicetree Specification v0.4, the PCI Local Bus / PCIe
+// specifications and the Linux bindings listed in notes/v1-design.md and
+// notes/v2-design.md. No code is taken from QEMU or any other VMM; the node
+// layout follows the "Device Tree" section of the V2 design note.
 
-/// Guest physical memory map of the V1 machine.
+/// Guest physical memory map of the V2 machine.
 public struct MachineLayout: Sendable {
     public var ramBase: UInt64
     public var ramSize: UInt64
@@ -19,9 +20,21 @@ public struct MachineLayout: Sendable {
     public var initrdEnd: UInt64?
     public var bootArgs: String
 
+    // PCIe (V2). The ECAM window is 16 MiB (16 buses of 1 MiB) and sits just
+    // below guest RAM; the 32-bit MMIO window that holds the BARs sits below it.
+    public var pcieECAMBase: UInt64      // 0x3F00_0000
+    public var pcieECAMSize: UInt64      // 16 MiB
+    public var pcieBusCount: Int         // 16 (buses 0...15)
+    public var pcieMMIOBase: UInt64      // 0x1000_0000
+    public var pcieMMIOSize: UInt64      // 0x2F00_0000
+    public var pcieINTxSPIBase: UInt32   // 3, i.e. INTID 35 for slot 0 pin A
+
     public init(ramBase: UInt64, ramSize: UInt64, gicDistributorBase: UInt64, gicDistributorSize: UInt64,
                 gicRedistributorBase: UInt64, gicRedistributorSize: UInt64, uartBase: UInt64, uartSize: UInt64,
-                uartSPI: UInt32, initrdStart: UInt64?, initrdEnd: UInt64?, bootArgs: String) {
+                uartSPI: UInt32, initrdStart: UInt64?, initrdEnd: UInt64?, bootArgs: String,
+                pcieECAMBase: UInt64 = 0x3f00_0000, pcieECAMSize: UInt64 = 0x0100_0000,
+                pcieBusCount: Int = 16, pcieMMIOBase: UInt64 = 0x1000_0000,
+                pcieMMIOSize: UInt64 = 0x2f00_0000, pcieINTxSPIBase: UInt32 = 3) {
         self.ramBase = ramBase
         self.ramSize = ramSize
         self.gicDistributorBase = gicDistributorBase
@@ -34,7 +47,20 @@ public struct MachineLayout: Sendable {
         self.initrdStart = initrdStart
         self.initrdEnd = initrdEnd
         self.bootArgs = bootArgs
+        self.pcieECAMBase = pcieECAMBase
+        self.pcieECAMSize = pcieECAMSize
+        self.pcieBusCount = pcieBusCount
+        self.pcieMMIOBase = pcieMMIOBase
+        self.pcieMMIOSize = pcieMMIOSize
+        self.pcieINTxSPIBase = pcieINTxSPIBase
     }
+}
+
+/// SPI number (INTID - 32) wired to pin `pin` (1 = INTA ... 4 = INTD) of PCI
+/// slot `slot`, using the usual four-slot swizzle of the PCI specification.
+public func pcieSPIForSlotPin(base: UInt32, slot: Int, pin: UInt8) -> UInt32 {
+    guard pin >= 1, pin <= 4 else { return base }
+    return base + UInt32(((slot % 4) + Int(pin) - 1) % 4)
 }
 
 /// phandle values. Fixed so that the design note and the tree stay in step.
@@ -113,6 +139,10 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
     builder.beginNode("intc@\(unitAddress(layout.gicDistributorBase))")
     builder.property("compatible", string: "arm,gic-v3")
     builder.property("#interrupt-cells", u32: 3)
+    // The interrupt-map of /pcie encodes the parent unit address with two
+    // cells, so the interrupt controller must advertise two.
+    builder.property("#address-cells", u32: 2)
+    builder.property("#size-cells", u32: 2)
     builder.flag("interrupt-controller")
     builder.property("reg", u64s: [
         layout.gicDistributorBase, layout.gicDistributorSize,
@@ -137,6 +167,47 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
     builder.property("interrupts", u32s: [0, layout.uartSPI, 4])
     builder.property("clocks", u32s: [apbPClockPhandle, apbPClockPhandle])
     builder.property("clock-names", strings: ["uartclk", "apb_pclk"])
+    builder.endNode()
+
+    // /pcie (ECAM host bridge, "pci-host-ecam-generic")
+    builder.beginNode("pcie@\(unitAddress(layout.pcieECAMBase))")
+    builder.property("compatible", string: "pci-host-ecam-generic")
+    builder.property("device_type", string: "pci")
+    builder.property("#address-cells", u32: 3)
+    builder.property("#size-cells", u32: 2)
+    builder.property("#interrupt-cells", u32: 1)
+    builder.property("reg", u64s: [layout.pcieECAMBase, layout.pcieECAMSize])
+    builder.property("bus-range", u32s: [0, UInt32(max(layout.pcieBusCount - 1, 0))])
+    // One 32-bit non-prefetchable MMIO window. Child address: the PCI address
+    // space type (0x0200_0000 = 32-bit memory), then the high 32 bits of the
+    // child address; parent address and size use the root node's cell sizes.
+    builder.property("ranges", u32s: [
+        0x0200_0000, 0, UInt32(truncatingIfNeeded: layout.pcieMMIOBase),
+        0, UInt32(truncatingIfNeeded: layout.pcieMMIOBase),
+        0, UInt32(truncatingIfNeeded: layout.pcieMMIOSize),
+    ])
+    // Only the slot number (low two bits, since the swizzle repeats every four
+    // slots) and the interrupt pin are significant for the map lookup.
+    builder.property("interrupt-map-mask", u32s: [0x1800, 0, 0, 7])
+    var interruptMap = [UInt32]()
+    interruptMap.reserveCapacity(16 * 10)
+    for slot in 0 ..< 4 {
+        for pin in UInt32(1) ... 4 {
+            let spi = pcieSPIForSlotPin(base: layout.pcieINTxSPIBase, slot: slot, pin: UInt8(pin))
+            interruptMap.append(UInt32(slot) << 11)  // device number in the bus address
+            interruptMap.append(0)
+            interruptMap.append(0)
+            interruptMap.append(pin)
+            interruptMap.append(gicPhandle)
+            interruptMap.append(0)  // parent unit address (high)
+            interruptMap.append(0)  // parent unit address (low)
+            interruptMap.append(0)  // SPI type
+            interruptMap.append(spi)  // SPI number
+            interruptMap.append(4)  // level triggered, active high
+        }
+    }
+    builder.property("interrupt-map", u32s: interruptMap)
+    builder.flag("dma-coherent")
     builder.endNode()
 
     builder.endNode()  // root

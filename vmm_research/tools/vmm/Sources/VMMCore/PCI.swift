@@ -1,0 +1,492 @@
+import Foundation
+
+/// A memory mapped window requested by a PCI function.
+///
+/// The V2 host bridge only implements 32 bit, non-prefetchable memory BARs, so
+/// the size is the only attribute a device can state. The size must be a power
+/// of two and at least 4096 bytes.
+public struct PCIBar: Equatable, Sendable {
+    public var size: UInt64
+
+    public init(size: UInt64) {
+        self.size = size
+    }
+}
+
+/// One entry of the capability linked list of a PCI function.
+///
+/// The host bridge writes the `id` and `next` header bytes; `body` holds the
+/// remaining bytes of the capability structure.
+public struct PCICapability: Equatable, Sendable {
+    public var id: UInt8
+    public var body: [UInt8]
+
+    public init(id: UInt8, body: [UInt8]) {
+        self.id = id
+        self.body = body
+    }
+}
+
+/// A function on the PCI bus.
+public protocol PCIDevice: AnyObject {
+    var vendorID: UInt16 { get }
+    var deviceID: UInt16 { get }
+    var revisionID: UInt8 { get }
+    /// `(class << 16) | (subclass << 8) | progIF`
+    var classCode: UInt32 { get }
+    var subsystemVendorID: UInt16 { get }
+    var subsystemID: UInt16 { get }
+    /// 0 = none, 1 = INTA … 4 = INTD
+    var interruptPin: UInt8 { get }
+    /// Exactly six entries; `nil` marks an unimplemented BAR.
+    var bars: [PCIBar?] { get }
+    /// Placed from 0x40 upwards; the host bridge fills in the `next` bytes.
+    var capabilities: [PCICapability] { get }
+    /// Called once when the host bridge attaches the function. The device calls
+    /// `setLevel` whenever its interrupt line changes state.
+    func connectInterrupt(_ setLevel: @escaping (Bool) -> Void)
+    func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64
+    func barWrite(bar: Int, offset: UInt64, size: Int, value: UInt64)
+}
+
+/// ECAM host bridge with a single root bus.
+///
+/// The bridge decodes the flat ECAM address space (bus << 20 | device << 15 |
+/// function << 12 | register) and exposes a type 0 configuration header for
+/// every attached function. Bus 0, device 0, function 0 is the host bridge
+/// itself; a function that does not exist reads as all ones and ignores writes.
+///
+/// BARs are probed and assigned by the guest in the usual way: writing all ones
+/// returns `~(size - 1)` with the low four bits clear, and any other write
+/// assigns the base address. A BAR only answers memory accesses while the
+/// Command register has Memory Space Enable set and the assigned base address
+/// lies inside the host bridge's MMIO window.
+///
+/// Interrupt lines are level triggered. The bridge counts how many functions
+/// currently assert each SPI and reports a change only when the count crosses
+/// between zero and one, so functions may share a line.
+public final class PCIHostBridge: @unchecked Sendable {
+    private static let configurationSpaceSize = 256
+    private static let firstCapabilityOffset = 0x40
+    private static let busSize: UInt64 = 1 << 20
+    private static let slotCount = 32
+    private static let commandMemorySpace: UInt16 = 1 << 1
+    private static let statusCapabilityList: UInt16 = 1 << 4
+    /// 32 bit, non-prefetchable memory BAR: the low four bits always read as zero.
+    private static let barAddressMask: UInt64 = 0xFFFF_FFF0
+
+    private final class BarState {
+        let size: UInt64
+        var address: UInt64 = 0
+        var probing = false
+
+        init(size: UInt64) {
+            self.size = size
+        }
+
+        var mask: UInt64 {
+            size > 0 ? ~(size - 1) : 0
+        }
+    }
+
+    private final class CapabilityEntry {
+        let offset: Int
+        let id: UInt8
+        let body: [UInt8]
+        var next: UInt8 = 0
+
+        init(offset: Int, id: UInt8, body: [UInt8]) {
+            self.offset = offset
+            self.id = id
+            self.body = body
+        }
+    }
+
+    private final class Slot {
+        let device: PCIDevice
+        /// SPI reported by `spiForSlotPin` at attach time, or 0 without a pin.
+        let interruptSPI: UInt32
+        var command: UInt16 = 0
+        var interruptLine: UInt8 = 0
+        var interruptLevel = false
+        let bars: [BarState?]
+        let capabilities: [CapabilityEntry]
+
+        init(device: PCIDevice, interruptSPI: UInt32) {
+            self.device = device
+            self.interruptSPI = interruptSPI
+
+            var bars = device.bars.map { $0.map { BarState(size: $0.size) } }
+            if bars.count < 6 {
+                bars.append(contentsOf: [BarState?](repeating: nil, count: 6 - bars.count))
+            }
+            self.bars = Array(bars.prefix(6))
+
+            var capabilities: [CapabilityEntry] = []
+            var offset = PCIHostBridge.firstCapabilityOffset
+            for capability in device.capabilities {
+                // id + next + body, rounded up to a four byte boundary.
+                let span = (2 + capability.body.count + 3) & ~3
+                guard offset + span <= PCIHostBridge.configurationSpaceSize else { break }
+                capabilities.append(
+                    CapabilityEntry(offset: offset, id: capability.id, body: capability.body)
+                )
+                offset += span
+            }
+            for (index, capability) in capabilities.enumerated() {
+                capability.next = index + 1 < capabilities.count
+                    ? UInt8(capabilities[index + 1].offset)
+                    : 0
+            }
+            self.capabilities = capabilities
+        }
+    }
+
+    private struct Target {
+        let device: PCIDevice
+        let bar: Int
+        let offset: UInt64
+    }
+
+    private struct DecodedAddress {
+        let bus: Int
+        let device: Int
+        let function: Int
+        let register: Int
+    }
+
+    private let lock = NSLock()
+    private let ecamBase: UInt64
+    private let busCount: Int
+    private let mmioWindow: Range<UInt64>
+    private let spiForSlotPin: (Int, UInt8) -> UInt32
+    private let raiseSPI: (UInt32, Bool) -> Void
+
+    private var slots = [Slot?](repeating: nil, count: PCIHostBridge.slotCount)
+    /// Number of functions currently asserting each SPI.
+    private var assertedCounts: [UInt32: Int] = [:]
+
+    /// Creates a host bridge.
+    /// - Parameters:
+    ///   - ecamBase: base address of the 16 MiB configuration space.
+    ///   - busCount: number of buses decoded behind the bridge.
+    ///   - mmioWindow: address range that BARs may be assigned from.
+    ///   - spiForSlotPin: maps a slot and pin (1 = INTA) to an SPI number.
+    ///   - raiseSPI: called when the level of an SPI changes; the second
+    ///     argument is the new level.
+    public init(
+        ecamBase: UInt64,
+        busCount: Int,
+        mmioWindow: Range<UInt64>,
+        spiForSlotPin: @escaping (Int, UInt8) -> UInt32,
+        raiseSPI: @escaping (UInt32, Bool) -> Void
+    ) {
+        self.ecamBase = ecamBase
+        self.busCount = max(busCount, 1)
+        self.mmioWindow = mmioWindow
+        self.spiForSlotPin = spiForSlotPin
+        self.raiseSPI = raiseSPI
+
+        let hostBridge = HostBridgeFunction()
+        slots[0] = Slot(device: hostBridge, interruptSPI: 0)
+    }
+
+    // MARK: - Attachment
+
+    /// Attaches a function to a slot. Slots 1 to 31 are available; the host
+    /// bridge occupies slot 0.
+    public func attach(_ device: PCIDevice, slot: Int) {
+        guard slot >= 1, slot < Self.slotCount else { return }
+        let spi = device.interruptPin == 0 ? 0 : spiForSlotPin(slot, device.interruptPin)
+        let entry = Slot(device: device, interruptSPI: spi)
+
+        lock.lock()
+        slots[slot] = entry
+        lock.unlock()
+
+        device.connectInterrupt { [weak self] level in
+            self?.updateInterrupt(slot: slot, level: level)
+        }
+    }
+
+    // MARK: - Memory accesses
+
+    /// Reads configuration space or an assigned BAR.
+    public func mmioRead(address: UInt64, size: Int) -> UInt64? {
+        guard size > 0 else { return nil }
+
+        lock.lock()
+        if let decoded = decodeECAM(address) {
+            let value = readConfiguration(decoded, size: size)
+            lock.unlock()
+            return value
+        }
+        guard let target = findBAR(address: address, size: size) else {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+
+        let value = target.device.barRead(bar: target.bar, offset: target.offset, size: size)
+        return mask(value, size: size)
+    }
+
+    /// Writes configuration space or an assigned BAR. Returns whether the
+    /// address belongs to the host bridge.
+    public func mmioWrite(address: UInt64, size: Int, value: UInt64) -> Bool {
+        guard size > 0 else { return false }
+
+        lock.lock()
+        if let decoded = decodeECAM(address) {
+            writeConfiguration(decoded, size: size, value: value)
+            lock.unlock()
+            return true
+        }
+        guard let target = findBAR(address: address, size: size) else {
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
+
+        target.device.barWrite(
+            bar: target.bar, offset: target.offset, size: size,
+            value: mask(value, size: size)
+        )
+        return true
+    }
+
+    // MARK: - Address decoding
+
+    private func decodeECAM(_ address: UInt64) -> DecodedAddress? {
+        guard address >= ecamBase else { return nil }
+        let offset = address - ecamBase
+        guard offset < UInt64(busCount) * Self.busSize else { return nil }
+        return DecodedAddress(
+            bus: Int(offset >> 20),
+            device: Int((offset >> 15) & 0x1F),
+            function: Int((offset >> 12) & 0x7),
+            register: Int(offset & 0xFFF)
+        )
+    }
+
+    private func findBAR(address: UInt64, size: Int) -> Target? {
+        for entry in slots {
+            guard let entry, entry.command & Self.commandMemorySpace != 0 else { continue }
+            for (index, bar) in entry.bars.enumerated() {
+                guard let bar, bar.address != 0 else { continue }
+                guard mmioWindow.contains(bar.address) else { continue }
+                guard address >= bar.address else { continue }
+                let offset = address - bar.address
+                guard offset + UInt64(size) <= bar.size else { continue }
+                return Target(device: entry.device, bar: index, offset: offset)
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Configuration space
+
+    private func readConfiguration(_ decoded: DecodedAddress, size: Int) -> UInt64 {
+        guard decoded.bus == 0, decoded.function == 0 else {
+            return allOnes(size: size)
+        }
+        guard decoded.device < slots.count, let slot = slots[decoded.device] else {
+            return allOnes(size: size)
+        }
+        guard decoded.register < Self.configurationSpaceSize else { return 0 }
+
+        let bytes = configurationBytes(slot)
+        var value: UInt64 = 0
+        for index in 0..<size {
+            let register = decoded.register + index
+            guard register < Self.configurationSpaceSize else { break }
+            value |= UInt64(bytes[register]) << (8 * index)
+        }
+        return value
+    }
+
+    private func writeConfiguration(_ decoded: DecodedAddress, size: Int, value: UInt64) {
+        guard decoded.bus == 0, decoded.function == 0 else { return }
+        guard decoded.device < slots.count, let slot = slots[decoded.device] else { return }
+
+        var index = 0
+        while index < size {
+            let register = decoded.register + index
+            guard register < Self.configurationSpaceSize else { break }
+
+            let isBARWord = register >= 0x10 && register < 0x28
+                && register % 4 == 0 && size - index >= 4
+            if isBARWord {
+                let barIndex = (register - 0x10) / 4
+                if let bar = slot.bars[barIndex] {
+                    writeBAR(bar, value: UInt32(truncatingIfNeeded: value >> (8 * index)))
+                    index += 4
+                    continue
+                }
+            }
+
+            let byte = UInt8(truncatingIfNeeded: value >> (8 * index))
+            writeConfigurationByte(slot, register: register, value: byte)
+            index += 1
+        }
+    }
+
+    private func writeConfigurationByte(_ slot: Slot, register: Int, value: UInt8) {
+        switch register {
+        case 0x04:
+            slot.command = (slot.command & 0xFF00) | UInt16(value)
+        case 0x05:
+            slot.command = (slot.command & 0x00FF) | (UInt16(value) << 8)
+        case 0x10..<0x28:
+            let barIndex = (register - 0x10) / 4
+            guard let bar = slot.bars[barIndex] else { return }
+            let shift = UInt64((register - 0x10) % 4 * 8)
+            bar.probing = false
+            bar.address = (bar.address & ~(UInt64(0xFF) << shift)) | (UInt64(value) << shift)
+        case 0x3C:
+            slot.interruptLine = value
+        default:
+            // Status, the identity registers, the header type and the
+            // interrupt pin are read-only; every other offset is unimplemented.
+            break
+        }
+    }
+
+    private func writeBAR(_ bar: BarState, value: UInt32) {
+        guard value != UInt32.max else {
+            // Size probe: the readback becomes ~(size - 1).
+            bar.probing = true
+            return
+        }
+        bar.probing = false
+        bar.address = UInt64(value) & bar.mask & Self.barAddressMask
+    }
+
+    private func barValue(_ bar: BarState?) -> UInt32 {
+        guard let bar else { return 0 }
+        if bar.probing {
+            return UInt32(truncatingIfNeeded: bar.mask & Self.barAddressMask)
+        }
+        return UInt32(truncatingIfNeeded: bar.address)
+    }
+
+    private func configurationBytes(_ slot: Slot) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: Self.configurationSpaceSize)
+        let device = slot.device
+
+        store16(&bytes, at: 0x00, device.vendorID)
+        store16(&bytes, at: 0x02, device.deviceID)
+        store16(&bytes, at: 0x04, slot.command)
+        store16(&bytes, at: 0x06, status(of: slot))
+
+        bytes[0x08] = device.revisionID
+        bytes[0x09] = UInt8(truncatingIfNeeded: device.classCode)
+        bytes[0x0A] = UInt8(truncatingIfNeeded: device.classCode >> 8)
+        bytes[0x0B] = UInt8(truncatingIfNeeded: device.classCode >> 16)
+        // Cache line size, latency timer, header type 0 and BIST.
+        bytes[0x0E] = 0x00
+
+        for index in 0..<6 {
+            store32(&bytes, at: 0x10 + 4 * index, barValue(slot.bars[index]))
+        }
+
+        store16(&bytes, at: 0x2C, device.subsystemVendorID)
+        store16(&bytes, at: 0x2E, device.subsystemID)
+
+        bytes[0x34] = slot.capabilities.isEmpty ? 0 : UInt8(Self.firstCapabilityOffset)
+
+        bytes[0x3C] = slot.interruptLine
+        bytes[0x3D] = device.interruptPin
+
+        for capability in slot.capabilities {
+            bytes[capability.offset] = capability.id
+            bytes[capability.offset + 1] = capability.next
+            for (index, byte) in capability.body.enumerated() {
+                bytes[capability.offset + 2 + index] = byte
+            }
+        }
+        return bytes
+    }
+
+    private func status(of slot: Slot) -> UInt16 {
+        slot.capabilities.isEmpty ? 0 : Self.statusCapabilityList
+    }
+
+    // MARK: - Interrupts
+
+    private func updateInterrupt(slot: Int, level: Bool) {
+        var event: (spi: UInt32, level: Bool)?
+
+        lock.lock()
+        if let entry = slots[slot],
+           entry.device.interruptPin != 0,
+           entry.interruptLevel != level {
+            entry.interruptLevel = level
+
+            let spi = entry.interruptSPI
+            let count = (assertedCounts[spi] ?? 0) + (level ? 1 : -1)
+            if count <= 0 {
+                assertedCounts.removeValue(forKey: spi)
+            } else {
+                assertedCounts[spi] = count
+            }
+
+            if level, count == 1 {
+                event = (spi, true)
+            } else if !level, count <= 0 {
+                event = (spi, false)
+            }
+        }
+        lock.unlock()
+
+        if let event {
+            raiseSPI(event.spi, event.level)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func mask(_ value: UInt64, size: Int) -> UInt64 {
+        switch size {
+        case 1: return value & 0xFF
+        case 2: return value & 0xFFFF
+        case 4: return value & 0xFFFF_FFFF
+        default: return value
+        }
+    }
+
+    private func allOnes(size: Int) -> UInt64 {
+        mask(UInt64.max, size: size)
+    }
+
+    private func store16(_ bytes: inout [UInt8], at offset: Int, _ value: UInt16) {
+        bytes[offset] = UInt8(truncatingIfNeeded: value)
+        bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+    }
+
+    private func store32(_ bytes: inout [UInt8], at offset: Int, _ value: UInt32) {
+        bytes[offset] = UInt8(truncatingIfNeeded: value)
+        bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+        bytes[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
+        bytes[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
+    }
+}
+
+/// The root complex function at bus 0, device 0, function 0.
+private final class HostBridgeFunction: PCIDevice {
+    var vendorID: UInt16 { 0x1AF4 }
+    var deviceID: UInt16 { 0x1100 }
+    var revisionID: UInt8 { 0 }
+    var classCode: UInt32 { 0x06_00_00 }
+    var subsystemVendorID: UInt16 { 0 }
+    var subsystemID: UInt16 { 0 }
+    var interruptPin: UInt8 { 0 }
+    var bars: [PCIBar?] { [nil, nil, nil, nil, nil, nil] }
+    var capabilities: [PCICapability] { [] }
+
+    func connectInterrupt(_ setLevel: @escaping (Bool) -> Void) {}
+
+    func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64 { 0 }
+
+    func barWrite(bar: Int, offset: UInt64, size: Int, value: UInt64) {}
+}

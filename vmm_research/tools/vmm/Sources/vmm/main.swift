@@ -1,4 +1,5 @@
-// v1 — a home-made ARM64 VMM that boots a Linux kernel on Hypervisor.framework.
+// v2 — a home-made ARM64 VMM that boots a Linux kernel on Hypervisor.framework
+// with a PCIe host bridge and a modern virtio-pci block device.
 //
 // Clean-room: written from the specifications below. No QEMU / crosvm /
 // cloud-hypervisor source was copied, and none is linked.
@@ -8,6 +9,10 @@
 //   - Arm GICv3 architecture specification: distributor and redistributor layout
 //   - Arm PSCI specification (DEN 0022) and SMC Calling Convention (DEN 0028)
 //   - Arm "Booting a Linux kernel": arm64 Image header (text_offset, image_size, magic)
+//   - PCI Local Bus Specification 3.0 and PCI Express Base Specification:
+//     ECAM layout, type 0/1 config headers, BAR sizing, interrupt pin swizzle
+//   - virtio 1.2 specification: modern virtio-pci transport (4.1) and block
+//     device (5.2)
 //   - Devicetree Specification v0.4
 //   - Apple, Hypervisor.framework headers (hv_vm.h, hv_vcpu.h, hv_gic*.h, hv_vcpu_types.h)
 //
@@ -23,13 +28,21 @@ import VMMCore
 
 private let ramBase: UInt64 = 0x4000_0000
 private let gicDistributorBase: UInt64 = 0x0800_0000
-/// Preferred redistributor base from the design. The HVF GIC device may ask for a
-/// larger region than the design assumed (32 MiB for the supported vCPU count),
-/// which would run into the UART, so the base is moved up when needed.
-private let gicRedistributorPreferredBase: UInt64 = 0x080a_0000
+private let gicRedistributorBase: UInt64 = 0x0a00_0000
+/// Largest redistributor region the design allows: 0x0A00_0000..0x0C00_0000.
+private let gicRedistributorMaximumSize: UInt64 = 0x0200_0000
 private let uartBase: UInt64 = 0x0900_0000
 private let uartSize: UInt64 = 0x1000
 private let uartSPI: UInt32 = 1
+
+// PCIe. The ECAM window is one 1 MiB configuration space per bus.
+private let pcieECAMBase: UInt64 = 0x3f00_0000
+private let pcieECAMSize: UInt64 = 0x0100_0000
+private let pcieBusCount = 16
+private let pcieMMIOBase: UInt64 = 0x1000_0000
+private let pcieMMIOSize: UInt64 = 0x2f00_0000
+/// First SPI number used for INTx (INTID 35 for slot 0 pin A).
+private let pcieINTxSPIBase: UInt32 = 3
 
 private let kernelLoadOffset: UInt64 = 0x20_0000
 private let initrdAlignment: UInt64 = 0x20_0000
@@ -142,6 +155,54 @@ private final class Mutex: @unchecked Sendable {
     }
 }
 
+/// Per-address MMIO access counts, collected only when `--trace-mmio-stats` is
+/// given. One entry per guest physical address keeps the table small: the guest
+/// only exposes a handful of registers.
+private final class MMIOStatistics: @unchecked Sendable {
+    struct Entry {
+        var reads = 0
+        var writes = 0
+        var total: Int { reads + writes }
+    }
+
+    private let mutex = Mutex()
+    private var entries: [UInt64: Entry] = [:]
+    private var enabled = false
+
+    var isEnabled: Bool { mutex.withLock { enabled } }
+
+    func enable() { mutex.withLock { enabled = true } }
+
+    func record(_ address: UInt64, isWrite: Bool) {
+        mutex.withLock {
+            guard enabled else { return }
+            var entry = entries[address] ?? Entry()
+            if isWrite { entry.writes += 1 } else { entry.reads += 1 }
+            entries[address] = entry
+        }
+    }
+
+    /// The most frequently accessed addresses, highest count first.
+    func top(_ limit: Int) -> [(address: UInt64, entry: Entry)] {
+        mutex.withLock {
+            entries.sorted { first, second in
+                if first.value.total != second.value.total { return first.value.total > second.value.total }
+                return first.key < second.key
+            }
+            .prefix(limit)
+            .map { (address: $0.key, entry: $0.value) }
+        }
+    }
+
+    func totalAccesses() -> Int {
+        mutex.withLock { entries.values.reduce(0) { $0 + $1.total } }
+    }
+
+    func distinctAddresses() -> Int {
+        mutex.withLock { entries.count }
+    }
+}
+
 /// State shared between the orchestrator, the stdin thread and the vCPU thread.
 private final class Control: @unchecked Sendable {
     private let mutex = Mutex()
@@ -240,6 +301,7 @@ private final class Control: @unchecked Sendable {
 }
 
 private let control = Control()
+private let mmioStatistics = MMIOStatistics()
 
 // MARK: - Thread helper
 
@@ -273,16 +335,24 @@ private struct Options {
     var initrdPath: String?
     var append: String = "console=ttyAMA0 earlycon=pl011,0x9000000"
     var memoryMiB: UInt64 = 1024
+    var diskPath: String?
+    var diskReadOnly = false
+    var traceMMIOStats = false
 }
 
 private func printUsage() {
     let text = """
-    usage: v1 --kernel <Image> [--initrd <file>] [--append <bootargs>] [--memory-mib <n>]
+    usage: v2 --kernel <Image> [--initrd <file>] [--append <bootargs>] [--memory-mib <n>]
+              [--disk <file>] [--disk-readonly] [--trace-mmio-stats]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
       --append <bootargs>  kernel command line (default: console=ttyAMA0 earlycon=pl011,0x9000000)
       --memory-mib <n>     guest RAM in MiB (default: 1024)
+      --disk <file>        raw disk image exposed as a virtio-blk device (/dev/vda)
+      --disk-readonly      open the disk image read only (sets VIRTIO_BLK_F_RO)
+      --trace-mmio-stats   count MMIO accesses per guest physical address and
+                           print the ten busiest when the VMM stops
     """
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
@@ -313,6 +383,12 @@ private func parseOptions() -> Options {
                 exit(2)
             }
             options.memoryMiB = size
+        case "--disk":
+            options.diskPath = value()
+        case "--disk-readonly":
+            options.diskReadOnly = true
+        case "--trace-mmio-stats":
+            options.traceMMIOStats = true
         case "-h", "--help":
             printUsage()
             exit(0)
@@ -378,6 +454,16 @@ private func inspectImageHeader(_ data: Data) -> ImageHeader {
     return header
 }
 
+// MARK: - Devices
+
+/// Everything the exception handlers need to reach.
+private struct Devices: @unchecked Sendable {
+    let pl011: PL011
+    let pci: PCIHostBridge
+    let blockBackend: VirtioBlockBackend?
+    let diskDescriptor: Int32
+}
+
 // MARK: - Register helpers
 
 private func readRegister(_ vcpu: hv_vcpu_t, _ which: hv_reg_t) -> UInt64 {
@@ -438,6 +524,41 @@ private enum RunOutcome {
     case stop
 }
 
+// MARK: - MMIO statistics helpers
+
+private func classifyMMIO(_ address: UInt64) -> String {
+    if address >= uartBase, address < uartBase + uartSize {
+        return "PL011 UART+\(hex(address - uartBase))"
+    }
+    if address >= pcieECAMBase, address < pcieECAMBase + pcieECAMSize {
+        let offset = address - pcieECAMBase
+        let bus = offset >> 20
+        var within: UInt64 = offset & 0xF_FFFF
+        let device = within >> 15
+        within &= 0x7FFF
+        let function = within >> 12
+        let register = within & 0xFFF
+        return "PCIe ECAM bus \(bus) dev \(device) fn \(function) reg \(hex(register))"
+    }
+    if address >= pcieMMIOBase, address < pcieMMIOBase + pcieMMIOSize {
+        return "PCI MMIO window+\(hex(address - pcieMMIOBase))"
+    }
+    return "unknown"
+}
+
+private func printMMIOStatistics() {
+    guard mmioStatistics.isEnabled else { return }
+    let entries = mmioStatistics.top(10)
+    print("")
+    print("[v2] MMIO statistics: \(mmioStatistics.totalAccesses()) accesses to"
+          + " \(mmioStatistics.distinctAddresses()) distinct addresses")
+    for (rank, item) in entries.enumerated() {
+        print(String(format: "[v2]  %2d. %@  reads=%d writes=%d total=%d  (%@)",
+                     rank + 1, hex(item.address), item.entry.reads, item.entry.writes,
+                     item.entry.total, classifyMMIO(item.address)))
+    }
+}
+
 // MARK: - Main
 
 private func main() {
@@ -450,6 +571,9 @@ private func main() {
         printUsage()
         exit(2)
     }
+    if options.traceMMIOStats {
+        mmioStatistics.enable()
+    }
 
     let pageSize = UInt64(getpagesize())
     let ramSize = options.memoryMiB * 1024 * 1024
@@ -460,11 +584,27 @@ private func main() {
         fail("--memory-mib must be at least 64")
     }
 
+    // The guest physical map must not overlap. Check it before anything runs.
+    guard pcieMMIOBase >= gicDistributorBase + 0x0100_0000 else {
+        fail("PCI MMIO window at \(hex(pcieMMIOBase)) overlaps the GIC region")
+    }
+    guard pcieMMIOBase + pcieMMIOSize <= pcieECAMBase else {
+        fail("PCI MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))"
+             + " overlaps the ECAM at \(hex(pcieECAMBase))")
+    }
+    guard pcieECAMBase + pcieECAMSize <= ramBase else {
+        fail("PCIE ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
+             + " reaches guest RAM at \(hex(ramBase))")
+    }
+    guard UInt64(pcieBusCount) * 0x10_0000 == pcieECAMSize else {
+        fail("ECAM size \(hex(pcieECAMSize)) is not \(pcieBusCount) buses of 1 MiB")
+    }
+
     // -- 1. Kernel image and header --------------------------------------
     let kernelData = readFile(kernelPath)
     let header = inspectImageHeader(kernelData)
-    print("[v1] kernel: \(kernelPath) \(kernelData.count) bytes")
-    print("[v1]   text_offset=\(hex(header.textOffset)) image_size=\(hex(header.imageSize))"
+    print("[v2] kernel: \(kernelPath) \(kernelData.count) bytes")
+    print("[v2]   text_offset=\(hex(header.textOffset)) image_size=\(hex(header.imageSize))"
           + " flags=\(hex(header.flags))")
 
     var initrdData: Data?
@@ -474,10 +614,37 @@ private func main() {
             fail("initrd \(initrdPath) is empty")
         }
         initrdData = data
-        print("[v1] initrd: \(initrdPath) \(data.count) bytes")
+        print("[v2] initrd: \(initrdPath) \(data.count) bytes")
     }
 
-    // -- 2. GIC geometry, verified against the fixed layout ---------------
+    // -- 2. Disk image ----------------------------------------------------
+    var diskDescriptor: Int32 = -1
+    var diskSize: UInt64 = 0
+    if let diskPath = options.diskPath {
+        let flags = options.diskReadOnly ? O_RDONLY : O_RDWR
+        let descriptor = open(diskPath, flags)
+        guard descriptor >= 0 else {
+            fail("cannot open \(diskPath): errno \(errno)")
+        }
+        var status = stat()
+        guard fstat(descriptor, &status) == 0 else {
+            fail("fstat on \(diskPath) failed")
+        }
+        guard (status.st_mode & S_IFMT) == S_IFREG else {
+            fail("--disk expects a regular file, \(diskPath) is not one")
+        }
+        diskSize = UInt64(status.st_size)
+        guard diskSize > 0, diskSize % 512 == 0 else {
+            close(descriptor)
+            fail("disk image \(diskPath) is \(diskSize) bytes;"
+                 + " it must be a non-zero multiple of 512")
+        }
+        diskDescriptor = descriptor
+        print("[v2] disk: \(diskPath) \(diskSize / 1024 / 1024) MiB"
+              + " (\(diskSize / 512) sectors, \(options.diskReadOnly ? "read-only" : "read-write"))")
+    }
+
+    // -- 3. GIC geometry, verified against the fixed layout ---------------
     var distributorSize = 0
     var distributorAlignment = 0
     var redistributorRegionSize = 0
@@ -487,9 +654,9 @@ private func main() {
     check("hv_gic_get_redistributor_region_size", hv_gic_get_redistributor_region_size(&redistributorRegionSize))
     check("hv_gic_get_redistributor_base_alignment", hv_gic_get_redistributor_base_alignment(&redistributorAlignment))
 
-    print("[v1] GIC distributor: size=\(hex(UInt64(distributorSize)))"
+    print("[v2] GIC distributor: size=\(hex(UInt64(distributorSize)))"
           + " base_alignment=\(hex(UInt64(distributorAlignment)))")
-    print("[v1] GIC redistributor: region_size=\(hex(UInt64(redistributorRegionSize)))"
+    print("[v2] GIC redistributor: region_size=\(hex(UInt64(redistributorRegionSize)))"
           + " base_alignment=\(hex(UInt64(redistributorAlignment)))")
 
     guard distributorAlignment > 0, redistributorAlignment > 0 else {
@@ -500,17 +667,11 @@ private func main() {
         fail("distributor base \(hex(gicDistributorBase)) is not aligned to \(hex(UInt64(distributorAlignment)))")
     }
 
-    // Keep the design's arrangement when the region the GIC device asks for fits
-    // between the distributor and the UART; otherwise move it above the UART.
     let redistributorSize = UInt64(redistributorRegionSize)
     let redistributorAlignmentValue = UInt64(redistributorAlignment)
-    var gicRedistributorBase = gicRedistributorPreferredBase
-    if gicRedistributorBase % redistributorAlignmentValue != 0
-        || gicRedistributorBase + redistributorSize > uartBase {
-        let alternative = alignUp(uartBase + uartSize, redistributorAlignmentValue)
-        print("[v1] redistributor region of \(hex(redistributorSize)) bytes does not fit at"
-              + " \(hex(gicRedistributorPreferredBase)); moving it to \(hex(alternative))")
-        gicRedistributorBase = alternative
+    guard redistributorSize <= gicRedistributorMaximumSize else {
+        fail("redistributor region needs \(hex(redistributorSize)) bytes but the design"
+             + " reserves only \(hex(gicRedistributorMaximumSize)) (0x0A00_0000..0x0C00_0000)")
     }
     guard gicRedistributorBase % redistributorAlignmentValue == 0 else {
         fail("redistributor base \(hex(gicRedistributorBase)) is not aligned to \(hex(redistributorAlignmentValue))")
@@ -518,7 +679,7 @@ private func main() {
 
     let distributorEnd = gicDistributorBase + UInt64(distributorSize)
     let redistributorEnd = gicRedistributorBase + redistributorSize
-    print("[v1]   distributor \(hex(gicDistributorBase))..\(hex(distributorEnd))"
+    print("[v2]   distributor \(hex(gicDistributorBase))..\(hex(distributorEnd))"
           + " redistributor \(hex(gicRedistributorBase))..\(hex(redistributorEnd))")
 
     guard distributorEnd <= gicRedistributorBase else {
@@ -530,12 +691,12 @@ private func main() {
         fail("redistributor region \(hex(gicRedistributorBase))..\(hex(redistributorEnd))"
              + " overlaps the UART at \(hex(uartBase))")
     }
-    guard redistributorEnd <= ramBase else {
+    guard redistributorEnd <= pcieMMIOBase else {
         fail("redistributor region \(hex(gicRedistributorBase))..\(hex(redistributorEnd))"
-             + " reaches guest RAM at \(hex(ramBase))")
+             + " reaches the PCI MMIO window at \(hex(pcieMMIOBase))")
     }
 
-    // -- 3. Guest memory placement ---------------------------------------
+    // -- 4. Guest memory placement ---------------------------------------
     let kernelAddress = ramBase + kernelLoadOffset + header.textOffset
     let kernelEnd = kernelAddress + header.imageSize
     var initrdAddress: UInt64?
@@ -548,12 +709,14 @@ private func main() {
     let dtbAddress = alignUp(ramBase + ramSize - dtbRegionSize, 8)
     let ramEnd = ramBase + ramSize
 
-    print("[v1] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.memoryMiB) MiB)")
-    print("[v1] kernel at \(hex(kernelAddress))..\(hex(kernelEnd)), entry PC \(hex(kernelAddress))")
+    print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.memoryMiB) MiB)")
+    print("[v2] kernel at \(hex(kernelAddress))..\(hex(kernelEnd)), entry PC \(hex(kernelAddress))")
     if let initrdAddress, let initrdEnd {
-        print("[v1] initrd at \(hex(initrdAddress))..\(hex(initrdEnd))")
+        print("[v2] initrd at \(hex(initrdAddress))..\(hex(initrdEnd))")
     }
-    print("[v1] DTB region at \(hex(dtbAddress)) (size \(hex(dtbRegionSize)))")
+    print("[v2] DTB region at \(hex(dtbAddress)) (size \(hex(dtbRegionSize)))")
+    print("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
+          + " (\(pcieBusCount) buses), MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))")
 
     guard kernelEnd <= dtbAddress else {
         fail("kernel (ends at \(hex(kernelEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
@@ -567,7 +730,7 @@ private func main() {
         fail("DTB region at \(hex(dtbAddress)) is below the start of RAM")
     }
 
-    // -- 4. VM, GIC, RAM --------------------------------------------------
+    // -- 5. VM, GIC, RAM --------------------------------------------------
     check("hv_vm_create", hv_vm_create(nil))
 
     let gicConfig = hv_gic_config_create()
@@ -576,7 +739,7 @@ private func main() {
     check("hv_gic_config_set_redistributor_base",
           hv_gic_config_set_redistributor_base(gicConfig, gicRedistributorBase))
     check("hv_gic_create", hv_gic_create(gicConfig))
-    print("[v1] GICv3 created")
+    print("[v2] GICv3 created")
 
     let ramPointer = mmap(nil, Int(ramSize), PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANON, -1, 0)
@@ -590,13 +753,13 @@ private func main() {
         hv_memory_flags_t(HV_MEMORY_WRITE) |
         hv_memory_flags_t(HV_MEMORY_EXEC)
     check("hv_vm_map", hv_vm_map(ramPointer, ramBase, Int(ramSize), memoryFlags))
-    print("[v1] mapped \(options.memoryMiB) MiB at \(hex(ramBase)) (RWX)")
+    print("[v2] mapped \(options.memoryMiB) MiB at \(hex(ramBase)) (RWX)")
 
     func hostPointer(_ guestAddress: UInt64) -> UnsafeMutableRawPointer {
         ramPointer.advanced(by: Int(guestAddress - ramBase))
     }
 
-    // -- 5. Load the kernel, the initrd and the device tree ---------------
+    // -- 6. Load the kernel, the initrd and the device tree ---------------
     _ = kernelData.withUnsafeBytes { bytes in
         memcpy(hostPointer(kernelAddress), bytes.baseAddress!, bytes.count)
     }
@@ -620,7 +783,13 @@ private func main() {
         uartSPI: uartSPI,
         initrdStart: initrdAddress,
         initrdEnd: initrdEnd,
-        bootArgs: options.append
+        bootArgs: options.append,
+        pcieECAMBase: pcieECAMBase,
+        pcieECAMSize: pcieECAMSize,
+        pcieBusCount: pcieBusCount,
+        pcieMMIOBase: pcieMMIOBase,
+        pcieMMIOSize: pcieMMIOSize,
+        pcieINTxSPIBase: pcieINTxSPIBase
     )
     let deviceTree = buildDeviceTree(layout)
     guard UInt64(deviceTree.count) <= dtbRegionSize else {
@@ -629,10 +798,10 @@ private func main() {
     _ = deviceTree.withUnsafeBytes { bytes in
         memcpy(hostPointer(dtbAddress), bytes.baseAddress!, bytes.count)
     }
-    print("[v1] device tree: \(deviceTree.count) bytes at \(hex(dtbAddress))")
-    print("[v1] bootargs: \(options.append)")
+    print("[v2] device tree: \(deviceTree.count) bytes at \(hex(dtbAddress))")
+    print("[v2] bootargs: \(options.append)")
 
-    // -- 6. Devices -------------------------------------------------------
+    // -- 7. Devices -------------------------------------------------------
     let pl011 = PL011(raiseInterrupt: { level in
         let result = hv_gic_set_spi(32 + uartSPI, level)
         if result != 0 {
@@ -644,12 +813,50 @@ private func main() {
         _ = withUnsafeBytes(of: &value) { write(STDOUT_FILENO, $0.baseAddress, 1) }
     })
 
-    // -- 7. Threads -------------------------------------------------------
+    let pciBridge = PCIHostBridge(
+        ecamBase: pcieECAMBase,
+        busCount: pcieBusCount,
+        mmioWindow: pcieMMIOBase ..< (pcieMMIOBase + pcieMMIOSize),
+        spiForSlotPin: { slot, pin in
+            pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: slot, pin: pin)
+        },
+        raiseSPI: { spi, level in
+            let result = hv_gic_set_spi(32 + spi, level)
+            if result != 0 {
+                FileHandle.standardError.write(Data(("ERROR: hv_gic_set_spi("
+                    + String(32 + spi) + ") failed with "
+                    + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+            }
+        })
+    print("[v2] PCIe host bridge: class 0x060000 in slot 0")
+
+    let memory = GuestMemory(base: ramBase, pointer: ramPointer, size: Int(ramSize))
+    var blockBackend: VirtioBlockBackend?
+    if diskDescriptor >= 0 {
+        do {
+            let backend = try VirtioBlockBackend(fileDescriptor: diskDescriptor,
+                                                 readOnly: options.diskReadOnly,
+                                                 memory: memory)
+            let device = VirtioPCIDevice(backend: backend, memory: memory)
+            pciBridge.attach(device, slot: 1)
+            blockBackend = backend
+            print("[v2] virtio-blk: slot 1, INTx pin A -> SPI"
+                  + " \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 1, pin: 1))"
+                  + " (INTID \(32 + pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 1, pin: 1)))")
+        } catch {
+            fail("virtio-blk backend setup failed: \(error)")
+        }
+    }
+
+    let devices = Devices(pl011: pl011, pci: pciBridge, blockBackend: blockBackend,
+                          diskDescriptor: diskDescriptor)
+
+    // -- 8. Threads -------------------------------------------------------
     makeTerminalRaw()
     installSignalHandlers()
 
     let vcpuThreadID = startThread {
-        let code = runVirtualCPU(entryPC: kernelAddress, dtbAddress: dtbAddress, pl011: pl011)
+        let code = runVirtualCPU(entryPC: kernelAddress, dtbAddress: dtbAddress, devices: devices)
         control.setExitCode(code)
         control.requestExit()
     }
@@ -657,7 +864,7 @@ private func main() {
         readStandardInput(pl011: pl011)
     }
 
-    // -- 8. Orchestrate ----------------------------------------------------
+    // -- 9. Orchestrate ----------------------------------------------------
     let started = monotonicNanos()
     while !control.shouldExit && signalReceived == 0 {
         usleep(10_000)
@@ -673,10 +880,14 @@ private func main() {
 
     hv_vm_destroy()
     munmap(ramPointer, Int(ramSize))
+    if diskDescriptor >= 0 {
+        close(diskDescriptor)
+    }
 
     let exitCode = control.currentExitCode()
     print("")
-    print("[v1] stopped after \(String(format: "%.2f", Double(elapsed) / 1e9)) s: \(control.summary())")
+    print("[v2] stopped after \(String(format: "%.2f", Double(elapsed) / 1e9)) s: \(control.summary())")
+    printMMIOStatistics()
     if signalReceived != 0 {
         exit(128 + signalReceived)
     }
@@ -730,7 +941,7 @@ private func readStandardInput(pl011: PL011) {
         for index in 0 ..< count {
             let byte = buffer[index]
             if byte == 0x1d {
-                FileHandle.standardError.write(Data("[v1] Ctrl-] received, stopping\n".utf8))
+                FileHandle.standardError.write(Data("[v2] Ctrl-] received, stopping\n".utf8))
                 control.requestExit()
                 control.kickVCpu()
                 break readLoop
@@ -749,7 +960,7 @@ private func readStandardInput(pl011: PL011) {
 // MARK: - vCPU thread
 
 /// Creates, runs and destroys the vCPU. All three happen on this thread.
-private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, pl011: PL011) -> Int32 {
+private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, devices: Devices) -> Int32 {
     var vcpu: hv_vcpu_t = 0
     var exitInfoPointer: UnsafeMutablePointer<hv_vcpu_exit_t>?
     guard hv_vcpu_create(&vcpu, &exitInfoPointer, nil) == 0, let exitInfo = exitInfoPointer else {
@@ -775,13 +986,13 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, pl011: PL011) ->
     // reported (and delivered by the GIC device).
     var vtimerMasked = true
     check("hv_vcpu_get_vtimer_mask", hv_vcpu_get_vtimer_mask(vcpu, &vtimerMasked))
-    print("[v1] vtimer mask at start: \(vtimerMasked)")
+    print("[v2] vtimer mask at start: \(vtimerMasked)")
     if vtimerMasked {
         check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
     }
 
-    print("[v1] vCPU 0: PC=\(hex(entryPC)) x0(dtb)=\(hex(dtbAddress)) CPSR=\(hex(initialCPSR))")
-    print("[v1] running (Ctrl-] stops the VMM)")
+    print("[v2] vCPU 0: PC=\(hex(entryPC)) x0(dtb)=\(hex(dtbAddress)) CPSR=\(hex(initialCPSR))")
+    print("[v2] running (Ctrl-] stops the VMM)")
     print("")
 
     var lastReason = "none"
@@ -816,7 +1027,7 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, pl011: PL011) ->
             consecutiveVTimerExits = 0
             let outcome = handleException(vcpu, syndrome: lastESR,
                                           virtualAddress: lastFAR, physicalAddress: lastIPA,
-                                          pl011: pl011)
+                                          devices: devices)
             lastPC = readRegister(vcpu, HV_REG_PC)
             if outcome == .stop {
                 exitCode = 0
@@ -827,11 +1038,11 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, pl011: PL011) ->
             control.countVTimer()
             consecutiveVTimerExits += 1
             if control.firstVTimerExit() {
-                print("[v1] virtual timer activated; the HVF GIC device delivers the"
+                print("[v2] virtual timer activated; the HVF GIC device delivers the"
                       + " EL1 virtual timer interrupt, so the timer mask is cleared immediately")
             }
             if consecutiveVTimerExits > 1000 {
-                print("[v1] virtual timer kept activating for 1000 consecutive exits;"
+                print("[v2] virtual timer kept activating for 1000 consecutive exits;"
                       + " the guest never reprogrammed CNTV_CVAL_EL0, giving up")
                 lastPC = readRegister(vcpu, HV_REG_PC)
                 exitCode = 1
@@ -854,7 +1065,7 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, pl011: PL011) ->
 
         default:
             lastPC = readRegister(vcpu, HV_REG_PC)
-            print("[v1] unexpected exit: reason=\(lastReason)"
+            print("[v2] unexpected exit: reason=\(lastReason)"
                   + " esr=\(hex(lastESR)) far=\(hex(lastFAR)) ipa=\(hex(lastIPA))"
                   + " pc=\(hex(lastPC))")
             exitCode = 1
@@ -863,7 +1074,7 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, pl011: PL011) ->
     }
 
     print("")
-    print("[v1] last exit: \(lastReason) pc=\(hex(lastPC)) esr=\(hex(lastESR))"
+    print("[v2] last exit: \(lastReason) pc=\(hex(lastPC)) esr=\(hex(lastESR))"
           + " far=\(hex(lastFAR)) ipa=\(hex(lastIPA))")
     return exitCode
 }
@@ -872,12 +1083,13 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, pl011: PL011) ->
 
 private func handleException(_ vcpu: hv_vcpu_t, syndrome: UInt64,
                              virtualAddress: UInt64, physicalAddress: UInt64,
-                             pl011: PL011) -> RunOutcome {
+                             devices: Devices) -> RunOutcome {
     let exceptionClass = (syndrome >> 26) & 0x3f
 
     switch exceptionClass {
     case 0x24:
-        return handleDataAbort(vcpu, syndrome: syndrome, physicalAddress: physicalAddress, pl011: pl011)
+        return handleDataAbort(vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
+                               devices: devices)
     case 0x16:
         return handleHVC(vcpu)
     case 0x18:
@@ -886,7 +1098,7 @@ private func handleException(_ vcpu: hv_vcpu_t, syndrome: UInt64,
         return handleWaitForInterrupt(vcpu)
     default:
         let pc = readRegister(vcpu, HV_REG_PC)
-        print("[v1] unhandled exception: EC=" + String(format: "0x%llx", exceptionClass)
+        print("[v2] unhandled exception: EC=" + String(format: "0x%llx", exceptionClass)
               + " esr=\(hex(syndrome)) far=\(hex(virtualAddress)) ipa=\(hex(physicalAddress))"
               + " pc=\(hex(pc))")
         return .stop
@@ -896,8 +1108,11 @@ private func handleException(_ vcpu: hv_vcpu_t, syndrome: UInt64,
 /// EC 0x24: data abort from a lower exception level, taken because the
 /// accessed IPA is not mapped. With ISV=1 the ESR carries the transfer
 /// details needed to emulate the access.
+///
+/// Dispatch order: PL011, then PCIe (ECAM and the BARs inside the MMIO
+/// window), then anything else.
 private func handleDataAbort(_ vcpu: hv_vcpu_t, syndrome: UInt64,
-                             physicalAddress: UInt64, pl011: PL011) -> RunOutcome {
+                             physicalAddress: UInt64, devices: Devices) -> RunOutcome {
     control.countDataAbort()
 
     let isValid = (syndrome >> 24) & 0x1
@@ -914,41 +1129,67 @@ private func handleDataAbort(_ vcpu: hv_vcpu_t, syndrome: UInt64,
     }
 
     guard isValid == 1 else {
-        print("[v1] data abort without a valid syndrome register (ISV=0) at \(hex(address));"
+        print("[v2] data abort without a valid syndrome register (ISV=0) at \(hex(address));"
               + " skipping the instruction")
         return .keepRunning
     }
 
     let valueMask: UInt64 = width >= 8 ? ~0 : (UInt64(1) << (8 * width)) - 1
 
+    func storeResult(_ value: UInt64) {
+        guard isWrite == 0, transferRegister != 31 else { return }
+        let registerValue = is64Bit == 1 ? value : (value & 0xffff_ffff)
+        writeRegister(vcpu, generalRegister(transferRegister), registerValue)
+    }
+
+    func transferValue() -> UInt64 {
+        if transferRegister == 31 {
+            return 0  // XZR as the transfer register: writing zero
+        }
+        return readRegister(vcpu, generalRegister(transferRegister)) & valueMask
+    }
+
+    // -- PL011 ------------------------------------------------------------
     if address >= uartBase, address + UInt64(width) <= uartBase + uartSize {
+        mmioStatistics.record(address, isWrite: isWrite == 1)
         let offset = address - uartBase
         if isWrite == 1 {
-            let value: UInt64
-            if transferRegister == 31 {
-                value = 0  // XZR as the transfer register: writing zero
-            } else {
-                value = readRegister(vcpu, generalRegister(transferRegister))
-            }
-            pl011.write(offset: offset, size: width, value: value & valueMask)
+            devices.pl011.write(offset: offset, size: width, value: transferValue())
         } else {
-            let value = pl011.read(offset: offset, size: width) & valueMask
-            if transferRegister != 31 {
-                let registerValue = is64Bit == 1 ? value : (value & 0xffff_ffff)
-                writeRegister(vcpu, generalRegister(transferRegister), registerValue)
-            }
+            storeResult(devices.pl011.read(offset: offset, size: width) & valueMask)
         }
         return .keepRunning
     }
 
+    // -- PCIe (ECAM configuration space and the MMIO window) --------------
+    let inECAM = address >= pcieECAMBase && address + UInt64(width) <= pcieECAMBase + pcieECAMSize
+    let inMMIOWindow = address >= pcieMMIOBase && address + UInt64(width) <= pcieMMIOBase + pcieMMIOSize
+
+    if inECAM || inMMIOWindow {
+        mmioStatistics.record(address, isWrite: isWrite == 1)
+        if isWrite == 1 {
+            // A write to the configuration space of an unimplemented function
+            // has no effect (PCI Express Base Specification, configuration
+            // mechanisms); the bridge reports it by returning false.
+            _ = devices.pci.mmioWrite(address: address, size: width, value: transferValue())
+        } else if let value = devices.pci.mmioRead(address: address, size: width) {
+            storeResult(value & valueMask)
+        } else {
+            // A configuration read from an unimplemented function and a read
+            // from an unassigned part of the MMIO window both return all ones.
+            storeResult(~0 & valueMask)
+        }
+        return .keepRunning
+    }
+
+    // -- Unknown ----------------------------------------------------------
+    mmioStatistics.record(address, isWrite: isWrite == 1)
     if control.firstUnknownMMIO() {
         let direction = isWrite == 1 ? "write" : "read"
-        print("[v1] unhandled MMIO \(direction) at \(hex(address)) (\(width) byte\(width == 1 ? "" : "s"),"
+        print("[v2] unhandled MMIO \(direction) at \(hex(address)) (\(width) byte\(width == 1 ? "" : "s"),"
               + " x\(transferRegister)); reads return 0 from now on")
     }
-    if isWrite == 0, transferRegister != 31 {
-        writeRegister(vcpu, generalRegister(transferRegister), 0)
-    }
+    storeResult(0)
     return .keepRunning
 }
 
@@ -966,7 +1207,7 @@ private func handleHVC(_ vcpu: hv_vcpu_t) -> RunOutcome {
     case psciCpuSuspend:
         writeRegister(vcpu, HV_REG_X0, 0)  // accepted, nothing to do
     case psciCpuOff:
-        print("[v1] PSCI CPU_OFF at pc=\(hex(pc))")
+        print("[v2] PSCI CPU_OFF at pc=\(hex(pc))")
         return .stop
     case psciCpuOn:
         writeRegister(vcpu, HV_REG_X0, ~UInt64(1))  // INVALID_PARAMETERS (-2): one CPU
@@ -975,10 +1216,10 @@ private func handleHVC(_ vcpu: hv_vcpu_t) -> RunOutcome {
     case psciMigrateInfoType:
         writeRegister(vcpu, HV_REG_X0, 2)  // not required
     case psciSystemOff:
-        print("[v1] PSCI SYSTEM_OFF at pc=\(hex(pc))")
+        print("[v2] PSCI SYSTEM_OFF at pc=\(hex(pc))")
         return .stop
     case psciSystemReset:
-        print("[v1] PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
+        print("[v2] PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
         return .stop
     case psciFeatures:
         writeRegister(vcpu, HV_REG_X0, psciImplementedFunctions.contains(argument1) ? 0 : psciNotSupported)
@@ -990,7 +1231,7 @@ private func handleHVC(_ vcpu: hv_vcpu_t) -> RunOutcome {
     return .keepRunning
 }
 
-/// EC 0x18: trapped system register access. V1 answers reads with 0 and
+/// EC 0x18: trapped system register access. V2 answers reads with 0 and
 /// ignores writes, which is enough for the registers a guest probes.
 private func handleSystemRegisterTrap(_ vcpu: hv_vcpu_t, syndrome: UInt64) -> RunOutcome {
     control.countSystemRegisterTrap()
@@ -1005,7 +1246,7 @@ private func handleSystemRegisterTrap(_ vcpu: hv_vcpu_t, syndrome: UInt64) -> Ru
     let isWrite = syndrome & 0x1
 
     if control.firstSystemRegisterTrap() {
-        print(String(format: "[v1] trapped system register S%d_%d_C%d_C%d_%d (x%d, %@);"
+        print(String(format: "[v2] trapped system register S%d_%d_C%d_C%d_%d (x%d, %@);"
                      + " reads return 0 and writes are ignored",
                      op0, op1, crn, crm, op2, rt, isWrite == 1 ? "write" : "read"))
     }
