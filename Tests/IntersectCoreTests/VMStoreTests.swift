@@ -370,6 +370,48 @@ struct VMStoreCreateTests {
         }
     }
 
+    @Test("disk paths whose first element is qemu are rejected and nothing is written")
+    func createRejectsDiskPathsInsideQEMU() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let invalidPaths = [
+            "qemu/a.img",
+            "./qemu/x/y.img"
+        ]
+
+        for (index, path) in invalidPaths.enumerated() {
+            let root = base.appendingPathComponent("qemu-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+            let definition = makeDefinition(disks: [DiskDefinition(path: path, sizeGiB: 1)])
+
+            #expect(throws: VMStoreError.invalidDiskPath(path)) {
+                try store.create(definition)
+            }
+            #expect(!exists(root), "root must not be created for disk path \(path)")
+        }
+    }
+
+    @Test("disk paths that merely resemble the qemu directory are accepted")
+    func createAcceptsQEMULookalikeDiskPaths() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let acceptedPaths = ["qemu.img", "a/qemu/b.img"]
+
+        for (index, path) in acceptedPaths.enumerated() {
+            let root = base.appendingPathComponent("qemu-lookalike-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+            let definition = makeDefinition(disks: [DiskDefinition(path: path, sizeGiB: 1)])
+
+            let bundle = try store.create(definition)
+
+            let diskURL = bundle.url.appendingPathComponent(path)
+            #expect(exists(diskURL), "disk \(path) must be created")
+            #expect(try fileSize(diskURL) == 1_073_741_824)
+        }
+    }
+
     @Test("disk paths that merely resemble reserved names are accepted")
     func createAcceptsReservedLookalikeDiskPaths() throws {
         let base = try makeBaseDirectory()
@@ -643,6 +685,23 @@ struct VMStoreLoadTests {
             try store.load(named: "win11")
         }
         #expect(!exists(base.appendingPathComponent("outside.img")))
+    }
+
+    @Test("load reports an inconsistent bundle when a disk path points into qemu")
+    func loadRejectsQEMUDiskPath() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let bundle = try store.create(makeDefinition())
+
+        let tampered = makeDefinition(disks: [DiskDefinition(path: "qemu/a.img", sizeGiB: 1)])
+        try writeDefinition(tampered, to: bundle)
+
+        #expect(throws: VMStoreError.inconsistentBundle("win11")) {
+            try store.load(named: "win11")
+        }
     }
 
     @Test("load reports an inconsistent bundle when the definition name breaks the name rules")
