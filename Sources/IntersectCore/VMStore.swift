@@ -173,12 +173,19 @@ public struct VMStore: Sendable {
             // the entry URL (the link itself).
             let resolved = entry.resolvingSymlinksInPath()
             let isDirectory = (try? resolved.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-            guard isDirectory else { continue }
+            guard isDirectory else {
+                // A dangling symlink is reported; a link to a file (or a plain file) is ignored.
+                let attributes = try? fileManager.attributesOfItem(atPath: entry.path)
+                let isSymlink = (attributes?[.type] as? FileAttributeType) == .typeSymbolicLink
+                if isSymlink, !fileManager.fileExists(atPath: entry.path) {
+                    brokenBundleURLs.append(entry)
+                }
+                continue
+            }
 
             let definitionURL = entry.appendingPathComponent("vm.json")
             if let data = try? Data(contentsOf: definitionURL),
                let definition = try? VMDefinition.decode(from: data),
-               (try? definition.validate()) != nil,
                Self.isConsistent(definition: definition, directoryName: entry.lastPathComponent) {
                 bundles.append(VMBundle(url: entry, definition: definition))
             } else {
@@ -201,7 +208,9 @@ public struct VMStore: Sendable {
 
         let fileManager = FileManager.default
         let bundleURL = self.bundleURL(named: name)
-        guard fileManager.fileExists(atPath: bundleURL.path) else {
+        // `attributesOfItem` does not follow symlinks: a dangling link still counts as
+        // present and can be removed (the link itself, never its target).
+        guard (try? fileManager.attributesOfItem(atPath: bundleURL.path)) != nil else {
             throw VMStoreError.notFound(name)
         }
 
@@ -241,10 +250,12 @@ public struct VMStore: Sendable {
         for disk in disks where !disk.path.hasPrefix("/") {
             let path = disk.path
             if path.isEmpty { return path }
+            if path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) { return path }
             if path.hasSuffix("/") { return path }
             if path.split(separator: "/", omittingEmptySubsequences: false).contains("..") { return path }
 
             let normalised = normalisedRelativeDiskPath(path)
+            if normalised.isEmpty { return path }
             if normalised == "vm.json" { return path }
             if !seen.insert(normalised).inserted { return path }
         }
