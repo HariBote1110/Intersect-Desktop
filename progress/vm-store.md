@@ -19,6 +19,7 @@
   - `delete(named name: String, mode: VMDeletionMode) throws`
 - `VMBundle`（`Equatable`, `Sendable`）: `url`（バンドルのディレクトリ）, `definition`, `definitionURL`（= `url/vm.json`）, `diskURL(for: DiskDefinition) -> URL`。
 - `VMListing`（`Equatable`, `Sendable`）: `bundles: [VMBundle]`（`definition.name` の昇順）, `brokenBundleURLs: [URL]`（`vm.json` が無い・読めない・検証に失敗したバンドル。URL の `lastPathComponent` 昇順）。
+- `VMStoreError`: `alreadyExists(String)`, `notFound(String)`, `invalidBundleName(String)`, `invalidDiskPath(String)`, `inconsistentBundle(String)`（関連値はすべて VM 名、`invalidDiskPath` だけはパス）。
 - `VMDeletionMode`: `.moveToTrash`（`FileManager.trashItem`）/ `.permanent`（`removeItem`）。GUI は既定でゴミ箱へ送る。
 
 ### create の手順
@@ -26,7 +27,7 @@
 1. `definition.validate()`（`VMDefinitionError` はそのまま投げる）
 2. 名前の検査 → 不正なら `VMStoreError.invalidBundleName(name)`
 3. 相対ディスクパスの検査 → 不正なら `VMStoreError.invalidDiskPath(path)`
-4. バンドルが既にあれば `VMStoreError.alreadyExists(name)`
+4. バンドルのパスに何かが既にあれば `VMStoreError.alreadyExists(name)`。シンボリックリンクは辿らずに判定する（リンク切れのシンボリックリンクも「ある」とみなす。`FileManager.attributesOfItem(atPath:)` が成功するかで判定）
 5. `rootDirectory` が無ければ作成（中間ディレクトリ含む）、バンドルを作成
 6. `vm.json` を書き込む
 7. 相対パスのディスクを疎ファイルとして作成（サイズは `sizeGiB × 1024³` バイトちょうど、`FileHandle.truncate(atOffset:)`）。ディスクのサブディレクトリが必要なら作る。絶対パスのディスクは作成しない（既存イメージの参照として扱う）
@@ -40,22 +41,45 @@
 - `/` または `:` を含む
 - `.` で始まる
 - UTF-8 で 200 バイトを超える
+- 制御文字（Unicode の一般カテゴリ Cc。例: U+0000, U+000A, U+007F）を含む
 
 （空の名前は `validate()` で `VMDefinitionError.emptyName` になるので、ここには来ない。）
 
 ### 相対ディスクパスの規則（`invalidDiskPath`）
 
-`/` で始まらないパスを相対パスとし、`/` で区切った要素に `..` が 1 つでもあれば不正（バンドル外を指せないようにする）。空文字列も不正。`.` 要素は許可。
+`/` で始まらないパスを相対パスとする。相対パスは以下のどれかに当たれば不正。
+
+- 空文字列
+- `/` で終わる（末尾が空要素。`disks/` がファイル `disks` として作られるのを防ぐ）
+- `/` で区切った要素に `..` が 1 つでもある（バンドル外を指せないようにする）
+- 正規化したパスが `vm.json`（定義ファイルを上書きしないため）
+- 正規化したパスが、先に現れた別の相対ディスクと同じ（2 つめのパスで報告）
+
+正規化: `/` で区切り、空要素と `.` 要素を取り除いて `/` で結合する（`./a//b.img` → `a/b.img`）。`.` 要素そのものは許可。
+
+複数のディスクがある場合は、先頭のディスクから順に上の規則を当て、最初に見つかった不正なパスを報告する。
+
+### バンドルの整合性（`inconsistentBundle`）
+
+読み込んだ `vm.json` が以下のどれかに当たるバンドルは「整合しない」とする。
+
+- `definition.name` が上の名前規則に違反する
+- ディレクトリ名が `"\(definition.name).intersectvm"` と一致しない（Finder での改名など）
+- 相対ディスクパスが上の規則に違反する
+
+`vm.json` を手で書き換えてバンドル外を指させたり、別の場所のバンドルを名前で操作させたりするのを防ぐため。
 
 ### load / delete
 
-- `load(named:)`: バンドルが無ければ `VMStoreError.notFound(name)`。`vm.json` は `VMDefinition.decode(from:)` で読む（そのエラーはそのまま投げる）。
-- `delete(named:mode:)`: バンドルが無ければ `VMStoreError.notFound(name)`。バンドルのディレクトリごと削除する。絶対パスのディスク（バンドル外）は消さない。
+- どちらも最初に引数 `name` を名前規則で検査し、違反なら `VMStoreError.invalidBundleName(name)`（ファイルシステムに触れる前）。
+- `load(named:)`: バンドルが無ければ `VMStoreError.notFound(name)`。`vm.json` は `VMDefinition.decode(from:)` で読む（そのエラーはそのまま投げる）。整合しなければ `VMStoreError.inconsistentBundle(name)`。
+- `delete(named:mode:)`: バンドルが無ければ `VMStoreError.notFound(name)`。バンドルのディレクトリごと削除する（中身は読まないので、壊れた・整合しないバンドルも消せる）。絶対パスのディスク（バンドル外）は消さない。
 
 ### list
 
 - `rootDirectory` が存在しなければ空の `VMListing` を返す（エラーにしない）。
-- 直下の `.intersectvm` で終わるディレクトリだけを対象にし、それ以外のファイル・ディレクトリは無視する。
+- 直下の `.intersectvm` で終わるディレクトリだけを対象にし、それ以外のファイル・ディレクトリは無視する。ディレクトリを指すシンボリックリンクはディレクトリとして扱う（辿って判定）。
+- `vm.json` が無い・デコードできない・検証に失敗した・整合しないバンドルは `brokenBundleURLs` に入れる。
 
 ## Alternatives considered
 
@@ -68,3 +92,7 @@
 - APFS は既定で大文字小文字を区別しない。`Win11` と `win11` は同じバンドルとして `alreadyExists` になりうる。テストはこの挙動に依存させない。
 - 疎ファイルなので `sizeGiB` が大きくても作成直後の実使用量はほぼ 0。ファイルサイズ（論理サイズ）は `sizeGiB × 1024³` になる。
 - テストでは `.moveToTrash` を使わない（ユーザーのゴミ箱を汚すため）。
+- `URL.appendingPathComponent` は `..` をそのまま残す。パスの安全性は文字列の規則で先に弾く。
+- 手順 8 のロールバック自体が失敗した場合は、元のエラーを優先して投げる（ロールバックの失敗は握りつぶす）。残骸は次回 `alreadyExists` として見える。
+- `.intersectvm` だけの名前（先頭が `.`）は作成できないので、`list` では扱いを定めない。
+- 2026-11-16 の GLM 5.3 レビューで、整数あふれ・名前経由のパス脱出・`vm.json` の上書き・シンボリックリンクの扱いを指摘され、上の規則を追加した。

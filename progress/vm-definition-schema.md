@@ -35,7 +35,7 @@
 | `memoryMiB` | Int | 必須 | — | 1024 以上 |
 | `disks` | `[DiskDefinition]` | 必須 | — | 1 個以上 |
 | `disks[].path` | String | 必須 | — | VM ディレクトリからの相対パスまたは絶対パス |
-| `disks[].sizeGiB` | Int | 必須 | — | 1 以上 |
+| `disks[].sizeGiB` | Int | 必須 | — | 1 以上 65536 以下（64 TiB） |
 | `disks[].readOnly` | Bool | 任意 | `false` | |
 | `network` | `NetworkDefinition` | 任意 | `{ "mode": "nat" }` | Phase A は `NetworkMode.nat` のみ |
 | `sharedFolders` | `[SharedFolderDefinition]` | 任意 | `[]` | |
@@ -53,7 +53,7 @@
 3. `cpuCount < 1` → `.invalidCPUCount(Int)`
 4. `memoryMiB < 1024` → `.insufficientMemory(Int)`
 5. `disks` が空 → `.noDisks`
-6. `sizeGiB < 1` のディスク（先頭から） → `.invalidDiskSize(Int)`
+6. `sizeGiB < 1` または `sizeGiB > 65536` のディスク（先頭から） → `.invalidDiskSize(Int)`
 7. 空または 36 バイト超のタグ（先頭から） → `.invalidSharedFolderTag(String)`
 8. 重複タグ（2 回目に現れた時点） → `.duplicateSharedFolderTag(String)`
 
@@ -67,5 +67,6 @@
 
 ## Constraints / Gotchas
 
+- `sizeGiB` の上限は、バイト換算（`sizeGiB × 1024³`）が 64 ビット整数をあふれてクラッシュするのを防ぐためのもの（GLM 5.3 のレビューで発見、2026-11-16）。
 - virtio-fs のタグ長は仕様上 36 バイトが上限。文字数ではなく UTF-8 のバイト数で数える。
 - 任意キーの既定値は独自の `init(from:)` で `decodeIfPresent` を使って入れる。`encoded()` は既定値も含めて全キーを出力する。
