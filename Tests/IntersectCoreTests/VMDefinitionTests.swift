@@ -255,6 +255,27 @@ struct VMDefinitionValidationTests {
         try accepted.validate()
     }
 
+    @Test("a disk size of 65536 GiB is accepted, 65537 GiB is rejected")
+    func diskSizeUpperBound() throws {
+        let accepted = try decode(json(overrides: ["disks": "[{ \"path\": \"disk.img\", \"sizeGiB\": 65536 }]"]))
+        try accepted.validate()
+        #expect(accepted.disks[0].sizeGiB == 65536)
+
+        #expect(throws: VMDefinitionError.invalidDiskSize(65537)) {
+            try decode(json(overrides: ["disks": "[{ \"path\": \"disk.img\", \"sizeGiB\": 65537 }]"]))
+        }
+    }
+
+    @Test("a disk size that would overflow 64-bit byte arithmetic is rejected without crashing")
+    func diskSizeThatOverflowsByteArithmetic() {
+        // 2^34 GiB × 1024³ bytes overflows Int64/Int on a 64-bit platform.
+        #expect(throws: VMDefinitionError.invalidDiskSize(17_179_869_184)) {
+            try decode(json(overrides: [
+                "disks": "[{ \"path\": \"disk.img\", \"sizeGiB\": 17179869184 }]"
+            ]))
+        }
+    }
+
     @Test("the first invalid disk size is reported")
     func firstInvalidDiskSizeIsReported() {
         #expect(throws: VMDefinitionError.invalidDiskSize(0)) {

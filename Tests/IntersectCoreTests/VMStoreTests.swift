@@ -27,6 +27,11 @@ private func fileSize(_ url: URL) throws -> Int {
     return (attributes[.size] as? NSNumber)?.intValue ?? -1
 }
 
+/// Rewrites `vm.json` with the encoded form of `definition` (the shape `decode` accepts).
+private func writeDefinition(_ definition: VMDefinition, to bundle: VMBundle) throws {
+    try definition.encoded().write(to: bundle.definitionURL)
+}
+
 private func makeDefinition(
     name: String = "win11",
     cpuCount: Int = 4,
@@ -227,6 +232,160 @@ struct VMStoreCreateTests {
         #expect(exists(bundle.url.appendingPathComponent("./disk.img")))
         #expect(try fileSize(bundle.url.appendingPathComponent("disk.img")) == 1_073_741_824)
     }
+
+    @Test("names containing control characters are rejected and nothing is written")
+    func createRejectsControlCharactersInName() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let invalidNames = ["a\u{0}b", "a\nb", "a\u{7F}b"]
+
+        for (index, name) in invalidNames.enumerated() {
+            let root = base.appendingPathComponent("control-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+
+            #expect(throws: VMStoreError.invalidBundleName(name)) {
+                try store.create(makeDefinition(name: name))
+            }
+            #expect(!exists(root), "root must not be created for name \(name.unicodeScalars)")
+        }
+    }
+
+    @Test("a trailing slash disk path is rejected and nothing is written")
+    func createRejectsTrailingSlashDiskPath() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let definition = makeDefinition(disks: [DiskDefinition(path: "disks/", sizeGiB: 1)])
+
+        #expect(throws: VMStoreError.invalidDiskPath("disks/")) {
+            try store.create(definition)
+        }
+        #expect(!exists(root))
+    }
+
+    @Test("a disk path that normalises to vm.json is rejected and nothing is written")
+    func createRejectsOverwritingDefinitionFile() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let invalidPaths = ["vm.json", "./vm.json"]
+
+        for (index, path) in invalidPaths.enumerated() {
+            let root = base.appendingPathComponent("definition-\(index)/root", isDirectory: true)
+            let store = VMStore(rootDirectory: root)
+            let definition = makeDefinition(disks: [DiskDefinition(path: path, sizeGiB: 1)])
+
+            #expect(throws: VMStoreError.invalidDiskPath(path)) {
+                try store.create(definition)
+            }
+            #expect(!exists(root), "root must not be created for disk path \(path)")
+        }
+    }
+
+    @Test("duplicate disk paths are reported at the second path")
+    func createRejectsDuplicateNormalisedDiskPaths() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let definition = makeDefinition(disks: [
+            DiskDefinition(path: "a.img", sizeGiB: 1),
+            DiskDefinition(path: "./a.img", sizeGiB: 1)
+        ])
+
+        #expect(throws: VMStoreError.invalidDiskPath("./a.img")) {
+            try store.create(definition)
+        }
+        #expect(!exists(root))
+    }
+
+    @Test("a disk path with empty and dot elements is normalised into the bundle")
+    func createNormalisesDiskPathElements() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let definition = makeDefinition(disks: [DiskDefinition(path: "./a//b.img", sizeGiB: 1)])
+
+        let bundle = try store.create(definition)
+
+        let diskURL = bundle.url.appendingPathComponent("a/b.img")
+        #expect(exists(diskURL))
+        #expect(try fileSize(diskURL) == 1_073_741_824)
+    }
+
+    @Test("the first invalid disk path is the one reported")
+    func createReportsFirstInvalidDiskPath() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let definition = makeDefinition(disks: [
+            DiskDefinition(path: "good.img", sizeGiB: 1),
+            DiskDefinition(path: "first/bad/", sizeGiB: 1),
+            DiskDefinition(path: "../second/bad.img", sizeGiB: 1)
+        ])
+
+        #expect(throws: VMStoreError.invalidDiskPath("first/bad/")) {
+            try store.create(definition)
+        }
+        #expect(!exists(root))
+    }
+
+    @Test("a dangling symlink at the bundle path counts as an existing bundle")
+    func createSeesDanglingSymlinkAsExisting() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = VMStore(rootDirectory: root)
+
+        // 存在しない先を指すシンボリックリンク。辿らずに「ある」とみなす。
+        let linkURL = root.appendingPathComponent("win11.intersectvm", isDirectory: true)
+        let missingTarget = base.appendingPathComponent("missing-target", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: missingTarget)
+
+        #expect(throws: VMStoreError.alreadyExists("win11")) {
+            try store.create(makeDefinition())
+        }
+        // fileExists follows symlinks, so check the link itself.
+        #expect((try? FileManager.default.attributesOfItem(atPath: linkURL.path)) != nil)
+    }
+
+    @Test("a failure while creating a disk rolls the bundle back and rethrows the disk error")
+    func createRollsBackOnDiskFailure() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        // "a.img" が先にファイルとして作られるので、"a.img/inner.img" の親はディレクトリになれない。
+        let definition = makeDefinition(disks: [
+            DiskDefinition(path: "a.img", sizeGiB: 1),
+            DiskDefinition(path: "a.img/inner.img", sizeGiB: 1)
+        ])
+
+        var thrown: (any Error)?
+        do {
+            _ = try store.create(definition)
+        } catch {
+            thrown = error
+        }
+
+        let error = try #require(thrown)
+        #expect(!(error is VMStoreError), "the error must be the underlying file-system failure")
+        #expect(!(error is VMDefinitionError), "the error must be the underlying file-system failure")
+
+        let bundleURL = root.appendingPathComponent("win11.intersectvm", isDirectory: true)
+        #expect(!exists(bundleURL), "the partially created bundle must be removed")
+    }
 }
 
 // MARK: - create checks in order
@@ -328,6 +487,94 @@ struct VMStoreLoadTests {
             try store.load(named: "win11")
         }
     }
+
+    @Test("load rejects a name that escapes the root without touching the file system")
+    func loadRejectsTraversingName() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        // root の兄弟ディレクトリに、名前経由で届きうるバンドルを置いておく。
+        let sibling = base.appendingPathComponent("x.intersectvm", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        try makeDefinition(name: "x").encoded().write(to: sibling.appendingPathComponent("vm.json"))
+
+        #expect(throws: VMStoreError.invalidBundleName("../x")) {
+            try store.load(named: "../x")
+        }
+        #expect(exists(sibling))
+    }
+
+    @Test("load reports an inconsistent bundle when vm.json names another VM")
+    func loadRejectsRenamedDefinition() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let bundle = try store.create(makeDefinition())
+
+        try writeDefinition(makeDefinition(name: "other"), to: bundle)
+
+        #expect(throws: VMStoreError.inconsistentBundle("win11")) {
+            try store.load(named: "win11")
+        }
+    }
+
+    @Test("load reports an inconsistent bundle when a disk path escapes the bundle")
+    func loadRejectsEscapingDiskPath() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let bundle = try store.create(makeDefinition())
+
+        let tampered = makeDefinition(disks: [DiskDefinition(path: "../outside.img", sizeGiB: 1)])
+        try writeDefinition(tampered, to: bundle)
+
+        #expect(throws: VMStoreError.inconsistentBundle("win11")) {
+            try store.load(named: "win11")
+        }
+        #expect(!exists(base.appendingPathComponent("outside.img")))
+    }
+
+    @Test("load reports an inconsistent bundle when the definition name breaks the name rules")
+    func loadRejectsInvalidDefinitionName() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let bundle = try store.create(makeDefinition())
+
+        // "a/b" は validate() は通るが名前規則に違反する。
+        try writeDefinition(makeDefinition(name: "a/b"), to: bundle)
+
+        #expect(throws: VMStoreError.inconsistentBundle("win11")) {
+            try store.load(named: "win11")
+        }
+    }
+
+    @Test("load reports an inconsistent bundle when the directory and definition names differ")
+    func loadRejectsMismatchedDirectoryName() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition())
+
+        try FileManager.default.moveItem(
+            at: root.appendingPathComponent("win11.intersectvm", isDirectory: true),
+            to: root.appendingPathComponent("w11.intersectvm", isDirectory: true)
+        )
+
+        #expect(throws: VMStoreError.inconsistentBundle("w11")) {
+            try store.load(named: "w11")
+        }
+    }
 }
 
 // MARK: - list
@@ -403,6 +650,97 @@ struct VMStoreListTests {
         #expect(listing.brokenBundleURLs.map(\.lastPathComponent)
             == ["broken-alpha.intersectvm", "broken-zeta.intersectvm"])
     }
+
+    @Test("a bundle whose definition was tampered with is listed as broken")
+    func listReportsInconsistentBundles() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+
+        let renamedName = try store.create(makeDefinition(name: "renamed"))
+        try writeDefinition(makeDefinition(name: "somebody-else"), to: renamedName)
+
+        let escapingDisk = try store.create(makeDefinition(name: "escaping"))
+        try writeDefinition(
+            makeDefinition(name: "escaping", disks: [DiskDefinition(path: "../outside.img", sizeGiB: 1)]),
+            to: escapingDisk
+        )
+
+        let invalidName = try store.create(makeDefinition(name: "invalid"))
+        try writeDefinition(makeDefinition(name: "a/b"), to: invalidName)
+
+        let listing = try store.list()
+
+        #expect(listing.bundles.isEmpty)
+        #expect(listing.brokenBundleURLs.map(\.lastPathComponent)
+            == ["escaping.intersectvm", "invalid.intersectvm", "renamed.intersectvm"])
+    }
+
+    @Test("a bundle whose directory name differs from the definition name is listed as broken")
+    func listReportsMismatchedDirectoryName() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition())
+
+        let renamed = root.appendingPathComponent("w11.intersectvm", isDirectory: true)
+        try FileManager.default.moveItem(
+            at: root.appendingPathComponent("win11.intersectvm", isDirectory: true),
+            to: renamed
+        )
+
+        let listing = try store.list()
+
+        #expect(listing.bundles.isEmpty)
+        #expect(listing.brokenBundleURLs.map(\.lastPathComponent) == ["w11.intersectvm"])
+    }
+
+    @Test("a bundle whose vm.json fails validation is listed as broken")
+    func listReportsFailedValidation() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        let bundle = try store.create(makeDefinition())
+
+        // cpuCount 0 は validate() に失敗する。
+        try writeDefinition(makeDefinition(cpuCount: 0), to: bundle)
+
+        let listing = try store.list()
+
+        #expect(listing.bundles.isEmpty)
+        #expect(listing.brokenBundleURLs.map(\.lastPathComponent) == ["win11.intersectvm"])
+    }
+
+    @Test("a symlink named after its target's definition is listed as a bundle")
+    func listFollowsSymlinkNamedAfterDefinition() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = VMStore(rootDirectory: root)
+
+        // 実体は base/elsewhere にあり、リンク名は定義名に合わせる。
+        let elsewhereRoot = base.appendingPathComponent("elsewhere", isDirectory: true)
+        let elsewhereStore = VMStore(rootDirectory: elsewhereRoot)
+        let realBundle = try elsewhereStore.create(makeDefinition())
+
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("win11.intersectvm", isDirectory: true),
+            withDestinationURL: realBundle.url
+        )
+
+        let listing = try store.list()
+
+        #expect(listing.bundles.map(\.definition.name) == ["win11"])
+        #expect(listing.brokenBundleURLs.isEmpty)
+    }
 }
 
 // MARK: - delete
@@ -463,5 +801,45 @@ struct VMStoreDeleteTests {
 
         #expect(!exists(bundle.url))
         #expect(exists(external))
+    }
+
+    @Test("delete rejects a name that escapes the root and leaves the sibling bundle alone")
+    func deleteRejectsTraversingName() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = VMStore(rootDirectory: root)
+
+        // root の兄弟ディレクトリに、名前経由で届きうるバンドルを置いておく。
+        let sibling = base.appendingPathComponent("x.intersectvm", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        try makeDefinition(name: "x").encoded().write(to: sibling.appendingPathComponent("vm.json"))
+
+        #expect(throws: VMStoreError.invalidBundleName("../x")) {
+            try store.delete(named: "../x", mode: .permanent)
+        }
+        #expect(exists(sibling))
+    }
+
+    @Test("permanent deletion removes an inconsistent bundle without reading it")
+    func deleteRemovesMismatchedBundle() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition())
+
+        let renamed = root.appendingPathComponent("w11.intersectvm", isDirectory: true)
+        try FileManager.default.moveItem(
+            at: root.appendingPathComponent("win11.intersectvm", isDirectory: true),
+            to: renamed
+        )
+
+        try store.delete(named: "w11", mode: .permanent)
+
+        #expect(!exists(renamed))
     }
 }
