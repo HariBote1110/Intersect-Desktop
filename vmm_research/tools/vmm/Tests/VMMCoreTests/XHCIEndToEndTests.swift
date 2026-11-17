@@ -190,6 +190,8 @@ private final class FakeMassStorage: USBDevice, @unchecked Sendable {
     private let lock = NSLock()
     private var inbound: [[UInt8]] = []
     private var outbound: [[UInt8]] = []
+    private var outboundAddresses: [UInt8] = []
+    private var inboundAddresses: [UInt8] = []
     private var dataReady: (@Sendable (USBDevice) -> Void)?
     private var expectDataIn = false
     private var media: [UInt8]
@@ -255,6 +257,7 @@ private final class FakeMassStorage: USBDevice, @unchecked Sendable {
     func endpointOut(address: UInt8, data: [UInt8]) -> USBOutResult {
         lock.lock()
         outbound.append(data)
+        outboundAddresses.append(address)
         // A 31 byte command block wrapper asks for a data-in phase.
         if data.count == 31, data.first == 0x55 {
             let length = Int(data[8]) | Int(data[9]) << 8 | Int(data[10]) << 16
@@ -279,6 +282,7 @@ private final class FakeMassStorage: USBDevice, @unchecked Sendable {
     func endpointIn(address: UInt8) -> USBInResult {
         lock.lock()
         defer { lock.unlock() }
+        inboundAddresses.append(address)
         if stallNextIn {
             stallNextIn = false
             return .stalled
@@ -325,6 +329,19 @@ private final class FakeMassStorage: USBDevice, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return outbound
+    }
+
+    /// The bEndpointAddress the controller used for each bulk OUT packet.
+    var receivedAddresses: [UInt8] {
+        lock.lock()
+        defer { lock.unlock() }
+        return outboundAddresses
+    }
+
+    var readAddresses: [UInt8] {
+        lock.lock()
+        defer { lock.unlock() }
+        return inboundAddresses
     }
 }
 
@@ -417,7 +434,7 @@ private final class Driver {
         write64(0x0058, ram.address(Driver.commandRing) | 1)
 
         // EP0 rings are provisioned per slot when the slot is addressed.
-        write64(0x0060, ram.address(Driver.dcbaa))
+        write64(0x0070, ram.address(Driver.dcbaa))
         for slot in 1...16 {
             ram.write64(
                 ram.address(Driver.deviceContexts + (slot - 1) * 0x100),
@@ -448,7 +465,7 @@ private final class Driver {
         )
         commandIndex = 0
         commandCycle = true
-        write64(0x0060, ram.address(Driver.dcbaa))
+        write64(0x0070, ram.address(Driver.dcbaa))
         for slot in 1...16 {
             ram.write64(
                 ram.address(Driver.deviceContexts + (slot - 1) * 0x100),
@@ -617,9 +634,9 @@ private final class Driver {
 
     func endpointDCI(_ address: UInt8) -> Int {
         let number = Int(address & 0x0F)
-        // DCI = 2 × endpoint number + direction + 1, so EP1 OUT is 3 and
-        // EP1 IN is 4 (EP0 OUT/IN are 1 and 2).
-        return number * 2 + (address & 0x80 != 0 ? 1 : 0) + 1
+        // xHCI 1.2 §4.5.1: DCI = 2 × endpoint number + direction (1 = IN).
+        // DCI 1 is EP0, so EP1 OUT is 2, EP1 IN is 3, EP2 OUT is 4.
+        return number * 2 + (address & 0x80 != 0 ? 1 : 0)
     }
 
     // MARK: Transfers
@@ -706,7 +723,8 @@ private final class Driver {
     }
 
     private func ringBase(slot: Int, dci: Int) -> Int? {
-        if dci == 1 || dci == 2 {
+        // Only DCI 1 is EP0; DCI 2 is EP1 OUT with a ring of its own.
+        if dci == 1 {
             return Driver.ep0Ring + (slot - 1) * Driver.ep0RingStride
         }
         return endpointRings[RingKey(slot: slot, dci: dci)]
@@ -843,11 +861,11 @@ struct XHCIEndToEndTests {
         #expect(context.slot.deviceAddress == UInt8(slot))
         #expect(context.slot.rootHubPortNumber == 1)
         #expect(context.slot.state == .configured)
-        #expect(context.slot.contextEntries == 4)
+        #expect(context.slot.contextEntries == 3)
         #expect(context.ep0.state == .running)
 
-        // EP1 IN is DCI 4 and its context matches the descriptor.
-        let ep1 = driver.endpointContext(slot: slot, dci: 4)
+        // EP1 IN is DCI 3 and its context matches the descriptor.
+        let ep1 = driver.endpointContext(slot: slot, dci: 3)
         #expect(ep1.kind == .interruptIn)
         #expect(ep1.maxPacketSize == 8)
         #expect(ep1.state == .running)
@@ -855,7 +873,7 @@ struct XHCIEndToEndTests {
 
         // A queued IN with no report pending stays pending.
         driver.postTransfer(
-            slot: slot, dci: 4,
+            slot: slot, dci: 3,
             bufferOffset: Driver.buffer, length: 8
         )
         #expect(driver.drainEvents().isEmpty)
@@ -885,9 +903,9 @@ struct XHCIEndToEndTests {
         #expect(slot == 1)
         guard let slot else { return }
 
-        // EP1 OUT is DCI 3, EP1 IN is DCI 4.
-        #expect(driver.endpointContext(slot: slot, dci: 3).kind == .bulkOut)
-        #expect(driver.endpointContext(slot: slot, dci: 4).kind == .bulkIn)
+        // EP1 OUT is DCI 2, EP1 IN is DCI 3.
+        #expect(driver.endpointContext(slot: slot, dci: 2).kind == .bulkOut)
+        #expect(driver.endpointContext(slot: slot, dci: 3).kind == .bulkIn)
 
         // CBW: 31 bytes, one 2048 byte read.
         var cbw = Array("USBC".utf8)
@@ -901,7 +919,7 @@ struct XHCIEndToEndTests {
         #expect(cbw.count == 31)
         driver.ram.writeBytes(cbw, at: Driver.buffer)
         let outEvent = driver.transfer(
-            slot: slot, dci: 3,
+            slot: slot, dci: 2,
             bufferOffset: Driver.buffer, length: 31
         )
         #expect(outEvent?.completionCode == 1)
@@ -910,7 +928,7 @@ struct XHCIEndToEndTests {
 
         // The data phase was queued before the CBW arrived.
         driver.postTransfer(
-            slot: slot, dci: 4,
+            slot: slot, dci: 3,
             bufferOffset: Driver.buffer + 0x1000, length: 2048
         )
         disk.announce()
@@ -923,7 +941,7 @@ struct XHCIEndToEndTests {
 
         // The CSW follows on the next IN TD.
         let cswEvent = driver.transfer(
-            slot: slot, dci: 4,
+            slot: slot, dci: 3,
             bufferOffset: Driver.buffer + 0x2000, length: 13
         )
         #expect(cswEvent?.completionCode == 1)
@@ -934,8 +952,88 @@ struct XHCIEndToEndTests {
         #expect(csw[12] == 0)
     }
 
-    @Test("A chained bulk read larger than 4 KiB lands in guest RAM in order")
-    func chainedBulkRead() {
+    @Test("Bulk traffic reaches the device with the endpoint addresses from its descriptors")
+    func bulkEndpointAddresses() {
+        let driver = Driver()
+        let disk = FakeMassStorage(media: (0..<512).map { UInt8($0 & 0xFF) })
+        driver.start()
+
+        guard let slot = driver.enumerate(disk, port: 3, ringBase: Driver.bulkRing) else {
+            Issue.record("enumeration failed")
+            return
+        }
+
+        // CBW on EP1 OUT (DCI 2) must arrive as bEndpointAddress 0x01.
+        var cbw = Array("USBC".utf8)
+        cbw.append(contentsOf: [1, 0, 0, 0, 0, 0x02, 0x00, 0x00, 0x80, 0, 10])
+        cbw.append(contentsOf: [0x28, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0])
+        cbw.append(contentsOf: [UInt8](repeating: 0, count: 3))
+        #expect(cbw.count == 31)
+        driver.ram.writeBytes(cbw, at: Driver.buffer + 0x4000)
+        _ = driver.transfer(
+            slot: slot, dci: 2, bufferOffset: Driver.buffer + 0x4000, length: 31
+        )
+        #expect(disk.receivedAddresses == [0x01])
+
+        // The data phase is a bulk IN on EP1 IN (DCI 3): bEndpointAddress 0x81.
+        disk.queueInbound([UInt8](repeating: 0xC3, count: 512))
+        _ = driver.transfer(
+            slot: slot, dci: 3, bufferOffset: Driver.buffer, length: 512
+        )
+        #expect(disk.readAddresses.contains(0x81))
+    }
+
+    @Test("A DCI can be dropped and added in one Configure Endpoint and stays live")
+    func reAddEndpointInOneCommand() {
+        let driver = Driver()
+        let keyboard = FakeKeyboard()
+        driver.start()
+
+        guard let slot = driver.enumerate(keyboard, port: 1, ringBase: Driver.interruptRing) else {
+            Issue.record("enumeration failed")
+            return
+        }
+        driver.drainEvents()
+
+        // Linux reconfigures an interface by dropping and adding the same DCI in
+        // a single Configure Endpoint (Add = Drop = bit 3). The endpoint must
+        // survive that command and keep working afterwards.
+        let secondRing = Driver.interruptRing + 0x2000
+        driver.ram.writeTRB(
+            XHCITRB.link(to: driver.ram.address(secondRing), toggleCycle: true),
+            at: secondRing + (Driver.ringSize - 1) * 16
+        )
+        driver.writeEndpointContext(
+            dci: 3, kind: .interruptIn, maxPacketSize: 8, interval: 10,
+            dequeuePointer: driver.ram.address(secondRing) | 1
+        )
+        driver.ram.write32(1 << 3, at: Driver.inputContext)
+        driver.ram.write32(0x3 | (1 << 3), at: Driver.inputContext + 4)
+        var trb = XHCITRB(parameter: driver.ram.address(Driver.inputContext), status: 0, control: 0)
+        trb.type = XHCITRBType.configureEndpoint
+        trb.commandSlotID = UInt8(slot)
+        let code = driver.command(trb)?.completionCode
+        driver.drainEvents()
+        #expect(code == XHCICompletionCode.success)
+        #expect(
+            driver.endpointContext(slot: slot, dci: 3).state == .running
+        )
+
+        // The re-created endpoint completes a fresh interrupt IN on its new ring.
+        var report = XHCITRB.normal(
+            buffer: driver.ram.address(Driver.buffer), length: 8
+        )
+        report.cycle = true
+        driver.ram.writeTRB(report, at: secondRing)
+        keyboard.press([0, 0, 0x05, 0, 0, 0, 0, 0])
+        let events = driver.drainEvents()
+        #expect(events.contains { $0.type == 32 && $0.completionCode == 1 })
+        #expect(
+            driver.ram.readBytes(at: Driver.buffer, count: 8) == [0, 0, 0x05, 0, 0, 0, 0, 0]
+        )
+    }
+
+    @Test("A chained bulk read larger than 4 KiB lands in guest RAM in order")    func chainedBulkRead() {
         let driver = Driver()
         let media = (0..<8192).map { UInt8(truncatingIfNeeded: $0 * 7) }
         let disk = FakeMassStorage(media: media)
@@ -968,11 +1066,11 @@ struct XHCIEndToEndTests {
         #expect(cbw.count == 31)
         driver.ram.writeBytes(cbw, at: Driver.buffer + 0x4000)
         _ = driver.transfer(
-            slot: slot, dci: 3,
+            slot: slot, dci: 2,
             bufferOffset: Driver.buffer + 0x4000, length: 31
         )
 
-        driver.write32(0x2000 + UInt64(slot) * 4, 4)
+        driver.write32(0x2000 + UInt64(slot) * 4, 3)
         let events = driver.drainEvents()
         // One Transfer Event for the whole chained descriptor.
         #expect(events.count == 1)
@@ -1010,11 +1108,11 @@ struct XHCIEndToEndTests {
         guard let keyboardSlot, let tabletSlot else { return }
 
         driver.postTransfer(
-            slot: keyboardSlot, dci: 4,
+            slot: keyboardSlot, dci: 3,
             bufferOffset: Driver.buffer, length: 8
         )
         driver.postTransfer(
-            slot: tabletSlot, dci: 4,
+            slot: tabletSlot, dci: 3,
             bufferOffset: Driver.buffer + 0x100, length: 8
         )
         #expect(driver.drainEvents().isEmpty)
@@ -1047,7 +1145,7 @@ struct XHCIEndToEndTests {
 
         disk.failNextIn()
         driver.postTransfer(
-            slot: slot, dci: 4,
+            slot: slot, dci: 3,
             bufferOffset: Driver.buffer, length: 512
         )
         let stalled = driver.drainEvents()
@@ -1055,11 +1153,11 @@ struct XHCIEndToEndTests {
         #expect(stalled.first?.completionCode == XHCICompletionCode.stallError)
 
         // Recovery: Stop Endpoint, then Set TR Dequeue Pointer with DCS = 1.
-        #expect(driver.endpointCommand(XHCITRBType.stopEndpoint, slot: slot, dci: 4) == 1)
+        #expect(driver.endpointCommand(XHCITRBType.stopEndpoint, slot: slot, dci: 3) == 1)
         driver.drainEvents()
         let restart = driver.ram.address(Driver.bulkRing + 0x1000 + 16) | 1
         #expect(driver.endpointCommand(
-            XHCITRBType.setTRDequeuePointer, slot: slot, dci: 4, parameter: restart
+            XHCITRBType.setTRDequeuePointer, slot: slot, dci: 3, parameter: restart
         ) == 1)
 
         // A Mass Storage Reset through EP0 leaves the rings alone.
@@ -1074,11 +1172,11 @@ struct XHCIEndToEndTests {
         let payload = [UInt8](repeating: 0x5A, count: 512)
         disk.queueInbound(payload)
         driver.postTransfer(
-            slot: slot, dci: 4,
+            slot: slot, dci: 3,
             bufferOffset: Driver.buffer + 0x800, length: 512
         )
         disk.announce()
-        driver.write32(0x2000 + UInt64(slot) * 4, 4)
+        driver.write32(0x2000 + UInt64(slot) * 4, 3)
         let recovered = driver.drainEvents()
         #expect(recovered.contains { $0.type == 32 && $0.completionCode == 1 })
         #expect(
@@ -1097,7 +1195,7 @@ struct XHCIEndToEndTests {
             return
         }
         driver.postTransfer(
-            slot: slot, dci: 4,
+            slot: slot, dci: 3,
             bufferOffset: Driver.buffer, length: 8
         )
         #expect(driver.drainEvents().isEmpty)
@@ -1106,11 +1204,10 @@ struct XHCIEndToEndTests {
         let events = driver.drainEvents()
         #expect(events.contains { $0.type == 32 && $0.completionCode == XHCICompletionCode.stopped })
         #expect(driver.ram.read64(at: Driver.dcbaa + slot * 8) == 0)
-        #expect(driver.read32(0x0044) & (1 << 4) == 0)
 
         // A doorbell for the dead slot is silent.
         keyboard.press([0, 0, 4, 0, 0, 0, 0, 0])
-        driver.write32(0x2000 + UInt64(slot) * 4, 4)
+        driver.write32(0x2000 + UInt64(slot) * 4, 3)
         #expect(driver.drainEvents().isEmpty)
     }
 
@@ -1127,22 +1224,22 @@ struct XHCIEndToEndTests {
 
         // Point EP1 IN at an unmapped address and ring its doorbell.
         driver.ram.writeBytes(
-            [UInt8](repeating: 0, count: 32), at: Driver.inputContext + 32 + 4 * 32
+            [UInt8](repeating: 0, count: 32), at: Driver.inputContext + 32 + 3 * 32
         )
         var context = XHCIEndpointContext()
         context.kind = .interruptIn
         context.maxPacketSize = 8
         context.dequeuePointer = 0x0000_0000_0000_0000
         context.dequeueCycleState = true
-        driver.ram.writeBytes(context.bytes, at: Driver.inputContext + 32 + 4 * 32)
-        driver.ram.write32(0x3 | (1 << 4), at: Driver.inputContext + 4)
+        driver.ram.writeBytes(context.bytes, at: Driver.inputContext + 32 + 3 * 32)
+        driver.ram.write32(0x3 | (1 << 3), at: Driver.inputContext + 4)
         driver.ram.write32(0, at: Driver.inputContext)
         var trb = XHCITRB(parameter: driver.ram.address(Driver.inputContext), status: 0, control: 0)
         trb.type = XHCITRBType.configureEndpoint
         trb.commandSlotID = UInt8(slot)
         _ = driver.command(trb)
 
-        driver.write32(0x2000 + UInt64(slot) * 4, 4)
+        driver.write32(0x2000 + UInt64(slot) * 4, 3)
         keyboard.press([0, 0, 4, 0, 0, 0, 0, 0])
         #expect(driver.read32(0x00) == 0x0100_0040)
         #expect(driver.read32(0x0044) & 0x1 == 0)
