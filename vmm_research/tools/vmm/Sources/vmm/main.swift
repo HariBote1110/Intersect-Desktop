@@ -1,6 +1,10 @@
 // v2 — a home-made ARM64 VMM that boots a Linux kernel on Hypervisor.framework
 // with a PCIe host bridge and a modern virtio-pci block device.
 //
+// v3 adds a firmware boot mode (`--firmware`): an edk2 build for QEMU virt runs
+// from a read/execute mapping at address zero, keeps its variables in a CFI
+// flash window emulated over `--vars`, and reads the time from a PL031.
+//
 // Clean-room: written from the specifications below. No QEMU / crosvm /
 // cloud-hypervisor source was copied, and none is linked.
 //
@@ -34,6 +38,17 @@ private let gicRedistributorMaximumSize: UInt64 = 0x0200_0000
 private let uartBase: UInt64 = 0x0900_0000
 private let uartSize: UInt64 = 0x1000
 private let uartSPI: UInt32 = 1
+
+// V3 firmware boot. Bank 0 of the flash holds the code FD and is mapped at
+// address zero; bank 1, the variable store, is emulated over the --vars file.
+private let flashBase: UInt64 = 0
+private let flashBankSize: UInt64 = 0x0400_0000
+private let rtcBase: UInt64 = 0x0901_0000
+private let rtcSize: UInt64 = 0x1000
+private let rtcSPI: UInt32 = 2
+/// The firmware looks for the device tree at the start of RAM and keeps its SEC
+/// stack at RAM + 0x7C000, so the blob has to stay below that.
+private let firmwareDTBLimit: UInt64 = 0x7_C000
 
 // PCIe. The ECAM window is one 1 MiB configuration space per bus.
 private let pcieECAMBase: UInt64 = 0x3f00_0000
@@ -215,6 +230,7 @@ private final class Control: @unchecked Sendable {
     private var loggedVTimer = false
     private var loggedUnknownMMIO = false
     private var loggedSystemRegister = false
+    private var loggedCodeWrite = false
 
     private var dataAbortCount = 0
     private var hvcCount = 0
@@ -274,6 +290,15 @@ private final class Control: @unchecked Sendable {
         mutex.withLock {
             if loggedSystemRegister { return false }
             loggedSystemRegister = true
+            return true
+        }
+    }
+
+    /// True the first time the guest writes to the read-only code flash.
+    func firstCodeWrite() -> Bool {
+        mutex.withLock {
+            if loggedCodeWrite { return false }
+            loggedCodeWrite = true
             return true
         }
     }
@@ -338,16 +363,24 @@ private struct Options {
     var diskPath: String?
     var diskReadOnly = false
     var traceMMIOStats = false
+    var firmwarePath: String?
+    var varsPath: String?
+    var appendGiven = false
 }
 
 private func printUsage() {
     let text = """
     usage: v2 --kernel <Image> [--initrd <file>] [--append <bootargs>] [--memory-mib <n>]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats]
+           v2 --firmware <code.fd> --vars <file> [--memory-mib <n>]
+              [--disk <file>] [--disk-readonly] [--trace-mmio-stats]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
       --append <bootargs>  kernel command line (default: console=ttyAMA0 earlycon=pl011,0x9000000)
+      --firmware <code.fd> boot an edk2 build (QEMU virt) from a read/execute mapping at 0
+      --vars <file>        UEFI variable store for --firmware; created as 768 KiB of 0xFF
+                           when it does not exist (required with --firmware)
       --memory-mib <n>     guest RAM in MiB (default: 1024)
       --disk <file>        raw disk image exposed as a virtio-blk device (/dev/vda)
       --disk-readonly      open the disk image read only (sets VIRTIO_BLK_F_RO)
@@ -376,6 +409,11 @@ private func parseOptions() -> Options {
             options.initrdPath = value()
         case "--append":
             options.append = value()
+            options.appendGiven = true
+        case "--firmware":
+            options.firmwarePath = value()
+        case "--vars":
+            options.varsPath = value()
         case "--memory-mib":
             let text = value()
             guard let size = UInt64(text), size >= 16 else {
@@ -454,6 +492,125 @@ private func inspectImageHeader(_ data: Data) -> ImageHeader {
     return header
 }
 
+// MARK: - Firmware boot support
+
+/// Size of the UEFI variable store the firmware expects: three 256 KiB blocks
+/// (the variable store, the fault tolerant write area and its spare).
+private let variableStoreSize: UInt64 = 0x000C_0000
+
+nonisolated(unsafe) private var firmwareBootMode = false
+
+/// The `--vars` file, kept open so that every commit lands on disk.
+private final class VariableStore: @unchecked Sendable {
+    let descriptor: Int32
+    private let path: String
+    private let lock = NSLock()
+    private var commitCount = 0
+    private var eraseCount = 0
+    private var writtenBytes = 0
+
+    init(descriptor: Int32, path: String) {
+        self.descriptor = descriptor
+        self.path = path
+    }
+
+    /// Writes `bytes` back at `offset`.
+    private func write(bytes: ArraySlice<UInt8>, at offset: Int) {
+        var written = 0
+        let count = bytes.count
+        bytes.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            while written < count {
+                let result = pwrite(descriptor, base + written, count - written, off_t(offset + written))
+                if result < 0 {
+                    if errno == EINTR { continue }
+                    FileHandle.standardError.write(Data(("ERROR: pwrite to \(path) failed:"
+                        + " errno \(errno)\n").utf8))
+                    return
+                }
+                written += result
+            }
+        }
+    }
+
+    /// Fills a brand-new store: the whole file is written and synced once, and
+    /// the initial fill is not counted as a guest commit.
+    func initialise(contents: [UInt8]) {
+        write(bytes: contents[0...], at: 0)
+        _ = fsync(descriptor)
+    }
+
+    /// Writes a changed range of the flash back to the file. A range that spans
+    /// a whole erase block is an erase, which is also synced.
+    func commit(range: Range<Int>, contents: [UInt8]) {
+        guard range.lowerBound >= 0, range.upperBound <= contents.count else { return }
+        write(bytes: contents[range], at: range.lowerBound)
+        let isErase = range.count >= CFIFlash.blockSize
+            && range.lowerBound % CFIFlash.blockSize == 0
+        if isErase {
+            _ = fsync(descriptor)
+        }
+        lock.lock()
+        commitCount += 1
+        writtenBytes += range.count
+        if isErase { eraseCount += 1 }
+        lock.unlock()
+    }
+
+    /// One line for the end-of-run summary.
+    func summary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "\(commitCount) commits (\(eraseCount) erases), \(writtenBytes) bytes written"
+    }
+}
+
+/// Opens (or creates) the variable store. A missing or empty file is filled
+/// with 0xFF, which is what an erased NOR flash reads as.
+private func openVariableStore(_ path: String) -> (store: VariableStore, contents: [UInt8]) {
+    let descriptor = open(path, O_RDWR | O_CREAT, 0o644)
+    guard descriptor >= 0 else {
+        fail("cannot open or create \(path): errno \(errno)")
+    }
+    var status = stat()
+    guard fstat(descriptor, &status) == 0 else {
+        close(descriptor)
+        fail("fstat on \(path) failed")
+    }
+    guard (status.st_mode & S_IFMT) == S_IFREG else {
+        close(descriptor)
+        fail("--vars expects a regular file, \(path) is not one")
+    }
+    guard UInt64(status.st_size) <= flashBankSize else {
+        close(descriptor)
+        fail("variable store \(path) is \(status.st_size) bytes; the flash bank is \(flashBankSize)")
+    }
+
+    let store = VariableStore(descriptor: descriptor, path: path)
+    if status.st_size == 0 {
+        let blank = [UInt8](repeating: 0xFF, count: Int(variableStoreSize))
+        store.initialise(contents: blank)
+        print("[v2] vars: created \(path) with \(variableStoreSize) bytes of 0xFF")
+        return (store, blank)
+    }
+
+    var contents = [UInt8](repeating: 0xFF, count: Int(status.st_size))
+    var filled = 0
+    while filled < contents.count {
+        let result = pread(descriptor, &contents[filled], contents.count - filled, off_t(filled))
+        if result < 0 {
+            if errno == EINTR { continue }
+            close(descriptor)
+            fail("cannot read \(path): errno \(errno)")
+        }
+        if result == 0 { break }
+        filled += result
+    }
+    print("[v2] vars: \(path) \(contents.count) bytes"
+          + " (\(contents.count % CFIFlash.blockSize == 0 ? "whole blocks" : "not a multiple of the block size"))")
+    return (store, contents)
+}
+
 // MARK: - Devices
 
 /// Everything the exception handlers need to reach.
@@ -462,6 +619,10 @@ private struct Devices: @unchecked Sendable {
     let pci: PCIHostBridge
     let blockBackend: VirtioBlockBackend?
     let diskDescriptor: Int32
+    let flash: CFIFlash?
+    let variableStore: VariableStore?
+    let rtc: PL031?
+    let firmwareMode: Bool
 }
 
 // MARK: - Register helpers
@@ -511,6 +672,14 @@ private let psciMigrateInfoType: UInt64 = 0x8400_0006
 private let psciSystemOff: UInt64 = 0x8400_0008
 private let psciSystemReset: UInt64 = 0x8400_0009
 private let psciFeatures: UInt64 = 0x8400_000a
+/// SMCCC_VERSION (DEN 0028). edk2 probes it before asking for PSCI features;
+/// the machine has no monitor call interface to report, so it is answered with
+/// NOT_SUPPORTED like the TRNG calls.
+private let smcccVersion: UInt64 = 0x8000_0000
+/// TRNG_VERSION / TRNG_FEATURES / TRNG_RND (0x8400_0050..0x8400_0053 and the
+/// 0xC400_0053 form). edk2 probes these; answering NOT_SUPPORTED is fine.
+private let psciTRNGRange: ClosedRange<UInt64> = 0x8400_0050 ... 0x8400_0053
+private let psciTRNGRange64: ClosedRange<UInt64> = 0xc400_0050 ... 0xc400_0053
 
 private let psciImplementedFunctions: Set<UInt64> = [
     psciVersion, psciCpuSuspend, psciCpuOff, psciCpuOn, psciAffinityInfo,
@@ -529,6 +698,13 @@ private enum RunOutcome {
 private func classifyMMIO(_ address: UInt64) -> String {
     if address >= uartBase, address < uartBase + uartSize {
         return "PL011 UART+\(hex(address - uartBase))"
+    }
+    if firmwareBootMode, address >= rtcBase, address < rtcBase + rtcSize {
+        return "PL031 RTC+\(hex(address - rtcBase))"
+    }
+    if firmwareBootMode, address >= flashBase, address < flashBase + 2 * flashBankSize {
+        let bank = (address - flashBase) / flashBankSize
+        return "CFI flash bank \(bank)+\(hex((address - flashBase) % flashBankSize))"
     }
     if address >= pcieECAMBase, address < pcieECAMBase + pcieECAMSize {
         let offset = address - pcieECAMBase
@@ -567,10 +743,32 @@ private func main() {
     setvbuf(stdout, nil, _IONBF, 0)
 
     let options = parseOptions()
-    guard let kernelPath = options.kernelPath else {
-        printUsage()
-        exit(2)
+    let firmwareMode = options.firmwarePath != nil
+    let varsPath = options.varsPath
+    if firmwareMode {
+        guard options.kernelPath == nil, options.initrdPath == nil, !options.appendGiven else {
+            FileHandle.standardError.write(Data(("ERROR: --firmware cannot be combined with"
+                + " --kernel, --initrd or --append\n").utf8))
+            printUsage()
+            exit(2)
+        }
+        guard varsPath != nil else {
+            FileHandle.standardError.write(Data("ERROR: --firmware requires --vars\n".utf8))
+            printUsage()
+            exit(2)
+        }
+    } else {
+        guard options.kernelPath != nil else {
+            printUsage()
+            exit(2)
+        }
+        guard varsPath == nil else {
+            FileHandle.standardError.write(Data("ERROR: --vars is only valid with --firmware\n".utf8))
+            printUsage()
+            exit(2)
+        }
     }
+    firmwareBootMode = firmwareMode
     if options.traceMMIOStats {
         mmioStatistics.enable()
     }
@@ -600,21 +798,44 @@ private func main() {
         fail("ECAM size \(hex(pcieECAMSize)) is not \(pcieBusCount) buses of 1 MiB")
     }
 
-    // -- 1. Kernel image and header --------------------------------------
-    let kernelData = readFile(kernelPath)
-    let header = inspectImageHeader(kernelData)
-    print("[v2] kernel: \(kernelPath) \(kernelData.count) bytes")
-    print("[v2]   text_offset=\(hex(header.textOffset)) image_size=\(hex(header.imageSize))"
-          + " flags=\(hex(header.flags))")
-
+    // -- 1. Kernel image or firmware --------------------------------------
+    var kernelData: Data?
+    var firmwareData: Data?
+    var kernelEntryAddress: UInt64 = 0
+    var kernelEndAddress: UInt64 = 0
     var initrdData: Data?
-    if let initrdPath = options.initrdPath {
-        let data = readFile(initrdPath)
+    var initrdAddress: UInt64?
+    var initrdEnd: UInt64?
+
+    if let firmwarePath = options.firmwarePath {
+        let data = readFile(firmwarePath)
         guard !data.isEmpty else {
-            fail("initrd \(initrdPath) is empty")
+            fail("firmware \(firmwarePath) is empty")
         }
-        initrdData = data
-        print("[v2] initrd: \(initrdPath) \(data.count) bytes")
+        guard UInt64(data.count) <= flashBankSize else {
+            fail("firmware \(firmwarePath) is \(data.count) bytes;"
+                 + " bank 0 of the flash is \(flashBankSize) bytes")
+        }
+        firmwareData = data
+        print("[v2] firmware: \(firmwarePath) \(data.count) bytes at \(hex(flashBase)) (read/execute)")
+    } else if let kernelPath = options.kernelPath {
+        let data = readFile(kernelPath)
+        let header = inspectImageHeader(data)
+        kernelData = data
+        kernelEntryAddress = ramBase + kernelLoadOffset + header.textOffset
+        kernelEndAddress = kernelEntryAddress + header.imageSize
+        print("[v2] kernel: \(kernelPath) \(data.count) bytes")
+        print("[v2]   text_offset=\(hex(header.textOffset)) image_size=\(hex(header.imageSize))"
+              + " flags=\(hex(header.flags))")
+
+        if let initrdPath = options.initrdPath {
+            let initrd = readFile(initrdPath)
+            guard !initrd.isEmpty else {
+                fail("initrd \(initrdPath) is empty")
+            }
+            initrdData = initrd
+            print("[v2] initrd: \(initrdPath) \(initrd.count) bytes")
+        }
     }
 
     // -- 2. Disk image ----------------------------------------------------
@@ -697,37 +918,60 @@ private func main() {
     }
 
     // -- 4. Guest memory placement ---------------------------------------
-    let kernelAddress = ramBase + kernelLoadOffset + header.textOffset
-    let kernelEnd = kernelAddress + header.imageSize
-    var initrdAddress: UInt64?
-    var initrdEnd: UInt64?
-    if let data = initrdData {
-        let address = alignUp(kernelEnd, initrdAlignment)
-        initrdAddress = address
-        initrdEnd = address + UInt64(data.count)
-    }
-    let dtbAddress = alignUp(ramBase + ramSize - dtbRegionSize, 8)
-    let ramEnd = ramBase + ramSize
+    var dtbAddress: UInt64
+    if firmwareMode {
+        // The firmware is handed the device tree at the very start of RAM.
+        dtbAddress = alignUp(ramBase, 8)
+        let ramEnd = ramBase + ramSize
 
-    print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.memoryMiB) MiB)")
-    print("[v2] kernel at \(hex(kernelAddress))..\(hex(kernelEnd)), entry PC \(hex(kernelAddress))")
-    if let initrdAddress, let initrdEnd {
-        print("[v2] initrd at \(hex(initrdAddress))..\(hex(initrdEnd))")
-    }
-    print("[v2] DTB region at \(hex(dtbAddress)) (size \(hex(dtbRegionSize)))")
-    print("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
-          + " (\(pcieBusCount) buses), MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))")
+        print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.memoryMiB) MiB)")
+        print("[v2] firmware entry PC 0x0, DTB at \(hex(dtbAddress))")
+        print("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
+              + " (\(pcieBusCount) buses), MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))")
+        print("[v2] flash bank 0 \(hex(flashBase))..\(hex(flashBase + flashBankSize)) (code, RX),"
+              + " bank 1 \(hex(flashBase + flashBankSize))..\(hex(flashBase + 2 * flashBankSize))"
+              + " (variables, MMIO)")
+        print("[v2] PL031 RTC at \(hex(rtcBase)) (SPI \(rtcSPI))")
 
-    guard kernelEnd <= dtbAddress else {
-        fail("kernel (ends at \(hex(kernelEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
-    }
-    if let initrdEnd {
-        guard initrdEnd <= dtbAddress else {
-            fail("initrd (ends at \(hex(initrdEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
+        // The two flash banks and the RTC must stay clear of everything else.
+        guard flashBase + 2 * flashBankSize <= gicDistributorBase else {
+            fail("the flash banks end at \(hex(flashBase + 2 * flashBankSize)),"
+                 + " above the GIC distributor at \(hex(gicDistributorBase))")
         }
-    }
-    guard dtbAddress >= ramBase else {
-        fail("DTB region at \(hex(dtbAddress)) is below the start of RAM")
+        guard rtcBase >= uartBase + uartSize, rtcBase + rtcSize <= gicRedistributorBase else {
+            fail("the PL031 at \(hex(rtcBase)) does not fit between the UART and the redistributors")
+        }
+    } else {
+        let kernelAddress = kernelEntryAddress
+        let kernelEnd = kernelEndAddress
+        if let data = initrdData {
+            let address = alignUp(kernelEnd, initrdAlignment)
+            initrdAddress = address
+            initrdEnd = address + UInt64(data.count)
+        }
+        dtbAddress = alignUp(ramBase + ramSize - dtbRegionSize, 8)
+        let ramEnd = ramBase + ramSize
+
+        print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.memoryMiB) MiB)")
+        print("[v2] kernel at \(hex(kernelAddress))..\(hex(kernelEnd)), entry PC \(hex(kernelAddress))")
+        if let initrdAddress, let initrdEnd {
+            print("[v2] initrd at \(hex(initrdAddress))..\(hex(initrdEnd))")
+        }
+        print("[v2] DTB region at \(hex(dtbAddress)) (size \(hex(dtbRegionSize)))")
+        print("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
+              + " (\(pcieBusCount) buses), MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))")
+
+        guard kernelEnd <= dtbAddress else {
+            fail("kernel (ends at \(hex(kernelEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
+        }
+        if let initrdEnd {
+            guard initrdEnd <= dtbAddress else {
+                fail("initrd (ends at \(hex(initrdEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
+            }
+        }
+        guard dtbAddress >= ramBase else {
+            fail("DTB region at \(hex(dtbAddress)) is below the start of RAM")
+        }
     }
 
     // -- 5. VM, GIC, RAM --------------------------------------------------
@@ -760,10 +1004,12 @@ private func main() {
     }
 
     // -- 6. Load the kernel, the initrd and the device tree ---------------
-    _ = kernelData.withUnsafeBytes { bytes in
-        memcpy(hostPointer(kernelAddress), bytes.baseAddress!, bytes.count)
+    if let kernelData {
+        _ = kernelData.withUnsafeBytes { bytes in
+            memcpy(hostPointer(kernelEntryAddress), bytes.baseAddress!, bytes.count)
+        }
+        sys_icache_invalidate(hostPointer(kernelEntryAddress), kernelData.count)
     }
-    sys_icache_invalidate(hostPointer(kernelAddress), kernelData.count)
 
     if let data = initrdData, let initrdAddress {
         _ = data.withUnsafeBytes { bytes in
@@ -789,17 +1035,70 @@ private func main() {
         pcieBusCount: pcieBusCount,
         pcieMMIOBase: pcieMMIOBase,
         pcieMMIOSize: pcieMMIOSize,
-        pcieINTxSPIBase: pcieINTxSPIBase
+        pcieINTxSPIBase: pcieINTxSPIBase,
+        bootMode: firmwareMode ? .firmware : .kernel,
+        flashBase: flashBase,
+        flashBankSize: flashBankSize,
+        rtcBase: rtcBase,
+        rtcSize: rtcSize,
+        rtcSPI: rtcSPI
     )
     let deviceTree = buildDeviceTree(layout)
-    guard UInt64(deviceTree.count) <= dtbRegionSize else {
-        fail("device tree is \(deviceTree.count) bytes, larger than the \(dtbRegionSize) byte region")
+    let dtbLimit = firmwareMode ? firmwareDTBLimit : dtbRegionSize
+    guard UInt64(deviceTree.count) <= dtbLimit else {
+        fail("device tree is \(deviceTree.count) bytes, larger than the \(dtbLimit) byte region")
     }
     _ = deviceTree.withUnsafeBytes { bytes in
         memcpy(hostPointer(dtbAddress), bytes.baseAddress!, bytes.count)
     }
     print("[v2] device tree: \(deviceTree.count) bytes at \(hex(dtbAddress))")
-    print("[v2] bootargs: \(options.append)")
+    if firmwareMode {
+        print("[v2] boot mode: firmware (x0..x3 = 0; the DTB at \(hex(dtbAddress)) is found"
+              + " at the start of RAM)")
+    } else {
+        print("[v2] bootargs: \(options.append)")
+    }
+
+    // -- 6b. Flash bank 0 (code, read/execute) and bank 1 (variables) -----
+    var firmwareMapping: UnsafeMutableRawPointer?
+    var firmwareMappedSize: UInt64 = 0
+    var flash: CFIFlash?
+    var variableStore: VariableStore?
+    let rtc: PL031? = firmwareMode ? PL031(now: { UInt32(Date().timeIntervalSince1970) }) : nil
+    if let firmwareData {
+        // Round the image up to a whole page and map it read/execute only: the
+        // guest can fetch from it but every write traps.
+        let rounded = alignUp(UInt64(firmwareData.count), pageSize)
+        let pointer = mmap(nil, Int(rounded), PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON, -1, 0)
+        guard pointer != MAP_FAILED, let pointer else {
+            fail("mmap of \(rounded) bytes for the firmware failed")
+        }
+        memset(pointer, 0, Int(rounded))
+        _ = firmwareData.withUnsafeBytes { bytes in
+            memcpy(pointer, bytes.baseAddress!, bytes.count)
+        }
+        let codeFlags = hv_memory_flags_t(HV_MEMORY_READ) | hv_memory_flags_t(HV_MEMORY_EXEC)
+        check("hv_vm_map(firmware)", hv_vm_map(pointer, flashBase, Int(rounded), codeFlags))
+        firmwareMapping = pointer
+        firmwareMappedSize = rounded
+        print("[v2] mapped firmware at \(hex(flashBase))..\(hex(flashBase + rounded)) (RX)")
+
+        // The variable store is not mapped: every access arrives as a data
+        // abort and is emulated by CFIFlash, which writes changes back.
+        guard let varsPath else {
+            fail("--firmware requires --vars")
+        }
+        let (store, contents) = openVariableStore(varsPath)
+        variableStore = store
+        let model = CFIFlash(contents: contents, windowSize: flashBankSize)
+        model.onWarning = { message in
+            print("[v2] \(message)")
+        }
+        flash = model
+        print("[v2] CFI flash bank 1 at \(hex(flashBase + flashBankSize))"
+              + "..\(hex(flashBase + 2 * flashBankSize)) (window \(flashBankSize))")
+    }
 
     // -- 7. Devices -------------------------------------------------------
     let pl011 = PL011(raiseInterrupt: { level in
@@ -849,14 +1148,18 @@ private func main() {
     }
 
     let devices = Devices(pl011: pl011, pci: pciBridge, blockBackend: blockBackend,
-                          diskDescriptor: diskDescriptor)
+                          diskDescriptor: diskDescriptor, flash: flash,
+                          variableStore: variableStore, rtc: rtc,
+                          firmwareMode: firmwareMode)
 
     // -- 8. Threads -------------------------------------------------------
     makeTerminalRaw()
     installSignalHandlers()
 
+    let entryPC = firmwareMode ? 0 : kernelEntryAddress
+    let dtbEntryAddress = dtbAddress
     let vcpuThreadID = startThread {
-        let code = runVirtualCPU(entryPC: kernelAddress, dtbAddress: dtbAddress, devices: devices)
+        let code = runVirtualCPU(entryPC: entryPC, dtbAddress: dtbEntryAddress, devices: devices)
         control.setExitCode(code)
         control.requestExit()
     }
@@ -880,13 +1183,24 @@ private func main() {
 
     hv_vm_destroy()
     munmap(ramPointer, Int(ramSize))
+    if let firmwareMapping {
+        // munmap needs the same length; it was rounded up to a page when mapped.
+        munmap(firmwareMapping, Int(firmwareMappedSize))
+    }
     if diskDescriptor >= 0 {
         close(diskDescriptor)
+    }
+    if let variableStore {
+        _ = fsync(variableStore.descriptor)
+        close(variableStore.descriptor)
     }
 
     let exitCode = control.currentExitCode()
     print("")
     print("[v2] stopped after \(String(format: "%.2f", Double(elapsed) / 1e9)) s: \(control.summary())")
+    if let variableStore {
+        print("[v2] variable store: \(variableStore.summary())")
+    }
     printMMIOStatistics()
     if signalReceived != 0 {
         exit(128 + signalReceived)
@@ -974,7 +1288,7 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, devices: Devices
     check("hv_vcpu_set_sys_reg(MPIDR_EL1)",
           hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, 0x8000_0000))
 
-    writeRegister(vcpu, HV_REG_X0, dtbAddress)
+    writeRegister(vcpu, HV_REG_X0, devices.firmwareMode ? 0 : dtbAddress)
     for index in 1 ... 3 {
         writeRegister(vcpu, generalRegister(UInt64(index)), 0)
     }
@@ -991,7 +1305,11 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, devices: Devices
         check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
     }
 
-    print("[v2] vCPU 0: PC=\(hex(entryPC)) x0(dtb)=\(hex(dtbAddress)) CPSR=\(hex(initialCPSR))")
+    if devices.firmwareMode {
+        print("[v2] vCPU 0: PC=\(hex(entryPC)) x0..x3=0 CPSR=\(hex(initialCPSR))")
+    } else {
+        print("[v2] vCPU 0: PC=\(hex(entryPC)) x0(dtb)=\(hex(dtbAddress)) CPSR=\(hex(initialCPSR))")
+    }
     print("[v2] running (Ctrl-] stops the VMM)")
     print("")
 
@@ -1091,7 +1409,7 @@ private func handleException(_ vcpu: hv_vcpu_t, syndrome: UInt64,
         return handleDataAbort(vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
                                devices: devices)
     case 0x16:
-        return handleHVC(vcpu)
+        return handleHVC(vcpu, firmwareMode: devices.firmwareMode)
     case 0x18:
         return handleSystemRegisterTrap(vcpu, syndrome: syndrome)
     case 0x01:
@@ -1109,8 +1427,8 @@ private func handleException(_ vcpu: hv_vcpu_t, syndrome: UInt64,
 /// accessed IPA is not mapped. With ISV=1 the ESR carries the transfer
 /// details needed to emulate the access.
 ///
-/// Dispatch order: PL011, then PCIe (ECAM and the BARs inside the MMIO
-/// window), then anything else.
+/// Dispatch order: PL011, PL031, the two flash banks, then PCIe (ECAM and the
+/// BARs inside the MMIO window), then anything else.
 private func handleDataAbort(_ vcpu: hv_vcpu_t, syndrome: UInt64,
                              physicalAddress: UInt64, devices: Devices) -> RunOutcome {
     control.countDataAbort()
@@ -1161,6 +1479,45 @@ private func handleDataAbort(_ vcpu: hv_vcpu_t, syndrome: UInt64,
         return .keepRunning
     }
 
+    // -- PL031 RTC (firmware mode only) -----------------------------------
+    if let rtc = devices.rtc, address >= rtcBase, address + UInt64(width) <= rtcBase + rtcSize {
+        mmioStatistics.record(address, isWrite: isWrite == 1)
+        let offset = address - rtcBase
+        if isWrite == 1 {
+            rtc.write(offset: offset, size: width, value: transferValue())
+        } else {
+            storeResult(rtc.read(offset: offset, size: width) & valueMask)
+        }
+        return .keepRunning
+    }
+
+    // -- CFI flash bank 1 (firmware mode only) ----------------------------
+    let flashBank1Base = flashBase + flashBankSize
+    if let flash = devices.flash, address >= flashBank1Base,
+       address + UInt64(width) <= flashBase + 2 * flashBankSize {
+        mmioStatistics.record(address, isWrite: isWrite == 1)
+        let offset = address - flashBank1Base
+        if isWrite == 1 {
+            if let changed = flash.write(offset: offset, size: width, value: transferValue()) {
+                devices.variableStore?.commit(range: changed, contents: flash.contents)
+            }
+        } else {
+            storeResult(flash.read(offset: offset, size: width) & valueMask)
+        }
+        return .keepRunning
+    }
+
+    // A write into the code bank (mapped read/execute only) is a stray write:
+    // warn once and carry on with the next instruction.
+    if devices.firmwareMode, address >= flashBase, address < flashBank1Base, isWrite == 1 {
+        mmioStatistics.record(address, isWrite: true)
+        if control.firstCodeWrite() {
+            print("[v2] write to the code flash at \(hex(address)) ignored"
+                  + " (the code area is mapped read/execute only)")
+        }
+        return .keepRunning
+    }
+
     // -- PCIe (ECAM configuration space and the MMIO window) --------------
     let inECAM = address >= pcieECAMBase && address + UInt64(width) <= pcieECAMBase + pcieECAMSize
     let inMMIOWindow = address >= pcieMMIOBase && address + UInt64(width) <= pcieMMIOBase + pcieMMIOSize
@@ -1194,7 +1551,7 @@ private func handleDataAbort(_ vcpu: hv_vcpu_t, syndrome: UInt64,
 }
 
 /// EC 0x16: HVC from a lower exception level. Used as the PSCI conduit.
-private func handleHVC(_ vcpu: hv_vcpu_t) -> RunOutcome {
+private func handleHVC(_ vcpu: hv_vcpu_t, firmwareMode: Bool) -> RunOutcome {
     control.countHVC()
 
     let function = readRegister(vcpu, HV_REG_X0)
@@ -1219,11 +1576,35 @@ private func handleHVC(_ vcpu: hv_vcpu_t) -> RunOutcome {
         print("[v2] PSCI SYSTEM_OFF at pc=\(hex(pc))")
         return .stop
     case psciSystemReset:
+        if firmwareMode {
+            print("[v2] PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset requested; stopping)")
+            control.setExitCode(0)
+            return .stop
+        }
         print("[v2] PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
         return .stop
     case psciFeatures:
-        writeRegister(vcpu, HV_REG_X0, psciImplementedFunctions.contains(argument1) ? 0 : psciNotSupported)
+        if firmwareMode {
+            // Only the functions the machine really implements are reported, so
+            // that edk2 does not try SYSTEM_RESET2 or the TRNG interface.
+            let known: Set<UInt64> = [
+                psciVersion, psciCpuSuspend, psciCpuOff, psciCpuOn,
+                psciSystemOff, psciSystemReset, psciFeatures,
+            ]
+            writeRegister(vcpu, HV_REG_X0, known.contains(argument1) ? 0 : psciNotSupported)
+        } else {
+            writeRegister(vcpu, HV_REG_X0, psciImplementedFunctions.contains(argument1) ? 0 : psciNotSupported)
+        }
+    case let value where psciTRNGRange.contains(value) || psciTRNGRange64.contains(value):
+        writeRegister(vcpu, HV_REG_X0, psciNotSupported)
+    case smcccVersion:
+        // SMCCC_VERSION (DEN 0028): edk2 probes once per boot. Answering
+        // NOT_SUPPORTED keeps it on the PSCI 0.2 function identifiers.
+        writeRegister(vcpu, HV_REG_X0, psciNotSupported)
     default:
+        if firmwareMode {
+            print("[v2] unknown PSCI function \(hex(function)) at pc=\(hex(pc)); returning NOT_SUPPORTED")
+        }
         writeRegister(vcpu, HV_REG_X0, psciNotSupported)
     }
 
