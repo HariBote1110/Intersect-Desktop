@@ -11,7 +11,7 @@ public struct QEMUToolPaths: Sendable, Equatable {
     public var swtpm: URL
     /// `edk2-aarch64-code.fd`.
     public var firmwareCode: URL
-    /// `edk2-aarch64-vars.fd`, copied into a bundle as its UEFI variable store.
+    /// `edk2-arm-vars.fd` (QEMU ships no aarch64-named vars file), copied into a bundle as its UEFI variable store.
     public var firmwareVarsTemplate: URL
 
     public init(qemuSystem: URL, swtpm: URL, firmwareCode: URL, firmwareVarsTemplate: URL) {
@@ -26,7 +26,7 @@ public struct QEMUToolPaths: Sendable, Equatable {
         qemuSystem: URL(fileURLWithPath: "/opt/homebrew/bin/qemu-system-aarch64"),
         swtpm: URL(fileURLWithPath: "/opt/homebrew/bin/swtpm"),
         firmwareCode: URL(fileURLWithPath: "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"),
-        firmwareVarsTemplate: URL(fileURLWithPath: "/opt/homebrew/share/qemu/edk2-aarch64-vars.fd")
+        firmwareVarsTemplate: URL(fileURLWithPath: "/opt/homebrew/share/qemu/edk2-arm-vars.fd")
     )
 }
 

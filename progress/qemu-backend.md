@@ -41,7 +41,7 @@ public struct QEMUToolPaths: Sendable, Equatable {
     public var qemuSystem: URL          // qemu-system-aarch64
     public var swtpm: URL
     public var firmwareCode: URL        // edk2-aarch64-code.fd
-    public var firmwareVarsTemplate: URL // edk2-aarch64-vars.fd
+    public var firmwareVarsTemplate: URL // edk2-arm-vars.fd（QEMU が配布する AArch64 用の変数テンプレートの名前。aarch64 の名前のものは無い）
     public init(qemuSystem: URL, swtpm: URL, firmwareCode: URL, firmwareVarsTemplate: URL)
     /// /opt/homebrew/bin/... と /opt/homebrew/share/qemu/... を指す既定値
     public static let homebrew: QEMUToolPaths
