@@ -31,4 +31,4 @@
 
 - Windows 11 の OOBE はネットワークを求める。BYPASSNRO は 25H2 で使えなくなったという報告がある（UNVERIFIED）
 - slirp は ICMP echo を通さない（Windows が「インターネットなし」と出しがち）
-- **viofs（virtio-fs）の ARM64 版の有無は 2 つの調査で食い違う**: 共有フォルダの調査は「win11_arm64.ddf に viofs が載っている」、この調査は「保守担当者が 2025-04 に『ARM64 には出していない』と書き、issue #1337 は 2026-05 時点で未解決」。virtio-win ISO の中身を見て確かめる（上の 2）
+- viofs の ARM64 版の有無の食い違いは解消（`research-windows-shared-folder.md`）: 0.1.302 の作成手順に載っている。virtio-win 0.1.302 の ARM64 版には NetKVM・viostor・vioscsi・Balloon・viorng・vioserial・viofs・viogpudo・vioinput・viomem・viosock・pvpanic がある（作成手順と第三者の再配布からの推定。ISO の直接確認は未）。qemupciserial は無い。署名はどれも attestation 署名（WHQL ではない）。ARM64 用のインストーラ（guest tools）はまだ無いので、ドライバは INF から個別に入れる
