@@ -1,5 +1,10 @@
 # vmm_research ノート索引
 
+- [v4-design.md](v4-design.md) — V4 設計: Windows Setup までの段階（V4a fw_cfg+ACPI+SMBIOS+MSI 〜 V4f）
+- [v4-interfaces.md](v4-interfaces.md) — V4a 部品間インターフェース（固定）
+- [v4-research-fwcfg-acpi.md](v4-research-fwcfg-acpi.md) — 調査原文: fw_cfg・ACPI loader・ramfb・SMBIOS
+- [v4-research-windows.md](v4-research-windows.md) — 調査原文: Windows ARM64 の ACPI・MSI（HVF は GICv2m 形式）・PMU・既知の問題
+- [v4-smp.md](v4-smp.md) — V4 準備: 複数 vCPU（成功）
 - [v3-uefi-boot.md](v3-uefi-boot.md) — V3 成功: edk2 が起動、変数が残り、EFI 経由で Linux がシェルまで。第 2 判断点（Windows までの残り）
 - [v3-design.md](v3-design.md) — V3 設計: edk2 ArmVirtQemu を自作 VMM で起動（cfi-flash・PL031・ファームウェア起動モード）
 - [v3-interfaces.md](v3-interfaces.md) — V3 部品間インターフェース（固定）
