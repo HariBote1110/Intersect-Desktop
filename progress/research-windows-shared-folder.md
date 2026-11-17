@@ -10,6 +10,7 @@
   - アプリの役目: ファイル共有の有効化と、パスワード付きアカウント（共有専用アカウントを推奨）の案内、ゲスト側の `net use` コマンドの生成。ホストのパスワードは VM 定義に保存しない
 - **後で（自作 VMM）: VMM 内蔵の virtio-fs デバイス**（vhost-user ではなく、プロセス内で FUSE 要求を処理する。VZ や libkrun と同じ形）
   - ゲスト側は既に揃っている: virtio-win の `viofs.sys` / `virtiofs.exe` の Win11 ARM64 版と、WinFsp の ARM64 版（署名済み）。こちらが作るのはホスト側だけ
+  - **要確認（矛盾あり）**: ネットワークの調査（`research-windows-network.md`）では、保守担当者が「ARM64 には viofs を出していない」と書いた issue #1337 が 2026-05 時点で未解決とされている。virtio-win ISO の ARM64 ディレクトリを見て確かめるまで、ゲスト側が揃っているとは見なさない
   - 仕様は公開（virtio-fs のデバイス仕様と FUSE プロトコル）。DAX は最初は省く
   - 採用前に確かめること: virtio-win の issue #1708（ARM64 版 `virtiofs.exe` が O_DIRECTORY に x86 の値を使う）が直っているか、ホスト側の変更をゲストに通知できるか。大文字小文字を区別しない `-i` を既定にする
 
