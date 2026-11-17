@@ -630,6 +630,30 @@ struct ACPITests {
         }
     }
 
+    // MARK: - DSDT PCI coherency
+
+    @Test("The DSDT declares PCI0 as non-coherent so Linux keeps DMA cache maintenance")
+    func dsdtPCI0NonCoherent() throws {
+        for cpuCount in cpuCounts {
+            let (files, _) = load(cpuCount: cpuCount)
+            let directory = acpiTableDirectory(files.tables)
+            let dsdtOffset = try #require(directory.first { $0.signature == "DSDT" }).offset
+            let dsdt = Array(files.tables[dsdtOffset..<dsdtOffset + 800])
+
+            // `Name(_CCA, operand)` encodes as 0x08 + "_CCA" + the operand
+            // byte. The VMM reads guest RAM without snooping, so a 1 here
+            // would make Linux skip cache maintenance for PCI DMA and see
+            // stale (zero) buffers.
+            let signature: [UInt8] = [0x08] + Array("_CCA".utf8)
+            let cca = try #require(
+                dsdt.firstRange(of: signature),
+                "the DSDT must declare _CCA for PCI0")
+            #expect(cca.lowerBound + signature.count < dsdt.endIndex)
+            #expect(dsdt[cca.lowerBound + signature.count] == 0x00,
+                    "_CCA must be 0 (non-coherent)")
+        }
+    }
+
     // MARK: - Platform variations
 
     @Test("The tables follow the platform's addresses and interrupt numbers")

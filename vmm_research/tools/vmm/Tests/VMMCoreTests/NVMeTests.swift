@@ -113,6 +113,14 @@ private final class LineRecorder: @unchecked Sendable {
         return events
     }
 
+    /// Discards what has been recorded so far, so that a test on one queue
+    /// can ignore the chatter of another.
+    func reset() {
+        lock.lock()
+        events.removeAll()
+        lock.unlock()
+    }
+
     var level: Bool? {
         recorded.last
     }
@@ -132,6 +140,14 @@ private final class MSIRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return events
+    }
+
+    /// Discards what has been recorded so far. A test that is not about the
+    /// admin queue silences the bring-up chatter with this.
+    func reset() {
+        lock.lock()
+        events.removeAll()
+        lock.unlock()
     }
 
     func record(_ address: UInt64, _ data: UInt32) {
@@ -391,12 +407,12 @@ private final class NVMeHarness {
         return adminCommand([
             0x06 | (identifier << 16),
             namespace,
+            0,
+            0,
+            0,
+            0,
             UInt32(ram.address(buffer) & 0xFFFF_FFFF),
             UInt32(ram.address(buffer) >> 32),
-            0,
-            0,
-            0,
-            0,
             0,
             0,
             cns,
@@ -423,9 +439,11 @@ private final class NVMeHarness {
         submit([
             createCompletion,
             0,
+            0, 0, 0, 0,
             UInt32(completionQueue & 0xFFFF_FFFF),
             UInt32(completionQueue >> 32),
-            0, 0, 0, 0, 0, 0,
+            0,
+            0,
             UInt32(index) | (count << 16),
             completionFlags,
         ], to: &adminQueue)
@@ -435,9 +453,11 @@ private final class NVMeHarness {
         submit([
             createSubmission,
             0,
+            0, 0, 0, 0,
             UInt32(submissionQueue & 0xFFFF_FFFF),
             UInt32(submissionQueue >> 32),
-            0, 0, 0, 0, 0, 0,
+            0,
+            0,
             UInt32(index) | (count << 16),
             UInt32(1) | (UInt32(index) << 16),
         ], to: &adminQueue)
@@ -461,11 +481,11 @@ private final class NVMeHarness {
         [
             0x02 | (commandID << 16),
             1,
+            0, 0, 0, 0,
             UInt32(prp1 & 0xFFFF_FFFF),
             UInt32(prp1 >> 32),
             UInt32(prp2 & 0xFFFF_FFFF),
             UInt32(prp2 >> 32),
-            0, 0, 0, 0,
             UInt32(truncatingIfNeeded: block),
             UInt32(truncatingIfNeeded: block >> 32),
             UInt32(count - 1),
@@ -615,6 +635,32 @@ struct NVMeTests {
         #expect(bytes[0x20E] == 1)
     }
 
+    @Test("A submission entry follows the NVMe 1.4 byte layout")
+    func submissionEntryLayout() throws {
+        // NVMe 1.4 Figure 130: byte 0 CDW0, 4 NSID, 8 reserved, 12 MPTR,
+        // 20 reserved, 24 PRP1, 32 PRP2, 40 CDW10. A real driver (edk2
+        // NvmExpressDxe, observed on the machine) puts the identify buffer
+        // in PRP1 at byte 24; the model used to read it from byte 8.
+        let harness = try NVMeHarness(content: makePattern(count: blockSize), serial: "layout")
+        harness.bringUp()
+
+        let identifier = harness.nextAdminCommandID
+        let words: [UInt32] = [
+            0x06 | (identifier << 16),   // CDW0: Identify, CID
+            0,                           // NSID
+            0, 0, 0, 0,                  // reserved, MPTR, reserved
+            UInt32(harness.ram.address(NVMeHarness.Layout.identify) & 0xFFFF_FFFF),
+            UInt32(harness.ram.address(NVMeHarness.Layout.identify) >> 32),
+            0, 0,                        // PRP2
+            1,                           // CDW10: CNS = identify controller
+        ]
+        harness.submitAdmin(words)
+        let completion = harness.consumeAdminCompletion()
+        #expect(completion.succeeded)
+        let bytes = harness.ram.readBytes(at: NVMeHarness.Layout.identify, count: 4096)
+        #expect(UInt16(bytes[0]) | UInt16(bytes[1]) << 8 == 0x1AF4)
+    }
+
     @Test("Identify Namespace reports the capacity and the LBA format")
     func identifyNamespace() throws {
         let harness = try NVMeHarness(content: makePattern(count: blockSize * 8))
@@ -692,8 +738,11 @@ struct NVMeTests {
 
         // 16 double words = 64 bytes.
         let completion = harness.adminCommand([
-            0x02 | (1 << 16), 1, UInt32(harness.ram.address(NVMeHarness.Layout.identify)),
-            UInt32(harness.ram.address(NVMeHarness.Layout.identify) >> 32), 0, 0, 0, 0, 0, 0,
+            0x02 | (1 << 16), 1,
+            0, 0, 0, 0,
+            UInt32(harness.ram.address(NVMeHarness.Layout.identify)),
+            UInt32(harness.ram.address(NVMeHarness.Layout.identify) >> 32),
+            0, 0,
             15 << 16, 0,
         ])
         #expect(completion.succeeded)
@@ -1063,6 +1112,10 @@ struct NVMeDataPathTests {
         harness.setMSIXEntry(vector: 0, address: 0x0802_0000, data: 81, masked: false)
         harness.writeMessageControl(0x8000)
         #expect(harness.readMessageControl() & 0x8000 != 0)
+        // Drop the admin queue's chatter: the bring-up ran with INTx, and
+        // from here MSI-X carries everything.
+        harness.lines.reset()
+        harness.msi.reset()
 
         let completion = harness.submitIO(
             harness.readBlocks(
@@ -1158,6 +1211,25 @@ struct NVMeDataPathTests {
         #expect(harness.pendingBits() == 0)
     }
 
+    @Test("An admin completion sends the MSI-X message of vector 0")
+    func adminCompletionSignalsVectorZero() throws {
+        // The admin queue has no Create I/O Completion Queue behind it, so
+        // NVMe 1.0 binds its interrupts to MSI-X vector 0. A driver that
+        // polls the admin queue by interrupt (Linux) hangs without this.
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.setMSIXEntry(vector: 0, address: 0x0802_0000, data: 81, masked: false)
+        harness.writeMessageControl(0x8000)
+        harness.bringUp()
+
+        let before = harness.msi.recorded.count
+        let completion = harness.identify(cns: 1, buffer: NVMeHarness.Layout.pageA)
+        #expect(completion.succeeded)
+        #expect(harness.msi.recorded.count == before + 1)
+        #expect(harness.msi.recorded.first?.address == 0x0802_0000)
+        #expect(harness.msi.recorded.first?.data == 81)
+        #expect(harness.pendingBits() == 0)
+    }
+
     @Test("Interrupts disabled when the queue was created send nothing")
     func queueWithoutInterrupts() throws {
         let harness = try NVMeHarness(content: makePattern(count: blockSize * 2))
@@ -1168,6 +1240,10 @@ struct NVMeDataPathTests {
 
         harness.setMSIXEntry(vector: 0, address: 0x0802_0000, data: 81, masked: false)
         harness.writeMessageControl(0x8000)
+        // The admin queue interrupts too (vector 0), so its bring-up chatter
+        // is dropped before the I/O queue is examined.
+        harness.lines.reset()
+        harness.msi.reset()
 
         let completion = harness.submitIO(
             harness.readBlocks(
@@ -1189,7 +1265,9 @@ struct NVMeDataPathTests {
         let (harness, base) = try ready(content: makePattern(count: blockSize * 2))
         var queue = base
 
-        #expect(harness.lines.recorded.isEmpty)
+        // Drop the admin queue's INTx chatter; this test watches one I/O
+        // completion only.
+        harness.lines.reset()
 
         let completion = harness.submitIO(
             harness.readBlocks(
@@ -1221,6 +1299,9 @@ struct NVMeDataPathTests {
     func interruptMaskRegisters() throws {
         let (harness, base) = try ready(content: makePattern(count: blockSize * 2))
         var queue = base
+
+        // Drop the admin queue's chatter; this test watches the I/O queue.
+        harness.lines.reset()
 
         harness.write(NVMeHarness.Register.interruptMaskSet, 1)
         let completion = harness.submitIO(
