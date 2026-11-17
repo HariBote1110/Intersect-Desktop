@@ -63,3 +63,8 @@ public struct SMBIOSFiles: Sendable, Equatable {
 }
 public func buildSMBIOS(_ platform: SMBIOSPlatform) -> SMBIOSFiles
 ```
+
+## V4b / V4c
+
+- ramfb: `v4b-ramfb.md` のインターフェース
+- NVMe と PCI の capability への書き込み: `v4c-nvme.md` のインターフェース

@@ -2,6 +2,8 @@
 
 - [v4-design.md](v4-design.md) — V4 設計: Windows Setup までの段階（V4a fw_cfg+ACPI+SMBIOS+MSI 〜 V4f）
 - [v4-interfaces.md](v4-interfaces.md) — V4a 部品間インターフェース（固定）
+- [v4b-ramfb.md](v4b-ramfb.md) — V4b 設計: ramfb（GOP フレームバッファ）と PNG 書き出し
+- [v4c-nvme.md](v4c-nvme.md) — V4c 設計: NVMe コントローラと PCI の MSI-X
 - [v4-research-fwcfg-acpi.md](v4-research-fwcfg-acpi.md) — 調査原文: fw_cfg・ACPI loader・ramfb・SMBIOS
 - [v4-research-windows.md](v4-research-windows.md) — 調査原文: Windows ARM64 の ACPI・MSI（HVF は GICv2m 形式）・PMU・既知の問題
 - [v4-smp.md](v4-smp.md) — V4 準備: 複数 vCPU（成功）
