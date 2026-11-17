@@ -113,8 +113,10 @@ public enum USBInResult: Equatable, Sendable {
 public enum USBOutResult: Equatable, Sendable {
     /// The device consumed the whole buffer.
     case accepted
-    /// The device cannot take the data now (unused in V4d; bulk OUT devices are
-    /// always ready). Kept so the BOT layer can express back-pressure later.
+    /// The device cannot take the data now: a NAK, not an error. CDC-NCM
+    /// answers this while alternate setting 0 is selected, and the controller
+    /// keeps the Transfer Descriptor queued and retries it from `pollDevice`
+    /// when the device announces readiness, exactly as `.noData` works for IN.
     case notReady
     case stalled
 }

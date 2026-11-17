@@ -634,9 +634,20 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
             completed.append(Array(outBuffer[0..<blockLength]))
             outBuffer.removeFirst(blockLength)
             consumedBlock = true
-            // Bytes too few to hold a header, and that cannot start one, are
-            // the host's padding, not the beginning of another block.
-            if !Self.isHeaderPrefix(outBuffer) { outBuffer = [] }
+            // What follows the block is another NTH16, a prefix of one, or the
+            // host's padding inside the transfer. Only the first two are kept:
+            if outBuffer.count < Length.ntbHeader {
+                // Too short to be an NTH16, so only a prefix of the signature
+                // can still grow into one; anything else is padding.
+                if !Self.isHeaderPrefix(outBuffer) { outBuffer = [] }
+            } else if Array(outBuffer[0..<4]) != Signature.nth16 {
+                // Twelve bytes or more that are not "NCMH": the length field
+                // cannot be trusted, so the rest of the transfer cannot be
+                // resynchronised and is dropped as padding.
+                outBuffer = []
+            }
+            // A remainder starting with "NCMH" stays in the buffer for the
+            // next round of the loop, which parses it as the following block.
         }
 
         // A zero-length packet, or a transfer shorter than a full packet, is

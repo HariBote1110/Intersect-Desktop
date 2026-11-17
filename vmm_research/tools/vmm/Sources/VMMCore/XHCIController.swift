@@ -78,12 +78,16 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         /// Change bits a guest clears by writing ones.
         static let changeMask: UInt32 = connectChange | enableChange | resetChange
             | (1 << 19) | (1 << 20) | (1 << 22) | (1 << 23)
-        /// Read value of a powered but empty port: PP set, PLS = RxDetect and
-        /// no port speed, because nothing is attached.
+        /// Read value of an empty port: PLS = RxDetect (5) and no port speed,
+        /// because nothing is attached. HCCPARAMS1 advertises PPC=0, so the
+        /// port has no power switch and is treated as permanently powered
+        /// (research note §2.3) — a guest must not wait for PP. Bit 9 is
+        /// therefore not driven and reads zero in this value.
         static let empty: UInt32 = 0x0000_00A0
-        /// Read value of a connected port before a reset: PP and CCS set,
-        /// PLS = RxDetect. The port speed bits (13:10) are added from the
-        /// attached device, so a full speed device reads as full speed.
+        /// Read value of a connected port before a reset: CCS set, PLS =
+        /// RxDetect and no PP bit (PPC = 0). The port speed bits (13:10) are
+        /// added from the attached device, so a full speed device reads as
+        /// full speed.
         static let connected: UInt32 = 0x0000_00A1
 
         /// PORTSC Port Speed encoding (xHCI 1.2 table 5-27).
@@ -112,8 +116,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         /// endpoint context reports this as the dequeue pointer, because a
         /// stopped descriptor has not been consumed.
         var stoppedDequeue: UInt64?
-        /// Set when the device answered noData: the descriptor is still queued
-        /// and `pollDevice` will retry it.
+        /// Set when the device answered noData (IN) or notReady (OUT): the
+        /// descriptor is still queued and `pollDevice` will retry it.
         var awaitingDevice = false
         /// Bytes the device returned that the current Transfer Descriptor has not
         /// consumed yet. A device hands over a whole payload, while a chained
@@ -438,7 +442,15 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         }
         for (index, slot) in slots.enumerated() where slot.enabled && slot.device === device {
             for dci in slot.endpoints.keys.sorted() {
-                guard let endpoint = slot.endpoints[dci], endpoint.kind.isIn else { continue }
+                // The control endpoint (DCI 1) is driven by its own state
+                // machine and its ring holds Setup/Data/Status TRBs, which the
+                // transfer walker must not touch. A data IN endpoint is always
+                // worth a poll; a data OUT endpoint only when it answered
+                // notReady, so a descriptor waits for its doorbell otherwise.
+                guard let endpoint = slot.endpoints[dci], endpoint.kind != .control else {
+                    continue
+                }
+                guard endpoint.kind.isIn || endpoint.awaitingDevice else { continue }
                 processEndpointLocked(
                     slot: slot,
                     slotID: index + 1,
@@ -1587,6 +1599,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     let result = device.endpointOut(address: endpointAddress, data: bytes)
                     switch result {
                     case .accepted:
+                        endpoint.awaitingDevice = false
                         _ = endpoint.walker.step(memory: memory)
                         endpoint.inDescriptor = true
                         endpoint.descriptorLength += length
@@ -1600,6 +1613,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                         )
                         continue
                     case .notReady:
+                        // NAK: the device cannot take the bytes yet (NCM in
+                        // alternate 0 draws no bandwidth). The TRB stays
+                        // queued and `pollDevice` retries when the device
+                        // announces readiness, exactly like noData on IN.
+                        endpoint.awaitingDevice = true
                         return
                     case .stalled:
                         _ = endpoint.walker.step(memory: memory)
@@ -1762,10 +1780,13 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
 
         var placed = false
         if eventRingFullLatched && ring.hasSpace {
-            let overflow = XHCITRB.transferEvent(
-                slot: 0, endpoint: 0, trbAddress: 0,
-                code: XHCICompletionCode.eventRingFull
-            )
+            // xHCI 1.2 §6.4.2.8: an overflow is reported with a Host
+            // Controller Event TRB (type 37) carrying Event Ring Full, not as
+            // a Transfer Event for a slot that does not exist. Slot and
+            // endpoint stay zero, as QEMU also writes them.
+            var overflow = XHCITRB(parameter: 0, status: 0, control: 0)
+            overflow.completionCode = XHCICompletionCode.eventRingFull
+            overflow.type = 37
             if ring.write(overflow, memory: memory) {
                 eventRingFullLatched = false
                 placed = true
