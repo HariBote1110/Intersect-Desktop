@@ -198,6 +198,9 @@ private final class NVMeHarness {
         static let pageB = 0x9000
         static let pageC = 0xA000
         static let pageD = 0xB000
+        /// A second I/O queue pair, used by the interrupt tests.
+        static let secondSubmission = 0x1_0000
+        static let secondCompletion = 0x1_1000
     }
 
     enum Register {
@@ -328,6 +331,10 @@ private final class NVMeHarness {
     }
 
     func enable(shutdown: UInt32 = 0) {
+        // The controller starts the admin queue pair at slot 0 every time EN
+        // goes from zero to one, so the driver side cursors follow.
+        adminQueue.submissionHead = 0
+        adminCompletionIndex = 0
         // EN, IOSQES = 6 (64 bytes), IOCQES = 4 (16 bytes), SHN in bits 15:14.
         let configuration: UInt32 = 1 | (6 << 16) | (4 << 20) | (shutdown << 14)
         write(Register.configuration, UInt64(configuration))
@@ -426,10 +433,12 @@ private final class NVMeHarness {
         index: Int = 1,
         entries: Int = 8,
         vector: Int = 0,
-        interrupts: Bool = true
+        interrupts: Bool = true,
+        completionOffset: Int = NVMeHarness.Layout.ioCompletion,
+        submissionOffset: Int = NVMeHarness.Layout.ioSubmission
     ) -> (submission: QueueDriver, completion: Completion, submissionCompletion: Completion) {
-        let completionQueue = ram.address(Layout.ioCompletion)
-        let submissionQueue = ram.address(Layout.ioSubmission)
+        let completionQueue = ram.address(completionOffset)
+        let submissionQueue = ram.address(submissionOffset)
         let count = UInt32(entries - 1)
 
         let createCompletion: UInt32 = 0x05
@@ -838,6 +847,54 @@ struct NVMeTests {
             0x0A | (3 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07,
         ])
         #expect(readBack.result == 14 | (14 << 16))
+    }
+
+    @Test("Set Features Number of Queues fails once a queue has been created")
+    func numberOfQueuesAfterQueueCreation() throws {
+        // NVMe 1.4 §5.21.1.7: a Set Features for the number of queues after any
+        // I/O submission or completion queue has been created fails with
+        // Command Sequence Error (SCT 0, SC 0Ch).
+        let pair = try NVMeHarness(content: makePattern(count: blockSize))
+        pair.bringUp()
+        // A Set Features before any queue exists is accepted and remembered.
+        let initial = pair.adminCommand([
+            0x09 | (1 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 2 | (2 << 16),
+        ])
+        #expect(initial.succeeded)
+        #expect(initial.result == 2 | (2 << 16))
+        #expect(pair.createIOQueues().submissionCompletion.succeeded)
+        let rejected = pair.adminCommand([
+            0x09 | (2 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 4 | (4 << 16),
+        ])
+        #expect(!rejected.succeeded)
+        #expect(rejected.status == 0x00C)
+
+        // The refused request leaves the stored count alone.
+        let readBack = pair.adminCommand([
+            0x0A | (3 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07,
+        ])
+        #expect(readBack.succeeded)
+        #expect(readBack.result == 2 | (2 << 16))
+
+        // A completion queue on its own is enough to reject the request: the
+        // rule covers submission and completion queues alike.
+        let single = try NVMeHarness(content: makePattern(count: blockSize))
+        single.bringUp()
+        let created = single.adminCommand([
+            0x05 | (1 << 16), 0,
+            0, 0, 0, 0,
+            UInt32(single.ram.address(NVMeHarness.Layout.ioCompletion)),
+            UInt32(single.ram.address(NVMeHarness.Layout.ioCompletion) >> 32),
+            0, 0,
+            1 | (7 << 16),
+            1,
+        ])
+        #expect(created.succeeded)
+        let alsoRejected = single.adminCommand([
+            0x09 | (2 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 0,
+        ])
+        #expect(!alsoRejected.succeeded)
+        #expect(alsoRejected.status == 0x00C)
     }
 
     @Test("Set Features rejects the identifiers the controller does not implement")
@@ -1687,30 +1744,60 @@ struct NVMeDataPathTests {
         #expect(harness.lines.recorded == [true, false])
     }
 
-    @Test("A completion on a queue without interrupts does not raise INTx")
+    @Test("INTx follows the interrupt enable bit of each completion queue")
     func intxIgnoresQueuesWithoutInterrupts() throws {
-        let harness = try NVMeHarness(content: makePattern(count: blockSize * 2))
+        // NVMe over PCIe 1.4 §3.5: pin based interrupts are only asserted for
+        // completions in a queue with IEN = 1. A completion in a queue created
+        // with IEN = 0 must leave the line quiet; the same command in a queue
+        // with IEN = 1 asserts it.
+        let harness = try NVMeHarness(content: makePattern(count: blockSize * 4))
         harness.bringUp()
-        let queues = harness.createIOQueues(interrupts: false)
-        #expect(queues.completion.succeeded)
-        var queue = queues.submission
+        let quiet = harness.createIOQueues(
+            index: 1, interrupts: false,
+            completionOffset: NVMeHarness.Layout.ioCompletion,
+            submissionOffset: NVMeHarness.Layout.ioSubmission
+        )
+        #expect(quiet.completion.succeeded)
+        let loud = harness.createIOQueues(
+            index: 2, interrupts: true,
+            completionOffset: NVMeHarness.Layout.secondCompletion,
+            submissionOffset: NVMeHarness.Layout.secondSubmission
+        )
+        #expect(loud.completion.succeeded)
 
+        // Drain the admin completions so only I/O traffic is observed.
         harness.lines.reset()
-        let completion = harness.submitIO(
+
+        var quietQueue = quiet.submission
+        let quietCompletion = harness.submitIO(
             harness.readBlocks(
                 commandID: 1, block: 0, count: 1,
                 prp1: harness.ram.address(NVMeHarness.Layout.pageA)
             ),
-            queue: &queue, completionIndex: 0
+            queue: &quietQueue, completionIndex: 0
         )
-        #expect(completion.succeeded)
+        #expect(quietCompletion.succeeded)
         #expect(harness.lines.recorded.isEmpty)
+        #expect(harness.msi.recorded.isEmpty)
 
-        // INTx is recomputed when the mask changes; the unconsumed entry in a
-        // queue with IEN = 0 must not count (NVMe 1.4 §3.1.3.2).
+        // The entry stays unread, so the line is recomputed whenever the mask
+        // changes; IEN = 0 still keeps it low (NVMe 1.4 §3.1.3.2).
         harness.write(NVMeHarness.Register.interruptMaskSet, 1)
         harness.write(NVMeHarness.Register.interruptMaskClear, 1)
         #expect(harness.lines.recorded.isEmpty)
+
+        // The same command on a queue with IEN = 1 does assert the line.
+        harness.lines.reset()
+        var loudQueue = loud.submission
+        let loudCompletion = harness.submitIO(
+            harness.readBlocks(
+                commandID: 2, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &loudQueue, completionIndex: 0
+        )
+        #expect(loudCompletion.succeeded)
+        #expect(harness.lines.recorded.last == true)
     }
 
     @Test("A full completion queue holds further completions until the head moves")
@@ -1729,10 +1816,19 @@ struct NVMeDataPathTests {
                 queue: &queue, completionIndex: index
             )
             #expect(completion.succeeded)
+            #expect(completion.commandID == UInt16(index + 1))
+            // The first pass through the ring carries the initial phase tag.
+            #expect(completion.phase)
+            #expect(completion.submissionHead == UInt16(index + 1))
+            #expect(completion.submissionQueue == 1)
         }
 
-        // The fourth command is not completed: slot 0 must keep the entry the
-        // driver has not read yet.
+        let full = harness.ram.readBytes(
+            at: NVMeHarness.Layout.ioCompletion, count: 4 * 16
+        )
+
+        // The fourth command is not completed: the whole ring must stay exactly
+        // as the driver left it, so the unread entries are never overwritten.
         let held = harness.submitIO(
             harness.readBlocks(
                 commandID: 4, block: 0, count: 1,
@@ -1743,18 +1839,37 @@ struct NVMeDataPathTests {
         #expect(held.commandID == 1)
         #expect(held.phase)
         #expect(harness.completion(of: queue, at: 3).commandID == 0)
+        #expect(harness.completion(of: queue, at: 3).phase == false)
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.ioCompletion + 3 * 16, count: 16)
+                == [UInt8](repeating: 0, count: 16))
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.ioCompletion, count: 4 * 16) == full)
 
         // Acknowledging the first entry frees a slot, so the held command is
-        // completed without another submission.
+        // completed without another submission, in order and with its own
+        // identifier.
         harness.ringCompletionHead(1, on: queue)
         let released = harness.completion(of: queue, at: 3)
         #expect(released.commandID == 4)
         #expect(released.succeeded)
+        #expect(released.phase)
         // The submission head wrapped back to slot 0 after four commands.
         #expect(released.submissionHead == 0)
+        #expect(released.submissionQueue == 1)
+
+        // The earlier entries keep their contents and phase after the release.
+        for index in 0..<3 {
+            let kept = harness.completion(of: queue, at: index)
+            #expect(kept.commandID == UInt16(index + 1))
+            #expect(kept.submissionHead == UInt16(index + 1))
+            #expect(kept.phase)
+            #expect(kept.succeeded)
+        }
+        #expect(harness.ram.readBytes(
+            at: NVMeHarness.Layout.ioCompletion, count: 3 * 16
+        ) == Array(full[0..<(3 * 16)]))
 
         // The ring now wraps: the next command lands in slot 0 with the
-        // inverted phase.
+        // inverted phase, and only that one slot changes.
         harness.ringCompletionHead(2, on: queue)
         let wrapped = harness.submitIO(
             harness.readBlocks(
@@ -1765,6 +1880,10 @@ struct NVMeDataPathTests {
         )
         #expect(wrapped.commandID == 5)
         #expect(!wrapped.phase)
+        #expect(harness.completion(of: queue, at: 1).commandID == 2)
+        #expect(harness.completion(of: queue, at: 1).phase)
+        #expect(harness.completion(of: queue, at: 3).commandID == 4)
+        #expect(harness.completion(of: queue, at: 3).phase)
     }
 
     // MARK: - Reset
@@ -1840,6 +1959,100 @@ struct NVMeDataPathTests {
         harness.write(NVMeHarness.Register.configuration, UInt64(1 | (2 << 14) | (6 << 16) | (4 << 20)))
         #expect((harness.readStatus() >> 2) & 0x3 == 2)
         #expect(harness.readStatus() & 1 == 1)
+    }
+
+    @Test("Shutdown runs only when SHN changes from zero to a non-zero value")
+    func shutdownOnlyOnTransition() throws {
+        // NVMe 1.4 §3.1.4: CC.SHN requests a shutdown. Once the controller has
+        // reported SHST = 10b the host clears SHN, so a write that leaves SHN
+        // at a non-zero value is not a new request. The controller therefore
+        // processes a shutdown only on the 0b00 → non-zero transition.
+        let harness = try NVMeHarness(content: makePattern(count: blockSize * 2))
+        harness.bringUp()
+        #expect(harness.readStatus() == 0b01)
+
+        let queues = harness.createIOQueues()
+        #expect(queues.submissionCompletion.succeeded)
+
+        // 00b → 01b is the transition that performs the shutdown.
+        harness.write(
+            NVMeHarness.Register.configuration, UInt64(1 | (1 << 14) | (6 << 16) | (4 << 20))
+        )
+        #expect((harness.readStatus() >> 2) & 0x3 == 2)
+        #expect(harness.isReady)
+        // The admin queue went away with the shutdown, so Identify no longer
+        // completes.
+        let beforeIdentify = harness.ram.readBytes(
+            at: NVMeHarness.Layout.adminCompletion, count: 16
+        )
+        _ = harness.identify(cns: 1, buffer: NVMeHarness.Layout.identify)
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.adminCompletion, count: 16)
+                == beforeIdentify)
+
+        // The host takes EN to zero but leaves SHN at 01b.
+        harness.write(NVMeHarness.Register.configuration, UInt64(1 << 14))
+        #expect(harness.readStatus() == 0)
+
+        // Re-enabling with SHN still 01b is not a 0b00 → non-zero transition,
+        // so no shutdown runs: the admin queue comes back and the controller
+        // stays at SHST = 00b.
+        harness.enable(shutdown: 1)
+        #expect(harness.readStatus() == 0b01)
+        let identify = harness.identify(cns: 1, buffer: NVMeHarness.Layout.identify)
+        #expect(identify.succeeded)
+
+        // Queues can be created again and they survive a later configuration
+        // write that keeps SHN non-zero.
+        let recreated = harness.createIOQueues()
+        #expect(recreated.submissionCompletion.succeeded)
+        var recreatedQueue = recreated.submission
+        harness.write(
+            NVMeHarness.Register.configuration, UInt64(1 | (1 << 14) | (6 << 16) | (4 << 20))
+        )
+        #expect(harness.readStatus() == 0b01)
+        let completion = harness.submitIO(
+            harness.readBlocks(
+                commandID: 1, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &recreatedQueue, completionIndex: 0
+        )
+        #expect(completion.succeeded)
+
+        // Clearing SHN and setting it again is a fresh request, so the shutdown
+        // runs and the queues are deleted.
+        harness.write(NVMeHarness.Register.configuration, UInt64(1 | (6 << 16) | (4 << 20)))
+        #expect(harness.readStatus() == 0b01)
+        harness.write(
+            NVMeHarness.Register.configuration, UInt64(1 | (1 << 14) | (6 << 16) | (4 << 20))
+        )
+        #expect((harness.readStatus() >> 2) & 0x3 == 2)
+
+        let before = harness.ram.readBytes(at: NVMeHarness.Layout.ioCompletion, count: 32)
+        _ = harness.submitIO(
+            harness.readBlocks(
+                commandID: 2, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &recreatedQueue, completionIndex: 1
+        )
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.ioCompletion, count: 32) == before)
+    }
+
+    @Test("A non-zero SHN written over another non-zero SHN is not a new request")
+    func shutdownIgnoresShnChange() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.bringUp()
+
+        // 00b → 01b shuts down.
+        harness.write(NVMeHarness.Register.configuration, UInt64(1 | (1 << 14) | (6 << 16) | (4 << 20)))
+        #expect((harness.readStatus() >> 2) & 0x3 == 2)
+
+        // 01b → 10b does not start from 00b, so it is not a shutdown request and
+        // the completed state is left as it is.
+        harness.write(NVMeHarness.Register.configuration, UInt64(1 | (2 << 14) | (6 << 16) | (4 << 20)))
+        #expect((harness.readStatus() >> 2) & 0x3 == 2)
+        #expect(harness.isReady)
     }
 }
 
