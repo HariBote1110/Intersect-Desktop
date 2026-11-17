@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4-research-xhci-pmu.md](v4-research-xhci-pmu.md) — 調査: 最小の xHCI（HID・BOT の CD-ROM）と PMU（EL2 無効 + PMUVer=0 + RAZ/WI を採る）
 - [v4-flash-direct-map.md](v4-flash-direct-map.md) — 設計: vars フラッシュを read-array の間だけ読み取り専用でマップし、データアボートを減らす
 - [v4-design.md](v4-design.md) — V4 設計: Windows Setup までの段階（V4a fw_cfg+ACPI+SMBIOS+MSI 〜 V4f）
 - [v4-interfaces.md](v4-interfaces.md) — V4a 部品間インターフェース（固定）
