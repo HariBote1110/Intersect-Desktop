@@ -1039,7 +1039,7 @@ struct QEMULaunchPlannerValueTests {
         #expect(paths.qemuSystem.path == "/opt/homebrew/bin/qemu-system-aarch64")
         #expect(paths.swtpm.path == "/opt/homebrew/bin/swtpm")
         #expect(paths.firmwareCode.path == "/opt/homebrew/share/qemu/edk2-aarch64-code.fd")
-        #expect(paths.firmwareVarsTemplate.path == "/opt/homebrew/share/qemu/edk2-aarch64-vars.fd")
+        #expect(paths.firmwareVarsTemplate.path == "/opt/homebrew/share/qemu/edk2-arm-vars.fd")
     }
 
     @Test("launch options default to no media, ramfb, no clipboard and a paused start")
