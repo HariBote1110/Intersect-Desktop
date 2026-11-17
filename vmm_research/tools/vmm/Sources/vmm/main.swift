@@ -642,10 +642,11 @@ private func printUsage() {
       --screenshot <path>  write the ramfb frame as a PNG to this path when the VMM
                            stops and whenever SIGUSR1 arrives (firmware mode)
       --nvme <file>        raw image exposed as an NVMe namespace (/dev/nvme0n1) in
-                           PCI slot 2, driven over MSI-X
+                           PCI slot 2, MSI-X with an INTx fallback
       --nvme-readonly      open the NVMe image read only
       --usb-cdrom <iso>    expose a read only ISO image as a USB CD-ROM
-                           (/dev/sr0) on PCI slot 3, driven over MSI-X
+                           (/dev/sr0) on PCI slot 3, MSI-X with an INTx fallback
+                           (DT boots, which publish no MSI frame, use INTx)
       --usb-input          attach a USB boot keyboard and an absolute pointer
                            tablet to the same xHCI controller (terminal input
                            feeds the keyboard)
@@ -1945,10 +1946,10 @@ private func main() {
     if options.usbCDROMPath != nil || options.usbInput {
         let controller = XHCIController(memory: memory)
 
-        // One vector of the GICv2m frame is enough: the controller has a single
-        // interrupter. NVMe owns vector 0 (INTID 80), so xHCI takes the next
-        // one when both are present. Both lie inside 80...143 and the wired
-        // SPIs (33...38) are below.
+        // The guest picks the vector and INTID when it programs the MSI-X
+        // table; the numbers below only say which of the GICv2m frame's vectors
+        // the model expects it to choose (NVMe first, xHCI next when both are
+        // present), so the log can be compared against the guest's choice.
         let vector = nvmeDescriptor >= 0 ? UInt32(1) : UInt32(0)
         let intid = msiINTIDBase + vector
         controller.connectMSI { address, data in
@@ -1961,8 +1962,11 @@ private func main() {
         }
         pciBridge.attach(controller, slot: 3)
 
-        // Every device sits on a USB 2 high speed root port, the only speed the
-        // model implements. Port 1 keyboard, 2 tablet, 3 CD-ROM.
+        // Every device sits on a USB 2 root port. The model's keyboard and
+        // tablet are full speed devices (the guest reports `full-speed`), and a
+        // USB 2 port accepts them, so the port is described by its generation
+        // and not by the link speed of the device behind it.
+        // Port 1 keyboard, 2 tablet, 3 CD-ROM.
         var port = 1
         if options.usbInput {
             let keyboard = USBKeyboard()
@@ -1972,8 +1976,8 @@ private func main() {
             usbKeyboard = keyboard
             usbTablet = tablet
             port = 3
-            print("[v2] usb: keyboard on port 1, absolute pointer tablet on port 2"
-                  + " (USB 2 high speed, HID)")
+            print("[v2] usb: keyboard on port 1 (full speed), absolute pointer"
+                  + " tablet on port 2 (full speed), HID")
         }
         if let isoPath = options.usbCDROMPath {
             // Read only: the ISO is never written to. SCSICDROM through
@@ -2006,7 +2010,8 @@ private func main() {
         }
         usbController = controller
         print("[v2] xhci: PCI slot 3, one \(XHCIController.barSize) byte BAR,"
-              + " MSI-X vector \(vector) (INTID \(intid)),"
+              + " MSI-X (expected vector \(vector), INTID \(intid); the guest"
+              + " chooses the table entry),"
               + " \(XHCIController.portCount) USB 2 ports")
     }
 
@@ -2178,13 +2183,17 @@ private func installSignalHandlers() {
 /// Ctrl-] (0x1D) asks the VMM to stop.
 ///
 /// With `--usb-input` the same bytes are also pressed on the USB keyboard, so a
-/// key reaches edk2's USB console as well as its serial console. Each key is
-/// pressed and released so that the next one arrives as a fresh report; a short
-/// pause leaves room for the guest's interrupt endpoint to collect it.
+/// key reaches edk2's USB console as well as its serial console. A
+/// `TerminalKeyDecoder` folds the escape sequences a terminal sends for the
+/// arrow and editing keys, so one arrow press arrives as one key instead of
+/// Escape, `[` and a shifted letter. Each key is pressed and released so that
+/// the next one arrives as a fresh report; a short pause leaves room for the
+/// guest's interrupt endpoint to collect it.
 private func readStandardInput(pl011: PL011, keyboard: USBKeyboard?) {
     defer { restoreTerminal() }
 
     var buffer = [UInt8](repeating: 0, count: 256)
+    var decoder = TerminalKeyDecoder()
     readLoop: while !control.shouldExit && signalReceived == 0 {
         var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
         let ready = poll(&descriptor, 1, 100)
@@ -2202,6 +2211,12 @@ private func readStandardInput(pl011: PL011, keyboard: USBKeyboard?) {
         }
         for index in 0 ..< count {
             let byte = buffer[index]
+            // One key press takes tens of milliseconds, so an exit request or a
+            // Ctrl-] that arrives mid-chunk has to be seen between keys rather
+            // than after the whole burst.
+            if control.shouldExit || signalReceived != 0 {
+                break readLoop
+            }
             if byte == 0x1d {
                 FileHandle.standardError.write(Data("[v2] Ctrl-] received, stopping\n".utf8))
                 control.requestExit()
@@ -2215,21 +2230,27 @@ private func readStandardInput(pl011: PL011, keyboard: USBKeyboard?) {
             }
             control.noteInput()
             pl011.receive(byte)
-            if let keyboard { pressOnKeyboard(byte, keyboard: keyboard) }
+            if let keyboard, let key = decoder.feed(byte) {
+                pressOnKeyboard(key, keyboard: keyboard)
+            }
+        }
+        // The chunk ends here: a lone Escape now confirms, and an unfinished
+        // sequence waits for the next chunk.
+        if let keyboard, let key = decoder.flush() {
+            pressOnKeyboard(key, keyboard: keyboard)
         }
     }
 }
 
-/// Types one terminal byte on the USB keyboard as a press followed by a
-/// release, with shift held around characters that need it.
+/// Types one key on the USB keyboard as a press followed by a release, with
+/// shift held around characters that need it.
 ///
 /// The keyboard queue holds state *changes*, so pressing without releasing
 /// would leave the key down and the same character could not be typed twice.
-/// The USB 2 high speed interrupt interval is cosmetic in this model (the
-/// guest's TD is completed by the data-ready callback), so the pause is only
-/// there to let the guest collect both reports before the next key.
-private func pressOnKeyboard(_ byte: UInt8, keyboard: USBKeyboard) {
-    guard let key = USBKeymap.key(for: byte) else { return }
+/// The interrupt interval is cosmetic in this model (the guest's TD is
+/// completed by the data-ready callback), so the pause is only there to let the
+/// guest collect both reports before the next key.
+private func pressOnKeyboard(_ key: USBKeymap.Key, keyboard: USBKeyboard) {
     if key.shift { keyboard.keyDown(usage: USBKeymap.leftShift) }
     keyboard.keyDown(usage: key.usage)
     usleep(20_000)
