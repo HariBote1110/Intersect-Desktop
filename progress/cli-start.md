@@ -2,8 +2,8 @@
 
 ## Decision
 
-- `intersect start <name> [--install-media <iso>]... [--graphics ramfb|virtio-gpu] [--clipboard]` を足す。Windows ARM（`guest == .windowsARM`）の VM を QEMU バックエンドで起動し、終わるまで前面で待つ。
-- Linux（VZ）の起動は、VZ の起動単位を作るときに足す。今は終了コード 69 で `starting Linux guests is not implemented yet` を出す。
+- `intersect start <name> [--install-media <iso>]... [--graphics ramfb|virtio-gpu] [--clipboard]` を足す。`backend == .qemu` の VM（スキーマ v2。v1 の Windows ARM も既定値で qemu）を起動し、終わるまで前面で待つ。
+- `backend == .vz` は VZ の起動単位を作るときに足す。今は終了コード 69 で `starting Linux guests is not implemented yet`。`backend == .intersect` は 69 で `the Intersect VMM backend is not available yet`（2026-11-17、スキーマ v2 に合わせて guest ではなく backend で振り分けに変更）
 - 起動の中身は `IntersectCLI` の `StartCommand`（新規）に置き、外部とのやりとりは `VMRunnerFactory` で差し替えられるようにする。テストでは偽物を使い、実際の QEMU は起動しない。
 - `IntersectCLI` が `IntersectQEMU` に依存するようにする（Package.swift の target と testTarget の依存に足す）。
 

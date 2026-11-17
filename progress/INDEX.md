@@ -1,5 +1,6 @@
 # progress 索引
 
+- [vdagent-clipboard.md](vdagent-clipboard.md) — VD_AGENT のホスト側（IntersectAgent。チャンクの組み立てとクリップボードの状態機械）
 - [research-windows-clipboard.md](research-windows-clipboard.md) — 調査: Windows のクリップボード（Phase A は qemu-vdagent + Cocoa、その先は VD_AGENT のホスト側を自前で）
 - [research-windows-network.md](research-windows-network.md) — 調査: Windows ゲストのネットワーク（QEMU は slirp + virtio-net、自作 VMM は USB CDC-NCM + libslirp → virtio-net）
 - [research-windows-shared-folder.md](research-windows-shared-folder.md) — 調査: Windows ゲストの共有フォルダ（Phase A は macOS のファイル共有の SMB、自作 VMM では内蔵 virtio-fs）

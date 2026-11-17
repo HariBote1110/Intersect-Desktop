@@ -14,7 +14,7 @@
 
 すべてリトルエンディアン、詰めて並べる。
 
-- 枠: `VDIChunkHeader { u32 port; u32 size }`（ホスト→ゲストは port 1、ゲスト→ホストは port 2）の中に `VDAgentMessage { u32 protocol = 1; u32 type; u64 opaque = 0; u32 size; data }`。1 チャンクのデータは 1024 バイト以下に分ける（QEMU と同じ）。受け取る側は組み立て直す（上限は 1 MiB 程度）
+- 枠: `VDIChunkHeader { u32 port; u32 size }`。port はメッセージの**宛先側**を表し、クライアント（＝ホストのアプリ）とエージェントの間のやりとりは行きも帰りも `VDP_CLIENT_PORT`（1）。`VDP_SERVER_PORT`（2）は SPICE サーバ宛て（調査報告の「ゲスト→ホストは port 2」は誤りと判断。実装時に QEMU の ui/vdagent.c の挙動で確かめる）の中に `VDAgentMessage { u32 protocol = 1; u32 type; u64 opaque = 0; u32 size; data }`。1 チャンクのデータは 1024 バイト以下に分ける（QEMU と同じ）。受け取る側は組み立て直す（上限は 1 MiB 程度）
 - `ANNOUNCE_CAPABILITIES`（6）: `{ u32 request; u32 caps[] }`。ポートが開いたらホストが request = 1 で送り、request = 1 を受けたら request = 0 で返す。ホストが名乗るのは `CLIPBOARD_BY_DEMAND`（bit 5）だけ（必要なら `MAX_CLIPBOARD` bit 10）。`CLIPBOARD`（bit 3、古い押し付け型）と `CLIPBOARD_SELECTION`（bit 6）は名乗らない
 - `CLIPBOARD_GRAB`（7）: `u32 types[]`（テキストは `UTF8_TEXT` = 1）。コピーした側が所有を宣言する（中身は送らない）
 - `CLIPBOARD_REQUEST`（8）: `{ u32 type }`。貼り付ける側が所有者に中身を求める
