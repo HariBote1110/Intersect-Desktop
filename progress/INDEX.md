@@ -1,5 +1,6 @@
 # progress 索引
 
+- [research-windows-shared-folder.md](research-windows-shared-folder.md) — 調査: Windows ゲストの共有フォルダ（Phase A は macOS のファイル共有の SMB、自作 VMM では内蔵 virtio-fs）
 - [cli-start.md](cli-start.md) — `intersect start`（QEMU で Windows VM を前面で動かす。Ctrl-C で電源ボタン、2 回目で強制停止）
 - [qemu-process-controller.md](qemu-process-controller.md) — QEMU の子プロセス制御（swtpm → qemu → QMP、ロック、停止の手順）
 - [research-x86-windows.md](research-x86-windows.md) — 調査: Rosetta 縮小後の x86 Windows（Prism・TCG・FEX・TSO）
