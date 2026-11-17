@@ -8,19 +8,24 @@ import Foundation
 ///
 /// Framing owned here:
 ///
-/// - the configuration bundle (communication interface with the CDC functional
-///   descriptors, data interface with alternate 0/1 and one bulk pair),
+/// - the configuration bundle (interface association, communication interface
+///   with the CDC functional descriptors, data interface with alternate 0/1 and
+///   one bulk pair),
 /// - the NCM class requests of NCM 1.0 §6.2 (NTB parameters, NTB format, input
 ///   size, Ethernet packet filter),
 /// - the two connection notifications of CDC 1.2 §6.3.1/§6.3.2,
-/// - the 16-bit NTB (NTH16 + NDP16) both directions, including the OUT
-///   reassembly rule: the controller hands over one USB packet at a time, so a
-///   transfer ends at a short packet (or a zero-length packet when the NTB size
-///   is a multiple of 512) or when `dwNtbOutMaxSize` is reached.
+/// - the 16-bit NTB (NTH16 + NDP16) both directions. The controller hands over
+///   one transfer request block at a time, and a TRB may hold any number of
+///   bytes, so an outgoing NTB ends where its own NTH16 `wBlockLength` says it
+///   ends, never at a packet boundary. A transfer shorter than a full packet is
+///   also taken as the end of the block, and a header whose block length is
+///   impossible discards what was buffered.
 ///
 /// Windows' UsbNcm driver selects alternate setting 1 of the data interface with
-/// SET_INTERFACE before it sends or accepts a single frame, so alternate 0 keeps
-/// both bulk pipes stalled and the notification pipe silent.
+/// SET_INTERFACE before it sends or accepts a single frame. While alternate 0 is
+/// selected both bulk pipes draw no data (a NAK: `.notReady` outwards, `.noData`
+/// inwards) rather than stalling, because a host may already have a transfer
+/// request queued when it toggles the alternate setting.
 ///
 /// The queue towards the guest is filled from the host's I/O thread, so every
 /// piece of mutable state sits behind one lock; `onTransmit` runs on the vCPU
@@ -40,7 +45,10 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         static let manufacturer: UInt8 = 1
         static let product: UInt8 = 2
         /// iMACAddress of the Ethernet Networking functional descriptor. NCM
-        /// gives it as twelve upper-case hex digits of the *host* MAC.
+        /// inherits CDC ECM §5.4: the twelve upper-case hex digits of the
+        /// *device's own* MAC, which both cdc_ncm and UsbNcm.sys adopt as the
+        /// guest adapter's address. Reporting the host-side peer here would make
+        /// the guest originate frames with the address of its own peer.
         static let macAddress: UInt8 = 3
     }
 
@@ -116,11 +124,18 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
 
     // MARK: - Public state
 
-    /// The MAC address the guest sees on its adapter (the device's own address).
+    /// The MAC address the guest sees on its adapter (the device's own address),
+    /// reported as iMACAddress.
     public let guestMACAddress: [UInt8]
-    /// The MAC address of the host side of the link; this is what iMACAddress
-    /// reports, because the guest sends frames to it.
+    /// The MAC address of the host side of the link. It is *not* the adapter
+    /// address of the guest: the guest's NIC would then originate frames with
+    /// the address of its own peer.
     public let hostMACAddress: [UInt8]
+
+    /// Fallback guest address for callers that do not care: a locally
+    /// administered unicast address (the 0x02 bit marks it as such), so it can
+    /// never collide with a globally assigned one.
+    public static let defaultGuestMACAddress: [UInt8] = [0x02, 0x00, 0x5A, 0x4E, 0x43, 0x4E]
 
     /// Guest-to-host frames: one call per Ethernet frame of an accepted NTB.
     /// Read under the device lock, because it is invoked from the vCPU thread
@@ -197,9 +212,11 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
 
     // MARK: - Init
 
-    /// `guestMACAddress` is the adapter address inside the guest,
-    /// `hostMACAddress` the peer address advertised in iMACAddress.
-    public init(guestMACAddress: [UInt8], hostMACAddress: [UInt8]) {
+    /// `guestMACAddress` is the adapter address inside the guest, reported as
+    /// iMACAddress; `hostMACAddress` the peer address on the host side, which
+    /// only the caller's bridging/NAT layer needs.
+    public init(guestMACAddress: [UInt8] = USBNCMDevice.defaultGuestMACAddress,
+                hostMACAddress: [UInt8] = [0x02, 0x00, 0x5A, 0x4E, 0x43, 0x4D]) {
         precondition(guestMACAddress.count == 6, "an Ethernet MAC address is six bytes")
         precondition(hostMACAddress.count == 6, "an Ethernet MAC address is six bytes")
         self.guestMACAddress = guestMACAddress
@@ -210,13 +227,15 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
 
     public var speed: USBSpeed { .highSpeed }
 
-    /// Eighteen-byte device descriptor: USB 2.00, class information at the
-    /// interface level, 64-byte EP0 packets, development VID/PID.
+    /// Eighteen-byte device descriptor: USB 2.00, Miscellaneous / Common Class /
+    /// Interface Association at the device level (which is what makes Windows
+    /// load usbccgp and hand the collection to UsbNcm.sys), 64-byte EP0 packets,
+    /// development VID/PID.
     public var deviceDescriptor: [UInt8] {
         [
             0x12, 0x01,             // bLength, DEVICE
             0x00, 0x02,             // bcdUSB 2.00
-            0x02, 0x00, 0x00,       // class 02h: communications device class
+            0xEF, 0x02, 0x01,       // class EFh: misc, common class, IAD
             0x40,                   // bMaxPacketSize0 64
             0x09, 0x12,             // idVendor 0x1209
             0x01, 0x00,             // idProduct 0x0001
@@ -226,19 +245,24 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         ]
     }
 
-    /// The whole configuration bundle: configuration, the communication
-    /// interface with its four functional descriptors and the notification
-    /// endpoint, then both alternate settings of the data interface
-    /// (9 + 45 + 32 = 86 bytes).
+    /// The whole configuration bundle: configuration, the interface association
+    /// of the two CDC-NCM interfaces, the communication interface with its four
+    /// functional descriptors and the notification endpoint, then both
+    /// alternate settings of the data interface (9 + 8 + 45 + 32 = 94 bytes).
     public func configurationDescriptor(_ index: UInt8) -> [UInt8]? {
         guard index == 0 else { return nil }
         return [
-            0x09, 0x02, 0x56, 0x00, // CONFIGURATION, wTotalLength 86
+            0x09, 0x02, 0x5E, 0x00, // CONFIGURATION, wTotalLength 94
             0x02,                   // bNumInterfaces
             0x01,                   // bConfigurationValue
             0x00,                   // iConfiguration
             0x80,                   // bus powered
             0x32,                   // 100 mA
+
+            // Interface association (USB ECN, 0x0B): interfaces 0 and 1 form one
+            // NCM function. bFunctionClass/SubClass are what usbncm.inf matches
+            // on the interface-collection node.
+            0x08, 0x0B, 0x00, 0x02, 0x02, 0x0D, 0x00, 0x00,
 
             // Communication interface 0: class 02h, subclass 0Dh (NCM), protocol 00h.
             0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x0D, 0x00, 0x00,
@@ -277,7 +301,7 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         case StringIndex.product:
             return Self.stringDescriptor("Intersect USB NCM")
         case StringIndex.macAddress:
-            return Self.stringDescriptor(Self.macString(hostMACAddress))
+            return Self.stringDescriptor(Self.macString(guestMACAddress))
         default:
             return nil
         }
@@ -499,11 +523,13 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
     }
 
     /// The ten-byte DEVICE_QUALIFIER of a high-speed device (USB 2.0 §9.6.2).
+    /// The class triple has to repeat the device descriptor's, because a host
+    /// matches the qualifier against the device, not against a configuration.
     private var deviceQualifier: [UInt8] {
         [
             0x0A, 0x06,             // bLength, DEVICE_QUALIFIER
             0x00, 0x02,             // bcdUSB 2.00
-            0x02, 0x00, 0x00,       // class 02h
+            0xEF, 0x02, 0x01,       // Miscellaneous, Common Class, IAD
             0x40,                   // bMaxPacketSize0 64
             0x01,                   // bNumConfigurations
             0x00                    // bReserved
@@ -545,36 +571,110 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
 
     // MARK: - Bulk OUT: guest to host
 
+    /// Take one OUT transfer. The controller hands over whole transfer request
+    /// blocks of any length, so the block boundary is the `wBlockLength` of the
+    /// NTH16 — never a USB packet boundary.
+    ///
+    /// The block ends as soon as the buffered bytes reach `wBlockLength`, which
+    /// is what a TRB-aligned host needs; one transfer may also carry several
+    /// complete blocks back to back, and bytes that cannot start another NTH16
+    /// are the host's padding and are dropped. A header whose block length is
+    /// impossible discards what was buffered instead of wedging the pipe.
+    ///
+    /// A transfer shorter than a full packet, or a zero-length one, is also
+    /// taken as the end of the block: that is how a host that pads its transfer
+    /// signals the end, and it keeps a header whose length lied from holding
+    /// the pipe forever. The cost is that a host splitting one block into
+    /// several TRBs shorter than `Length.packet` would be cut short; the target
+    /// hosts send either 512-byte multiples or one large transfer, so this is
+    /// the lesser evil.
     public func endpointOut(address: UInt8, data: [UInt8]) -> USBOutResult {
         guard address == Endpoint.bulkOut else { return .stalled }
 
-        var complete: [UInt8]?
+        var completed: [[UInt8]] = []
+        var dropped = 0
 
         lock.lock()
         guard altSetting == 1 else {
+            // Alternate 0 draws no bandwidth: a NAK, not a halt. A bulk TD may
+            // already be queued when the host toggles the alternate setting.
             lock.unlock()
-            return .stalled
+            return .notReady
         }
-        if data.isEmpty {
-            // A zero-length packet only terminates a transfer that ended on a
-            // packet boundary; on its own it carries nothing.
-            if !outBuffer.isEmpty {
-                complete = outBuffer
-                outBuffer = []
-            }
-        } else {
+        if !data.isEmpty {
             outBuffer.append(contentsOf: data)
-            if data.count < Length.packet || outBuffer.count >= Length.maximumNTB {
-                complete = outBuffer
+        }
+
+        // Every complete block the buffer holds leaves now. `consumedBlock`
+        // remembers whether this call already gave up a block, because what
+        // follows one may be the host's padding rather than another block.
+        var consumedBlock = false
+        while outBuffer.count >= Length.ntbHeader {
+            guard Array(outBuffer[0..<4]) == Signature.nth16 else {
+                // Not an NTH16, so its length field means nothing and the rest
+                // of the transfer cannot be resynchronised. Before any block
+                // was handed over this is garbage worth reporting; after one it
+                // is the padding up to the host's transfer granularity.
+                if !consumedBlock {
+                    completed.append(outBuffer)
+                }
+                outBuffer = []
+                break
+            }
+            let blockLength = Int(Self.littleEndian16(outBuffer, at: 8))
+            guard blockLength >= Length.ntbHeader,
+                  blockLength <= Length.maximumNTB else {
+                // A block this device accepts can never have this length, so
+                // the header is lying and keeping it would wedge the pipe.
+                if !consumedBlock { dropped += 1 }
+                outBuffer = []
+                break
+            }
+            guard outBuffer.count >= blockLength else { break }
+            completed.append(Array(outBuffer[0..<blockLength]))
+            outBuffer.removeFirst(blockLength)
+            consumedBlock = true
+            // Bytes too few to hold a header, and that cannot start one, are
+            // the host's padding, not the beginning of another block.
+            if !Self.isHeaderPrefix(outBuffer) { outBuffer = [] }
+        }
+
+        // A zero-length packet, or a transfer shorter than a full packet, is
+        // also the host's own end-of-transfer signal: a block length that lied
+        // must not wedge the pipe, so what is buffered leaves now and the
+        // parser rejects the short block. The exception is an incomplete
+        // header: NCM 1.0 needs its twelve NTH16 bytes before the length can be
+        // read, so a prefix of the signature waits for the transfer that
+        // completes it, and anything else is dropped as padding.
+        //
+        // This only applies while the call has not already handed over a block:
+        // after one, its remaining bytes belong to the next block, which the
+        // following transfer completes.
+        if !consumedBlock && (data.isEmpty || data.count < Length.packet) {
+            if outBuffer.count >= Length.ntbHeader {
+                completed.append(outBuffer)
+                outBuffer = []
+            } else if !Self.isHeaderPrefix(outBuffer) {
                 outBuffer = []
             }
+        } else if outBuffer.count < Length.ntbHeader && !Self.isHeaderPrefix(outBuffer) {
+            outBuffer = []
         }
+
+        droppedNTBCount += dropped
         lock.unlock()
 
-        if let ntb = complete {
+        for ntb in completed {
             deliver(ntb)
         }
         return .accepted
+    }
+
+    /// True when the bytes could still become the NTH16 signature: empty, or a
+    /// prefix of it.
+    private static func isHeaderPrefix(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count < Signature.nth16.count else { return Array(bytes[0..<4]) == Signature.nth16 }
+        return bytes == Array(Signature.nth16[0..<bytes.count])
     }
 
     /// Parse one complete NTB16 and hand its frames to `onTransmit`. A malformed
@@ -672,7 +772,10 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         case Endpoint.bulkIn:
             lock.lock()
             defer { lock.unlock() }
-            guard altSetting == 1 else { return .stalled }
+            // Alternate 0 draws no bandwidth: a NAK keeps a bulk TD that was
+            // already queued pending instead of halting the endpoint, which is
+            // what a real device does while its alternate setting is 0.
+            guard altSetting == 1 else { return .noData }
             guard let ntb = nextNTBLocked() else { return .noData }
             return .data(ntb)
 
@@ -684,28 +787,38 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
     /// Pack as many queued frames as fit into one NTB16 of at most
     /// `dwNtbInMaxSize` bytes. Datagrams start on four-byte boundaries, which is
     /// what wNdpInAlignment promises.
+    ///
+    /// A frame that cannot fit even on its own is dropped and counted rather
+    /// than sent in an oversized block: the host discards any NTB larger than
+    /// the size it negotiated, so sending it would lose the frame silently
+    /// anyway, and the next frame may still fit.
     private func nextNTBLocked() -> [UInt8]? {
         guard !receiveQueue.isEmpty else { return nil }
 
         let maximum = min(Int(inputSize), Length.maximumNTB)
         var chosen: [[UInt8]] = []
         var dataLength = 0
-        for frame in receiveQueue {
+        var consumed = 0
+        var dropped = 0
+        while consumed < receiveQueue.count {
+            let candidate = receiveQueue[consumed]
             let count = chosen.count + 1
             let total = Length.ntbHeader + Length.ndpHeader
                 + Length.alignment * (count + 1)   // one entry per datagram, plus the terminator
-                + dataLength + align4(frame.count)
-            if total > maximum { break }
-            chosen.append(frame)
-            dataLength += align4(frame.count)
+                + dataLength + align4(candidate.count)
+            if total > maximum {
+                guard chosen.isEmpty else { break }
+                consumed += 1
+                dropped += 1
+                continue
+            }
+            chosen.append(candidate)
+            dataLength += align4(candidate.count)
+            consumed += 1
         }
-        // A single frame that cannot fit still has to go out: the host chose the
-        // size, and withholding it forever would stall the pipe.
-        if chosen.isEmpty {
-            chosen = [receiveQueue[0]]
-            dataLength = align4(receiveQueue[0].count)
-        }
-        receiveQueue.removeFirst(chosen.count)
+        receiveQueue.removeFirst(consumed)
+        droppedFrameCount += dropped
+        guard !chosen.isEmpty else { return nil }
 
         var bytes = Signature.nth16
         let ndpLength = Length.ndpHeader + Length.alignment * (chosen.count + 1)
