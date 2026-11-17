@@ -77,6 +77,15 @@ private let pcieMMIOBase: UInt64 = 0x1000_0000
 private let pcieMMIOSize: UInt64 = 0x2f00_0000
 /// First SPI number used for INTx (INTID 35 for slot 0 pin A).
 private let pcieINTxSPIBase: UInt32 = 3
+/// V4d integration aid. When the environment variable `VMM_TRACE_XHCI` is set,
+/// every access to the xHCI controller's 16 KiB BAR is logged. The BAR address
+/// is not configured here: the guest assigns it, so the address is captured
+/// from the guest's write to the slot 3 BAR register (see `traceXHCIConfigWrite`).
+/// Both Linux's `xhci-hcd` and edk2's `XhciDxe` drive the controller through
+/// this window, so one window is enough to watch either guest.
+nonisolated(unsafe) private var xhciTraceBase: UInt64?
+/// Set once from the environment so the hot MMIO path only reads a `Bool`.
+nonisolated(unsafe) private var xhciTraceEnabled = false
 
 private let kernelLoadOffset: UInt64 = 0x20_0000
 private let initrdAlignment: UInt64 = 0x20_0000
@@ -105,6 +114,17 @@ private func hex(_ value: UInt64) -> String {
 
 private func hex32(_ value: UInt32) -> String {
     String(format: "0x%08x", value)
+}
+
+/// Decodes a guest write to the xHCI controller's BAR register.
+///
+/// The controller is PCI slot 3, function 0, BAR 0, so its BAR register is at
+/// ECAM bus 0 / device 3 / function 0 offset 0x10: `pcieECAMBase + (3 << 15) + 0x10`.
+/// A write that covers the whole dword carries the new base address; the size
+/// probe (`0xFFFF_FFFF`) has no address and is ignored.
+private func xhciBARAddress(from value: UInt64) -> UInt64? {
+    let address = value & 0xFFFF_FFF0
+    return address == 0 || address == 0xFFFF_FFF0 ? nil : address
 }
 
 private func check(_ name: String, _ result: hv_return_t) {
@@ -592,6 +612,10 @@ private struct Options {
     var nvmePath: String?
     /// `--nvme-readonly`: open the NVMe backing file read only.
     var nvmeReadOnly = false
+    /// `--usb-cdrom <iso>`: expose the image as a USB mass storage CD-ROM.
+    var usbCDROMPath: String?
+    /// `--usb-input`: attach a USB keyboard and an absolute pointer tablet.
+    var usbInput = false
 }
 
 private func printUsage() {
@@ -601,6 +625,7 @@ private func printUsage() {
            v2 --firmware <code.fd> --vars <file> [--memory-mib <n>] [--no-acpi]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
+              [--usb-cdrom <iso>] [--usb-input]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -619,6 +644,11 @@ private func printUsage() {
       --nvme <file>        raw image exposed as an NVMe namespace (/dev/nvme0n1) in
                            PCI slot 2, driven over MSI-X
       --nvme-readonly      open the NVMe image read only
+      --usb-cdrom <iso>    expose a read only ISO image as a USB CD-ROM
+                           (/dev/sr0) on PCI slot 3, driven over MSI-X
+      --usb-input          attach a USB boot keyboard and an absolute pointer
+                           tablet to the same xHCI controller (terminal input
+                           feeds the keyboard)
       --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
@@ -679,6 +709,10 @@ private func parseOptions() -> Options {
             options.nvmePath = value()
         case "--nvme-readonly":
             options.nvmeReadOnly = true
+        case "--usb-cdrom":
+            options.usbCDROMPath = value()
+        case "--usb-input":
+            options.usbInput = true
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -1138,6 +1172,12 @@ private struct Devices: @unchecked Sendable {
     let fwCfg: FwCfg?
     let memory: GuestMemory
     let firmwareMode: Bool
+    /// V4d. Kept here so the controller and the input devices outlive the
+    /// start-up scope; the USB devices are created and attached before the
+    /// vCPUs start and are only touched afterwards from the input thread.
+    let usbController: XHCIController?
+    let usbKeyboard: USBKeyboard?
+    let usbTablet: USBTablet?
 }
 
 // MARK: - Register helpers
@@ -1898,6 +1938,84 @@ private func main() {
     }
 
     var blockBackend: VirtioBlockBackend?
+    var usbController: XHCIController?
+    var usbKeyboard: USBKeyboard?
+    var usbTablet: USBTablet?
+    var usbCDROMDescriptor: Int32 = -1
+    if options.usbCDROMPath != nil || options.usbInput {
+        let controller = XHCIController(memory: memory)
+
+        // One vector of the GICv2m frame is enough: the controller has a single
+        // interrupter. NVMe owns vector 0 (INTID 80), so xHCI takes the next
+        // one when both are present. Both lie inside 80...143 and the wired
+        // SPIs (33...38) are below.
+        let vector = nvmeDescriptor >= 0 ? UInt32(1) : UInt32(0)
+        let intid = msiINTIDBase + vector
+        controller.connectMSI { address, data in
+            let result = hv_gic_send_msi(address, data)
+            if result != 0 {
+                FileHandle.standardError.write(Data(("ERROR: hv_gic_send_msi(address "
+                    + hex(address) + ", intid \(data)) failed with "
+                    + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+            }
+        }
+        pciBridge.attach(controller, slot: 3)
+
+        // Every device sits on a USB 2 high speed root port, the only speed the
+        // model implements. Port 1 keyboard, 2 tablet, 3 CD-ROM.
+        var port = 1
+        if options.usbInput {
+            let keyboard = USBKeyboard()
+            let tablet = USBTablet()
+            controller.attach(keyboard, port: 1)
+            controller.attach(tablet, port: 2)
+            usbKeyboard = keyboard
+            usbTablet = tablet
+            port = 3
+            print("[v2] usb: keyboard on port 1, absolute pointer tablet on port 2"
+                  + " (USB 2 high speed, HID)")
+        }
+        if let isoPath = options.usbCDROMPath {
+            // Read only: the ISO is never written to. SCSICDROM through
+            // USBMassStorageBOT gives the guest a plain SCSI CD-ROM.
+            let descriptor = open(isoPath, O_RDONLY)
+            guard descriptor >= 0 else {
+                fail("cannot open \(isoPath): errno \(errno)")
+            }
+            var status = stat()
+            guard fstat(descriptor, &status) == 0 else {
+                close(descriptor)
+                fail("fstat on \(isoPath) failed")
+            }
+            guard (status.st_mode & S_IFMT) == S_IFREG else {
+                close(descriptor)
+                fail("--usb-cdrom expects a regular file, \(isoPath) is not one")
+            }
+            do {
+                let media = try SCSICDROM(fileDescriptor: descriptor)
+                let bot = USBMassStorageBOT(media: media)
+                controller.attach(bot, port: port)
+                usbCDROMDescriptor = descriptor
+                print("[v2] usb-cdrom: \(isoPath) \(status.st_size / 1024) KiB"
+                      + " (\(status.st_size / Int64(SCSICDROM.sectorSize)) sectors of"
+                      + " \(SCSICDROM.sectorSize) bytes, read-only), port \(port)")
+            } catch {
+                close(descriptor)
+                fail("USB CD-ROM setup failed: \(error)")
+            }
+        }
+        usbController = controller
+        print("[v2] xhci: PCI slot 3, one \(XHCIController.barSize) byte BAR,"
+              + " MSI-X vector \(vector) (INTID \(intid)),"
+              + " \(XHCIController.portCount) USB 2 ports")
+    }
+
+    if ProcessInfo.processInfo.environment["VMM_TRACE_XHCI"] != nil {
+        xhciTraceEnabled = true
+        print("[v2] tracing the xHCI BAR: the guest's BAR assignment is logged,"
+              + " then every access to the \(hex(XHCIController.barSize)) byte window")
+    }
+
     if diskDescriptor >= 0 {
         do {
             let backend = try VirtioBlockBackend(fileDescriptor: diskDescriptor,
@@ -1917,7 +2035,9 @@ private func main() {
     let devices = Devices(pl011: pl011, pci: pciBridge, blockBackend: blockBackend,
                           diskDescriptor: diskDescriptor, flash: flash,
                           variableStore: variableStore, rtc: rtc, fwCfg: fwCfg, memory: memory,
-                          firmwareMode: firmwareMode)
+                          firmwareMode: firmwareMode,
+                          usbController: usbController, usbKeyboard: usbKeyboard,
+                          usbTablet: usbTablet)
 
     // -- 8. Threads -------------------------------------------------------
     makeTerminalRaw()
@@ -1942,7 +2062,7 @@ private func main() {
         vcpuThreads.append(thread)
     }
     let stdinThreadID = startThread {
-        readStandardInput(pl011: pl011)
+        readStandardInput(pl011: pl011, keyboard: devices.usbKeyboard)
     }
 
     // -- 9. Orchestrate ----------------------------------------------------
@@ -1977,6 +2097,9 @@ private func main() {
 
     if nvmeDescriptor >= 0 {
         close(nvmeDescriptor)
+    }
+    if usbCDROMDescriptor >= 0 {
+        close(usbCDROMDescriptor)
     }
 
     hv_vm_destroy()
@@ -2053,7 +2176,12 @@ private func installSignalHandlers() {
 
 /// Terminal input thread: raw byte stream into the PL011 receive FIFO.
 /// Ctrl-] (0x1D) asks the VMM to stop.
-private func readStandardInput(pl011: PL011) {
+///
+/// With `--usb-input` the same bytes are also pressed on the USB keyboard, so a
+/// key reaches edk2's USB console as well as its serial console. Each key is
+/// pressed and released so that the next one arrives as a fresh report; a short
+/// pause leaves room for the guest's interrupt endpoint to collect it.
+private func readStandardInput(pl011: PL011, keyboard: USBKeyboard?) {
     defer { restoreTerminal() }
 
     var buffer = [UInt8](repeating: 0, count: 256)
@@ -2087,8 +2215,27 @@ private func readStandardInput(pl011: PL011) {
             }
             control.noteInput()
             pl011.receive(byte)
+            if let keyboard { pressOnKeyboard(byte, keyboard: keyboard) }
         }
     }
+}
+
+/// Types one terminal byte on the USB keyboard as a press followed by a
+/// release, with shift held around characters that need it.
+///
+/// The keyboard queue holds state *changes*, so pressing without releasing
+/// would leave the key down and the same character could not be typed twice.
+/// The USB 2 high speed interrupt interval is cosmetic in this model (the
+/// guest's TD is completed by the data-ready callback), so the pause is only
+/// there to let the guest collect both reports before the next key.
+private func pressOnKeyboard(_ byte: UInt8, keyboard: USBKeyboard) {
+    guard let key = USBKeymap.key(for: byte) else { return }
+    if key.shift { keyboard.keyDown(usage: USBKeymap.leftShift) }
+    keyboard.keyDown(usage: key.usage)
+    usleep(20_000)
+    keyboard.keyUp(usage: key.usage)
+    if key.shift { keyboard.keyUp(usage: USBKeymap.leftShift) }
+    usleep(20_000)
 }
 
 // MARK: - vCPU thread
@@ -2516,11 +2663,28 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     if inECAM || inMMIOWindow {
         mmioStatistics.record(address, isWrite: isWrite == 1)
         if isWrite == 1 {
+            // The BAR assignment is what tells the tracer where the controller
+            // lives. Slot 3, function 0, BAR 0 is ECAM + (3 << 15) + 0x10.
+            if xhciTraceEnabled,
+               address == pcieECAMBase + (3 << 15) + 0x10,
+               width == 4,
+               let base = xhciBARAddress(from: transferValue()) {
+                xhciTraceBase = base
+                print("[v2] xhci BAR assigned at \(hex(base))..\(hex(base + XHCIController.barSize))")
+            }
+            if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
+                FileHandle.standardError.write(Data(("[xhci] W \(hex(address - base)) w\(width)"
+                    + " v=\(hex(transferValue()))\n").utf8))
+            }
             // A write to the configuration space of an unimplemented function
             // has no effect (PCI Express Base Specification, configuration
             // mechanisms); the bridge reports it by returning false.
             _ = devices.pci.mmioWrite(address: address, size: width, value: transferValue())
         } else if let value = devices.pci.mmioRead(address: address, size: width) {
+            if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
+                FileHandle.standardError.write(Data(("[xhci] R \(hex(address - base)) w\(width)"
+                    + " -> \(hex(value & valueMask))\n").utf8))
+            }
             storeResult(value & valueMask)
         } else {
             // A configuration read from an unimplemented function and a read
