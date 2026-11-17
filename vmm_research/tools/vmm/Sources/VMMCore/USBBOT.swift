@@ -110,11 +110,6 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     /// soon as the CSW has been handed to the host (BOT 1.0 §6.7).
     private var haltBothAfterStatus = false
 
-    /// Set when the pending CSW is a phase error of an OVER-LONG OUT transfer:
-    /// the host must clear the OUT halt before the CSW is released, so the
-    /// recovery order matches the IN case (BOT 1.0 §5.3.1).
-    private var statusWaitsForOutClear = false
-
     public init(media: BOTMedia) {
         self.media = media
     }
@@ -190,8 +185,7 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
         case (0, 0):
             return standardDeviceRequest(setup, dataInCapacity: dataInCapacity)
         case (0, 1):
-            // GET_STATUS(interface): nothing is set on the BOT interface.
-            return setup.request == 0x00 ? .dataIn([0x00, 0x00]) : .stall
+            return standardInterfaceRequest(setup)
         case (0, 2):
             return standardEndpointRequest(setup)
         default:
@@ -200,16 +194,48 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     }
 
     /// Bulk-only class requests (BOT 1.0 §3.2 and §3.1).
+    ///
+    /// Both requests are addressed to the single interface and BOT fixes every
+    /// field of the setup packet, so a packet with any other wValue, wIndex or
+    /// wLength is a host error and stalls (BOT 1.0 §3.1, §3.2).
     private func classRequest(_ setup: USBSetup) -> USBControlResponse {
         switch setup.request {
         case Request.getMaxLUN:
-            guard setup.isDeviceToHost else { return .stall }
+            guard setup.isDeviceToHost,
+                  setup.value == 0,
+                  setup.index == 0,
+                  setup.length == 1 else { return .stall }
             return .dataIn([maxLUN])
         case Request.massStorageReset:
             // Host-to-device, class, interface (0x21). A device-to-host reset is
             // meaningless and the Linux/Windows drivers never send one.
-            guard setup.requestType == 0x21 else { return .stall }
+            guard setup.requestType == 0x21,
+                  setup.value == 0,
+                  setup.index == 0,
+                  setup.length == 0 else { return .stall }
             reset()
+            return .none
+        default:
+            return .stall
+        }
+    }
+
+    /// Standard requests whose recipient is the interface (USB 2.0 §9.4).
+    ///
+    /// The device has one interface with a single alternate setting, so
+    /// SET_INTERFACE(0, 0) is accepted — Windows USBSTOR sends it during device
+    /// start — and GET_INTERFACE reports alternate 0. Anything else names an
+    /// interface or alternate setting that does not exist.
+    private func standardInterfaceRequest(_ setup: USBSetup) -> USBControlResponse {
+        switch setup.request {
+        case 0x00:  // GET_STATUS(interface): nothing is set on the BOT interface.
+            guard setup.isDeviceToHost else { return .stall }
+            return .dataIn([0x00, 0x00])
+        case 0x0A:  // GET_INTERFACE
+            guard setup.isDeviceToHost, setup.index == 0 else { return .stall }
+            return .dataIn([0x00])
+        case 0x0B:  // SET_INTERFACE
+            guard !setup.isDeviceToHost, setup.value == 0, setup.index == 0 else { return .stall }
             return .none
         default:
             return .stall
@@ -262,7 +288,6 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
             inHalted = halted
         } else {
             outHalted = halted
-            if !halted { statusWaitsForOutClear = false }
         }
     }
 
@@ -379,15 +404,13 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
 
         guard transferLength <= UInt32(Length.maximumTransfer) else {
             // Too large to be a real transfer: report a phase error without
-            // troubling the media, and halt the endpoint of the data direction
-            // so the host performs reset recovery before reading the CSW.
+            // troubling the media. Both latches halt — the IN one is what hosts
+            // poll for the CSW, so an OUT-only latch would leave an invisible,
+            // un-clearable stall on 0x81 (USB 2.0 §9.4.5). CLEAR_FEATURE on the
+            // IN endpoint then releases the CSW.
             phase = .status(statusWrapper(tag: tag, residue: transferLength, status: .phaseError))
-            if directionIn {
-                inHalted = true
-            } else {
-                outHalted = true
-                statusWaitsForOutClear = true
-            }
+            inHalted = true
+            outHalted = true
             return .accepted
         }
 
@@ -496,9 +519,6 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
             return .noData
 
         case .status(let csw):
-            // An over-long OUT transfer withholds its CSW until the OUT halt is
-            // cleared: the reset recovery happens before the status stage.
-            guard !statusWaitsForOutClear else { return .stalled }
             phase = .waitingForCBW
             if haltBothAfterStatus {
                 haltBothAfterStatus = false
@@ -515,7 +535,6 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     public func reset() {
         phase = .waitingForCBW
         haltBothAfterStatus = false
-        statusWaitsForOutClear = false
         inHalted = false
         outHalted = false
     }
