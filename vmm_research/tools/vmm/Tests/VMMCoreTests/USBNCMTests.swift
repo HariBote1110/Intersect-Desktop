@@ -238,7 +238,7 @@ struct USBNCMDescriptorTests {
         #expect(device.deviceDescriptor == [
             0x12, 0x01,             // bLength, DEVICE
             0x00, 0x02,             // bcdUSB 2.00
-            0x02, 0x00, 0x00,       // communications device class
+            0xEF, 0x02, 0x01,       // Miscellaneous, Common Class, IAD
             0x40,                   // EP0 max packet size 64
             0x09, 0x12,             // idVendor 0x1209 (pid.codes development VID)
             0x01, 0x00,             // idProduct 0x0001
@@ -255,12 +255,15 @@ struct USBNCMDescriptorTests {
         let bundle = device.configurationDescriptor(0)
 
         #expect(bundle == [
-            0x09, 0x02, 0x56, 0x00, // CONFIGURATION, wTotalLength 86
+            0x09, 0x02, 0x5E, 0x00, // CONFIGURATION, wTotalLength 94
             0x02,                   // two interfaces
             0x01,                   // bConfigurationValue
             0x00,                   // iConfiguration
             0x80,                   // bus powered
             0x32,                   // 100 mA
+            // Interface association: interfaces 0 and 1 are one CDC-NCM function,
+            // which is what makes Windows load usbccgp and match usbncm.inf.
+            0x08, 0x0B, 0x00, 0x02, 0x02, 0x0D, 0x00, 0x00,
             0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x0D, 0x00, 0x00, // comm, alt 0
             0x05, 0x24, 0x00, 0x10, 0x01,                         // CDC header 1.10
             0x05, 0x24, 0x06, 0x00, 0x01,                         // union 0 -> 1
@@ -274,8 +277,22 @@ struct USBNCMDescriptorTests {
             0x07, 0x05, 0x82, 0x02, 0x00, 0x02, 0x00,             // bulk IN 512
             0x07, 0x05, 0x01, 0x02, 0x00, 0x02, 0x00              // bulk OUT 512
         ])
-        #expect(bundle?.count == 86)
+        #expect(bundle?.count == 94)
         #expect(device.configurationDescriptor(1) == nil)
+    }
+
+    @Test("The interface association descriptor groups interfaces 0 and 1 as NCM")
+    func interfaceAssociation() throws {
+        let bundle = try #require(device().configurationDescriptor(0))
+        let association = Array(bundle[9..<17])
+
+        #expect(association == [0x08, 0x0B, 0x00, 0x02, 0x02, 0x0D, 0x00, 0x00])
+        #expect(association[2] == 0x00)   // bFirstInterface
+        #expect(association[3] == 0x02)   // bInterfaceCount
+        #expect(association[4] == 0x02)   // bFunctionClass: communications
+        #expect(association[5] == 0x0D)   // bFunctionSubClass: NCM
+        #expect(association[6] == 0x00)   // bFunctionProtocol
+        #expect(association[7] == 0x00)   // iFunction
     }
 
     @Test("Every descriptor length adds up to the configuration total")
@@ -295,7 +312,7 @@ struct USBNCMDescriptorTests {
     @Test("The communication interface uses class 02, subclass 0D, protocol 00")
     func communicationInterface() throws {
         let bundle = try #require(device().configurationDescriptor(0))
-        let interface = Array(bundle[9..<18])
+        let interface = Array(bundle[17..<26])
 
         #expect(interface[1] == 0x04)
         #expect(interface[2] == 0x00)   // interface number 0
@@ -310,29 +327,29 @@ struct USBNCMDescriptorTests {
     func functionalDescriptors() throws {
         let bundle = try #require(device().configurationDescriptor(0))
 
-        let header = Array(bundle[18..<23])
+        let header = Array(bundle[26..<31])
         #expect(header == [0x05, 0x24, 0x00, 0x10, 0x01])
 
-        let union = Array(bundle[23..<28])
+        let union = Array(bundle[31..<36])
         #expect(union == [0x05, 0x24, 0x06, 0x00, 0x01])
 
-        let ethernet = Array(bundle[28..<41])
+        let ethernet = Array(bundle[36..<49])
         #expect(ethernet[0] == 0x0D)
         #expect(ethernet[2] == 0x0F)
         #expect(readLittleEndian16(ethernet, at: 8) == 1514)
         #expect(ethernet[1] == 0x24)
 
-        let ncm = Array(bundle[41..<47])
+        let ncm = Array(bundle[49..<55])
         #expect(ncm == [0x06, 0x24, 0x1A, 0x00, 0x01, 0x00])
     }
 
     @Test("The data interface offers alternate 0 without endpoints and alternate 1 with the bulk pair")
     func dataInterface() throws {
         let bundle = try #require(device().configurationDescriptor(0))
-        let alt0 = Array(bundle[54..<63])
-        let alt1 = Array(bundle[63..<72])
-        let bulkInDescriptor = Array(bundle[72..<79])
-        let bulkOutDescriptor = Array(bundle[79..<86])
+        let alt0 = Array(bundle[62..<71])
+        let alt1 = Array(bundle[71..<80])
+        let bulkInDescriptor = Array(bundle[80..<87])
+        let bulkOutDescriptor = Array(bundle[87..<94])
 
         #expect(alt0 == [0x09, 0x04, 0x01, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00])
         #expect(alt1 == [0x09, 0x04, 0x01, 0x01, 0x02, 0x0A, 0x00, 0x00, 0x00])
@@ -358,7 +375,27 @@ struct USBNCMDescriptorTests {
         #expect(endpoints[2].maxPacketSize == 512)
     }
 
-    @Test("The MAC address string is twelve upper-case hex digits of the host MAC")
+    @Test("The device qualifier describes the same interface association at the other speed")
+    func deviceQualifier() {
+        let setup = USBSetup(requestType: 0x80, request: 0x06, value: 0x0600,
+                             index: 0, length: 10)
+        guard case .dataIn(let bytes) = device().controlTransfer(setup: setup,
+                                                                 dataOut: [],
+                                                                 dataInCapacity: 10) else {
+            Issue.record("expected a device qualifier")
+            return
+        }
+        #expect(bytes == [
+            0x0A, 0x06,             // bLength, DEVICE_QUALIFIER
+            0x00, 0x02,             // bcdUSB 2.00
+            0xEF, 0x02, 0x01,       // the same Miscellaneous / Common Class / IAD
+            0x40,                   // bMaxPacketSize0 64
+            0x01,                   // bNumConfigurations
+            0x00                    // bReserved
+        ])
+    }
+
+    @Test("The MAC address string is twelve upper-case hex digits of the guest's own MAC")
     func macString() throws {
         let device = device()
         let descriptor = try #require(device.stringDescriptor(3, language: 0x0409))
@@ -368,7 +405,9 @@ struct USBNCMDescriptorTests {
         let text = String(decoding: stride(from: 2, to: descriptor.count, by: 2).map {
             UInt8(descriptor[$0])
         }, as: UTF8.self)
-        #expect(text == "02005A4E434D")
+        // iMACAddress is the address of the device itself: the guest's NIC must
+        // not take on the host-side peer's address.
+        #expect(text == "02005A4E434E")
 
         #expect(device.stringDescriptor(0, language: 0x0409) == [0x04, 0x03, 0x09, 0x04])
         #expect(device.stringDescriptor(3, language: 0x0411) == nil)
@@ -380,6 +419,24 @@ struct USBNCMDescriptorTests {
         let device = device()
         #expect(device.guestMACAddress == guestMAC)
         #expect(device.hostMACAddress == hostMAC)
+    }
+
+    @Test("A device built without an address uses a locally administered guest MAC")
+    func defaultGuestMACAddress() throws {
+        let device = USBNCMDevice()
+        let address = device.guestMACAddress
+
+        #expect(address.count == 6)
+        #expect(address[0] & 0x02 == 0x02)   // locally administered
+        #expect(address[0] & 0x01 == 0x00)   // unicast
+        #expect(address != device.hostMACAddress)
+
+        // iMACAddress reports that same address, never the host-side peer's.
+        let descriptor = try #require(device.stringDescriptor(3, language: 0x0409))
+        let text = String(decoding: stride(from: 2, to: descriptor.count, by: 2).map {
+            UInt8(descriptor[$0])
+        }, as: UTF8.self)
+        #expect(text == "02005A4E434E")
     }
 }
 
@@ -660,6 +717,125 @@ struct USBNCMBulkOutTests {
         #expect(received == frames)
     }
 
+    @Test("A 517-byte transfer in one call is split at wBlockLength, not at 512 bytes")
+    func unalignedSingleDelivery() {
+        let device = device()
+        activate(device)
+        var received: [[UInt8]] = []
+        device.onTransmit = { received.append($0) }
+
+        // The block is 516 bytes (486-byte datagram); the host rounds the
+        // transfer up to 517, and the controller hands it over in one piece.
+        let payload = frame(0x43, count: 486)
+        let ntb = makeNTB16(frames: [payload]) + [0x00]
+        #expect(ntb.count == 517)
+
+        #expect(device.endpointOut(address: bulkOut, data: ntb) == .accepted)
+        #expect(received == [payload])
+        #expect(device.droppedNTBs == 0)
+
+        // Nothing of the padding may leak into the next block.
+        let next = frame(0x49)
+        #expect(device.endpointOut(address: bulkOut, data: makeNTB16(frames: [next])) == .accepted)
+        #expect(received == [payload, next])
+    }
+
+    @Test("A 16 KiB NTB delivered as two 8 KiB transfers is reassembled")
+    func wholeNtbInTwoTransfers() {
+        let device = device()
+        activate(device)
+        var received: [[UInt8]] = []
+        device.onTransmit = { received.append($0) }
+
+        let frames = [frame(0x44, count: 8176), frame(0x45, count: 8176)]
+        let ntb = makeNTB16(frames: frames)
+        #expect(ntb.count == 16_384)
+
+        #expect(device.endpointOut(address: bulkOut, data: Array(ntb[0..<8192])) == .accepted)
+        #expect(received.isEmpty)
+        #expect(device.endpointOut(address: bulkOut, data: Array(ntb[8192..<16_384])) == .accepted)
+        #expect(received == frames)
+        #expect(device.droppedNTBs == 0)
+    }
+
+    @Test("An NTH16 split across two transfers is joined before the length is read")
+    func splitHeader() {
+        let device = device()
+        activate(device)
+        var received: [[UInt8]] = []
+        device.onTransmit = { received.append($0) }
+
+        let payload = frame(0x46, count: 100)
+        let ntb = makeNTB16(frames: [payload])
+
+        #expect(device.endpointOut(address: bulkOut, data: Array(ntb[0..<6])) == .accepted)
+        #expect(received.isEmpty)
+        #expect(device.endpointOut(address: bulkOut, data: Array(ntb[6...])) == .accepted)
+        #expect(received == [payload])
+        #expect(device.droppedNTBs == 0)
+    }
+
+    @Test("A transfer of exactly wBlockLength leaves nothing behind for the next NTB")
+    func exactBlockLength() {
+        let device = device()
+        activate(device)
+        var received: [[UInt8]] = []
+        device.onTransmit = { received.append($0) }
+
+        // A 512-byte block delivered as one 512-byte TRB must complete on the
+        // block length itself, not wait for a short packet that never comes.
+        let payload = frame(0x4A, count: 482)
+        let ntb = makeNTB16(frames: [payload])
+        #expect(ntb.count == 512)
+
+        #expect(device.endpointOut(address: bulkOut, data: ntb) == .accepted)
+        #expect(received == [payload])
+        #expect(device.droppedNTBs == 0)
+
+        let next = frame(0x4B)
+        #expect(device.endpointOut(address: bulkOut, data: makeNTB16(frames: [next])) == .accepted)
+        #expect(received == [payload, next])
+    }
+
+    @Test("An impossible wBlockLength discards what was buffered instead of wedging the pipe")
+    func impossibleBlockLength() {
+        let device = device()
+        activate(device)
+        var received: [[UInt8]] = []
+        device.onTransmit = { received.append($0) }
+
+        // Shorter than the NTH16 it claims to describe.
+        #expect(device.endpointOut(address: bulkOut,
+                                   data: makeNTB16(frames: [frame(0x4C)], blockLength: 11)) == .accepted)
+        // Larger than dwNtbOutMaxSize: no such block can be waiting.
+        #expect(device.endpointOut(address: bulkOut,
+                                   data: makeNTB16(frames: [frame(0x4D)], blockLength: 20_000)) == .accepted)
+        #expect(received.isEmpty)
+        #expect(device.droppedNTBs == 2)
+
+        // The pipe still parses the next well-formed block.
+        let payload = frame(0x4E)
+        #expect(device.endpointOut(address: bulkOut, data: makeNTB16(frames: [payload])) == .accepted)
+        #expect(received == [payload])
+    }
+
+    @Test("Two NTBs in one transfer are delivered in order and leave nothing behind")
+    func twoNtbsInOneTransfer() {
+        let device = device()
+        activate(device)
+        var received: [[UInt8]] = []
+        device.onTransmit = { received.append($0) }
+
+        let first = frame(0x47)
+        let second = frame(0x48)
+        let bytes = makeNTB16(frames: [first], sequence: 0)
+            + makeNTB16(frames: [second], sequence: 1)
+
+        #expect(device.endpointOut(address: bulkOut, data: bytes) == .accepted)
+        #expect(received == [first, second])
+        #expect(device.droppedNTBs == 0)
+    }
+
     @Test("An NTB with a bad signature is dropped and counted")
     func badSignature() {
         let device = device()
@@ -874,7 +1050,120 @@ struct USBNCMBulkInTests {
         }
         let firstNTB = try #require(decodeNTB(first))
         let secondNTB = try #require(decodeNTB(second))
+        #expect(firstNTB.sequence == 0)
         #expect(secondNTB.sequence == firstNTB.sequence &+ 1)
+    }
+
+    @Test("The sequence number wraps from 0xFFFF to zero")
+    func sequenceNumberWrap() throws {
+        let device = device()
+        activate(device)
+
+        // One small NTB per sequence number; the 65 536th must come back to
+        // zero rather than trapping or skipping.
+        var last: UInt16 = 0xFFFF
+        for _ in 0..<65_536 {
+            device.receive(frame: frame(0xB3, count: 20))
+            guard case .data(let bytes) = device.endpointIn(address: bulkIn) else {
+                Issue.record("expected an NTB")
+                return
+            }
+            last = try #require(decodeNTB(bytes)).sequence
+        }
+        #expect(last == 0xFFFF)
+
+        device.receive(frame: frame(0xB4, count: 20))
+        guard case .data(let wrapped) = device.endpointIn(address: bulkIn) else {
+            Issue.record("expected an NTB after the wrap")
+            return
+        }
+        #expect(try #require(decodeNTB(wrapped)).sequence == 0)
+    }
+
+    @Test("Selecting alternate 0 restarts the sequence number at zero")
+    func sequenceReset() throws {
+        let device = device()
+        activate(device)
+        device.receive(frame: frame(0xB5))
+        _ = device.endpointIn(address: bulkIn)
+        device.receive(frame: frame(0xB6))
+        guard case .data(let second) = device.endpointIn(address: bulkIn) else {
+            Issue.record("expected an NTB")
+            return
+        }
+        #expect(try #require(decodeNTB(second)).sequence == 1)
+
+        _ = setDataInterface(device, alternate: 0)
+        _ = setDataInterface(device, alternate: 1)
+        device.receive(frame: frame(0xB7))
+        guard case .data(let restarted) = device.endpointIn(address: bulkIn) else {
+            Issue.record("expected an NTB after the reset")
+            return
+        }
+        #expect(try #require(decodeNTB(restarted)).sequence == 0)
+    }
+
+    @Test("A frame larger than dwNtbInMaxSize is dropped and counted, not sent oversized")
+    func oversizedFrameDropped() throws {
+        let device = device()
+        activate(device)
+        #expect(classRequest(device,
+                             request: requestSetNtbInputSize,
+                             directionIn: false,
+                             length: 8,
+                             dataOut: littleEndian(UInt32(1024)) + [0x00, 0x00, 0x00, 0x00]) == .none)
+
+        // 1514 bytes plus the headers cannot be framed in 1024, so the frame is
+        // dropped: an oversized NTB would be discarded by the host anyway.
+        let oversized = frame(0xB8, count: 1514)
+        device.receive(frame: oversized)
+        let fits = frame(0xB9, count: 20)
+        device.receive(frame: fits)
+
+        guard case .data(let bytes) = device.endpointIn(address: bulkIn) else {
+            Issue.record("expected an NTB")
+            return
+        }
+        #expect(bytes.count <= 1024)
+        #expect(try #require(decodeNTB(bytes)).frames == [fits])
+        #expect(device.droppedReceiveFrames == 1)
+        #expect(device.endpointIn(address: bulkIn) == .noData)
+    }
+
+    @Test("Switching to alternate 1 two frames deep re-arms the queue without losing a frame")
+    func alternateToggleRearmsQueue() throws {
+        let device = device()
+        let counter = LockedCounter()
+        device.setDataReady { _ in counter.increment() }
+
+        device.receive(frame: frame(0xBA))
+        _ = setDataInterface(device, alternate: 1)
+        #expect(counter.value >= 2)   // once on receive, once on the re-arm
+
+        guard case .data(let bytes) = device.endpointIn(address: bulkIn) else {
+            Issue.record("expected the queued frame")
+            return
+        }
+        #expect(try #require(decodeNTB(bytes)).frames == [frame(0xBA)])
+    }
+
+    @Test("Frames queued before leaving alternate 1 do not survive the round trip")
+    func alternateToggleDropsQueuedFrames() throws {
+        let device = device()
+        activate(device)
+        device.receive(frame: frame(0xBB))
+        device.receive(frame: frame(0xBC))
+
+        _ = setDataInterface(device, alternate: 0)
+        _ = setDataInterface(device, alternate: 1)
+        #expect(device.endpointIn(address: bulkIn) == .noData)
+
+        device.receive(frame: frame(0xBD))
+        guard case .data(let bytes) = device.endpointIn(address: bulkIn) else {
+            Issue.record("expected an NTB")
+            return
+        }
+        #expect(try #require(decodeNTB(bytes)).frames == [frame(0xBD)])
     }
 }
 
@@ -889,8 +1178,10 @@ struct USBNCMAlternateSettingTests {
         device.onTransmit = { received.append($0) }
         device.receive(frame: frame(0xC1))
 
-        #expect(device.endpointOut(address: bulkOut, data: makeNTB16(frames: [frame(0xC2)])) == .stalled)
-        #expect(device.endpointIn(address: bulkIn) == .stalled)
+        // A bulk OUT while the pipe is closed is a NAK, not a halt: the TD may
+        // already be queued when the host toggles the alternate setting.
+        #expect(device.endpointOut(address: bulkOut, data: makeNTB16(frames: [frame(0xC2)])) == .notReady)
+        #expect(device.endpointIn(address: bulkIn) == .noData)
         #expect(received.isEmpty)
     }
 
@@ -907,8 +1198,8 @@ struct USBNCMAlternateSettingTests {
         #expect(device.endpointIn(address: bulkIn) == .noData)
 
         _ = setDataInterface(device, alternate: 0)
-        #expect(device.endpointOut(address: bulkOut, data: makeNTB16(frames: [frame(0xD2)])) == .stalled)
-        #expect(device.endpointIn(address: bulkIn) == .stalled)
+        #expect(device.endpointOut(address: bulkOut, data: makeNTB16(frames: [frame(0xD2)])) == .notReady)
+        #expect(device.endpointIn(address: bulkIn) == .noData)
         #expect(received == [payload])
     }
 
@@ -920,7 +1211,7 @@ struct USBNCMAlternateSettingTests {
         device.reset()
 
         #expect(!device.isDataInterfaceActive)
-        #expect(device.endpointIn(address: bulkIn) == .stalled)
+        #expect(device.endpointIn(address: bulkIn) == .noData)
         #expect(device.endpointIn(address: notificationIn) == .noData)
         #expect(device.packetFilter == 0)
         #expect(device.ntbInputSize == UInt32(ntbInMaxSize))
