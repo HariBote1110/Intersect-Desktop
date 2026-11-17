@@ -250,3 +250,72 @@ SCSI の CD-ROM は `scsi 0:0:0:0` として正しく attach するのに `/dev/
 2. 直したあと、Linux で `scsi 0:0:0:0: CD-ROM INTERSEC VMM CDROM` が出ること、`disabled by hub` と `WARN Set TR Deq Ptr` が出ないことを回帰条件にする。
 3. `sr_mod` を積んだ initramfs を用意し、`/dev/sr0` の md5 が ISO と一致することを確認する（今回の initramfs では不可）。
 4. edk2 が制御転送を出さない理由を `XhciDxe` 側から追う。ポートの PLS 遷移か、`XHCI` プロトコルの `RouteString` の扱いが疑わしい。
+
+## 13. HEAD での再確認（2026-11-18）
+
+§6 の 6 点が HEAD（`895fca8`）に入ったので、パッチを当てないツリーのまま Linux ゲストで列挙を通した。起動は `./run-firmware.sh <vars> --memory-mib 2048 --cpus 2 --disk /tmp/v4d-disk.img --usb-cdrom /tmp/v4d-small.iso --usb-input` だけで行い、VMM を直接叩いていない（標準入力は FIFO、`modprobe usbcore; xhci-hcd; xhci-pci` のあと `usb-storage`）。終了後に `pgrep -x vmm` が空であることを確認した。
+
+### 結果: 3 台とも列挙され、CD-ROM は SCSI 層まで届く
+
+```
+[   12.397040] usb usb1: Product: xHCI Host Controller
+[   12.534372] usb 1-1: new full-speed USB device number 2 using xhci_hcd
+[   12.674046] usb 1-1: New USB device found, idVendor=0627, idProduct=0001, bcdDevice= 1.00
+[   12.674057] usb 1-1: Product: Intersect USB Keyboard
+[   12.796646] usb 1-2: new full-speed USB device number 3 using xhci_hcd
+[   12.932746] usb 1-2: New USB device found, idVendor=0627, idProduct=0002, bcdDevice= 1.00
+[   12.932762] usb 1-2: Product: Intersect USB Tablet
+[   13.205930] usb 1-3: new high-speed USB device number 4 using xhci_hcd
+[   13.349980] usb 1-3: New USB device found, idVendor=5848, idProduct=0004, bcdDevice= 1.00
+[   20.275773] usb-storage 1-3:1.0: USB Mass Storage device detected
+[   20.276047] scsi host0: usb-storage 1-3:1.0
+[   21.299094] scsi 0:0:0:0: CD-ROM            INTERSEC VMM CDROM        1.0  PQ: 0 ANSI: 0
+```
+
+`/proc/scsi/scsi` も同じ内容を返した。
+
+```
+Host: scsi0 Channel: 00 Id: 00 Lun: 00
+  Vendor: INTERSEC Model: VMM CDROM        Rev: 1.0 
+  Type:   CD-ROM                           ANSI  SCSI revision: 00
+```
+
+§6 の到達予測どおりで、`disabled by hub`・`WARN Set TR Deq Ptr`・`reset high-speed` は出ていない。**§6 の必須 6 点は HEAD で正しく効いている。** `/dev/sr0` は今回も無い（§8 のとおり `sr_mod` が initramfs に無い）。
+
+### 同じ起動での観測（§6 の (5)(8) を直す前）
+
+この時点の HEAD は (5)(8) をまだ含んでいなかったため、CD-ROM の列挙に 2 つの痕跡が残っていた。
+
+```
+[   13.349975] usb 1-3: string descriptor 0 read error: -32
+[   13.349982] usb 1-3: New USB device strings: Mfr=1, Product=2, SerialNumber=0
+```
+
+文字列記述子 0 番（LANGID 表）をスタールさせているためで、予測どおりのノイズである。製品名の行 (`Product: Intersect USB CD-ROM`) が出ていないのも同じ理由で、`iProduct` を解決できていない。
+
+(5)(8) を直したあとの再実行では、この 2 点が次のように変わった（(5)(8) と §2 の `XHCIController.reset()` を入れた作業ツリーで、同じ手順。`swift build` と `swift test` は通過済み）。
+
+```
+[   13.198843] usb 1-3: New USB device found, idVendor=5848, idProduct=0004, bcdDevice= 1.00
+[   13.198854] usb 1-3: New USB device strings: Mfr=1, Product=2, SerialNumber=0
+[   13.198857] usb 1-3: Product: Intersect USB CD-ROM
+[   13.198858] usb 1-3: Manufacturer: Intersect
+```
+
+`-32` は消え、`Product` と `Manufacturer` が解決される。3 台の列挙と `scsi 0:0:0:0: CD-ROM INTERSEC VMM CDROM` は変わらない。`usb-storage` の検出は 20.27 秒のままで、BOT の転送経路に回帰は無い。
+
+### 同時に入れた xHCI のウォームリセット API
+
+V4e（`v4e-warm-reset.md` の表「XHCI コントローラ」行）向けに、公開 `reset()` を足した。中身は HCRST（`hostControllerResetLocked`）をロックの中で 1 回通し、続けて接続中の USB デバイスの `reset()` を呼ぶだけである。
+
+- レジスタ: 運用レジスタ（USBCMD/USBSTS/CRCR/DCBAAP/CONFIG）は生成直後の値に戻り、ランタイム（IMAN/IMOD/ERSTSZ/ERSTBA/ERDP）は HCRST と同じく温存する。USBCMD.INTE が落ちるので INTx は下がる（IMAN.IP は温存）。
+- スロット: 全部無効化し、EP0 以外の端点も捨てる。次の Enable Slot は 1 番から振り直す。
+- ポート: 接続は保ち、PED を落として CSC を立てる。halted に戻るので Port Status Change Event は次回の RUN で流れる（`attach` を RUN 前にしたときと同じ挙動）。
+
+このため Linux ゲストでの観測は上のとおりで、リセット API を足しても通常起動の挙動は変わっていない（ゲストからは呼ばれない）。
+
+### §6 の (5)(8) の扱い
+
+- (5) LANGID: `index == 0` のときは `language` を検査しない形にした（キーボード側 `HIDControlState.stringDescriptor` と同じ判断）。提案どおり。
+- (8) `setDataReady`: 提案どおり埋めた。ただし「通知で駆動する」設計に合わせ、**CBW を受けて IN データまたは CSW がホスト向けに用意できた時点**で通知する。`endpointOut` はコントローラのロックの中で呼ばれるので、素朴に同期で呼ぶと `pollDevice` に入ってデッドロックする（§6 の注意書きのとおり）。`DispatchQueue.global().async` で別スレッドに逃がし、コールバックはコントローラのロックの外で走らせている。テストで「呼び出し元と別スレッドであること」「解除後は通知しないこと」を固定した。
+
