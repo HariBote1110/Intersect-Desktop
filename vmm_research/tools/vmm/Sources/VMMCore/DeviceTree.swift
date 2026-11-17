@@ -48,6 +48,10 @@ public struct MachineLayout: Sendable {
     public var rtcSize: UInt64 = 0x1000
     public var rtcSPI: UInt32 = 2
 
+    // V4 SMP. One `cpu@<i>` node is emitted per vCPU, all of them brought up
+    // through PSCI. `cpuCount == 1` reproduces the V2 tree byte for byte.
+    public var cpuCount: Int = 1
+
     public init(ramBase: UInt64, ramSize: UInt64, gicDistributorBase: UInt64, gicDistributorSize: UInt64,
                 gicRedistributorBase: UInt64, gicRedistributorSize: UInt64, uartBase: UInt64, uartSize: UInt64,
                 uartSPI: UInt32, initrdStart: UInt64?, initrdEnd: UInt64?, bootArgs: String,
@@ -56,7 +60,7 @@ public struct MachineLayout: Sendable {
                 pcieMMIOSize: UInt64 = 0x2f00_0000, pcieINTxSPIBase: UInt32 = 3,
                 bootMode: BootMode = .kernel, flashBase: UInt64 = 0,
                 flashBankSize: UInt64 = 0x0400_0000, rtcBase: UInt64 = 0x0901_0000,
-                rtcSize: UInt64 = 0x1000, rtcSPI: UInt32 = 2) {
+                rtcSize: UInt64 = 0x1000, rtcSPI: UInt32 = 2, cpuCount: Int = 1) {
         self.ramBase = ramBase
         self.ramSize = ramSize
         self.gicDistributorBase = gicDistributorBase
@@ -81,6 +85,7 @@ public struct MachineLayout: Sendable {
         self.rtcBase = rtcBase
         self.rtcSize = rtcSize
         self.rtcSPI = rtcSPI
+        self.cpuCount = cpuCount
     }
 }
 
@@ -138,16 +143,18 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
     builder.property("reg", u64s: [layout.ramBase, layout.ramSize])
     builder.endNode()
 
-    // /cpus
+    // /cpus. One node per vCPU; PSCI brings up everything but cpu@0.
     builder.beginNode("cpus")
     builder.property("#address-cells", u32: 1)
     builder.property("#size-cells", u32: 0)
-    builder.beginNode("cpu@0")
-    builder.property("device_type", string: "cpu")
-    builder.property("compatible", string: "arm,arm-v8")
-    builder.property("reg", u32: 0)
-    builder.property("enable-method", string: "psci")
-    builder.endNode()
+    for index in 0 ..< max(layout.cpuCount, 1) {
+        builder.beginNode("cpu@\(unitAddress(UInt64(index)))")
+        builder.property("device_type", string: "cpu")
+        builder.property("compatible", string: "arm,arm-v8")
+        builder.property("reg", u32: UInt32(index))
+        builder.property("enable-method", string: "psci")
+        builder.endNode()
+    }
     builder.endNode()
 
     // /psci
