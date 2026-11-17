@@ -62,6 +62,8 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         static let lbaOutOfRange: UInt16 = 0x0180
         static let writeToReadOnlyRange: UInt16 = 0x0182
         static let invalidNamespace: UInt16 = 0x000B
+        /// Status Code Type 0 (generic), status code 0x0C.
+        static let commandSequenceError: UInt16 = 0x000C
         /// Status Code Type 1 (command specific), status code 0x09.
         static let invalidLogPage: UInt16 = 0x0109
     }
@@ -188,6 +190,9 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private var features: [UInt8: UInt32] = [:]
     /// Asynchronous event requests waiting for a completion.
     private var pendingEventRequests = 0
+    /// `CC.SHN` as written by the host, so that only a 0b00 → non-zero
+    /// transition is treated as a shutdown request (NVMe 1.4 §3.1.4).
+    private var shutdownNotification: UInt32 = 0
 
     public init(fileDescriptor: Int32, readOnly: Bool, memory: GuestMemory, serial: String) throws {
         var fileStatus = stat()
@@ -374,17 +379,21 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         sanitiseControllerConfigurationLocked()
 
         let isEnabled = controllerEnabled
+        let notification = controllerConfiguration >> 14 & 0x3
+        let previousNotification = shutdownNotification
+        shutdownNotification = notification
+
         if !wasEnabled && isEnabled {
             return enableLocked()
         }
         if wasEnabled && !isEnabled {
             return disableLocked()
         }
-        // A shutdown notification while EN stays set stops the queues and
-        // reports completion (NVMe 1.4 §3.1.4).
-        let touchesConfiguration = offset < Register.controllerConfiguration + 4
-            && offset + size > Register.controllerConfiguration
-        if isEnabled, touchesConfiguration, controllerConfiguration >> 14 & 0x3 != 0 {
+        // A shutdown notification stops the queues and reports completion
+        // (NVMe 1.4 §3.1.4). Only the 0b00 → non-zero transition is a request:
+        // once SHST reports 10b the host clears SHN, so a later CC write that
+        // still carries the same value must not repeat the shutdown.
+        if isEnabled, notification != 0, previousNotification == 0 {
             return shutdownLocked()
         }
 
@@ -818,12 +827,29 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         return CommandResult(status: Status.success)
     }
 
+    /// True once any I/O submission or completion queue has been created.
+    ///
+    /// Queue 0 is the admin queue pair, created by the enable sequence rather
+    /// than by a Create command, so it does not count.
+    private var hasIOQueuesLocked: Bool {
+        queues.dropFirst().contains { queue in
+            guard let queue else { return false }
+            return queue.submission != 0 || queue.completion != 0
+        }
+    }
+
     private func setFeaturesLocked(command: SubmissionEntry) -> CommandResult {
         let identifier = UInt8(truncatingIfNeeded: command.commandWords[0] & 0xFF)
         let value = command.commandWords[1]
 
         switch identifier {
         case Feature.numberOfQueues:
+            // A Set Features for this identifier is only valid before any I/O
+            // queue exists: afterwards the queue counts are fixed and the
+            // request fails with Command Sequence Error (NVMe 1.4 §5.21.1.7).
+            guard !hasIOQueuesLocked else {
+                return CommandResult(status: Status.commandSequenceError)
+            }
             // NSQR / NCQR hold the requested count minus one; the reply is
             // also zero based and no larger than the fifteen queues offered
             // (NVMe 1.4 §5.21.1.4).
