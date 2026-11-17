@@ -902,6 +902,36 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
 
     // MARK: - Host controller reset
 
+    /// Warm reset (V4e): the HCRST path once, followed by a `reset()` of every
+    /// attached device, so the controller and its ports read as they do after
+    /// construction.
+    ///
+    /// The runtime registers are kept, as they are across HCRST (xHCI 1.2
+    /// §5.4.1), so a guest that had them programmed can run again after
+    /// reprogramming the operational set alone. USBCMD is cleared, so the
+    /// interrupter's latched IP no longer drives anything and the INTx line is
+    /// lowered; the IP bit itself is preserved with the rest of IMAN.
+    ///
+    /// Ports keep their attached devices but drop PED, and each connected port
+    /// holds a fresh connect change. The controller is halted afterwards, so no
+    /// Port Status Change Event is queued yet: the next RUN flushes the latched
+    /// changes, exactly as it does for a device attached before RUN.
+    public func reset() {
+        var effects = Effects()
+        lock.lock()
+        hostControllerResetLocked(effects: &effects)
+        for entry in ports {
+            // HCRST has already disabled every port and kept only the connect
+            // change; the device itself still has to return to its default
+            // state (configuration 0, empty report queues, BOT idle).
+            guard let device = entry.device else { continue }
+            device.reset()
+            entry.changeBits |= PortBits.connectChange
+        }
+        lock.unlock()
+        apply(effects)
+    }
+
     private func hostControllerResetLocked(effects: inout Effects) {
         usbcmd = 0
         halted = true

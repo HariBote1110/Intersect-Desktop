@@ -110,6 +110,12 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     /// soon as the CSW has been handed to the host (BOT 1.0 §6.7).
     private var haltBothAfterStatus = false
 
+    /// Re-arm hook installed by the controller. It is written from the
+    /// controller's thread and read from the transfer thread, so it has its own
+    /// lock; the state machine above needs none.
+    private let callbackLock = NSLock()
+    private var dataReady: (@Sendable (USBDevice) -> Void)?
+
     public init(media: BOTMedia) {
         self.media = media
     }
@@ -154,10 +160,15 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     }
 
     public func stringDescriptor(_ index: UInt8, language: UInt16) -> [UInt8]? {
+        // Index 0 is the LANGID list itself, which is not language dependent: a
+        // host asks for it with wIndex = 0 before it knows any LANGID, so it
+        // must answer for every wIndex (USB 2.0 §9.6.7). Stalling it costs the
+        // guest a retry and a "string descriptor 0 read error".
+        if index == 0 {
+            return [0x04, 0x03, 0x09, 0x04]
+        }
         guard language == 0x0409 else { return nil }
         switch index {
-        case 0:
-            return [0x04, 0x03, 0x09, 0x04]
         case 1:
             return Self.stringDescriptor("Intersect")
         case 2:
@@ -343,6 +354,26 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     // MARK: - Bulk OUT: CBW and the host-to-device data phase
 
     public func endpointOut(address: UInt8, data: [UInt8]) -> USBOutResult {
+        let result = processOut(address: address, data: data)
+        // A CBW with an IN data phase or a finished OUT phase leaves something
+        // for the host to collect, so the controller is told to poll.
+        if result == .accepted, hasDataForHost {
+            announceDataReady()
+        }
+        return result
+    }
+
+    /// Whether the current phase holds bytes the host can read right now.
+    private var hasDataForHost: Bool {
+        switch phase {
+        case .dataIn, .status:
+            return true
+        case .waitingForCBW, .dataOut:
+            return false
+        }
+    }
+
+    private func processOut(address: UInt8, data: [UInt8]) -> USBOutResult {
         guard address == 0x01 else { return .stalled }
         guard !outHalted else { return .stalled }
 
@@ -539,10 +570,26 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
         outHalted = false
     }
 
-    /// Unused: the BOT layer never announces fresh data. Every bulk packet is a
-    /// direct answer to a host transfer, so the controller has nothing to
-    /// re-arm and no callback is ever stored.
-    public func setDataReady(_ callback: (@Sendable (USBDevice) -> Void)?) {}
+    public func setDataReady(_ callback: (@Sendable (USBDevice) -> Void)?) {
+        callbackLock.lock()
+        dataReady = callback
+        callbackLock.unlock()
+    }
+
+    /// Announce freshly queued host-bound data. The controller installs one
+    /// shared closure that re-polls the device, and the call must happen
+    /// **without** the controller's lock: `endpointOut` runs with that lock
+    /// held, so an inline call would re-enter `pollDevice` and deadlock. The
+    /// announcement therefore always leaves the caller's thread.
+    private func announceDataReady() {
+        callbackLock.lock()
+        let callback = dataReady
+        callbackLock.unlock()
+        guard let callback else { return }
+        DispatchQueue.global().async {
+            callback(self)
+        }
+    }
 
     // MARK: - Helpers
 
