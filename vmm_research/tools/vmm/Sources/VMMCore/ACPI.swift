@@ -276,6 +276,106 @@ private func spcrTable(_ platform: ACPIPlatform) -> [UInt8] {
     return bytes
 }
 
+/// The IO remapping table, in the reduced shape QEMU emits when the machine
+/// has neither an ITS nor an SMMU: a single root complex node with no ID
+/// mappings. The MSI doorbell is described by the GICv2m entry in the MADT, so
+/// no RC to ITS mapping is needed (or meaningful) here.
+private func iortTable() -> [UInt8] {
+    // Header, then the node array; QEMU starts the array at 48.
+    let length = 48 + 36
+    var bytes = table(signature: "IORT", length: length, revision: 3)
+    acpiStore32(1, at: 36, in: &bytes)                      // node count
+    acpiStore32(48, at: 40, in: &bytes)                     // node array offset
+    acpiStore32(0, at: 44, in: &bytes)                      // reserved
+
+    // Root complex node. Its memory access properties call the RC fully
+    // coherent: cache coherent attribute, coherency point of the RC and
+    // device accessible coherency set.
+    bytes[48] = 0x02                                    // root complex
+    acpiStore16(36, at: 49, in: &bytes)                     // node length
+    bytes[51] = 3                                       // node revision
+    acpiStore32(0, at: 52, in: &bytes)                      // identifier
+    acpiStore32(0, at: 56, in: &bytes)                      // number of ID mappings
+    acpiStore32(36, at: 60, in: &bytes)                     // ID array offset
+    acpiStore32(1, at: 64, in: &bytes)                      // cache coherent attribute
+    bytes[68] = 0                                       // allocation hints
+    acpiStore16(0, at: 69, in: &bytes)                      // reserved
+    bytes[71] = 0x3                                     // CCA | CPM | DACS
+    acpiStore32(0, at: 72, in: &bytes)                      // ATS attribute
+    acpiStore32(0, at: 76, in: &bytes)                      // PCI segment number
+    bytes[80] = 64                                      // memory address size limit
+    return bytes
+}
+
+/// The processor properties topology table: one physical package holding every
+/// vCPU as a leaf, with no cache nodes. The leaves carry the same numbers the
+/// MADT's GICCs use as their ACPI processor UID, so both tables agree.
+private func ppttTable(cpuCount: Int) -> [UInt8] {
+    let nodeLength = 20
+    let length = acpiHeaderLength + nodeLength * (1 + cpuCount)
+    var bytes = table(signature: "PPTT", length: length, revision: 2)
+
+    // The package node sits first, so a leaf's parent offset is its own.
+    let packageOffset = acpiHeaderLength
+    bytes[packageOffset] = 0                            // processor hierarchy node
+    bytes[packageOffset + 1] = UInt8(nodeLength)
+    acpiStore16(0, at: packageOffset + 2, in: &bytes)       // reserved
+    acpiStore32(0x11, at: packageOffset + 4, in: &bytes)    // physical package | identical
+    acpiStore32(0, at: packageOffset + 8, in: &bytes)       // no parent
+    acpiStore32(0, at: packageOffset + 12, in: &bytes)      // processor ID unused
+    acpiStore32(0, at: packageOffset + 16, in: &bytes)      // no private resources
+
+    var offset = packageOffset + nodeLength
+    for index in 0..<cpuCount {
+        bytes[offset] = 0                               // processor hierarchy node
+        bytes[offset + 1] = UInt8(nodeLength)
+        acpiStore16(0, at: offset + 2, in: &bytes)          // reserved
+        // ACPI processor ID valid and leaf, but not a thread.
+        acpiStore32(0x0A, at: offset + 4, in: &bytes)
+        acpiStore32(UInt32(packageOffset), at: offset + 8, in: &bytes)
+        acpiStore32(UInt32(index), at: offset + 12, in: &bytes)
+        acpiStore32(0, at: offset + 16, in: &bytes)         // no private resources
+        offset += nodeLength
+    }
+    return bytes
+}
+
+/// The debug port table, in the shape QEMU emits: one PL011 entry naming the
+/// UART namespace and giving its 4 KiB register window.
+private func dbg2Table(_ platform: ACPIPlatform) -> [UInt8] {
+    let name: [UInt8] = Array("COM0".utf8) + [0]
+    // Header, then the debug device information structure.
+    let infoLength = 43
+    let length = 44 + infoLength
+    var bytes = table(signature: "DBG2", length: length, revision: 0)
+    acpiStore32(44, at: 36, in: &bytes)                     // info offset
+    acpiStore32(1, at: 40, in: &bytes)                      // info count
+
+    let info = 44
+    bytes[info] = 0                                     // device revision
+    acpiStore16(UInt16(infoLength), at: info + 1, in: &bytes)
+    bytes[info + 3] = 1                                 // one base address register
+    acpiStore16(UInt16(name.count), at: info + 4, in: &bytes)
+    acpiStore16(38, at: info + 6, in: &bytes)               // namespace offset
+    acpiStore16(0, at: info + 8, in: &bytes)                // no OEM data
+    acpiStore16(0, at: info + 10, in: &bytes)
+    acpiStore16(0x8000, at: info + 12, in: &bytes)          // serial port
+    acpiStore16(0x0003, at: info + 14, in: &bytes)          // ARM PL011
+    acpiStore16(0, at: info + 16, in: &bytes)               // reserved
+    acpiStore16(22, at: info + 18, in: &bytes)              // base address offset
+    acpiStore16(34, at: info + 20, in: &bytes)              // address size offset
+
+    // Generic address structure: system memory, 32 bit, byte access.
+    bytes[info + 22] = 0
+    bytes[info + 23] = 32
+    bytes[info + 24] = 0
+    bytes[info + 25] = 3
+    acpiStore64(platform.uartBase, at: info + 26, in: &bytes)
+    acpiStore32(4096, at: info + 34, in: &bytes)            // 4 KiB window
+    bytes.replaceSubrange((info + 38)..<(info + 38 + name.count), with: name)
+    return bytes
+}
+
 /// The root system description pointer. Both checksums are left zero for the
 /// loader to fill in, like the table checksums.
 private func rsdpTable(xsdtOffset: UInt64) -> [UInt8] {
@@ -303,6 +403,13 @@ private enum TableSlot: Int, CaseIterable {
     case gtdt = 4
     case mcfg = 5
     case spcr = 6
+    case iort = 7
+    case pptt = 8
+    case dbg2 = 9
+
+    /// The slots the XSDT points at, in the order it lists them.
+    /// The DSDT is reached through the FADT instead.
+    static let addressTables: [TableSlot] = [.fadt, .madt, .gtdt, .mcfg, .spcr, .iort, .pptt, .dbg2]
 }
 
 /// Builds the three files fw_cfg hands to edk2.
@@ -316,9 +423,13 @@ public func buildACPI(_ platform: ACPIPlatform) -> ACPIFiles {
     let gtdt = gtdtTable()
     let mcfg = mcfgTable(platform)
     let spcr = spcrTable(platform)
+    let iort = iortTable()
+    let pptt = ppttTable(cpuCount: platform.cpuCount)
+    let dbg2 = dbg2Table(platform)
 
     // The XSDT only needs its own length, which follows from the entry count.
-    let xsdtLength = acpiHeaderLength + 5 * 8
+    let entryCount = TableSlot.addressTables.count
+    let xsdtLength = acpiHeaderLength + entryCount * 8
     let fadtLength = 276
 
     var offsets: [TableSlot: Int] = [:]
@@ -338,15 +449,19 @@ public func buildACPI(_ platform: ACPIPlatform) -> ACPIFiles {
     _ = place(.gtdt, length: gtdt.count)
     _ = place(.mcfg, length: mcfg.count)
     _ = place(.spcr, length: spcr.count)
+    _ = place(.iort, length: iort.count)
+    _ = place(.pptt, length: pptt.count)
+    _ = place(.dbg2, length: dbg2.count)
 
-    let xsdt = xsdtTable(entryOffsets: [.fadt, .madt, .gtdt, .mcfg, .spcr].map {
+    let xsdt = xsdtTable(entryOffsets: TableSlot.addressTables.map {
         UInt64(offsets[$0]!)
     })
     let fadt = fadtTable(dsdtOffset: UInt64(dsdtOffset))
 
     let ordered: [(slot: TableSlot, bytes: [UInt8])] = [
         (.xsdt, xsdt), (.fadt, fadt), (.dsdt, dsdt), (.madt, madt),
-        (.gtdt, gtdt), (.mcfg, mcfg), (.spcr, spcr)
+        (.gtdt, gtdt), (.mcfg, mcfg), (.spcr, spcr),
+        (.iort, iort), (.pptt, pptt), (.dbg2, dbg2)
     ]
 
     var tables: [UInt8] = []
@@ -364,7 +479,7 @@ public func buildACPI(_ platform: ACPIPlatform) -> ACPIFiles {
     loader += allocateCommand(file: "etc/acpi/tables", alignment: 16, zone: 1)
     loader += addPointerCommand(
         file: "etc/acpi/rsdp", pointee: "etc/acpi/tables", offset: 24, size: 8)
-    for index in 0..<5 {
+    for index in 0..<entryCount {
         loader += addPointerCommand(
             file: "etc/acpi/tables", pointee: "etc/acpi/tables",
             offset: UInt32(xsdtOffset + acpiHeaderLength + index * 8), size: 8)
