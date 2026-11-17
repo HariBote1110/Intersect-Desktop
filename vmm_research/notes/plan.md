@@ -7,7 +7,7 @@ QEMU の代わりに、Hypervisor.framework（HVF）の上に自作の VMM を�
 - 仮説: 段階を区切れば、各段階は Logfare ワーカーへの委託で実装でき、Claude は仕様・検証・切り分けに専念できる
 - 反証となる結果: 段階 V1（Linux 起動）や V3（UEFI 起動）で、切り分けに時間がかかり続けて先に進めない
 
-本線（Windows は QEMU、Linux は VZ）には影響させない。本線のスケジュールを止めない。
+2026-11-17 更新: ユーザー決定により、Windows で「まともに使える」なら自作 VMM をメインにし、QEMU は選べる形で残す（切り替え基準は PLAN.md §3）。基準を満たすまでは本線（Windows は QEMU、Linux は VZ）を止めない。
 
 ## 段階と判断基準
 
@@ -18,6 +18,7 @@ QEMU の代わりに、Hypervisor.framework（HVF）の上に自作の VMM を�
 | V2 | virtio（mmio か PCI）のブロックデバイスでルートファイルシステムを読める | |
 | V3 | edk2（QEMU virt 用ビルド）を流用して UEFI シェルまで起動する（QEMU virt と同じメモリ配置と fw_cfg を用意する） | **第 2 判断点**: Windows に必要な残り（ACPI・XHCI・NVMe・ramfb・TPM）の見積もりと合わせて判断 |
 | V4 | Windows 11 ARM の Setup の最初の画面が出る | |
+| V5 | Windows のインストールが終わり、デスクトップで日常操作ができる | PLAN.md §3 の切り替え基準で QEMU と比べる |
 
 中止した場合の選択肢（ユーザー決定 2026-11-17）: QEMU を別プロセスで使い続ける。必要ならプロジェクトのライセンスを GPL v2 に変えて QEMU の組み込みも検討する。
 
