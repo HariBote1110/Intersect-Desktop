@@ -226,30 +226,32 @@ private let testPlatform = ACPIPlatform(cpuCount: 2)
 // MARK: - Resource descriptors
 
 @Test func memory32FixedDescriptor() {
-    // 86 09 + information (RW) + base + length = 11 bytes, so 9 bytes follow
-    // the length field.
+    // A large descriptor: tag 1 byte + length 2 bytes (little endian, excluding
+    // tag and length) + information (RW) + base + length = 12 bytes, so 9 bytes
+    // follow the length field.
     #expect(AML.memory32Fixed(base: 0x0900_0000, length: 0x1000)
-            == [0x86, 0x09, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x10, 0x00, 0x00])
+            == [0x86, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x10, 0x00, 0x00])
 }
 
 @Test func extendedInterruptDescriptor() {
-    // 89 06 + flags + count + GSI = 8 bytes, so 6 bytes follow the length.
-    #expect(AML.interrupt(33) == [0x89, 0x06, 0x01, 0x01, 0x21, 0x00, 0x00, 0x00])
+    // 89 06 00 + flags + count + GSI = 9 bytes, so 6 bytes follow the length.
+    #expect(AML.interrupt(33)
+            == [0x89, 0x06, 0x00, 0x01, 0x01, 0x21, 0x00, 0x00, 0x00])
 }
 
 @Test func wordBusNumberDescriptor() {
-    // 88 0D + bus type, general flags, type specific + five words = 16 bytes,
-    // so 13 bytes follow the length.
+    // 88 0D 00 + bus type, general flags, type specific + five words = 16
+    // bytes, so 13 bytes follow the length.
     #expect(AML.wordBusNumber(min: 0, max: 15)
-            == [0x88, 0x0D, 0x02, 0x0C, 0x00,
+            == [0x88, 0x0D, 0x00, 0x02, 0x0C, 0x00,
                 0x00, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x10, 0x00])
 }
 
 @Test func dWordMemoryDescriptor() {
-    // 87 17 + memory type, general flags, type specific + five dwords = 25
+    // 87 17 00 + memory type, general flags, type specific + five dwords = 26
     // bytes, so 23 bytes follow the length.
     #expect(AML.dWordMemory(min: 0x1000_0000, max: 0x3EFF_FFFF)
-            == [0x87, 0x17, 0x00, 0x0C, 0x01,
+            == [0x87, 0x17, 0x00, 0x00, 0x0C, 0x01,
                 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x00, 0x00, 0x10,
                 0xFF, 0xFF, 0xFF, 0x3E,
@@ -257,13 +259,33 @@ private let testPlatform = ACPIPlatform(cpuCount: 2)
                 0x00, 0x00, 0x00, 0x2F])
 }
 
+@Test func largeDescriptorLengthsMatchTheArray() {
+    // ACPI 6.5 §6.4.3: a large resource descriptor starts with the tag, then a
+    // two byte little endian length that counts everything after those three
+    // bytes.
+    let descriptors: [(name: String, bytes: [UInt8])] = [
+        ("Memory32Fixed", AML.memory32Fixed(base: 0x0900_0000, length: 0x1000)),
+        ("ExtendedInterrupt", AML.interrupt(33)),
+        ("WordBusNumber", AML.wordBusNumber(min: 0, max: 15)),
+        ("DWordMemory", AML.dWordMemory(min: 0x1000_0000, max: 0x3EFF_FFFF))
+    ]
+    for descriptor in descriptors {
+        let bytes = descriptor.bytes
+        #expect(bytes.count > 3, "\(descriptor.name) is a large descriptor")
+        #expect(bytes[0] & 0x80 == 0x80, "\(descriptor.name) has the large tag bit")
+        let declared = Int(bytes[1]) | Int(bytes[2]) << 8
+        #expect(1 + 2 + declared == bytes.count,
+                "\(descriptor.name) declares \(declared) bytes")
+    }
+}
+
 @Test func resourceTemplateEndsWithTheEndTag() {
     let template = AML.resourceTemplate([AML.memory32Fixed(base: 0x0900_0000, length: 0x1000)])
     #expect(Array(template.suffix(2)) == [0x79, 0x00])
     #expect(template[0] == 0x11)
-    // PkgLength covers the BufferSize object (2 bytes), 11 descriptor bytes and
+    // PkgLength covers the BufferSize object (2 bytes), 12 descriptor bytes and
     // the 2 byte end tag, plus itself.
-    #expect(template[1] == 0x10)
+    #expect(template[1] == 0x11)
 }
 
 // MARK: - DSDT header
