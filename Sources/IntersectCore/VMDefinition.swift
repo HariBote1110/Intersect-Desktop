@@ -6,6 +6,30 @@ import Foundation
 public enum GuestOS: String, Codable, Sendable {
     case linuxARM = "linux-arm"
     case windowsARM = "windows-arm"
+
+    /// The backend used when a definition leaves it out.
+    public var defaultBackend: VMBackend {
+        switch self {
+        case .linuxARM: return .vz
+        case .windowsARM: return .qemu
+        }
+    }
+
+    /// The backends this guest may run on, in the documented order.
+    public var supportedBackends: [VMBackend] {
+        switch self {
+        case .linuxARM: return [.vz, .intersect]
+        case .windowsARM: return [.qemu, .intersect]
+        }
+    }
+}
+
+/// The virtualisation mechanism a VM runs on.
+public enum VMBackend: String, Codable, Equatable, Sendable, CaseIterable {
+    case vz
+    case qemu
+    /// Intersect's own VMM.
+    case intersect
 }
 
 /// Networking mode. Phase A supports NAT only.
@@ -77,6 +101,9 @@ public enum VMDefinitionError: Error, Equatable, Sendable {
     case invalidDiskSize(Int)
     case invalidSharedFolderTag(String)
     case duplicateSharedFolderTag(String)
+    /// A v1 document carries a backend, or a v1 definition names a non-default one.
+    case backendRequiresSchemaVersion2
+    case unsupportedBackend(guest: GuestOS, backend: VMBackend)
 }
 
 public struct VMDefinition: Codable, Equatable, Sendable {
@@ -89,6 +116,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var name: String
     public var guest: GuestOS
+    public var backend: VMBackend
     public var cpuCount: Int
     public var memoryMiB: Int
     public var disks: [DiskDefinition]
@@ -97,9 +125,10 @@ public struct VMDefinition: Codable, Equatable, Sendable {
     public var serialConsole: Bool
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         name: String,
         guest: GuestOS,
+        backend: VMBackend? = nil,
         cpuCount: Int,
         memoryMiB: Int,
         disks: [DiskDefinition],
@@ -110,6 +139,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         self.schemaVersion = schemaVersion
         self.name = name
         self.guest = guest
+        self.backend = backend ?? guest.defaultBackend
         self.cpuCount = cpuCount
         self.memoryMiB = memoryMiB
         self.disks = disks
@@ -119,15 +149,25 @@ public struct VMDefinition: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, name, guest, cpuCount, memoryMiB
+        case schemaVersion, name, guest, backend, cpuCount, memoryMiB
         case disks, network, sharedFolders, serialConsole
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        let version = try container.decode(Int.self, forKey: .schemaVersion)
+        let decodedGuest = try container.decode(GuestOS.self, forKey: .guest)
+
+        // v1 never carries a backend: the value is not even inspected.
+        if version == 1, container.contains(.backend) {
+            throw VMDefinitionError.backendRequiresSchemaVersion2
+        }
+
+        schemaVersion = version
         name = try container.decode(String.self, forKey: .name)
-        guest = try container.decode(GuestOS.self, forKey: .guest)
+        guest = decodedGuest
+        backend = try container.decodeIfPresent(VMBackend.self, forKey: .backend)
+            ?? decodedGuest.defaultBackend
         cpuCount = try container.decode(Int.self, forKey: .cpuCount)
         memoryMiB = try container.decode(Int.self, forKey: .memoryMiB)
         disks = try container.decode([DiskDefinition].self, forKey: .disks)
@@ -135,6 +175,23 @@ public struct VMDefinition: Codable, Equatable, Sendable {
             ?? NetworkDefinition(mode: .nat)
         sharedFolders = try container.decodeIfPresent([SharedFolderDefinition].self, forKey: .sharedFolders) ?? []
         serialConsole = try container.decodeIfPresent(Bool.self, forKey: .serialConsole) ?? false
+    }
+
+    /// Writes every key, except that v1 documents never carry a backend.
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(name, forKey: .name)
+        try container.encode(guest, forKey: .guest)
+        if schemaVersion != 1 {
+            try container.encode(backend, forKey: .backend)
+        }
+        try container.encode(cpuCount, forKey: .cpuCount)
+        try container.encode(memoryMiB, forKey: .memoryMiB)
+        try container.encode(disks, forKey: .disks)
+        try container.encode(network, forKey: .network)
+        try container.encode(sharedFolders, forKey: .sharedFolders)
+        try container.encode(serialConsole, forKey: .serialConsole)
     }
 
     /// Decodes a document and validates it in one step.
@@ -153,7 +210,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
 
     /// Throws the first violated rule, in the order fixed by the schema.
     public func validate() throws {
-        guard schemaVersion == 1 else {
+        guard schemaVersion == 1 || schemaVersion == 2 else {
             throw VMDefinitionError.unsupportedSchemaVersion(schemaVersion)
         }
 
@@ -188,6 +245,14 @@ public struct VMDefinition: Codable, Equatable, Sendable {
             guard seenTags.insert(folder.tag).inserted else {
                 throw VMDefinitionError.duplicateSharedFolderTag(folder.tag)
             }
+        }
+
+        if schemaVersion == 1, backend != guest.defaultBackend {
+            throw VMDefinitionError.backendRequiresSchemaVersion2
+        }
+
+        guard guest.supportedBackends.contains(backend) else {
+            throw VMDefinitionError.unsupportedBackend(guest: guest, backend: backend)
         }
     }
 }
