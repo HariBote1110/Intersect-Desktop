@@ -447,12 +447,19 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             return effects
         }
 
-        queues[0] = Queue(
+        // NVMe 1.0: the admin queue pair has no Create I/O Completion Queue
+        // behind it, so its interrupts are bound to MSI-X vector 0. A driver
+        // that waits for the admin completion by interrupt (Linux) hangs
+        // without the message.
+        var queue = Queue(
             submissionEntries: entries,
             completionEntries: completionEntries,
             submission: submission,
             completion: completion
         )
+        queue.interrupts = true
+        queue.vector = 0
+        queues[0] = queue
         status = 0b01 // RDY
         effects.line = updateLineLocked()
         return effects
@@ -541,12 +548,15 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
 
     private func readSubmissionEntryLocked(address: UInt64) -> SubmissionEntry {
         let words = (0..<16).map { memory.read32(address + UInt64($0 * 4)) ?? 0 }
+        // NVMe 1.4 §4.3 (command format): CDW0 at byte 0, NSID at 4,
+        // reserved at 8, MPTR at 12, reserved at 20, PRP1 at 24, PRP2 at 32
+        // and the command specific dword 10 at byte 40.
         return SubmissionEntry(
             opcode: UInt8(truncatingIfNeeded: words[0] & 0xFF),
             identifier: UInt16(truncatingIfNeeded: words[0] >> 16),
             namespace: words[1],
-            prp1: UInt64(words[2]) | (UInt64(words[3]) << 32),
-            prp2: UInt64(words[4]) | (UInt64(words[5]) << 32),
+            prp1: UInt64(words[6]) | (UInt64(words[7]) << 32),
+            prp2: UInt64(words[8]) | (UInt64(words[9]) << 32),
             commandWords: Array(words[10..<16])
         )
     }

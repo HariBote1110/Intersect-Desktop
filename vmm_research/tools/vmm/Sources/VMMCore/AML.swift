@@ -244,7 +244,9 @@ public func buildDSDT(_ platform: ACPIPlatform) -> [UInt8] {
         AML.name("_SEG", [0x00]),
         AML.name("_BBN", [0x00]),
         AML.name("_UID", [0x00]),
-        AML.name("_CCA", [0x01]),
+        // Non-coherent: the VMM reads guest RAM without snooping, so the
+        // guest must run cache maintenance around PCI DMA itself.
+        AML.name("_CCA", [0x00]),
         AML.name("_CBA", AML.qword(platform.ecamBase)),
         AML.name("_CRS", AML.resourceTemplate([
             AML.wordBusNumber(min: 0, max: UInt16(truncatingIfNeeded: platform.busCount - 1)),
