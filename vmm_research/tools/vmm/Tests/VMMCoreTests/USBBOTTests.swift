@@ -98,11 +98,22 @@ private func statusWrapper(_ result: USBInResult) -> StatusWrapper? {
 }
 
 /// The eight-byte setup packet of a class request to interface 0.
-private func classSetup(request: UInt8, directionIn: Bool, length: UInt16) -> USBSetup {
+private func classSetup(request: UInt8, directionIn: Bool, length: UInt16,
+                        value: UInt16 = 0, index: UInt16 = 0) -> USBSetup {
     USBSetup(requestType: directionIn ? 0xA1 : 0x21,
              request: request,
-             value: 0,
-             index: 0,
+             value: value,
+             index: index,
+             length: length)
+}
+
+/// The eight-byte setup packet of a standard request to an interface.
+private func interfaceSetup(request: UInt8, directionIn: Bool, value: UInt16 = 0,
+                            index: UInt16 = 0, length: UInt16 = 0) -> USBSetup {
+    USBSetup(requestType: directionIn ? 0x81 : 0x01,
+             request: request,
+             value: value,
+             index: index,
              length: length)
 }
 
@@ -262,6 +273,73 @@ struct USBBOTClassRequestTests {
                                                        value: 0, index: 0, length: 0),
                                        dataOut: [],
                                        dataInCapacity: 0) == .stall)
+    }
+
+    @Test("Mass Storage Reset checks wValue, wIndex and wLength")
+    func massStorageResetArguments() {
+        let device = USBMassStorageBOT(media: FakeMedia())
+
+        // BOT 1.0 §3.1: wValue 0, wIndex the interface, no data stage.
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFF, directionIn: false, length: 0,
+                                                          value: 0, index: 0),
+                                       dataOut: [], dataInCapacity: 0) == .none)
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFF, directionIn: false, length: 0,
+                                                          value: 1, index: 0),
+                                       dataOut: [], dataInCapacity: 0) == .stall)
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFF, directionIn: false, length: 0,
+                                                          value: 0, index: 1),
+                                       dataOut: [], dataInCapacity: 0) == .stall)
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFF, directionIn: false, length: 1,
+                                                          value: 0, index: 0),
+                                       dataOut: [], dataInCapacity: 0) == .stall)
+    }
+
+    @Test("Get Max LUN checks wValue, wIndex and wLength")
+    func getMaxLUNArguments() {
+        let device = USBMassStorageBOT(media: FakeMedia())
+
+        // BOT 1.0 §3.2: wValue 0, wIndex the interface, one byte of data.
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFE, directionIn: true, length: 1,
+                                                          value: 0, index: 0),
+                                       dataOut: [], dataInCapacity: 1) == .dataIn([0x00]))
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFE, directionIn: true, length: 1,
+                                                          value: 1, index: 0),
+                                       dataOut: [], dataInCapacity: 1) == .stall)
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFE, directionIn: true, length: 1,
+                                                          value: 0, index: 1),
+                                       dataOut: [], dataInCapacity: 1) == .stall)
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFE, directionIn: true, length: 0,
+                                                          value: 0, index: 0),
+                                       dataOut: [], dataInCapacity: 1) == .stall)
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFE, directionIn: true, length: 2,
+                                                          value: 0, index: 0),
+                                       dataOut: [], dataInCapacity: 2) == .stall)
+    }
+
+    @Test("SET_INTERFACE to alternate 0 of interface 0 is accepted")
+    func setInterface() {
+        let device = USBMassStorageBOT(media: FakeMedia())
+
+        // Windows USBSTOR sends SET_INTERFACE(0, 0) during device start.
+        #expect(device.controlTransfer(setup: interfaceSetup(request: 0x0B, directionIn: false,
+                                                              value: 0, index: 0),
+                                       dataOut: [], dataInCapacity: 0) == .none)
+        // A non-zero alternate setting does not exist.
+        #expect(device.controlTransfer(setup: interfaceSetup(request: 0x0B, directionIn: false,
+                                                              value: 1, index: 0),
+                                       dataOut: [], dataInCapacity: 0) == .stall)
+        // Neither does another interface.
+        #expect(device.controlTransfer(setup: interfaceSetup(request: 0x0B, directionIn: false,
+                                                              value: 0, index: 1),
+                                       dataOut: [], dataInCapacity: 0) == .stall)
+    }
+
+    @Test("GET_INTERFACE reports alternate setting 0")
+    func getInterface() {
+        let device = USBMassStorageBOT(media: FakeMedia())
+        let setup = interfaceSetup(request: 0x0A, directionIn: true, value: 0, index: 0, length: 1)
+
+        #expect(device.controlTransfer(setup: setup, dataOut: [], dataInCapacity: 1) == .dataIn([0x00]))
     }
 
     @Test("GET_DESCRIPTOR over the control pipe mirrors the descriptor properties")
@@ -512,18 +590,22 @@ struct USBBOTDataInTests {
 
     @Test("A residue counts the device side bytes only, not the host TD size")
     func deviceSideResidue() throws {
-        // The CBW asks for 32 bytes and the media has all 32; the host reading
-        // only 16 of them is a controller-side short packet, not a device
-        // shortfall, so the residue stays zero (BOT CSW rule 2).
-        let media = FakeMedia([.dataIn([UInt8](repeating: 0x11, count: 32))])
+        // The CBW asks for 1024 bytes and the media returns only 300: the missing
+        // 724 bytes are the residue. The number is fixed when the CBW is handled,
+        // before any host read exists, so it cannot depend on how much of the
+        // payload the host later consumes.
+        let media = FakeMedia([.dataIn([UInt8](repeating: 0x11, count: 300))])
         let device = USBMassStorageBOT(media: media)
-        let cbw = commandBlockWrapper(transferLength: 32, directionIn: true, command: inquiry)
+        let cbw = commandBlockWrapper(tag: 0x3200, transferLength: 1024, directionIn: true,
+                                      command: inquiry)
 
         _ = device.endpointOut(address: bulkOut, data: cbw)
-        #expect(device.endpointIn(address: bulkIn) == .data([UInt8](repeating: 0x11, count: 32)))
+        #expect(device.endpointIn(address: bulkIn) == .data([UInt8](repeating: 0x11, count: 300)))
 
         let csw = try requireStatusWrapper(device.endpointIn(address: bulkIn))
-        #expect(csw.residue == 0)
+        #expect(csw.tag == 0x3200)
+        #expect(csw.residue == 724)
+        #expect(csw.status == 0)
     }
 
     @Test("A payload larger than one packet is handed back in one endpointIn call")
@@ -751,9 +833,21 @@ struct USBBOTStatusTests {
         #expect(device.endpointOut(address: bulkOut, data: [0x01, 0x02]) == .stalled)
         #expect(media.invocations.isEmpty)
 
-        // The CSW is withheld until the host clears the OUT halt (BOT §5.3.1).
-        #expect(device.endpointIn(address: bulkIn) == .stalled)
-        #expect(clearHalt(device, index: bulkOutIndex) == .none)
+        // Both endpoints halt, and each GET_STATUS reports its own latch, so the
+        // host can clear the pipe that returned the stall (USB 2.0 §9.4.5).
+        #expect(device.controlTransfer(setup: endpointSetup(request: 0x00, directionIn: true,
+                                                            index: bulkIn),
+                                       dataOut: [], dataInCapacity: 2) == .dataIn([0x01, 0x00]))
+        #expect(device.controlTransfer(setup: endpointSetup(request: 0x00, directionIn: true,
+                                                            index: bulkOutIndex),
+                                       dataOut: [], dataInCapacity: 2) == .dataIn([0x01, 0x00]))
+
+        // Clearing the IN halt releases the CSW: an abandoned OUT latch does not
+        // withhold the status stage.
+        #expect(clearHalt(device, index: bulkIn) == .none)
+        #expect(device.controlTransfer(setup: endpointSetup(request: 0x00, directionIn: true,
+                                                            index: bulkOutIndex),
+                                       dataOut: [], dataInCapacity: 2) == .dataIn([0x01, 0x00]))
 
         let csw = try requireStatusWrapper(device.endpointIn(address: bulkIn))
         #expect(csw.tag == 0x2200)
@@ -779,6 +873,34 @@ struct USBBOTStatusTests {
         let csw = try requireStatusWrapper(device.endpointIn(address: bulkIn))
         #expect(csw.status == 0)
         #expect(csw.residue == 36)
+    }
+
+    @Test("A zero-length IN CBW answered with data is a phase error that halts both pipes")
+    func zeroLengthInWithData() throws {
+        // dCBWDataTransferLength 0 with the direction bit IN (Hn = 0x80) leaves no
+        // room for a data stage, so a media payload is a phase error (BOT §6.7).
+        // The CSW is still delivered first; both latches then halt the pipes.
+        let media = FakeMedia([.dataIn([UInt8](repeating: 0x42, count: 36))])
+        let device = USBMassStorageBOT(media: media)
+        let cbw = commandBlockWrapper(tag: 0x3300, transferLength: 0, directionIn: true, command: inquiry)
+
+        #expect(device.endpointOut(address: bulkOut, data: cbw) == .accepted)
+
+        let csw = try requireStatusWrapper(device.endpointIn(address: bulkIn))
+        #expect(csw.tag == 0x3300)
+        #expect(csw.status == 2)
+        #expect(csw.residue == 0)
+        // The payload the media produced is never handed to the host.
+        #expect(device.endpointIn(address: bulkIn) == .stalled)
+        #expect(device.endpointOut(address: bulkOut,
+                                   data: commandBlockWrapper(transferLength: 0, directionIn: false,
+                                                             command: testUnitReady)) == .stalled)
+        #expect(device.controlTransfer(setup: endpointSetup(request: 0x00, directionIn: true,
+                                                            index: bulkIn),
+                                       dataOut: [], dataInCapacity: 2) == .dataIn([0x01, 0x00]))
+        #expect(device.controlTransfer(setup: endpointSetup(request: 0x00, directionIn: true,
+                                                            index: bulkOutIndex),
+                                       dataOut: [], dataInCapacity: 2) == .dataIn([0x01, 0x00]))
     }
 }
 
@@ -903,5 +1025,59 @@ struct USBBOTRecoveryTests {
         #expect(device.endpointOut(address: bulkOut,
                                    data: commandBlockWrapper(transferLength: 0, directionIn: false,
                                                              command: testUnitReady)) == .accepted)
+    }
+
+    @Test("Mass Storage Reset during a data IN stage discards it and the next CBW runs")
+    func massStorageResetDuringDataIn() throws {
+        let stale = [UInt8](repeating: 0x99, count: 2048)
+        let fresh = [UInt8](repeating: 0x0F, count: 8)
+        let media = FakeMedia([.dataIn(stale), .dataIn(fresh)])
+        let device = USBMassStorageBOT(media: media)
+
+        let first = commandBlockWrapper(tag: 0x5000, transferLength: 2048, directionIn: true,
+                                        command: [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0])
+        #expect(device.endpointOut(address: bulkOut, data: first) == .accepted)
+
+        // The host aborts the transfer and sends Mass Storage Reset mid-phase.
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFF, directionIn: false, length: 0),
+                                       dataOut: [], dataInCapacity: 0) == .none)
+        // Neither the abandoned payload nor its CSW survives the reset.
+        #expect(device.endpointIn(address: bulkIn) == .noData)
+
+        let second = commandBlockWrapper(tag: 0x5001, transferLength: 8, directionIn: true,
+                                         command: inquiry)
+        #expect(device.endpointOut(address: bulkOut, data: second) == .accepted)
+        #expect(device.endpointIn(address: bulkIn) == .data(fresh))
+
+        let csw = try requireStatusWrapper(device.endpointIn(address: bulkIn))
+        #expect(csw.tag == 0x5001)
+        #expect(csw.residue == 0)
+        #expect(csw.status == 0)
+        #expect(device.endpointIn(address: bulkIn) == .noData)
+    }
+
+    @Test("Mass Storage Reset during a data OUT stage discards the collected bytes")
+    func massStorageResetDuringDataOut() throws {
+        let media = FakeMedia()
+        let device = USBMassStorageBOT(media: media)
+
+        let write = commandBlockWrapper(tag: 0x5100, transferLength: 1024, directionIn: false,
+                                        command: [0x2A])
+        #expect(device.endpointOut(address: bulkOut, data: write) == .accepted)
+        #expect(device.endpointOut(address: bulkOut,
+                                   data: [UInt8](repeating: 0xAB, count: 512)) == .accepted)
+
+        #expect(device.controlTransfer(setup: classSetup(request: 0xFF, directionIn: false, length: 0),
+                                       dataOut: [], dataInCapacity: 0) == .none)
+        #expect(device.endpointIn(address: bulkIn) == .noData)
+        // The partial OUT phase never reaches the media.
+        #expect(media.invocations.isEmpty)
+
+        let tur = commandBlockWrapper(tag: 0x5101, transferLength: 0, directionIn: false,
+                                      command: testUnitReady)
+        #expect(device.endpointOut(address: bulkOut, data: tur) == .accepted)
+        let csw = try requireStatusWrapper(device.endpointIn(address: bulkIn))
+        #expect(csw.tag == 0x5101)
+        #expect(csw.status == 0)
     }
 }
