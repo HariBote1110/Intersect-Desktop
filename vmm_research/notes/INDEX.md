@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v3-uefi-boot.md](v3-uefi-boot.md) — V3 成功: edk2 が起動、変数が残り、EFI 経由で Linux がシェルまで。第 2 判断点（Windows までの残り）
 - [v3-design.md](v3-design.md) — V3 設計: edk2 ArmVirtQemu を自作 VMM で起動（cfi-flash・PL031・ファームウェア起動モード）
 - [v3-interfaces.md](v3-interfaces.md) — V3 部品間インターフェース（固定）
 - [v2-pcie-virtio-blk.md](v2-pcie-virtio-blk.md) — V2 成功: PCIe + virtio-blk で md5 一致・書き込み確認、WFI は HVF 内で処理（アイドル時の CPU 使用率 0.1%）
