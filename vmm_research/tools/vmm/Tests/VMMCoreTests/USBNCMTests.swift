@@ -740,20 +740,22 @@ struct USBNCMBulkOutTests {
         #expect(received == [payload, next])
     }
 
-    @Test("A 16 KiB NTB delivered as two 8 KiB transfers is reassembled")
+    @Test("An 8 KiB NTB delivered as two 4 KiB transfers is reassembled")
     func wholeNtbInTwoTransfers() {
         let device = device()
         activate(device)
         var received: [[UInt8]] = []
         device.onTransmit = { received.append($0) }
 
-        let frames = [frame(0x44, count: 8176), frame(0x45, count: 8176)]
+        let frames = [frame(0x44, count: 4080), frame(0x45, count: 4080)]
         let ntb = makeNTB16(frames: frames)
-        #expect(ntb.count == 16_384)
+        #expect(ntb.count == 8192)
 
-        #expect(device.endpointOut(address: bulkOut, data: Array(ntb[0..<8192])) == .accepted)
+        // Neither half is a full packet multiple, and neither reaches
+        // dwNtbOutMaxSize, so only the block length can complete the block.
+        #expect(device.endpointOut(address: bulkOut, data: Array(ntb[0..<4096])) == .accepted)
         #expect(received.isEmpty)
-        #expect(device.endpointOut(address: bulkOut, data: Array(ntb[8192..<16_384])) == .accepted)
+        #expect(device.endpointOut(address: bulkOut, data: Array(ntb[4096..<8192])) == .accepted)
         #expect(received == frames)
         #expect(device.droppedNTBs == 0)
     }
@@ -832,6 +834,53 @@ struct USBNCMBulkOutTests {
             + makeNTB16(frames: [second], sequence: 1)
 
         #expect(device.endpointOut(address: bulkOut, data: bytes) == .accepted)
+        #expect(received == [first, second])
+        #expect(device.droppedNTBs == 0)
+    }
+
+    @Test("Two NTBs back to back with no padding both complete")
+    func twoNtbsWithNoPadding() {
+        let device = device()
+        activate(device)
+        var received: [[UInt8]] = []
+        device.onTransmit = { received.append($0) }
+
+        let first = frame(0x4B, count: 484)
+        let second = frame(0x4C, count: 484)
+        let firstNTB = makeNTB16(frames: [first], sequence: 0)
+        let secondNTB = makeNTB16(frames: [second], sequence: 1)
+        #expect(firstNTB.count == 512)
+        #expect(secondNTB.count == 512)
+
+        // The first block ends on its own length; the remainder is a whole
+        // second block, so it must be parsed rather than taken for padding.
+        #expect(device.endpointOut(address: bulkOut, data: firstNTB + secondNTB) == .accepted)
+        #expect(received == [first, second])
+        #expect(device.droppedNTBs == 0)
+    }
+
+    @Test("Twelve or more bytes of junk after a block are dropped and the pipe resynchronises")
+    func junkAfterBlock() {
+        let device = device()
+        activate(device)
+        var received: [[UInt8]] = []
+        device.onTransmit = { received.append($0) }
+
+        let first = frame(0x4D, count: 484)
+        let ntb = makeNTB16(frames: [first])
+        #expect(ntb.count == 512)
+
+        // Sixteen bytes that cannot start an NTH16 follow the block: too many
+        // to be a split signature, and not padding inside the block either.
+        let junk: [UInt8] = (0..<16).map { UInt8(0x90 &+ $0) }
+        #expect(device.endpointOut(address: bulkOut, data: ntb + junk) == .accepted)
+        #expect(received == [first])
+        #expect(device.droppedNTBs == 0)
+
+        // The next block is parsed normally: the pipe did not wedge.
+        let second = frame(0x4E)
+        let next = makeNTB16(frames: [second], sequence: 1)
+        #expect(device.endpointOut(address: bulkOut, data: next) == .accepted)
         #expect(received == [first, second])
         #expect(device.droppedNTBs == 0)
     }

@@ -120,6 +120,7 @@ private final class FakeDevice: USBDevice, @unchecked Sendable {
 
     private let lock = NSLock()
     private var inResponses: [InResponse] = []
+    private var outResponses: [USBOutResult] = []
     private var outResult: USBOutResult = .accepted
     private var setupLog: [USBSetup] = []
     private var outLog: [[UInt8]] = []
@@ -160,7 +161,7 @@ private final class FakeDevice: USBDevice, @unchecked Sendable {
     func endpointOut(address: UInt8, data: [UInt8]) -> USBOutResult {
         lock.lock()
         outLog.append(data)
-        let result = outResult
+        let result = outResponses.isEmpty ? outResult : outResponses.removeFirst()
         lock.unlock()
         return result
     }
@@ -200,6 +201,14 @@ private final class FakeDevice: USBDevice, @unchecked Sendable {
     func setOutResult(_ result: USBOutResult) {
         lock.lock()
         outResult = result
+        lock.unlock()
+    }
+
+    /// Queues per-call OUT results; once the queue is empty the device falls
+    /// back to `setOutResult`'s answer.
+    func queueOut(_ results: [USBOutResult]) {
+        lock.lock()
+        outResponses.append(contentsOf: results)
         lock.unlock()
     }
 
@@ -1267,6 +1276,47 @@ struct XHCIDataTransferTests {
         #expect(events[0].eventEndpointID == 3)
     }
 
+    @Test("Bulk OUT with notReady stays pending and a poll alone retries it")
+    func bulkOutNotReadyThenComplete() {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x01, transferType: 2, maxPacketSize: 512, interval: 0)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: 3, kind: .bulkOut, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 3))
+        _ = fixture.drainEvents()
+
+        // The device answers notReady once (NCM draws no bandwidth in alt 0)
+        // and takes the bytes on the retry.
+        device.queueOut([.notReady, .accepted])
+
+        let payload = [UInt8](repeating: 0x5C, count: 40)
+        fixture.ram.writeBytes(payload, at: Fixture.buffer)
+        fixture.dataTransfer(
+            slot: slot, dci: 3,
+            trb: XHCITRB.normal(buffer: fixture.ram.address(Fixture.buffer), length: 40)
+        )
+
+        // A NAK is not an error: no event, and the descriptor stays queued.
+        #expect(fixture.drainEvents().isEmpty)
+        #expect(device.outbound.count == 1)
+
+        // The device announces readiness; the poll retries the queued OUT
+        // without the guest ringing the doorbell again.
+        device.announceDataReady()
+
+        #expect(device.outbound.count == 2)
+        #expect(device.outbound.last == payload)
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(events[0].eventEndpointID == 3)
+    }
+
     @Test("Bulk IN with noData stays pending and later completes with the data")
     func bulkInNoDataThenComplete() {
         let fixture = Fixture()
@@ -1863,6 +1913,11 @@ struct XHCIInterruptTests {
         // it overflowed before handing them over.
         let secondBatch = fixture.drainEvents(maximum: 64)
         #expect(secondBatch.first?.completionCode == XHCICompletionCode.eventRingFull)
+        // xHCI 1.2 §6.4.2.8: the overflow is a Host Controller Event TRB
+        // (type 37, slot 0 / endpoint 0), not a Transfer Event.
+        #expect(secondBatch.first?.type == 37)
+        #expect(secondBatch.first?.eventSlotID == 0)
+        #expect(secondBatch.first?.eventEndpointID == 0)
         #expect(secondBatch.count == 1 + (completions - 16))
         #expect(secondBatch.dropFirst().allSatisfy { $0.type == 32 })
         #expect(secondBatch.dropFirst().allSatisfy { $0.completionCode == 1 })
