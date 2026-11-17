@@ -100,6 +100,23 @@ public final class PL031: @unchecked Sendable {
         lock.unlock()
     }
 
+    // MARK: - Warm reset
+
+    /// Returns the clock to its power-on state.
+    ///
+    /// The match, load and mask registers go back to their initial values and
+    /// the offset dropped, so DR reports the clock again. The time source keeps
+    /// running, as a real RTC does across a reset.
+    public func reset() {
+        lock.lock()
+        matchValue = 0
+        loadValue = 0
+        control = 1
+        interruptMask = 0
+        offset = 0
+        lock.unlock()
+    }
+
     // MARK: - Helpers
 
     private func readLocked(offset: UInt64) -> UInt64 {

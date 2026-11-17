@@ -183,6 +183,20 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Resets the transport and the backend, as a write of zero to
+    /// `device_status` does. The driver then negotiates from scratch.
+    public func reset() {
+        var pendingLineState: Bool?
+
+        lock.lock()
+        pendingLineState = resetLocked()
+        lock.unlock()
+
+        if let state = pendingLineState {
+            interruptHandler?(state)
+        }
+    }
+
     // MARK: - BAR access
 
     public func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64 {

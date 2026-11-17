@@ -540,6 +540,45 @@ public final class PCIHostBridge: @unchecked Sendable {
         }
     }
 
+    // MARK: - Warm reset
+
+    /// Returns every function to the state it had before the guest configured
+    /// it: BAR addresses and probe flags cleared, Command zero, the interrupt
+    /// line register zero. The static configuration (identity, BAR sizes,
+    /// capabilities, interrupt pins) is untouched, and every asserted interrupt
+    /// line is lowered.
+    public func reset() {
+        var events: [(spi: UInt32, level: Bool)] = []
+
+        lock.lock()
+        for slot in slots {
+            guard let slot else { continue }
+            for bar in slot.bars {
+                guard let bar else { continue }
+                bar.address = 0
+                bar.probing = false
+            }
+            slot.command = 0
+            slot.interruptLine = 0
+
+            guard slot.interruptLevel, slot.device.interruptPin != 0 else { continue }
+            slot.interruptLevel = false
+            let spi = slot.interruptSPI
+            let count = (assertedCounts[spi] ?? 0) - 1
+            if count <= 0 {
+                assertedCounts.removeValue(forKey: spi)
+                events.append((spi, false))
+            } else {
+                assertedCounts[spi] = count
+            }
+        }
+        lock.unlock()
+
+        for event in events {
+            raiseSPI(event.spi, event.level)
+        }
+    }
+
     // MARK: - Helpers
 
     private func mask(_ value: UInt64, size: Int) -> UInt64 {

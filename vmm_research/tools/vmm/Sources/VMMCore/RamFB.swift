@@ -152,6 +152,17 @@ public final class RamFB: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Releases the frame buffer: the next boot has to configure one again.
+    ///
+    /// The pixels in guest RAM are not touched, only the stored record. The
+    /// matching fw_cfg item `etc/ramfb` is cleared separately by the caller
+    /// through `FwCfg.clearFile(_:)`.
+    public func reset() {
+        lock.lock()
+        storedConfig = nil
+        lock.unlock()
+    }
+
     /// The current frame as RGBA8, `width × height × 4` bytes, top row first.
     ///
     /// Returns `nil` while no configuration is set, when the record describes an

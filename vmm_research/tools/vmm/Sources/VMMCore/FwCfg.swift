@@ -140,6 +140,40 @@ public final class FwCfg: @unchecked Sendable {
         return files.first { $0.name == name }?.contents
     }
 
+    /// Replaces the contents of a writable file with zeroes, keeping its length.
+    ///
+    /// This is the "the guest has not configured this yet" state: the fw_cfg
+    /// item stays the same size and selectable, so the firmware may fill it in
+    /// again on the next boot. The file's `onWrite` closure is not called,
+    /// because nothing was written through the DMA interface. Returns whether a
+    /// writable file of that name was found.
+    @discardableResult
+    public func clearFile(_ name: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let index = files.firstIndex(where: { $0.name == name && $0.writable }) else {
+            return false
+        }
+        files[index].contents = [UInt8](repeating: 0, count: files[index].contents.count)
+        return true
+    }
+
+    // MARK: - Warm reset
+
+    /// Returns the register state to its power-on values.
+    ///
+    /// The signature is selected again, the data register is rewound and a
+    /// half written DMA address is dropped. The registered files, their
+    /// contents and the directory are untouched: they are the configuration the
+    /// next boot reads.
+    public func reset() {
+        lock.lock()
+        selector = Item.signature
+        dataOffset = 0
+        dmaAddressUpper = 0
+        lock.unlock()
+    }
+
     // MARK: - Bus access
 
     /// Reads `size` bytes of the register block.

@@ -196,6 +196,35 @@ public final class PL011: @unchecked Sendable {
         }
     }
 
+    /// Returns the UART to its power-on state.
+    ///
+    /// The receive FIFO is emptied, every programmed register goes back to
+    /// zero, and the transmit interrupt is latched again because the transmit
+    /// FIFO is idle. The interrupt line is lowered through the usual callback
+    /// when it was up, so a reset never leaves a stale assertion behind.
+    public func reset() {
+        var pendingLineState: Bool?
+
+        lock.lock()
+        receiveFIFO.removeAll(keepingCapacity: false)
+        receiveStatus = 0
+        lowPowerCounter = 0
+        integerBaudDivisor = 0
+        fractionalBaudDivisor = 0
+        lineControl = 0
+        control = 0
+        interruptFIFOLevel = 0
+        interruptMask = 0
+        DMAcontrol = 0
+        transmitInterruptLatched = true
+        pendingLineState = updateInterruptLineLocked()
+        lock.unlock()
+
+        if let state = pendingLineState {
+            raiseInterruptHandler(state)
+        }
+    }
+
     // MARK: - Locked helpers
 
     private func readLocked(offset: UInt64) -> UInt64 {

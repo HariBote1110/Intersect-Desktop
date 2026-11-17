@@ -139,6 +139,23 @@ public final class CFIFlash: @unchecked Sendable {
         return readArrayMode
     }
 
+    /// Abandons whatever command is in flight and returns to read-array mode.
+    ///
+    /// The contents are untouched: every path that changes them needs a
+    /// confirm, and the confirm is discarded along with the command. The
+    /// read-array mode change is reported through `onReadArrayModeChange` only
+    /// when the mode actually changed, and always after the lock is released.
+    public func reset() {
+        lock.lock()
+        state = .readMode
+        let transition = takeReadArrayModeChange()
+        lock.unlock()
+
+        if let transition {
+            onReadArrayModeChange?(transition)
+        }
+    }
+
     // MARK: - Bus access
 
     /// Reads `size` bytes from the window. `size` is 1, 2, 4 or 8 and the

@@ -509,6 +509,30 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         return effects
     }
 
+    // MARK: - Warm reset
+
+    /// Returns the controller to the state it had before the driver touched it.
+    ///
+    /// Every queue is deleted, `CC`, `CSTS`, `AQA`, `ASQ`, `ACQ` and the
+    /// interrupt mask read as zero, the MSI-X table, its pending bits, the
+    /// message control word and the saved features go back to their initial
+    /// values, and a raised INTx line is lowered. The backing file is left
+    /// alone: the disk image is the one thing that must survive a reset.
+    public func reset() {
+        lock.lock()
+        registers = [UInt8](repeating: 0, count: registers.count)
+        interruptMask = 0
+        shutdownNotification = 0
+        msixControl = UInt16(Self.msixVectorCount - 1)
+        msixTable = [MSIXEntry](repeating: MSIXEntry(), count: Self.msixVectorCount)
+        features = [:]
+        // disableLocked deletes the queues, drops the pending vectors and event
+        // requests, clears CSTS and recomputes the INTx line last.
+        let effects = disableLocked()
+        lock.unlock()
+        apply(effects)
+    }
+
     private func disableLocked() -> Effects {
         queues = [Queue?](repeating: nil, count: Self.msixVectorCount)
         pendingVectors = 0
