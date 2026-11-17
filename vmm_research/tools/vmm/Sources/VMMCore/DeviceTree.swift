@@ -5,6 +5,16 @@
 // notes/v2-design.md. No code is taken from QEMU or any other VMM; the node
 // layout follows the "Device Tree" section of the V2 design note.
 
+/// How the guest is started, which decides the shape of `/chosen` and whether
+/// the firmware-only nodes are present.
+public enum BootMode: Sendable, Equatable {
+    /// V1/V2 direct boot: `/chosen` carries bootargs and, when given, the initrd.
+    case kernel
+    /// V3 firmware boot (edk2): `/chosen` carries only stdout-path, and the
+    /// flash and RTC nodes are added.
+    case firmware
+}
+
 /// Guest physical memory map of the V2 machine.
 public struct MachineLayout: Sendable {
     public var ramBase: UInt64
@@ -29,12 +39,24 @@ public struct MachineLayout: Sendable {
     public var pcieMMIOSize: UInt64      // 0x2F00_0000
     public var pcieINTxSPIBase: UInt32   // 3, i.e. INTID 35 for slot 0 pin A
 
+    // V3 firmware boot. Bank 0 holds the code FD; bank 1 (the variable store)
+    // sits at flashBase + flashBankSize. The RTC is a PL031.
+    public var bootMode: BootMode = .kernel
+    public var flashBase: UInt64 = 0                  // bank 0
+    public var flashBankSize: UInt64 = 0x0400_0000
+    public var rtcBase: UInt64 = 0x0901_0000
+    public var rtcSize: UInt64 = 0x1000
+    public var rtcSPI: UInt32 = 2
+
     public init(ramBase: UInt64, ramSize: UInt64, gicDistributorBase: UInt64, gicDistributorSize: UInt64,
                 gicRedistributorBase: UInt64, gicRedistributorSize: UInt64, uartBase: UInt64, uartSize: UInt64,
                 uartSPI: UInt32, initrdStart: UInt64?, initrdEnd: UInt64?, bootArgs: String,
                 pcieECAMBase: UInt64 = 0x3f00_0000, pcieECAMSize: UInt64 = 0x0100_0000,
                 pcieBusCount: Int = 16, pcieMMIOBase: UInt64 = 0x1000_0000,
-                pcieMMIOSize: UInt64 = 0x2f00_0000, pcieINTxSPIBase: UInt32 = 3) {
+                pcieMMIOSize: UInt64 = 0x2f00_0000, pcieINTxSPIBase: UInt32 = 3,
+                bootMode: BootMode = .kernel, flashBase: UInt64 = 0,
+                flashBankSize: UInt64 = 0x0400_0000, rtcBase: UInt64 = 0x0901_0000,
+                rtcSize: UInt64 = 0x1000, rtcSPI: UInt32 = 2) {
         self.ramBase = ramBase
         self.ramSize = ramSize
         self.gicDistributorBase = gicDistributorBase
@@ -53,6 +75,12 @@ public struct MachineLayout: Sendable {
         self.pcieMMIOBase = pcieMMIOBase
         self.pcieMMIOSize = pcieMMIOSize
         self.pcieINTxSPIBase = pcieINTxSPIBase
+        self.bootMode = bootMode
+        self.flashBase = flashBase
+        self.flashBankSize = flashBankSize
+        self.rtcBase = rtcBase
+        self.rtcSize = rtcSize
+        self.rtcSPI = rtcSPI
     }
 }
 
@@ -89,17 +117,22 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
     builder.property("compatible", string: "linux,dummy-virt")
     builder.property("interrupt-parent", u32: gicPhandle)
 
-    // /chosen
+    // /chosen. In firmware mode the firmware builds the command line itself and
+    // loads nothing, so only stdout-path is passed on.
     builder.beginNode("chosen")
-    builder.property("bootargs", string: layout.bootArgs)
+    if layout.bootMode == .kernel {
+        builder.property("bootargs", string: layout.bootArgs)
+    }
     builder.property("stdout-path", string: pl011Path)
-    if let initrdStart = layout.initrdStart, let initrdEnd = layout.initrdEnd {
+    if layout.bootMode == .kernel,
+       let initrdStart = layout.initrdStart, let initrdEnd = layout.initrdEnd {
         builder.property("linux,initrd-start", u64s: [initrdStart])
         builder.property("linux,initrd-end", u64s: [initrdEnd])
     }
     builder.endNode()
 
-    // /memory
+    // /memory. The firmware pass keeps one range only (the 16-byte reg the
+    // design note asks for).
     builder.beginNode("memory@\(unitAddress(layout.ramBase))")
     builder.property("device_type", string: "memory")
     builder.property("reg", u64s: [layout.ramBase, layout.ramSize])
@@ -209,6 +242,29 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
     builder.property("interrupt-map", u32s: interruptMap)
     builder.flag("dma-coherent")
     builder.endNode()
+
+    if layout.bootMode == .firmware {
+        // /flash: two 64 MiB CFI banks. Bank 0 is the code FD and bank 1 the
+        // variable store; edk2 takes the first bank that does not overlap the
+        // code as the variable area.
+        builder.beginNode("flash@\(unitAddress(layout.flashBase))")
+        builder.property("compatible", string: "cfi-flash")
+        builder.property("reg", u64s: [
+            layout.flashBase, layout.flashBankSize,
+            layout.flashBase + layout.flashBankSize, layout.flashBankSize,
+        ])
+        builder.property("bank-width", u32: 4)
+        builder.endNode()
+
+        // /pl031: PrimeCell RTC, interrupt SPI 2, on the APB clock.
+        builder.beginNode("pl031@\(unitAddress(layout.rtcBase))")
+        builder.property("compatible", strings: ["arm,pl031", "arm,primecell"])
+        builder.property("reg", u64s: [layout.rtcBase, layout.rtcSize])
+        builder.property("interrupts", u32s: [0, layout.rtcSPI, 4])
+        builder.property("clocks", u32s: [apbPClockPhandle])
+        builder.property("clock-names", string: "apb_pclk")
+        builder.endNode()
+    }
 
     builder.endNode()  // root
 
