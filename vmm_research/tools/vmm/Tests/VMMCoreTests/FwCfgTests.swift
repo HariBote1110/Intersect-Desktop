@@ -625,19 +625,83 @@ struct FwCfgTests {
         #expect(control & DMAControl.error != 0)
     }
 
-    @Test("A DMA read with a selector that has no item reports an error")
+    // Missing items are not an error on the read and skip paths: edk2 asks for
+    // items such as FW_CFG_SETUP_SIZE (0x17) that this machine does not have,
+    // and treats FWCfgDmaAccess.Error as fatal (CpuDeadLoop). QEMU answers such
+    // a read with zeros and reports success, so the model does the same.
+
+    @Test("A DMA read of a selector with no item fills zeros and reports success")
     func dmaReadFromUnknownSelector() {
         let harness = Harness()
         harness.addFile("etc/acpi/rsdp", sampleBytes(4))
+        harness.put([UInt8](repeating: 0xAA, count: 8), at: Harness.buffer)
 
         let control = harness.runDMA(
-            control: DMAControl.select | DMAControl.read | DMAControl.selector(0x00FF),
+            control: DMAControl.select | DMAControl.read | DMAControl.selector(0x0017),
+            length: 8,
+            address: Harness.buffer
+        )
+
+        #expect(control == 0)
+        #expect(harness.bytes(at: Harness.buffer, count: 8) == [0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    @Test("A DMA read of a data register selector that has no item also fills zeros")
+    func dmaReadFromUnknownDataSelector() {
+        let harness = Harness()
+        harness.put([UInt8](repeating: 0xAA, count: 4), at: Harness.buffer)
+
+        let control = harness.runDMA(
+            control: DMAControl.select | DMAControl.read | DMAControl.selector(0x0002),
             length: 4,
             address: Harness.buffer
         )
 
-        #expect(control & DMAControl.error != 0)
+        #expect(control == 0)
         #expect(harness.bytes(at: Harness.buffer, count: 4) == [0, 0, 0, 0])
+    }
+
+    @Test("A DMA skip of a selector with no item reports success")
+    func dmaSkipFromUnknownSelector() {
+        let harness = Harness()
+
+        let control = harness.runDMA(
+            control: DMAControl.select | DMAControl.skip | DMAControl.selector(0x0017),
+            length: 0x1000,
+            address: 0
+        )
+
+        #expect(control == 0)
+    }
+
+    @Test("A DMA read of a missing item still fails when the target is outside guest RAM")
+    func dmaReadMissingItemOutsideGuestRAM() {
+        let harness = Harness()
+
+        let control = harness.runDMA(
+            control: DMAControl.select | DMAControl.read | DMAControl.selector(0x0017),
+            length: 4,
+            address: Harness.ramBase + UInt64(Harness.ramSize)
+        )
+
+        #expect(control & DMAControl.error != 0)
+    }
+
+    @Test("A DMA write into a target outside guest RAM reports an error")
+    func dmaWriteOutsideGuestRAM() {
+        let harness = Harness()
+        harness.addWritableFile("etc/ramfb", [UInt8](repeating: 0, count: 8))
+
+        let selector = Item.firstFile
+        let control = harness.runDMA(
+            control: DMAControl.select | DMAControl.write | DMAControl.selector(selector),
+            length: 8,
+            address: Harness.ramBase + UInt64(Harness.ramSize)
+        )
+
+        #expect(control & DMAControl.error != 0)
+        #expect(harness.fwcfg.fileContents("etc/ramfb") == [UInt8](repeating: 0, count: 8))
+        #expect(harness.writes.count == 0)
     }
 
     @Test("A DMA read with a target outside guest RAM reports an error")
