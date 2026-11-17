@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import VMMCore
@@ -146,6 +147,50 @@ private func bulkPayload(_ count: Int) -> [UInt8] {
     (0..<count).map { UInt8(truncatingIfNeeded: $0) }
 }
 
+/// Records the data-ready announcements of one device together with the thread
+/// that made them.
+private final class DataReadyRecorder: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var pairs: [(device: USBDevice, thread: Thread)] = []
+
+    var count: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return pairs.count
+    }
+
+    var senders: [USBDevice] {
+        condition.lock()
+        defer { condition.unlock() }
+        return pairs.map(\.device)
+    }
+
+    var threads: [Thread] {
+        condition.lock()
+        defer { condition.unlock() }
+        return pairs.map(\.thread)
+    }
+
+    func record(_ device: USBDevice) {
+        condition.lock()
+        pairs.append((device, Thread.current))
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Waits until `target` announcements have arrived (or the timeout expires)
+    /// and reports whether they did.
+    func waitForCount(_ target: Int, timeout: TimeInterval = 5) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        condition.lock()
+        defer { condition.unlock() }
+        while pairs.count < target {
+            if !condition.wait(until: deadline) { return pairs.count >= target }
+        }
+        return true
+    }
+}
+
 // MARK: - Descriptors
 
 @Suite("USB BOT descriptors")
@@ -225,6 +270,26 @@ struct USBBOTDescriptorTests {
 
         #expect(device.stringDescriptor(7, language: 0x0409) == nil)
         #expect(device.stringDescriptor(1, language: 0x0407) == nil)
+    }
+
+    @Test("The LANGID list answers for any wIndex; the text strings still need 0x0409")
+    func languageIdentifierList() throws {
+        let device = USBMassStorageBOT(media: FakeMedia())
+
+        // Index 0 is the list of supported LANGIDs, which does not depend on a
+        // LANGID: a host may (and Linux does) ask with wIndex = 0 before it
+        // knows the list (USB 2.0 §9.6.7). Stalling it costs a retry and a
+        // "string descriptor 0 read error" in the guest log.
+        for language: UInt16 in [0x0000, 0x0407, 0x0409, 0x0411] {
+            let list = try #require(device.stringDescriptor(0, language: language))
+            #expect(list == [0x04, 0x03, 0x09, 0x04])
+        }
+
+        // The text descriptors are US English only.
+        let product = try #require(device.stringDescriptor(2, language: 0x0409))
+        #expect(product[0] == UInt8(2 + "Intersect USB CD-ROM".utf16.count * 2))
+        #expect(product[1] == 0x03)
+        #expect(device.stringDescriptor(2, language: 0x0407) == nil)
     }
 }
 
@@ -977,6 +1042,45 @@ struct USBBOTDataOutTests {
 
 @Suite("USB BOT recovery")
 struct USBBOTRecoveryTests {
+    @Test("A data-ready callback is announced off the transfer thread, never inline")
+    func dataReadyCallback() throws {
+        let device = USBMassStorageBOT(media: FakeMedia())
+        let recorder = DataReadyRecorder()
+        device.setDataReady { sender in recorder.record(sender) }
+        defer { device.setDataReady(nil) }
+
+        #expect(recorder.count == 0)
+
+        let cbw = commandBlockWrapper(tag: 0x6000, transferLength: 0, directionIn: false,
+                                      command: testUnitReady)
+        #expect(device.endpointOut(address: bulkOut, data: cbw) == .accepted)
+
+        // The CSW is now waiting for the host, so the controller must be told
+        // to poll. The call happens asynchronously: `endpointOut` runs under the
+        // controller's own lock, and calling back inline would deadlock there.
+        #expect(recorder.waitForCount(1))
+        #expect(recorder.senders.first === device)
+        #expect(recorder.threads.first !== Thread.current)
+
+        // Reading the CSW leaves nothing pending, so no further announcement is
+        // made for it.
+        #expect(try requireStatusWrapper(device.endpointIn(address: bulkIn)).tag == 0x6000)
+        #expect(recorder.waitForCount(2, timeout: 0.3) == false)
+    }
+
+    @Test("A cleared data-ready callback announces nothing")
+    func dataReadyCallbackCleared() {
+        let device = USBMassStorageBOT(media: FakeMedia())
+        let recorder = DataReadyRecorder()
+        device.setDataReady { sender in recorder.record(sender) }
+        device.setDataReady(nil)
+
+        let cbw = commandBlockWrapper(tag: 0x6100, transferLength: 0, directionIn: false,
+                                      command: testUnitReady)
+        #expect(device.endpointOut(address: bulkOut, data: cbw) == .accepted)
+        #expect(recorder.waitForCount(1, timeout: 0.3) == false)
+    }
+
     @Test("A fresh CBW is accepted right after the CSW is read")
     func nextCBWAfterCSW() throws {
         let media = FakeMedia([.dataIn([0x01, 0x02]), .dataIn([0x03, 0x04])])

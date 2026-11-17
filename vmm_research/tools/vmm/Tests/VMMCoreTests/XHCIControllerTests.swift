@@ -602,6 +602,97 @@ struct XHCIControllerRegisterTests {
         // The table size stays 0.
         #expect(UInt16(body[0]) | UInt16(body[1]) << 8 & 0x07FF == 0)
     }
+
+    @Test("A warm reset restores the fresh operational registers and re-arms the ports")
+    func warmResetRestoresRegisters() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        fixture.attach(device, port: 1)
+        fixture.programDeviceContexts()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.write32(0x0078, 3)
+
+        // Dirty every piece of operational state a guest can reach: a slot with
+        // an addressed device, an enabled port and a cleared CSC.
+        let slot = Int(fixture.enableSlot()!)
+        fixture.writeInputContext(port: 1, dequeuePointer: fixture.ram.address(Fixture.ep0Ring) | 1)
+        _ = fixture.addressDevice(slot: slot)
+        fixture.write32(0x0440, 1 << 4)    // PR: PED set, PRC latched
+        fixture.write32(0x0440, (1 << 17) | (1 << 21))   // clear CSC and PRC
+        _ = fixture.drainEvents()
+        #expect(fixture.read64(0x0070) != 0)             // DCBAAP programmed
+
+        fixture.controller.reset()
+
+        // The operational registers read as they do right after construction.
+        #expect(fixture.read32(0x0040) == 0)              // USBCMD
+        #expect(fixture.read32(0x0044) == 0x1)            // USBSTS: HCH only
+        #expect(fixture.read64(0x0058) == 0)              // CRCR
+        #expect(fixture.read64(0x0070) == 0)              // DCBAAP
+        #expect(fixture.read32(0x0078) == 0)              // CONFIG
+        // The runtime registers are preserved, as they are across HCRST
+        // (xHCI 1.2 §5.4.1): a warm reset is not a PCI function reset.
+        #expect(fixture.read32(0x1028) == 1)              // ERSTSZ
+        #expect(fixture.read64(0x1030) == fixture.ram.address(Fixture.erst))
+
+        // Every slot is gone. The guest reprograms CRCR (part of the operational
+        // set) and runs again; the old ID then reports Slot Not Enabled and the
+        // next Enable Slot hands out slot 1 again.
+        fixture.restartCommandRing()
+        #expect(fixture.simpleCommand(XHCITRBType.disableSlot, slot: slot) == 11)
+        #expect(fixture.enableSlot() == 1)
+    }
+
+    @Test("A warm reset resets the attached devices and re-arms their ports")
+    func warmResetRearmsPorts() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        fixture.attach(device, port: 1)
+        fixture.start()
+        fixture.write32(0x0440, 1 << 4)                   // PR: PED set
+        fixture.write32(0x0440, (1 << 17) | (1 << 21))    // clear CSC and PRC
+        _ = fixture.drainEvents()
+        #expect(device.resets == 1)                       // the port reset only
+
+        fixture.controller.reset()
+
+        // The device is told to return to its default state, and the port is
+        // back to "connected but not enabled" with a fresh connect change.
+        #expect(device.resets == 2)
+        let portsc = fixture.read32(0x0440)
+        #expect(portsc & 0x1 == 1)                        // CCS
+        #expect(portsc & 0x2 == 0)                        // no PED
+        #expect(portsc & (1 << 17) != 0)                  // CSC
+        #expect((portsc >> 10) & 0xF == 3)                // high speed
+
+        // An unwritten port stays empty and unconnected.
+        #expect(fixture.read32(0x0440 + 0x10) == 0x0000_00A0)
+
+        // A halted controller queues no event for the fresh connect change; the
+        // next RUN flushes it, exactly as it does after attaching before start.
+        #expect(fixture.read32(0x0044) & (1 << 4) == 0)   // no PCD
+        fixture.write32(0x0040, 1)                        // RUN
+        #expect(fixture.read32(0x0044) & (1 << 4) != 0)   // PCD after RUN
+        let events = fixture.drainEvents()
+        #expect(events.contains { $0.type == 34 && $0.portID == 1 })
+    }
+
+    @Test("A warm reset lowers a raised INTx line")
+    func warmResetDropsInterruptLine() {
+        let fixture = Fixture()
+        fixture.attach(FakeDevice(), port: 1)
+        fixture.start()
+        fixture.interruptEnable()
+        _ = fixture.postEnableSlot()
+        #expect(fixture.lines.level == true)              // IP && IE asserted INTx
+
+        fixture.controller.reset()
+
+        #expect(fixture.read32(0x1020) & 0x1 == 1)        // IMAN.IP is preserved
+        #expect(fixture.lines.level == false)             // but the line is down
+        #expect(fixture.lines.recorded.last == false)
+    }
 }
 
 @Suite("xHCI controller ports")
@@ -803,6 +894,21 @@ private extension Fixture {
         var trb = XHCITRB(parameter: 0, status: 0, control: 0)
         trb.type = XHCITRBType.enableSlot
         return post(trb)
+    }
+
+    /// Re-initialises the command ring and starts the controller again, as a
+    /// driver does after HCRST: the operational registers are gone, so the ring
+    /// is wiped, CRCR is programmed afresh and RUN is written again.
+    func restartCommandRing() {
+        ram.writeBytes([UInt8](repeating: 0, count: 16 * 16), at: Fixture.commandRing)
+        ram.writeTRB(
+            XHCITRB.link(to: ram.address(Fixture.commandRing), toggleCycle: true),
+            at: Fixture.commandRing + 15 * 16
+        )
+        commandProducerIndex = 0
+        commandProducerCycle = true
+        write64(0x0058, ram.address(Fixture.commandRing) | 1)
+        write32(0x0040, 1)
     }
 
     func ringEndpointDoorbell(slot: Int, dci: UInt8) {
