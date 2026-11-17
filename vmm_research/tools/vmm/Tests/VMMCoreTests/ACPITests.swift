@@ -649,8 +649,8 @@ struct ACPITests {
                 dsdt.firstRange(of: signature),
                 "the DSDT must declare _CCA for PCI0")
             #expect(cca.lowerBound + signature.count < dsdt.endIndex)
-            #expect(dsdt[cca.lowerBound + signature.count] == 0x00,
-                    "_CCA must be 0 (non-coherent)")
+            #expect(dsdt[cca.lowerBound + signature.count] == 0x01,
+                    "_CCA must be 1 (coherent: HVF guest RAM is cacheable on coherent CPUs)")
         }
     }
 

@@ -439,7 +439,7 @@ private let testPlatform = ACPIPlatform(cpuCount: 2)
     for name in ["_SEG", "_BBN", "_UID"] {
         #expect(dsdt[values[name]!] == 0x00) // Zero
     }
-    #expect(dsdt[values["_CCA"]!] == 0x00) // Zero: the VMM does not snoop guest caches
+    #expect(dsdt[values["_CCA"]!] == 0x01) // One: DMA is coherent (HVF guest RAM is cacheable)
 }
 
 @Test func pciRootCBACarriesECAMBaseAsQWord() {
