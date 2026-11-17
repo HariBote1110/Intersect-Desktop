@@ -1,5 +1,6 @@
 # progress 索引
 
+- [qemu-process-controller.md](qemu-process-controller.md) — QEMU の子プロセス制御（swtpm → qemu → QMP、ロック、停止の手順）
 - [research-x86-windows.md](research-x86-windows.md) — 調査: Rosetta 縮小後の x86 Windows（Prism・TCG・FEX・TSO）
 - [research-x86-games.md](research-x86-games.md) — 調査: Rosetta 縮小後の x86 Windows ゲーム（ARM64 Wine + FEX、途中まで）
 - [qemu-backend.md](qemu-backend.md) — QEMU バックエンド: 起動計画の組み立て・バンドル準備・QMP クライアント
