@@ -1,0 +1,626 @@
+import Foundation
+import Testing
+
+@testable import VMMCore
+
+// The descriptor bytes pinned by §7.2 of the V4d design. The design fixes the
+// report descriptor length (0x47 = 71 bytes) and the 8-byte report; the report
+// itself is buttons + X + Y + wheel + two constant padding bytes.
+private let tabletDeviceDescriptor: [UInt8] = [
+    0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x40,
+    0x27, 0x06, 0x02, 0x00, 0x00, 0x01, 0x01, 0x02, 0x00, 0x01
+]
+
+private let tabletConfigurationDescriptor: [UInt8] = [
+    0x09, 0x02, 0x22, 0x00, 0x01, 0x01, 0x00, 0xA0, 0x32,
+    0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x47, 0x00,
+    0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x08
+]
+
+/// 71 bytes: three button bits with five bits of constant padding, absolute
+/// 16-bit X and Y (0...0x7FFF), a signed 8-bit wheel and two constant padding
+/// bytes, so one report fills the eight-byte interrupt packet.
+private let tabletReportDescriptor: [UInt8] = [
+    0x05, 0x01,
+    0x09, 0x02,
+    0xA1, 0x01,
+    0x09, 0x01,
+    0xA1, 0x00,
+    0x05, 0x09,
+    0x19, 0x01,
+    0x29, 0x03,
+    0x15, 0x00,
+    0x25, 0x01,
+    0x95, 0x03,
+    0x75, 0x01,
+    0x81, 0x02,
+    0x95, 0x05,
+    0x75, 0x01,
+    0x81, 0x01,
+    0x05, 0x01,
+    0x09, 0x30,
+    0x09, 0x31,
+    0x15, 0x00,
+    0x26, 0xFF, 0x7F,
+    0x75, 0x10,
+    0x95, 0x02,
+    0x81, 0x02,
+    0x05, 0x01,
+    0x09, 0x38,
+    0x15, 0x81,
+    0x25, 0x7F,
+    0x75, 0x08,
+    0x95, 0x01,
+    0x81, 0x06,
+    0x95, 0x02,
+    0x75, 0x08,
+    0x81, 0x03,
+    0xC0,
+    0xC0
+]
+
+/// Builds the expected 8-byte report for the tablet's layout.
+private func tabletReport(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8) -> [UInt8] {
+    [
+        buttons & 0x07,
+        UInt8(truncatingIfNeeded: x),
+        UInt8(truncatingIfNeeded: x >> 8),
+        UInt8(truncatingIfNeeded: y),
+        UInt8(truncatingIfNeeded: y >> 8),
+        UInt8(bitPattern: wheel),
+        0x00,
+        0x00
+    ]
+}
+
+private func tabletRequest(
+    _ requestType: UInt8,
+    _ request: UInt8,
+    value: UInt16 = 0,
+    index: UInt16 = 0,
+    length: UInt16 = 0
+) -> USBSetup {
+    USBSetup(requestType: requestType, request: request, value: value, index: index, length: length)
+}
+
+private func tabletGetDescriptor(_ value: UInt16, requestType: UInt8 = 0x80, index: UInt16 = 0) -> USBSetup {
+    tabletRequest(requestType, 0x06, value: value, index: index, length: 255)
+}
+
+private func decodeUTF16(_ bytes: [UInt8]) -> String {
+    var units: [UInt16] = []
+    var index = 2
+    while index + 1 < bytes.count {
+        units.append(UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8))
+        index += 2
+    }
+    return String(decoding: units, as: UTF16.self)
+}
+
+private final class TabletReadyRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var callCount = 0
+    private var results: [USBInResult] = []
+    private var senders: [ObjectIdentifier] = []
+
+    var calls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return callCount
+    }
+
+    var popped: [USBInResult] {
+        lock.lock()
+        defer { lock.unlock() }
+        return results
+    }
+
+    var senderCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return senders.count
+    }
+
+    func recordCall() {
+        lock.lock()
+        callCount += 1
+        lock.unlock()
+    }
+
+    func recordResult(_ result: USBInResult) {
+        lock.lock()
+        results.append(result)
+        lock.unlock()
+    }
+
+    func recordSender(_ device: USBDevice) {
+        lock.lock()
+        senders.append(ObjectIdentifier(device))
+        lock.unlock()
+    }
+}
+
+@Suite("USBTablet")
+struct USBTabletTests {
+    @Test("Device descriptor matches the design and advertises product 0x0002")
+    func deviceDescriptorBytes() {
+        let tablet = USBTablet()
+        #expect(tablet.deviceDescriptor == tabletDeviceDescriptor)
+        #expect(tablet.deviceDescriptor.count == 18)
+        // Full speed: the descriptor declares bcdUSB 0110h and no chirp.
+        #expect(tablet.speed == .fullSpeed)
+        #expect(Array(tablet.deviceDescriptor[2..<4]) == [0x10, 0x01])
+        #expect(tablet.deviceDescriptor[7] == 8 || tablet.deviceDescriptor[7] == 64)
+        #expect(UInt16(tablet.deviceDescriptor[8]) | (UInt16(tablet.deviceDescriptor[9]) << 8) == 0x0627)
+        #expect(UInt16(tablet.deviceDescriptor[10]) | (UInt16(tablet.deviceDescriptor[11]) << 8) == 0x0002)
+        // The interrupt endpoint keeps its millisecond interval.
+        #expect(tablet.dataEndpoints == [USBEndpoint(address: 0x81, transferType: 3, maxPacketSize: 8, interval: 8)])
+    }
+
+    @Test("Configuration bundle matches the design and its lengths are consistent")
+    func configurationDescriptorBytes() {
+        let tablet = USBTablet()
+        let bundle = tablet.configurationDescriptor(0)
+        #expect(bundle == tabletConfigurationDescriptor)
+        #expect(bundle?.count == 34)
+        guard let bundle else { return }
+
+        #expect(Int(bundle[2]) | (Int(bundle[3]) << 8) == bundle.count)
+
+        var offset = 0
+        while offset < bundle.count {
+            let length = Int(bundle[offset])
+            #expect(length >= 2)
+            offset += length
+        }
+        #expect(offset == bundle.count)
+
+        #expect(bundle[1] == 0x02)          // configuration
+        #expect(bundle[9 + 1] == 0x04)      // interface
+        #expect(bundle[9 + 5] == 0x03)      // HID class
+        // Not a boot device: subclass 0, protocol 0.
+        #expect(bundle[9 + 6] == 0x00)      // subclass
+        #expect(bundle[9 + 7] == 0x00)      // protocol
+        #expect(bundle[18 + 1] == 0x21)     // HID descriptor
+        #expect(bundle[27 + 1] == 0x05)     // endpoint
+
+        // The HID descriptor's report length must equal the report descriptor.
+        #expect(Int(bundle[25]) | (Int(bundle[26]) << 8) == tabletReportDescriptor.count)
+
+        #expect(tablet.configurationDescriptor(1) == nil)
+    }
+
+    @Test("The interface descriptor is exactly the non-boot HID shape")
+    func interfaceDescriptorBytes() {
+        let tablet = USBTablet()
+        guard let bundle = tablet.configurationDescriptor(0) else {
+            Issue.record("configuration descriptor missing")
+            return
+        }
+        #expect(Array(bundle[9..<18]) == [0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00])
+        // wTotalLength matches what the configuration actually contains.
+        #expect(Int(bundle[2]) | (Int(bundle[3]) << 8) == bundle.count)
+    }
+
+    @Test("The report descriptor declares three buttons and five padding bits")
+    func reportDescriptorButtonCount() {
+        let descriptor = tabletReportDescriptor
+        // The button input item is the first "81 02" (Input, Data/Variable).
+        guard let buttonInput = descriptor.indices.first(where: {
+            descriptor[$0] == 0x81 && $0 + 1 < descriptor.count && descriptor[$0 + 1] == 0x02
+        }), buttonInput >= 10 else {
+            Issue.record("button input item missing")
+            return
+        }
+        // 29 03: Usage Maximum 3, 95 03: Report Count 3.
+        #expect(Array(descriptor[(buttonInput - 10)..<(buttonInput - 8)]) == [0x29, 0x03])
+        #expect(Array(descriptor[(buttonInput - 4)..<(buttonInput - 2)]) == [0x95, 0x03])
+        // The three button bits are followed by five constant padding bits.
+        #expect(Array(descriptor[(buttonInput + 2)..<(buttonInput + 5)]) == [0x95, 0x05, 0x75])
+        #expect(descriptor[buttonInput + 5] == 0x01)
+        #expect(Array(descriptor[(buttonInput + 6)..<(buttonInput + 8)]) == [0x81, 0x01])
+    }
+
+    @Test("Report descriptor is 71 bytes as declared in the HID descriptor")
+    func reportDescriptorBytes() {
+        let tablet = USBTablet()
+        #expect(tabletReportDescriptor.count == 0x47)
+
+        let response = tablet.controlTransfer(
+            setup: tabletGetDescriptor(0x2200, requestType: 0x81),
+            dataOut: [],
+            dataInCapacity: 255
+        )
+        #expect(response == .dataIn(tabletReportDescriptor))
+    }
+
+    @Test("String descriptors name the tablet")
+    func stringDescriptors() {
+        let tablet = USBTablet()
+        #expect(tablet.stringDescriptor(0, language: 0x0409) == [0x04, 0x03, 0x09, 0x04])
+
+        guard let product = tablet.stringDescriptor(2, language: 0x0409) else {
+            Issue.record("product string missing")
+            return
+        }
+        #expect(product[0] == UInt8(product.count))
+        #expect(decodeUTF16(product) == "Intersect USB Tablet")
+
+        guard let manufacturer = tablet.stringDescriptor(1, language: 0x0409) else {
+            Issue.record("manufacturer string missing")
+            return
+        }
+        #expect(decodeUTF16(manufacturer) == "Intersect")
+
+        #expect(tablet.stringDescriptor(7, language: 0x0409) == nil)
+        #expect(tablet.stringDescriptor(2, language: 0x0404) == nil)
+    }
+
+    @Test("GET_DESCRIPTOR serves the device and configuration descriptors")
+    func getDescriptorRequests() {
+        let tablet = USBTablet()
+
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletGetDescriptor(0x0100), dataOut: [], dataInCapacity: 64
+            ) == .dataIn(tabletDeviceDescriptor)
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletGetDescriptor(0x0200), dataOut: [], dataInCapacity: 255
+            ) == .dataIn(tabletConfigurationDescriptor)
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletGetDescriptor(0x0301, index: 0x0409), dataOut: [], dataInCapacity: 255
+            ) != .stall
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletGetDescriptor(0x0600), dataOut: [], dataInCapacity: 255
+            ) == .stall
+        )
+    }
+
+    @Test("SET_CONFIGURATION latches configuration 1 and GET_CONFIGURATION reports it")
+    func configurationRequests() {
+        let tablet = USBTablet()
+
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x80, 0x08, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .dataIn([0x00])
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x00, 0x09, value: 1), dataOut: [], dataInCapacity: 0
+            ) == .none
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x80, 0x08, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .dataIn([0x01])
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x00, 0x09, value: 3), dataOut: [], dataInCapacity: 0
+            ) == .stall
+        )
+    }
+
+    @Test("GET_STATUS returns two zero bytes for the device and the interface")
+    func getStatusRequests() {
+        let tablet = USBTablet()
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x80, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+            ) == .dataIn([0x00, 0x00])
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x81, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+            ) == .dataIn([0x00, 0x00])
+        )
+    }
+
+    @Test("Unknown requests stall the control pipe")
+    func unknownRequests() {
+        let tablet = USBTablet()
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x80, 0x0C, length: 2), dataOut: [], dataInCapacity: 2
+            ) == .stall
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0xA1, 0x7E, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .stall
+        )
+    }
+
+    @Test("Coordinates and wheel are clamped and laid out little endian")
+    func positionClamping() {
+        let tablet = USBTablet()
+
+        tablet.pointerMove(x: 12_345, y: 54_321, buttons: 0, wheel: 5)
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data([0x00, 0x39, 0x30, 0xFF, 0x7F, 0x05, 0x00, 0x00])
+        )
+
+        tablet.pointerMove(x: 0, y: 0, buttons: 0, wheel: 0)
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        )
+
+        // 0xFFFF clamps to 0x7FFF and a negative wheel is two's complement.
+        tablet.pointerMove(x: 0xFFFF, y: 0xFFFF, buttons: 0, wheel: -1)
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data([0x00, 0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0x00, 0x00])
+        )
+
+        tablet.pointerMove(x: 32_767, y: 32_768, buttons: 0, wheel: 127)
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 32_767, y: 32_767, buttons: 0, wheel: 127))
+        )
+    }
+
+    @Test("Buttons occupy the low bits of byte 0")
+    func buttonBits() {
+        let tablet = USBTablet()
+
+        tablet.pointerMove(x: 1, y: 2, buttons: 0x04, wheel: 0)
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 1, y: 2, buttons: 0x04, wheel: 0))
+        )
+
+        tablet.pointerMove(x: 1, y: 2, buttons: 0x05, wheel: 0)
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data([0x05, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00])
+        )
+    }
+
+    @Test("Pure motion coalesces into the newest undelivered report")
+    func coalescing() {
+        let tablet = USBTablet()
+
+        tablet.pointerMove(x: 1, y: 2, buttons: 0, wheel: 0)
+        tablet.pointerMove(x: 3, y: 4, buttons: 0, wheel: 0)
+
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 3, y: 4, buttons: 0, wheel: 0))
+        )
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("A button change is always appended and never coalesced away")
+    func buttonChangeAppends() {
+        let tablet = USBTablet()
+
+        tablet.pointerMove(x: 1, y: 1, buttons: 0, wheel: 0)
+        tablet.pointerMove(x: 2, y: 2, buttons: 0, wheel: 0)   // coalesced
+        tablet.pointerMove(x: 3, y: 3, buttons: 1, wheel: 0)   // button press
+
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 2, y: 2, buttons: 0, wheel: 0))
+        )
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 3, y: 3, buttons: 1, wheel: 0))
+        )
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("A wheel movement is appended and a following move does not swallow it")
+    func wheelAppends() {
+        let tablet = USBTablet()
+
+        tablet.pointerMove(x: 10, y: 10, buttons: 0, wheel: -2)
+        tablet.pointerMove(x: 20, y: 20, buttons: 1, wheel: 0)
+        tablet.pointerMove(x: 30, y: 30, buttons: 1, wheel: 0)   // coalesced
+
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 10, y: 10, buttons: 0, wheel: -2))
+        )
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 30, y: 30, buttons: 1, wheel: 0))
+        )
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("The report FIFO keeps the newest 32 reports")
+    func queueCapacity() {
+        let tablet = USBTablet()
+        for index in 0..<40 {
+            // Alternate the button bit so every move is appended; the
+            // coordinates start at 1 because a move to the initial all-zero
+            // state would not be a change at all.
+            tablet.pointerMove(
+                x: UInt16(index + 1), y: UInt16(index + 1), buttons: UInt8(index & 1), wheel: 0
+            )
+        }
+
+        var reports: [USBInResult] = []
+        while true {
+            let result = tablet.endpointIn(address: 0x81)
+            if result == .noData { break }
+            reports.append(result)
+        }
+        #expect(reports.count == 32)
+        #expect(
+            reports.first
+                == .data(tabletReport(x: 9, y: 9, buttons: 0, wheel: 0))
+        )
+        #expect(
+            reports.last
+                == .data(tabletReport(x: 40, y: 40, buttons: 1, wheel: 0))
+        )
+    }
+
+    @Test("GET_REPORT reflects the current report without popping the queue")
+    func getReportDoesNotPop() {
+        let tablet = USBTablet()
+        tablet.pointerMove(x: 7, y: 8, buttons: 1, wheel: 0)
+        tablet.pointerMove(x: 9, y: 10, buttons: 1, wheel: 0)   // coalesced
+
+        let response = tablet.controlTransfer(
+            setup: tabletRequest(0xA1, 0x01, value: 0x0100, length: 8),
+            dataOut: [],
+            dataInCapacity: 8
+        )
+        #expect(response == .dataIn(tabletReport(x: 9, y: 10, buttons: 1, wheel: 0)))
+
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 9, y: 10, buttons: 1, wheel: 0))
+        )
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("SET_REPORT is accepted and ignored")
+    func setReportAccepted() {
+        let tablet = USBTablet()
+        let response = tablet.controlTransfer(
+            setup: tabletRequest(0x21, 0x09, value: 0x0200, length: 1),
+            dataOut: [0x03],
+            dataInCapacity: 0
+        )
+        #expect(response == .dataAccepted(count: 1))
+    }
+
+    @Test("SET_IDLE and GET_IDLE latch the duration")
+    func idleRequests() {
+        let tablet = USBTablet()
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0xA1, 0x02, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .dataIn([0x00])
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x21, 0x0A, value: 0x0400), dataOut: [], dataInCapacity: 0
+            ) == .none
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0xA1, 0x02, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .dataIn([0x04])
+        )
+    }
+
+    @Test("SET_PROTOCOL and GET_PROTOCOL latch the value")
+    func protocolRequests() {
+        let tablet = USBTablet()
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0xA1, 0x03, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .dataIn([0x00])
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x21, 0x0B, value: 1), dataOut: [], dataInCapacity: 0
+            ) == .none
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0xA1, 0x03, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .dataIn([0x01])
+        )
+    }
+
+    @Test("reset empties the queue and returns to boot protocol and configuration 0")
+    func resetClearsState() {
+        let tablet = USBTablet()
+        tablet.pointerMove(x: 100, y: 200, buttons: 1, wheel: 0)
+        _ = tablet.controlTransfer(
+            setup: tabletRequest(0x21, 0x0B, value: 1), dataOut: [], dataInCapacity: 0
+        )
+        _ = tablet.controlTransfer(
+            setup: tabletRequest(0x00, 0x09, value: 1), dataOut: [], dataInCapacity: 0
+        )
+
+        tablet.reset()
+
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0xA1, 0x03, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .dataIn([0x00])
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x80, 0x08, length: 1), dataOut: [], dataInCapacity: 1
+            ) == .dataIn([0x00])
+        )
+
+        tablet.pointerMove(x: 5, y: 6, buttons: 0, wheel: 0)
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 5, y: 6, buttons: 0, wheel: 0))
+        )
+    }
+
+    @Test("Only the interrupt IN endpoint exists")
+    func endpointAddresses() {
+        let tablet = USBTablet()
+        #expect(tablet.dataEndpoints == [USBEndpoint(address: 0x81, transferType: 3, maxPacketSize: 8, interval: 8)])
+        #expect(tablet.endpointIn(address: 0x82) == .stalled)
+        #expect(tablet.endpointOut(address: 0x01, data: [0x00]) == .stalled)
+    }
+
+    @Test("The data-ready callback fires once when the queue leaves the empty state")
+    func dataReadyCallbackCount() {
+        let tablet = USBTablet()
+        let recorder = TabletReadyRecorder()
+        tablet.setDataReady { device in
+            recorder.recordCall()
+            recorder.recordSender(device)
+        }
+
+        tablet.pointerMove(x: 1, y: 1, buttons: 0, wheel: 0)
+        #expect(recorder.calls == 1)
+        #expect(recorder.senderCount == 1)
+
+        // Coalesced motion leaves the queue non-empty, so no second callback.
+        tablet.pointerMove(x: 2, y: 2, buttons: 0, wheel: 0)
+        #expect(recorder.calls == 1)
+
+        #expect(tablet.endpointIn(address: 0x81) != .noData)
+
+        tablet.pointerMove(x: 3, y: 3, buttons: 0, wheel: 0)
+        #expect(recorder.calls == 2)
+    }
+
+    @Test("The data-ready callback runs outside the device lock")
+    func dataReadyCallbackWithoutLock() {
+        let tablet = USBTablet()
+        let recorder = TabletReadyRecorder()
+        tablet.setDataReady { device in
+            recorder.recordCall()
+            // Popping a report from inside the callback would deadlock on a
+            // non-recursive lock held across the call.
+            recorder.recordResult(device.endpointIn(address: 0x81))
+        }
+
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            tablet.pointerMove(x: 4, y: 5, buttons: 2, wheel: 0)
+            finished.signal()
+        }
+
+        #expect(finished.wait(timeout: .now() + 5) == .success)
+        #expect(recorder.calls == 1)
+        #expect(recorder.popped == [.data(tabletReport(x: 4, y: 5, buttons: 2, wheel: 0))])
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+}
