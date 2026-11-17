@@ -42,8 +42,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         static let pagesize: UInt64 = 0x08
         static let dnctrl: UInt64 = 0x14
         static let crcr: UInt64 = 0x18
-        static let dcbaap: UInt64 = 0x20
-        static let config: UInt64 = 0x28
+        static let dcbaap: UInt64 = 0x30
+        static let config: UInt64 = 0x38
     }
 
     /// Runtime register offsets, absolute within the BAR.
@@ -61,11 +61,12 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         static let interruptEnable: UInt32 = 1 << 2
     }
 
+    /// USBSTS bits (xHCI 1.2 table 5-20). The bits this model does not drive
+    /// read zero: HSE = 2, SSS/RSS/SRE = 8/9/10, CNR = 11 and HCE = 12.
     private enum StatusBits {
         static let halted: UInt32 = 1 << 0
-        static let eventInterrupt: UInt32 = 1 << 2
-        static let portChange: UInt32 = 1 << 3
-        static let slotEnabled: UInt32 = 1 << 4
+        static let eventInterrupt: UInt32 = 1 << 3
+        static let portChange: UInt32 = 1 << 4
     }
 
     private enum PortBits {
@@ -175,15 +176,21 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         ) {
             self.dci = dci
             self.kind = kind
-            self.endpointNumber = (max(dci, 1) - 1) / 2
+            // xHCI 1.2 §4.5.1: DCI = 2 × endpoint number + direction + 1, so
+            // EP n OUT is DCI 2n and EP n IN is DCI 2n+1. DCI 1 is EP0 (control).
+            self.endpointNumber = dci == 1 ? 0 : dci / 2
             self.maxPacketSize = maxPacketSize
             self.interval = interval
             self.walker = walker
         }
 
+        /// bEndpointAddress as the device sees it. The DCI decides both halves:
+        /// odd DCI is IN, and `dci / 2` is the endpoint number (xHCI 1.2 §4.5.1).
+        var isIn: Bool { dci > 1 && dci & 1 == 1 }
+
         /// bEndpointAddress as the device sees it.
         var endpointAddress: UInt8 {
-            UInt8(endpointNumber) | (kind.isIn ? 0x80 : 0x00)
+            UInt8(endpointNumber) | (isIn ? 0x80 : 0x00)
         }
     }
 
@@ -450,7 +457,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 guard let endpoint = slot.endpoints[dci], endpoint.kind != .control else {
                     continue
                 }
-                guard endpoint.kind.isIn || endpoint.awaitingDevice else { continue }
+                guard endpoint.isIn || endpoint.awaitingDevice else { continue }
                 processEndpointLocked(
                     slot: slot,
                     slotID: index + 1,
@@ -582,7 +589,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             var value: UInt32 = halted ? StatusBits.halted : 0
             if eventInterrupt { value |= StatusBits.eventInterrupt }
             if portChange { value |= StatusBits.portChange }
-            if slots.contains(where: { $0.enabled }) { value |= StatusBits.slotEnabled }
+            // HSE, SSS, RSS, SRE, CNR and HCE are not modelled and read zero.
             return value
         case Operational.pagesize:
             return 1
@@ -688,7 +695,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             writeCommandRegisterLocked(value: value, byteMask: byteMask, effects: &effects)
 
         case Region.operational + Operational.usbsts:
-            // EINT and PCD are write-one-to-clear.
+            // EINT, PCD, HSE and HCE are write-one-to-clear.
             if byteMask & 0xFF != 0 {
                 if value & StatusBits.eventInterrupt != 0 { eventInterrupt = false }
                 if value & StatusBits.portChange != 0 { portChange = false }
@@ -832,8 +839,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             // Change bits are write-one-to-clear.
             entry.changeBits &= ~(value & PortBits.changeMask & byteMask)
 
-            // A guest write of zero to PED disables the port and reports PEC.
-            if byteMask & 0x02 != 0 && value & PortBits.enabled == 0 && entry.enabled {
+            // PED is RW1CS (xHCI 1.2 table 5-27): writing one while the port is
+            // enabled disables it and reports PEC. Writing zero does nothing.
+            // CCS keeps reading one: the device is still attached, it is only
+            // the link that was taken down.
+            if byteMask & 0x02 != 0 && value & PortBits.enabled != 0 && entry.enabled {
                 entry.enabled = false
                 entry.changeBits |= PortBits.enableChange
                 portChange = true
@@ -953,7 +963,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         dci: Int,
         effects: inout Effects
     ) {
-        if dci <= 2 {
+        // Only DCI 1 is the control endpoint (EP0). DCI 2 is EP1 OUT, which is a
+        // normal bulk endpoint on the mass-storage device (xHCI 1.2 §4.5.1).
+        if dci == 1 {
             processControlLocked(slot: slot, slotID: slotID, effects: &effects)
             return
         }
@@ -1172,6 +1184,21 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             return XHCICompletionCode.success
         }
 
+        // xHCI 1.2 §4.6.6: Drop Context flags are processed before Add Context
+        // flags, so one command may recreate a DCI (Linux does exactly that for
+        // a re-added interface). EP0 cannot be dropped.
+        for dci in 2...31 where input.dropFlags & (UInt32(1) << UInt32(dci)) != 0 {
+            if slot.endpoints[dci] != nil {
+                completePendingLocked(
+                    slot: slot,
+                    code: XHCICompletionCode.stopped,
+                    effects: &effects,
+                    onlyEndpoint: dci
+                )
+                slot.endpoints[dci] = nil
+            }
+        }
+
         for dci in 2...31 where input.addFlags & (UInt32(1) << UInt32(dci)) != 0 {
             guard let endpointContext = input.endpoints[dci] else { continue }
             let kind = endpointContext.kind
@@ -1191,19 +1218,6 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 )
             )
             slot.endpoints[dci] = endpoint
-        }
-
-        // Drop flags remove endpoints (EP0 cannot be dropped).
-        for dci in 2...31 where input.dropFlags & (UInt32(1) << UInt32(dci)) != 0 {
-            if slot.endpoints[dci] != nil {
-                completePendingLocked(
-                    slot: slot,
-                    code: XHCICompletionCode.stopped,
-                    effects: &effects,
-                    onlyEndpoint: dci
-                )
-                slot.endpoints[dci] = nil
-            }
         }
 
         let highest = slot.endpoints.keys.max() ?? 1
@@ -1505,7 +1519,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 let buffer = trb.parameter
                 let endpointAddress = endpoint.endpointAddress
 
-                if endpoint.kind.isIn {
+                if endpoint.isIn {
                     // Take data from the device only when the buffer for this
                     // TRB is not already full: a device hands over one payload
                     // per IN token, and a chained descriptor needs as many

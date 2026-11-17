@@ -22,7 +22,7 @@ used by `Tests/VMMCoreTests`.
 Clean room: everything below is designed from the xHCI 1.x / USB 2.0 / HID 1.11 /
 BOT 1.0 / SPC-3 / MMC-3 specifications. QEMU and Linux sources were used **only as a
 reference for values** (register values, TRB/completion-code enumerations, PORTSC bit
-positions, descriptor bytes). Two adverse facts in the research note have been
+positions, descriptor bytes). Several adverse facts in the research note have been
 re-checked against primary sources during this session and are **corrected** here:
 
 - PORTSC bit positions were marked UNVERIFIED in the note and are now confirmed from
@@ -34,10 +34,19 @@ re-checked against primary sources during this session and are **corrected** her
   and match the note. The note's "Event Ring Full = 20" is corrected to **21**; the
   "Stopped = 25" pair is corrected to Command Aborted = 25, Stopped = 26,
   Stopped Length Invalid = 27 (the values are below).
-- The note placed CONFIG at op+0x38; the operational register map below follows the
-  xHCI register set used by Linux `struct xhci_op_regs`: PAGE SIZE at 0x08, DNCTRL at
-  0x14, CRCR at 0x18, DCBAAP at 0x20, CONFIG at 0x28. **UNVERIFIED against the PDF**;
-  verified against Linux's `struct xhci_op_regs` layout.
+- The note placed CONFIG at op+0x38 and that was right; but an earlier revision of
+  this document then moved DCBAAP to 0x20 and CONFIG to 0x28, claiming that was the
+  layout of Linux's `struct xhci_op_regs`. **That claim was wrong**: `struct
+  xhci_op_regs` has DCBAAP at 0x30 and CONFIG at 0x38, which is also what xHCI 1.2
+  table 5-18 specifies. The corrected operational map is: PAGE SIZE at 0x08, DNCTRL
+  at 0x14, CRCR at 0x18, DCBAAP at **0x30**, CONFIG at **0x38** (with 0x0C, 0x10 and
+  0x2C…0x2F reserved, and the port register sets at op+0x400).
+- The USBSTS bit map in §2.2 was wrong in the same way: EINT is bit **3** (not 2),
+  PCD is bit **4** (not 3), and there is no "ENE" field in USBSTS — bit 4 is PCD.
+  HSE = 2, SSS/RSS/SRE = 8/9/10, CNR = 11 and HCE = 12 read zero in this model.
+  The DCI numbering was also mis-stated (§2.5, §4.3): DCI = 2 × endpoint number +
+  direction + 1, DCI 1 is EP0 and the **only** control endpoint (there is no DCI 2
+  for EP0 IN), so EP1 OUT is DCI 2 and EP1 IN is DCI 3. Corrected in place.
 
 Everything else marked **UNVERIFIED** is a guess that must be pinned against the
 xHCI 1.2 PDF by the implementer of the file concerned. No repository file is
@@ -436,14 +445,14 @@ research decided all-USB2 ports, CPO/CPC say ports 1–4.)
 | Offset (op-relative) | Register | Reset | Access |
 |---|---|---|---|
 | +0x00 | USBCMD | 0x0000_0000 | RW: bit 0 RUN, bit 1 HCRST (RW1S, self-clearing), bit 2 INTE, bit 3 HSEE(0), bits 7:6 interrupt threshold control = 0 |
-| +0x04 | USBSTS | 0x0000_0001 | RO + RW1C: bit 0 HCH (1 = halted), bit 2 EINT (RW1C), bit 3 PCD (RW1C), bit 4 ENE (RO, slot enabled), bit 5 cea (RO), bit 7 CNR (RO, busy while HCRST), bits 12:10 HCE(0) |
+| +0x04 | USBSTS | 0x0000_0001 | RO + RW1C: bit 0 HCH (1 = halted), bit 2 HSE (RW1C, 0 here), bit 3 EINT (RW1C), bit 4 PCD (RW1C), bit 8 SSS (RO 0), bit 9 RSS (RO 0), bit 10 SRE (RO 0), bit 11 CNR (RO 0), bit 12 HCE (RO 0). ENE is **not** in USBSTS (that bit is PCD); the enabled-slot count lives in the command completion, not here |
 | +0x08 | PAGE SIZE | 0x0000_0001 | RO (4 KiB) |
 | +0x0C | reserved + notification control bits | 0 | reads 0, writes ignored |
 | +0x14 | DNCTRL | 0x0000_0000 | RW (device notifications; 16 bits unused with no USB3) |
 | +0x18 | CRCR | 0x0000_0000 | RW while halted: bits 5:0 keep cycle-state bit 0, bits 63:6 the 64-byte-aligned command ring base (AC64 → full 64 bits); writes while running are ignored and log a warning |
-| +0x20 | DCBAAP | 0x0000_0000 | RW, 64-bit |
-| +0x28 | CONFIG | 0x0000_0000 | RW: bits 7:0 MaxPortsEn. Writing > MaxPorts is clamped |
-| +0x2C–0x3F | reserved | 0 | writes ignored |
+| +0x30 | DCBAAP | 0x0000_0000 | RW, 64-bit |
+| +0x38 | CONFIG | 0x0000_0000 | RW: bits 7:0 MaxSlotsEn. Writing > MaxSlots is clamped |
+| +0x3C–0x3FF | reserved | 0 | writes ignored |
 
 USBSTS semantics in detail:
 
@@ -489,7 +498,7 @@ PORTSC bit map (masked to the implemented bits; confirmed positions):
 | Bit | Name | Behaviour |
 |---|---|---|
 | 0 | CCS Current Connect Status | RO: 1 while a device is attached |
-| 1 | PED Port Enabled/Disabled | RW1S: guest cannot write 1; PR completion sets it; error paths clear it; a guest write of 0 disables the port (allowed, PEC fires) |
+| 1 | PED Port Enabled/Disabled | RW1CS: writing 1 while the port is enabled disables it and sets PEC; writing 0 does nothing. PR completion sets it; error paths clear it |
 | 3 | OCA Over-current Active | RO 0 (no OC) |
 | 4 | PR Port Reset | RW1S: 1 begins reset (device.reset(), then PRC fire; self-clears immediately in this model — the "5 ms of reset time" need not be simulated: finish reset *before* returning the read* be careful: finish it in the same write, since PRC must be readable on the *next* read) |
 | 8:5 | PLS Port Link State | RO: 0 (U0) when port enabled, 7 (Polling) during reset **or keep 0 always** (recommended: always 0; Linux and edk2 do not gate on it for USB2 devices, **UNVERIFIED for Windows** but Windows queries PORTSC after PR-clears and checks CEC/PRC only — keep 0) |
@@ -528,8 +537,8 @@ Interrupter register set 0 at runtime+0x20 (only set; MaxIntrs=1):
 ### 2.5 Doorbells (0x2000…0x20FF)
 
 DB 0 (offset 0x2000): command ring doorbell, value ignored. DB slot n at
-0x2000 + 4×n (n = 1…MaxSlots): bits 7:0 = endpoint-id (1 = EP0 OUT ctrl,
-2 = EP0 IN, 3 = EP1 OUT ... 4 = EP1 IN per DCI numbering xHCI §4.6.2), bits 15:8
+0x2000 + 4×n (n = 1…MaxSlots): bits 7:0 = endpoint-id (DCI; 1 = EP0 ctrl,
+2 = EP1 OUT, 3 = EP1 IN, 4 = EP2 OUT … per xHCI 1.2 §4.5.1), bits 15:8
 stream ID = 0. Doorbell writes for unknown slots/endpoints produce no event and no
 exception (log under a debug flag: an OS in trouble rings non-existent doorbells).
 DB stride 4 with the following 28 bytes reading 0 (xHCI 1.2 §5.6: DB n lives at
@@ -686,7 +695,7 @@ Command semantics (completion codes as listed):
 | Enable Slot | allocate the lowest free slot ID 1..16; Success + Slot ID; else No Slots Error |
 | Address Device (BSR=0) | read Input Context: allocate **device address = slot ID** (simplest legal choice; the address must be 1..127 — MaxSlots=16 keeps it legal), write slot ctx Device Address, Slot State = addressed, EP0 running, dequeue pointer from Input Context's DCI-1 (EP0) endpoint context; write device context back through DCBAA; Success |
 | Address Device (BSR=1) | same, Device Address stays 0 (spec: BSR=1 addresses with 0 in default state — the "Block Set Address Request" path for SET_ADDRESS fumbling); **always accept both**, keep own address = slot ID internally |
-| Configure Endpoint | with DC=1 in the input's slot context Drop flags... (DC bit is bit 30 of DW1 of the slot context's Add flags? — the deconfigure flag is in the **Input slot context**; **UNVERIFIED position, pin it**): deconfigure all non-EP0 endpoints (pending TDs complete with Stopped), else: for each Add flag bit set, copy the endpoint context from the Input Context into the device context, create the endpoint state (ring pointer, DCS, cycle state, Max Packet Size, type), pend nothing; for each Drop flag, remove. Success. EP0 cannot be dropped (TRB Error) |
+| Configure Endpoint | with DC=1 in the input's slot context Drop flags... (DC bit is bit 30 of DW1 of the slot context's Add flags? — the deconfigure flag is in the **Input slot context**; **UNVERIFIED position, pin it**): deconfigure all non-EP0 endpoints (pending TDs complete with Stopped), else **process the Drop Context flags first, then the Add Context flags** (xHCI 1.2 §4.6.6; Linux recreates a DCI with add=drop in one command, and the reverse order would delete the endpoint it just created): for each Drop flag, remove the endpoint and complete its pending TDs with Stopped; for each Add flag bit set, copy the endpoint context from the Input Context into the device context and create the endpoint state (ring pointer, DCS, cycle state, Max Packet Size, type), pend nothing. Success. EP0 cannot be dropped (TRB Error) |
 | Evaluate Context | copy the slot-context-like fields (Max Exit Latency, Interrupter Target) and any changed Max Packet Size for EP0 from the Input Context; Success. Do **not** reject |
 | Reset Endpoint (DCI = 1..31) | EP state → running, TR dequeue pointer unchanged (the spec's Reset Endpoint restarts at the same transfer, unlike the USB RESET_ENDPOINT which rewinds), pending TDs **stay queued**; Success |
 | Stop Endpoint | EP state → stopped; every queued TD completes with **Stopped** (26), with its TRB pointer and *residual length* (TD length minus bytes moved — V4d: the full TD length, since stopped TDs have no partial progress) |
@@ -806,16 +815,18 @@ Slot State = addressed. Then the guest enumerates USB-level:
 
 ### 4.3 Configure Endpoint → interrupt-IN polling
 
-Configure Endpoint copies the endpoint contexts for DCIs 2/3 (bulk pair) or 3
-(interrupt IN) etc. For our devices: keyboard EP1 IN interrupt (DCI 4: EP1 IN is
-DCI 4 — DCI = (ep number × 2) + direction, direction 0 = OUT... DCI 1 = EP0 OUT,
-2 = EP0 IN, 3 = EP1 OUT, 4 = EP1 IN), tablet likewise, CD-ROM EP1 OUT (DCI 3) +
-EP1 IN (DCI 4), both bulk.
+Configure Endpoint copies the endpoint contexts for the DCIs the input context's
+Add Context flags name. **DCI numbering (xHCI 1.2 §4.5.1)**: DCI = 2 × endpoint
+number + direction + 1, with direction 1 = IN; DCI 1 is EP0 and is the **only**
+control endpoint (there is no separate DCI 2 for EP0 IN). So EP1 OUT is DCI 2,
+EP1 IN is DCI 3, EP2 OUT is DCI 4. For our devices: keyboard EP1 IN interrupt
+(DCI 3), tablet likewise, CD-ROM EP1 OUT (DCI 2) + EP1 IN (DCI 3), both bulk.
+A doorbell for DCI 1 is a control transfer; every DCI ≥ 2 is a normal endpoint.
 
 Interrupt-IN TD semantics (the NAK rule the whole design hinges on):
 
 1. Guest enqueues a Normal TRB (length = max report size 8, IOC=1) on EP1 IN and
-   rings DB(N, DCI=4).
+   rings DB(N, DCI=3).
 2. Controller calls `endpointIn`. On `.data(bytes)`: DMA the bytes to the TRB's
    buffer, complete the TD with a Transfer Event (Success, residual 0 or Short
    Packet if the TRB was longer than the report), set IMAN.IP, interrupt.
