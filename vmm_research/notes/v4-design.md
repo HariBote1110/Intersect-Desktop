@@ -54,11 +54,11 @@ DMA は、ゲスト RAM 上の 16 バイトの構造（すべて BE: u32 control
 edk2 は loader の命令を処理し、葉のテーブルを `EFI_ACPI_TABLE_PROTOCOL` に入れ直す（RSDP と XSDT は edk2 が作り直す）。VMM が用意するのは fw_cfg のファイル 3 つ。
 
 - `etc/acpi/rsdp`: RSDP v2（36 バイト）
-- `etc/acpi/tables`: XSDT、FADT、DSDT、MADT、GTDT、MCFG、SPCR、IORT を 8 バイト境界で連結したもの
+- `etc/acpi/tables`: XSDT、FADT、DSDT、MADT、GTDT、MCFG、SPCR を 8 バイト境界で連結したもの（IORT は V4a では入れない。Windows が要るかは未確認なので、Setup で問題が出たら足す）
 - `etc/table-loader`: 128 バイトの命令（u32 LE の型 + 本体）の列
   - ALLOCATE(1) を 2 つ: rsdp と tables。整列 16、zone 1
   - ADD_POINTER(2): RSDP+24 → XSDT、XSDT の各項目 → 各テーブル、FADT の X_DSDT（+140）→ DSDT。どれも 8 バイト。ポインタの位置にはあらかじめ tables 内のオフセットを入れておく
-  - ADD_CHECKSUM(3): RSDP（+8 の 20 バイトの v1 チェックサムと、+32 の拡張チェックサムの 2 つ）と、各テーブル（+9）
+  - ADD_CHECKSUM(3): RSDP（+8 の 20 バイトの v1 チェックサムと、+32 の拡張チェックサムの 2 つ）と、各テーブル（+9）。**ファイル内のチェックサムのバイトは 0 のままにしておく**（edk2 は範囲の和をそのまま書き込むため）
 
 テーブルの中身:
 
@@ -80,7 +80,6 @@ edk2 は loader の命令を処理し、葉のテーブルを `EFI_ACPI_TABLE_PR
   - プラットフォームタイマは 0 個
 - **MCFG**: ECAM 0x3F00_0000、セグメント 0、バス 0〜15
 - **SPCR**（rev 2）: インターフェース型 0x03（ARM PL011）、ベース 0x0900_0000、割り込み 33、115200 baud
-- **IORT**（DEN 0049 の rev E 系）: PCI ルートコンプレックスのノード 1 つ（ID の対応付けは無し）。QEMU の `its=off` と同じ形
 - **DSDT**（AML。最小のエンコーダを自前で書く）
   - `\_SB.C000`〜: `_HID "ACPI0007"`、`_UID i`
   - `\_SB.COM0`: `_HID "ARMH0011"`、`_UID 0`、`_CRS` = Memory32Fixed(0x0900_0000, 0x1000) と Interrupt(Level, ActiveHigh, Exclusive){33}

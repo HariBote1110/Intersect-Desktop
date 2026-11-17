@@ -43,6 +43,9 @@ public struct ACPIFiles: Sendable, Equatable {
     public var loader: [UInt8]       // etc/table-loader
 }
 public func buildACPI(_ platform: ACPIPlatform) -> ACPIFiles
+
+// AML.swift — DSDT（ヘッダ込み、チェックサムのバイトは 0）。buildACPI がこれを使う
+public func buildDSDT(_ platform: ACPIPlatform) -> [UInt8]
 /// テストと診断用: tables の中の各テーブルの (署名, オフセット, 長さ)
 public func acpiTableDirectory(_ tables: [UInt8]) -> [(signature: String, offset: Int, length: Int)]
 
