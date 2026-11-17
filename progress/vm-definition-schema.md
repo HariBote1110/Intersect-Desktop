@@ -1,4 +1,6 @@
-# VM 定義ファイル（JSON）スキーマ v1
+# VM 定義ファイル（JSON）スキーマ v1 / v2
+
+v2（2026-11-17）は v1 に `backend`（どの仮想化の仕組みで動かすか）を足しただけ。v1 のファイルはそのまま読める。末尾の「v2: backend」を参照。
 
 ## Decision
 
@@ -70,3 +72,44 @@
 - `sizeGiB` の上限は、バイト換算（`sizeGiB × 1024³`）が 64 ビット整数をあふれてクラッシュするのを防ぐためのもの（GLM 5.3 のレビューで発見、2026-11-16）。
 - virtio-fs のタグ長は仕様上 36 バイトが上限。文字数ではなく UTF-8 のバイト数で数える。
 - 任意キーの既定値は独自の `init(from:)` で `decodeIfPresent` を使って入れる。`encoded()` は既定値も含めて全キーを出力する。
+
+## v2: backend（2026-11-17）
+
+### Decision
+
+- PLAN.md §3 と §10。Windows のメインを自作 VMM にし、QEMU も VM ごとに選べるようにする。そのために VM 定義にバックエンドを持たせる。
+- 型 `VMBackend`（`String` の raw value、`Codable`, `Equatable`, `Sendable`, `CaseIterable`）は `vz` = `"vz"`、`qemu` = `"qemu"`、`intersect` = `"intersect"`（自作 VMM）の 3 つ。
+- `GuestOS.defaultBackend` は `linux-arm` → `vz`、`windows-arm` → `qemu`。自作 VMM が PLAN §3 の切り替え基準を満たしたら、`windows-arm` の既定値を `intersect` に変える（スキーマは変えない）。
+- `GuestOS.supportedBackends` は `linux-arm` → `[vz, intersect]`、`windows-arm` → `[qemu, intersect]`。
+- `VMDefinition.backend: VMBackend` は省略不可のプロパティ。`init` の引数は `backend: VMBackend? = nil` で、nil なら `guest.defaultBackend`。引数の位置は `guest` の直後。
+- `schemaVersion` は 1 と 2 を受け付ける。`init` の既定値は 2 に変える（新しく作る VM は v2）。
+
+### 読み込み（`init(from:)`）
+
+- v1: `backend` キーがあれば `VMDefinitionError.backendRequiresSchemaVersion2` を投げる（デコード時点で投げる。値は見ない）。無ければ `guest.defaultBackend`。
+- v2: `backend` は任意。無ければ `guest.defaultBackend`。未知の文字列は `DecodingError`。
+- それ以外の版はデコードは通し、`validate()` の 1 番目で `.unsupportedSchemaVersion` を投げる（今まで通り）。
+
+### 書き出し（`encode(to:)` を自前で書く）
+
+- v1: 今まで通りのキーだけを書く（`backend` は書かない）。v1 で読んだファイルを読んで書き戻しても v1 のまま変わらない。
+- v2: `backend` を必ず書く（既定値でも）。
+- それ以外の版: v2 と同じく書く（validate を通らない値をエンコードすること自体は止めない）。
+
+### 検証（`validate()`）
+
+順序は v1 の 1〜8 のあと、次の 2 つをこの順で足す。v1 の 1 番目は「1 でも 2 でもない」に変わる。
+
+9. `schemaVersion == 1` なのに `backend != guest.defaultBackend` → `.backendRequiresSchemaVersion2`
+10. `backend` が `guest.supportedBackends` に無い → `.unsupportedBackend(guest: GuestOS, backend: VMBackend)`
+
+### 使う側（あとで、別の作業で）
+
+- CLI `intersect start` は `guest` ではなく `backend` で振り分ける: `qemu` は今の手順、`vz` は今の Linux と同じ 69、`intersect` は「自作 VMM のバックエンドはまだ使えない」で 69。
+- `intersect create` に `--backend` を足す。
+
+### Alternatives considered
+
+- **`backend` を Optional のまま持つ**: 使う側が毎回既定値を解決することになるので見送り。v1 で書き戻すときに困らないよう、v1 の間は既定値以外を許さないことで「省略」と「既定値」を区別しなくて済むようにした。
+- **v1 に `backend` を黙って足す**: 古い版のアプリが知らないキーを読み飛ばすかどうかに依存する。版を上げて明示する。
+- **`intersect` を Linux に許さない**: 研究用 VMM は既に Linux を起動できる。許しておいて、使う側で「まだ使えない」と言えばよい。

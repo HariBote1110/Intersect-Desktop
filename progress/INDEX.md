@@ -12,4 +12,4 @@
 - [cli.md](cli.md) — intersect コマンドの仕様（list / create / show / delete）
 - [vm-snapshots.md](vm-snapshots.md) — APFS クローンによるスナップショットの作成・一覧・復元・削除
 - [vm-store.md](vm-store.md) — VM バンドル（.intersectvm）の構成と VMStore の作成・一覧・削除
-- [vm-definition-schema.md](vm-definition-schema.md) — VM 定義 JSON スキーマ v1 と検証規則
+- [vm-definition-schema.md](vm-definition-schema.md) — VM 定義 JSON スキーマ v1 と検証規則（v2: backend = vz / qemu / intersect）
