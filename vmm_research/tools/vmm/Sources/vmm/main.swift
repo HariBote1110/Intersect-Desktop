@@ -5,6 +5,10 @@
 // from a read/execute mapping at address zero, keeps its variables in a CFI
 // flash window emulated over `--vars`, and reads the time from a PL031.
 //
+// v4 adds SMP: `--cpus <n>` gives the guest n vCPUs, each owned by its own
+// thread, and PSCI CPU_ON / CPU_OFF start and stop them. Every vCPU but the
+// first waits in an OFF state until the guest asks for it.
+//
 // Clean-room: written from the specifications below. No QEMU / crosvm /
 // cloud-hypervisor source was copied, and none is linked.
 //
@@ -21,6 +25,7 @@
 //   - Apple, Hypervisor.framework headers (hv_vm.h, hv_vcpu.h, hv_gic*.h, hv_vcpu_types.h)
 //
 // The vCPU is created, run and destroyed on one dedicated thread, as HVF requires.
+// With `--cpus n` there are n such threads, one per vCPU.
 // The GIC device must be created before any vCPU exists.
 
 import Darwin
@@ -65,6 +70,12 @@ private let dtbRegionSize: UInt64 = 0x20_0000
 
 private let initialCPSR: UInt64 = 0x3c5  // EL1h, D/A/I/F masked
 private let maximumIdleNanos: UInt64 = 10_000_000  // 10 ms cap for WFI/WFE
+
+/// Policy cap on `--cpus`, from the design note: Windows 11 wants two or more,
+/// and eight is the most that is worth running. The start-up check takes the
+/// smaller of this, the hypervisor's own maximum and the number of
+/// redistributors that fit the reserved window, so a smaller GIC lowers it.
+private let maximumVCpuCount = 8
 
 // MARK: - Diagnostics
 
@@ -153,7 +164,7 @@ private func makeTerminalRaw() {
 // MARK: - Shared control block
 
 private final class Mutex: @unchecked Sendable {
-    private var raw = pthread_mutex_t()
+    fileprivate var raw = pthread_mutex_t()
 
     init() {
         pthread_mutex_init(&raw, nil)
@@ -167,6 +178,30 @@ private final class Mutex: @unchecked Sendable {
         pthread_mutex_lock(&raw)
         defer { pthread_mutex_unlock(&raw) }
         return body()
+    }
+}
+
+/// A condition variable paired with the `Mutex` it is waited on. Used to park
+/// vCPUs that PSCI has turned off, and to wake them when CPU_ON arrives.
+private final class Condition: @unchecked Sendable {
+    private var raw = pthread_cond_t()
+
+    init() {
+        pthread_cond_init(&raw, nil)
+    }
+
+    deinit {
+        pthread_cond_destroy(&raw)
+    }
+
+    /// Waits on `mutex`, which the caller holds. Spurious wake-ups are handled
+    /// by the waiters' loops, so no timed wait is needed.
+    func wait(_ mutex: Mutex) {
+        pthread_cond_wait(&raw, &mutex.raw)
+    }
+
+    func broadcast() {
+        pthread_cond_broadcast(&raw)
     }
 }
 
@@ -218,12 +253,40 @@ private final class MMIOStatistics: @unchecked Sendable {
     }
 }
 
-/// State shared between the orchestrator, the stdin thread and the vCPU thread.
+/// Where a vCPU is in the PSCI state machine: parked until CPU_ON, asked to
+/// start but not yet running, or running.
+private enum VCpuPhase {
+    case off
+    case onPending
+    case on
+}
+
+/// State shared between the orchestrator, the stdin thread and the vCPU threads.
 private final class Control: @unchecked Sendable {
     private let mutex = Mutex()
+    private let condition = Condition()
 
+    /// Everything known about one vCPU. Guarded by `mutex`.
+    fileprivate struct Slot {
+        var id: hv_vcpu_t?
+        var phase: VCpuPhase = .off
+        var startPC: UInt64 = 0
+        var context: UInt64 = 0
+        var dataAborts = 0
+        var hvc = 0
+        var systemRegisterTraps = 0
+        var vtimer = 0
+        var wfi = 0
+        var lastReason = "none"
+        var lastPC: UInt64 = 0
+        var lastESR: UInt64 = 0
+        var lastFAR: UInt64 = 0
+        var lastIPA: UInt64 = 0
+        var exitCode: Int32 = 0
+    }
+
+    private var slots = [Slot()]
     private var exitRequested = false
-    private var vcpu: hv_vcpu_t?
     private var inputPending = false
     private var exitCode: Int32 = 0
 
@@ -232,30 +295,93 @@ private final class Control: @unchecked Sendable {
     private var loggedSystemRegister = false
     private var loggedCodeWrite = false
 
-    private var dataAbortCount = 0
-    private var hvcCount = 0
-    private var systemRegisterTrapCount = 0
-    private var vtimerCount = 0
-    private var wfiCount = 0
+    var cpuCount: Int {
+        mutex.withLock { slots.count }
+    }
+
+    /// Sizes the per-vCPU table. Called once, before any vCPU thread exists.
+    func configure(cpuCount: Int) {
+        mutex.withLock {
+            precondition(cpuCount >= 1)
+            slots = (0 ..< cpuCount).map { _ in Slot() }
+        }
+    }
 
     var shouldExit: Bool {
         mutex.withLock { exitRequested }
     }
 
     func requestExit() {
-        mutex.withLock { exitRequested = true }
+        mutex.withLock {
+            exitRequested = true
+            condition.broadcast()
+        }
     }
 
-    func setVCpu(_ id: hv_vcpu_t) {
-        mutex.withLock { vcpu = id }
+    func setVCpu(_ index: Int, id: hv_vcpu_t) {
+        mutex.withLock { slots[index].id = id }
     }
 
-    /// Ask a running vCPU to leave hv_vcpu_run as soon as possible.
-    func kickVCpu() {
-        let id = mutex.withLock { vcpu }
-        guard let id else { return }
-        var list = [id]
-        _ = hv_vcpus_exit(&list, 1)
+    /// Ask every running vCPU to leave hv_vcpu_run as soon as possible. vCPUs
+    /// that are still OFF are woken so that their threads can return too.
+    func kickAllVCpus() {
+        let ids = mutex.withLock { slots.compactMap(\.id) }
+        condition.broadcast()
+        guard !ids.isEmpty else { return }
+        var list = ids
+        _ = hv_vcpus_exit(&list, UInt32(list.count))
+    }
+
+    // MARK: PSCI state
+
+    /// Asks vCPU `index` to start at `entry` with `context` in x0. Returns
+    /// false when the vCPU is already on (or on its way on).
+    func requestStart(index: Int, entry: UInt64, context: UInt64) -> Bool {
+        mutex.withLock {
+            guard slots[index].phase == .off else { return false }
+            slots[index].phase = .onPending
+            slots[index].startPC = entry
+            slots[index].context = context
+            condition.broadcast()
+            return true
+        }
+    }
+
+    /// Parks the calling thread until CPU_ON names vCPU `index`. Returns the
+    /// start PC and context, or nil when the VMM is stopping. The phase moves
+    /// to ON_PENDING on entry and to ON once the vCPU has its registers.
+    func waitForStart(_ index: Int) -> (entry: UInt64, context: UInt64)? {
+        mutex.withLock {
+            while slots[index].phase == .off, !exitRequested {
+                condition.wait(mutex)
+            }
+            guard !exitRequested, slots[index].phase == .onPending else { return nil }
+            return (slots[index].startPC, slots[index].context)
+        }
+    }
+
+    func markRunning(_ index: Int) {
+        mutex.withLock { slots[index].phase = .on }
+    }
+
+    /// PSCI CPU_OFF: the vCPU stops running and waits for the next CPU_ON.
+    func markOff(_ index: Int) {
+        mutex.withLock {
+            slots[index].phase = .off
+            slots[index].startPC = 0
+            slots[index].context = 0
+        }
+    }
+
+    /// ON = 0, OFF = 1, ON_PENDING = 2 (DEN 0022 AFFINITY_INFO return values).
+    func phaseCode(_ index: Int) -> UInt64 {
+        mutex.withLock {
+            switch slots[index].phase {
+            case .on: return 0
+            case .off: return 1
+            case .onPending: return 2
+            }
+        }
     }
 
     func noteInput() {
@@ -303,30 +429,75 @@ private final class Control: @unchecked Sendable {
         }
     }
 
+    /// Records the exit code of one vCPU. The first non-zero code wins, so a
+    /// clean SYSTEM_RESET from another vCPU cannot hide a failure.
+    func recordExit(index: Int, code: Int32) {
+        mutex.withLock {
+            slots[index].exitCode = code
+            if code != 0, exitCode == 0 { exitCode = code }
+        }
+    }
+
     func setExitCode(_ code: Int32) {
-        mutex.withLock { exitCode = code }
+        mutex.withLock {
+            if code != 0, exitCode == 0 { exitCode = code }
+        }
     }
 
     func currentExitCode() -> Int32 {
         mutex.withLock { exitCode }
     }
 
-    func countDataAbort() { mutex.withLock { dataAbortCount += 1 } }
-    func countHVC() { mutex.withLock { hvcCount += 1 } }
-    func countSystemRegisterTrap() { mutex.withLock { systemRegisterTrapCount += 1 } }
-    func countVTimer() { mutex.withLock { vtimerCount += 1 } }
-    func countWFI() { mutex.withLock { wfiCount += 1 } }
+    func noteLastExit(index: Int, reason: String, pc: UInt64, esr: UInt64,
+                      far: UInt64, ipa: UInt64) {
+        mutex.withLock {
+            slots[index].lastReason = reason
+            slots[index].lastPC = pc
+            slots[index].lastESR = esr
+            slots[index].lastFAR = far
+            slots[index].lastIPA = ipa
+        }
+    }
 
+    func countDataAbort(_ index: Int) { mutex.withLock { slots[index].dataAborts += 1 } }
+    func countHVC(_ index: Int) { mutex.withLock { slots[index].hvc += 1 } }
+    func countSystemRegisterTrap(_ index: Int) { mutex.withLock { slots[index].systemRegisterTraps += 1 } }
+    func countVTimer(_ index: Int) { mutex.withLock { slots[index].vtimer += 1 } }
+    func countWFI(_ index: Int) { mutex.withLock { slots[index].wfi += 1 } }
+
+    /// Totals over every vCPU, for the one-line end-of-run summary.
     func summary() -> String {
         mutex.withLock {
-            "data aborts=\(dataAbortCount) hvc=\(hvcCount) sysreg traps=\(systemRegisterTrapCount)"
-                + " vtimer=\(vtimerCount) wfi/wfe=\(wfiCount)"
+            let dataAborts = slots.reduce(0) { $0 + $1.dataAborts }
+            let hvc = slots.reduce(0) { $0 + $1.hvc }
+            let traps = slots.reduce(0) { $0 + $1.systemRegisterTraps }
+            let vtimer = slots.reduce(0) { $0 + $1.vtimer }
+            let wfi = slots.reduce(0) { $0 + $1.wfi }
+            return "data aborts=\(dataAborts) hvc=\(hvc) sysreg traps=\(traps)"
+                + " vtimer=\(vtimer) wfi/wfe=\(wfi)"
+        }
+    }
+
+    /// The per-vCPU breakdown printed when the VMM stops.
+    func perVCpuSummary() -> [String] {
+        mutex.withLock {
+            slots.enumerated().map { index, slot in
+                "vCPU \(index) (MPIDR \(hex(0x8000_0000 | UInt64(index)))):"
+                    + " data aborts=\(slot.dataAborts) hvc=\(slot.hvc)"
+                    + " sysreg traps=\(slot.systemRegisterTraps) vtimer=\(slot.vtimer)"
+                    + " wfi/wfe=\(slot.wfi) exit=\(slot.exitCode)"
+                    + " last=\(slot.lastReason) pc=\(hex(slot.lastPC))"
+            }
         }
     }
 }
 
 private let control = Control()
 private let mmioStatistics = MMIOStatistics()
+
+/// Serialises the whole data-abort path: the device models are not reentrant
+/// and, with more than one vCPU, two threads can fault on the same device.
+private let dataAbortLock = Mutex()
 
 // MARK: - Thread helper
 
@@ -366,14 +537,15 @@ private struct Options {
     var firmwarePath: String?
     var varsPath: String?
     var appendGiven = false
+    var cpuCount = 1
 }
 
 private func printUsage() {
     let text = """
     usage: v2 --kernel <Image> [--initrd <file>] [--append <bootargs>] [--memory-mib <n>]
-              [--disk <file>] [--disk-readonly] [--trace-mmio-stats]
+              [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--cpus <n>]
            v2 --firmware <code.fd> --vars <file> [--memory-mib <n>]
-              [--disk <file>] [--disk-readonly] [--trace-mmio-stats]
+              [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--cpus <n>]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -384,6 +556,7 @@ private func printUsage() {
       --memory-mib <n>     guest RAM in MiB (default: 1024)
       --disk <file>        raw disk image exposed as a virtio-blk device (/dev/vda)
       --disk-readonly      open the disk image read only (sets VIRTIO_BLK_F_RO)
+      --cpus <n>           number of vCPUs, 1...8 (default: 1); CPU_ON brings up the rest
       --trace-mmio-stats   count MMIO accesses per guest physical address and
                            print the ten busiest when the VMM stops
     """
@@ -421,6 +594,15 @@ private func parseOptions() -> Options {
                 exit(2)
             }
             options.memoryMiB = size
+        case "--cpus":
+            let text = value()
+            guard let count = Int(text), count >= 1, count <= maximumVCpuCount else {
+                FileHandle.standardError.write(Data(("ERROR: --cpus expects 1...\(maximumVCpuCount),"
+                    + " got \(text)\n").utf8))
+                printUsage()
+                exit(2)
+            }
+            options.cpuCount = count
         case "--disk":
             options.diskPath = value()
         case "--disk-readonly":
@@ -667,7 +849,9 @@ private let psciVersion: UInt64 = 0x8400_0000
 private let psciCpuSuspend: UInt64 = 0xc400_0001
 private let psciCpuOff: UInt64 = 0x8400_0002
 private let psciCpuOn: UInt64 = 0xc400_0003
+private let psciCpuOn32: UInt64 = 0x8400_0003
 private let psciAffinityInfo: UInt64 = 0xc400_0004
+private let psciAffinityInfo32: UInt64 = 0x8400_0004
 private let psciMigrateInfoType: UInt64 = 0x8400_0006
 private let psciSystemOff: UInt64 = 0x8400_0008
 private let psciSystemReset: UInt64 = 0x8400_0009
@@ -682,14 +866,21 @@ private let psciTRNGRange: ClosedRange<UInt64> = 0x8400_0050 ... 0x8400_0053
 private let psciTRNGRange64: ClosedRange<UInt64> = 0xc400_0050 ... 0xc400_0053
 
 private let psciImplementedFunctions: Set<UInt64> = [
-    psciVersion, psciCpuSuspend, psciCpuOff, psciCpuOn, psciAffinityInfo,
+    psciVersion, psciCpuSuspend, psciCpuOff, psciCpuOn, psciCpuOn32,
+    psciAffinityInfo, psciAffinityInfo32,
     psciMigrateInfoType, psciSystemOff, psciSystemReset, psciFeatures,
 ]
 
+private let psciSuccess: UInt64 = 0
 private let psciNotSupported: UInt64 = ~UInt64(0)  // -1, as a 64-bit return value
+private let psciInvalidParameters: UInt64 = ~UInt64(1)  // -2
+private let psciAlreadyOn: UInt64 = ~UInt64(3)  // -4
 
 private enum RunOutcome {
     case keepRunning
+    /// PSCI CPU_OFF: the vCPU stops and waits for the next CPU_ON.
+    case park
+    /// The machine stops for good.
     case stop
 }
 
@@ -772,6 +963,7 @@ private func main() {
     if options.traceMMIOStats {
         mmioStatistics.enable()
     }
+    control.configure(cpuCount: options.cpuCount)
 
     let pageSize = UInt64(getpagesize())
     let ramSize = options.memoryMiB * 1024 * 1024
@@ -896,6 +1088,28 @@ private func main() {
     }
     guard gicRedistributorBase % redistributorAlignmentValue == 0 else {
         fail("redistributor base \(hex(gicRedistributorBase)) is not aligned to \(hex(redistributorAlignmentValue))")
+    }
+
+    // How many vCPUs the GIC can host, from the size of one redistributor.
+    var redistributorSizePerVCpu = 0
+    check("hv_gic_get_redistributor_size", hv_gic_get_redistributor_size(&redistributorSizePerVCpu))
+    var maximumVCpus: UInt32 = 0
+    check("hv_vm_get_max_vcpu_count", hv_vm_get_max_vcpu_count(&maximumVCpus))
+    guard redistributorSizePerVCpu > 0 else {
+        fail("hv_gic_get_redistributor_size reported zero")
+    }
+    let perVCpuSize = UInt64(redistributorSizePerVCpu)
+    let redistributorsThatFit = Int(gicRedistributorMaximumSize / perVCpuSize)
+    print("[v2] GIC redistributor: one vCPU takes \(hex(perVCpuSize)) bytes;"
+          + " \(redistributorsThatFit) fit in \(hex(gicRedistributorMaximumSize))")
+    print("[v2] vCPUs: \(options.cpuCount)"
+          + " (hypervisor maximum \(maximumVCpus), GIC room \(redistributorsThatFit))")
+    guard options.cpuCount <= Int(maximumVCpus) else {
+        fail("--cpus \(options.cpuCount) exceeds the hypervisor maximum of \(maximumVCpus)")
+    }
+    guard options.cpuCount <= redistributorsThatFit else {
+        fail("--cpus \(options.cpuCount) needs \(UInt64(options.cpuCount) * perVCpuSize) bytes of"
+             + " redistributor space, but only \(hex(gicRedistributorMaximumSize)) is reserved")
     }
 
     let distributorEnd = gicDistributorBase + UInt64(distributorSize)
@@ -1041,7 +1255,8 @@ private func main() {
         flashBankSize: flashBankSize,
         rtcBase: rtcBase,
         rtcSize: rtcSize,
-        rtcSPI: rtcSPI
+        rtcSPI: rtcSPI,
+        cpuCount: options.cpuCount
     )
     let deviceTree = buildDeviceTree(layout)
     let dtbLimit = firmwareMode ? firmwareDTBLimit : dtbRegionSize
@@ -1158,10 +1373,21 @@ private func main() {
 
     let entryPC = firmwareMode ? 0 : kernelEntryAddress
     let dtbEntryAddress = dtbAddress
-    let vcpuThreadID = startThread {
-        let code = runVirtualCPU(entryPC: entryPC, dtbAddress: dtbEntryAddress, devices: devices)
-        control.setExitCode(code)
-        control.requestExit()
+
+    // One thread per vCPU: hv_vcpu_create and hv_vcpu_run must run on the
+    // thread that owns the vCPU, so the whole life of a vCPU stays here.
+    var vcpuThreads: [pthread_t] = []
+    vcpuThreads.reserveCapacity(options.cpuCount)
+    for index in 0 ..< options.cpuCount {
+        let thread = startThread {
+            let code = runVirtualCPU(index: index, entryPC: entryPC,
+                                     dtbAddress: dtbEntryAddress, devices: devices)
+            control.recordExit(index: index, code: code)
+            // A vCPU that stops on its own (SYSTEM_OFF, a fatal fault) takes the
+            // whole machine down; the others leave hv_vcpu_run through the kick.
+            control.requestExit()
+        }
+        vcpuThreads.append(thread)
     }
     let stdinThreadID = startThread {
         readStandardInput(pl011: pl011)
@@ -1175,10 +1401,12 @@ private func main() {
     let elapsed = monotonicNanos() - started
 
     control.requestExit()
-    control.kickVCpu()
+    control.kickAllVCpus()
     restoreTerminal()
 
-    pthread_join(vcpuThreadID, nil)
+    for thread in vcpuThreads {
+        pthread_join(thread, nil)
+    }
     pthread_join(stdinThreadID, nil)
 
     hv_vm_destroy()
@@ -1198,6 +1426,9 @@ private func main() {
     let exitCode = control.currentExitCode()
     print("")
     print("[v2] stopped after \(String(format: "%.2f", Double(elapsed) / 1e9)) s: \(control.summary())")
+    for line in control.perVCpuSummary() {
+        print("[v2] \(line)")
+    }
     if let variableStore {
         print("[v2] variable store: \(variableStore.summary())")
     }
@@ -1257,7 +1488,7 @@ private func readStandardInput(pl011: PL011) {
             if byte == 0x1d {
                 FileHandle.standardError.write(Data("[v2] Ctrl-] received, stopping\n".utf8))
                 control.requestExit()
-                control.kickVCpu()
+                control.kickAllVCpus()
                 break readLoop
             }
             // The UART model holds 32 bytes; pace the feed so that a burst
@@ -1273,45 +1504,105 @@ private func readStandardInput(pl011: PL011) {
 
 // MARK: - vCPU thread
 
-/// Creates, runs and destroys the vCPU. All three happen on this thread.
-private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, devices: Devices) -> Int32 {
+/// System registers a PSCI CPU_ON target sees in their reset state. At reset
+/// the MMU is off, no exception vector is installed, floating point is trapped
+/// and the virtual timer is disabled. Only registers whose reset value is a
+/// plain zero are listed: the architecture keeps reserved bits set in a few
+/// others, and writing zero there is refused.
+private let resetSystemRegisters: [(hv_sys_reg_t, UInt64)] = [
+    (HV_SYS_REG_SCTLR_EL1, 0),
+    (HV_SYS_REG_TTBR0_EL1, 0),
+    (HV_SYS_REG_TTBR1_EL1, 0),
+    (HV_SYS_REG_TCR_EL1, 0),
+    (HV_SYS_REG_MAIR_EL1, 0),
+    (HV_SYS_REG_AMAIR_EL1, 0),
+    (HV_SYS_REG_VBAR_EL1, 0),
+    (HV_SYS_REG_SP_EL0, 0),
+    (HV_SYS_REG_SP_EL1, 0),
+    (HV_SYS_REG_ELR_EL1, 0),
+    (HV_SYS_REG_SPSR_EL1, 0),
+    (HV_SYS_REG_CPACR_EL1, 0),
+    (HV_SYS_REG_CONTEXTIDR_EL1, 0),
+    (HV_SYS_REG_CNTKCTL_EL1, 0),
+    (HV_SYS_REG_TPIDR_EL0, 0),
+    (HV_SYS_REG_TPIDR_EL1, 0),
+    (HV_SYS_REG_CNTV_CTL_EL0, 0),
+    (HV_SYS_REG_CNTV_CVAL_EL0, 0),
+]
+
+/// Creates, runs and destroys one vCPU. All of that happens on this thread, as
+/// HVF requires. vCPU 0 is the boot CPU; the others stay off until PSCI CPU_ON
+/// names them, and go back to waiting when the guest issues CPU_OFF.
+private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
+                           devices: Devices) -> Int32 {
     var vcpu: hv_vcpu_t = 0
     var exitInfoPointer: UnsafeMutablePointer<hv_vcpu_exit_t>?
     guard hv_vcpu_create(&vcpu, &exitInfoPointer, nil) == 0, let exitInfo = exitInfoPointer else {
-        fail("hv_vcpu_create failed")
+        fail("hv_vcpu_create failed for vCPU \(index)")
     }
     defer { hv_vcpu_destroy(vcpu) }
-    control.setVCpu(vcpu)
+    control.setVCpu(index, id: vcpu)
 
-    // Affinity 0.0.0: the GIC routes redistributors by MPIDR affinity and the
-    // value must be final before the vCPU runs.
+    // Affinity: vCPU i is 0.0.i, i.e. 0x8000_0000 | i. The GIC routes
+    // redistributors by MPIDR affinity and the value must be final before the
+    // vCPU runs, so it is set here and never changed afterwards.
+    let mpidr = 0x8000_0000 | UInt64(index)
     check("hv_vcpu_set_sys_reg(MPIDR_EL1)",
-          hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, 0x8000_0000))
-
-    writeRegister(vcpu, HV_REG_X0, devices.firmwareMode ? 0 : dtbAddress)
-    for index in 1 ... 3 {
-        writeRegister(vcpu, generalRegister(UInt64(index)), 0)
-    }
-    writeRegister(vcpu, HV_REG_PC, entryPC)
-    writeRegister(vcpu, HV_REG_CPSR, initialCPSR)
+          hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, mpidr))
 
     // hv_vcpu.h: while the VTimer mask is set the vCPU does not exit when the
     // timer expires. Clear it once at start-up so the very first expiry is
     // reported (and delivered by the GIC device).
     var vtimerMasked = true
     check("hv_vcpu_get_vtimer_mask", hv_vcpu_get_vtimer_mask(vcpu, &vtimerMasked))
-    print("[v2] vtimer mask at start: \(vtimerMasked)")
+    if index == 0 {
+        print("[v2] vtimer mask at start: \(vtimerMasked)")
+    }
     if vtimerMasked {
         check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
     }
 
-    if devices.firmwareMode {
-        print("[v2] vCPU 0: PC=\(hex(entryPC)) x0..x3=0 CPSR=\(hex(initialCPSR))")
-    } else {
-        print("[v2] vCPU 0: PC=\(hex(entryPC)) x0(dtb)=\(hex(dtbAddress)) CPSR=\(hex(initialCPSR))")
+    /// Places the vCPU at `entry` in EL1h with every interrupt masked, as the
+    /// PSCI specification requires of a CPU_ON target.
+    ///
+    /// The system registers are cleared to their reset values as well. Linux
+    /// brings a secondary CPU up with the MMU off and jumps to its physical
+    /// address; a vCPU that has already run (hotplug offline, then online
+    /// again) would otherwise keep the old TTBR/TCR and fetch through a stale
+    /// translation, which faults at the physical entry address.
+    func reset(to entry: UInt64, x0: UInt64) {
+        for register in 0 ... 30 {
+            writeRegister(vcpu, generalRegister(UInt64(register)), register == 0 ? x0 : 0)
+        }
+        writeRegister(vcpu, HV_REG_PC, entry)
+        writeRegister(vcpu, HV_REG_CPSR, initialCPSR)
+
+        for (which, value) in resetSystemRegisters {
+            check("hv_vcpu_set_sys_reg(\(which))",
+                  hv_vcpu_set_sys_reg(vcpu, which, value))
+        }
+        // An exit reason of VTIMER_ACTIVATED sets the mask; a fresh or restarted
+        // CPU must see its own timer expiry, so clear it again.
+        check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
     }
-    print("[v2] running (Ctrl-] stops the VMM)")
-    print("")
+
+    if index == 0 {
+        reset(to: entryPC, x0: devices.firmwareMode ? 0 : dtbAddress)
+        if devices.firmwareMode {
+            print("[v2] vCPU 0: PC=\(hex(entryPC)) x0..x3=0 CPSR=\(hex(initialCPSR))")
+        } else {
+            print("[v2] vCPU 0: PC=\(hex(entryPC)) x0(dtb)=\(hex(dtbAddress)) CPSR=\(hex(initialCPSR))")
+        }
+        print("[v2] running (Ctrl-] stops the VMM)")
+        print("")
+        control.markRunning(0)
+    } else {
+        print("[v2] vCPU \(index): MPIDR=\(hex(mpidr)) waiting for PSCI CPU_ON")
+        guard let start = control.waitForStart(index) else { return 0 }
+        reset(to: start.entry, x0: start.context)
+        print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(start.entry)) context=\(hex(start.context))")
+        control.markRunning(index)
+    }
 
     var lastReason = "none"
     var lastPC = entryPC
@@ -1331,7 +1622,7 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, devices: Devices
                 break
             }
             fail("hv_vcpu_run failed with \(hex32(UInt32(bitPattern: result)))"
-                 + " at PC=\(hex(readRegister(vcpu, HV_REG_PC)))")
+                 + " on vCPU \(index) at PC=\(hex(readRegister(vcpu, HV_REG_PC)))")
         }
 
         let exit = exitInfo.pointee
@@ -1343,19 +1634,35 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, devices: Devices
         switch exit.reason {
         case HV_EXIT_REASON_EXCEPTION:
             consecutiveVTimerExits = 0
-            let outcome = handleException(vcpu, syndrome: lastESR,
+            let outcome = handleException(index, vcpu, syndrome: lastESR,
                                           virtualAddress: lastFAR, physicalAddress: lastIPA,
                                           devices: devices)
             lastPC = readRegister(vcpu, HV_REG_PC)
-            if outcome == .stop {
-                exitCode = 0
+            switch outcome {
+            case .stop:
                 break runLoop
+            case .park:
+                // PSCI CPU_OFF: this vCPU becomes OFF and waits for the next
+                // CPU_ON. CPU 0 may be offlined the same way.
+                control.markOff(index)
+                guard let start = control.waitForStart(index) else {
+                    break runLoop
+                }
+                reset(to: start.entry, x0: start.context)
+                print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(start.entry))"
+                      + " context=\(hex(start.context))")
+                control.markRunning(index)
+                lastReason = "none"
+                lastPC = start.entry
+                consecutiveVTimerExits = 0
+            case .keepRunning:
+                break
             }
 
         case HV_EXIT_REASON_VTIMER_ACTIVATED:
-            control.countVTimer()
+            control.countVTimer(index)
             consecutiveVTimerExits += 1
-            if control.firstVTimerExit() {
+            if index == 0, control.firstVTimerExit() {
                 print("[v2] virtual timer activated; the HVF GIC device delivers the"
                       + " EL1 virtual timer interrupt, so the timer mask is cleared immediately")
             }
@@ -1383,7 +1690,7 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, devices: Devices
 
         default:
             lastPC = readRegister(vcpu, HV_REG_PC)
-            print("[v2] unexpected exit: reason=\(lastReason)"
+            print("[v2] unexpected exit on vCPU \(index): reason=\(lastReason)"
                   + " esr=\(hex(lastESR)) far=\(hex(lastFAR)) ipa=\(hex(lastIPA))"
                   + " pc=\(hex(lastPC))")
             exitCode = 1
@@ -1392,31 +1699,49 @@ private func runVirtualCPU(entryPC: UInt64, dtbAddress: UInt64, devices: Devices
     }
 
     print("")
-    print("[v2] last exit: \(lastReason) pc=\(hex(lastPC)) esr=\(hex(lastESR))"
+    print("[v2] vCPU \(index) last exit: \(lastReason) pc=\(hex(lastPC)) esr=\(hex(lastESR))"
           + " far=\(hex(lastFAR)) ipa=\(hex(lastIPA))")
+    control.noteLastExit(index: index, reason: lastReason, pc: lastPC,
+                         esr: lastESR, far: lastFAR, ipa: lastIPA)
     return exitCode
 }
 
+// MARK: - PSCI identity mapping
+
+/// Resolves the MPIDR a guest passes to CPU_ON / AFFINITY_INFO to a vCPU index.
+/// Linux hands over the `reg` value from the device tree, which is the bare
+/// affinity (Aff0..Aff2) with no RES1 bit, while MPIDR_EL1 reads back as
+/// 0x8000_0000 | Aff0, so both spellings are accepted.
+private func vCpuIndex(forMPIDR mpidr: UInt64) -> Int? {
+    let affinity = mpidr & 0x00ff_ffff
+    let upper = mpidr & 0xff00_0000
+    guard upper == 0 || upper == 0x8000_0000 else { return nil }
+    guard affinity < UInt64(control.cpuCount) else { return nil }
+    return Int(affinity)
+}
+
+
 // MARK: - Exceptions
 
-private func handleException(_ vcpu: hv_vcpu_t, syndrome: UInt64,
+private func handleException(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
                              virtualAddress: UInt64, physicalAddress: UInt64,
                              devices: Devices) -> RunOutcome {
     let exceptionClass = (syndrome >> 26) & 0x3f
 
     switch exceptionClass {
     case 0x24:
-        return handleDataAbort(vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
+        return handleDataAbort(index, vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
                                devices: devices)
     case 0x16:
-        return handleHVC(vcpu, firmwareMode: devices.firmwareMode)
+        return handleHVC(index, vcpu, firmwareMode: devices.firmwareMode)
     case 0x18:
-        return handleSystemRegisterTrap(vcpu, syndrome: syndrome)
+        return handleSystemRegisterTrap(index, vcpu, syndrome: syndrome)
     case 0x01:
-        return handleWaitForInterrupt(vcpu)
+        return handleWaitForInterrupt(index, vcpu)
     default:
         let pc = readRegister(vcpu, HV_REG_PC)
-        print("[v2] unhandled exception: EC=" + String(format: "0x%llx", exceptionClass)
+        print("[v2] unhandled exception on vCPU \(index): EC="
+              + String(format: "0x%llx", exceptionClass)
               + " esr=\(hex(syndrome)) far=\(hex(virtualAddress)) ipa=\(hex(physicalAddress))"
               + " pc=\(hex(pc))")
         return .stop
@@ -1429,10 +1754,21 @@ private func handleException(_ vcpu: hv_vcpu_t, syndrome: UInt64,
 ///
 /// Dispatch order: PL011, PL031, the two flash banks, then PCIe (ECAM and the
 /// BARs inside the MMIO window), then anything else.
-private func handleDataAbort(_ vcpu: hv_vcpu_t, syndrome: UInt64,
+private func handleDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
                              physicalAddress: UInt64, devices: Devices) -> RunOutcome {
-    control.countDataAbort()
+    control.countDataAbort(index)
 
+    // The device models are not reentrant and, with several vCPUs, two threads
+    // can fault on the same device at once. One lock around the whole path is
+    // the simplest correct answer; performance can come later.
+    return dataAbortLock.withLock {
+        applyDataAbort(index, vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
+                       devices: devices)
+    }
+}
+
+private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
+                            physicalAddress: UInt64, devices: Devices) -> RunOutcome {
     let isValid = (syndrome >> 24) & 0x1
     let sizeAccess = (syndrome >> 22) & 0x3
     let transferRegister = (syndrome >> 16) & 0x1f
@@ -1551,8 +1887,8 @@ private func handleDataAbort(_ vcpu: hv_vcpu_t, syndrome: UInt64,
 }
 
 /// EC 0x16: HVC from a lower exception level. Used as the PSCI conduit.
-private func handleHVC(_ vcpu: hv_vcpu_t, firmwareMode: Bool) -> RunOutcome {
-    control.countHVC()
+private func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) -> RunOutcome {
+    control.countHVC(index)
 
     let function = readRegister(vcpu, HV_REG_X0)
     let argument1 = readRegister(vcpu, HV_REG_X1)
@@ -1564,31 +1900,44 @@ private func handleHVC(_ vcpu: hv_vcpu_t, firmwareMode: Bool) -> RunOutcome {
     case psciCpuSuspend:
         writeRegister(vcpu, HV_REG_X0, 0)  // accepted, nothing to do
     case psciCpuOff:
-        print("[v2] PSCI CPU_OFF at pc=\(hex(pc))")
-        return .stop
-    case psciCpuOn:
-        writeRegister(vcpu, HV_REG_X0, ~UInt64(1))  // INVALID_PARAMETERS (-2): one CPU
-    case psciAffinityInfo:
-        writeRegister(vcpu, HV_REG_X0, 0)  // ON
+        // The caller stops until the next CPU_ON. Returning .park makes its
+        // thread wait on the same condition the OFF vCPUs use.
+        print("[v2] vCPU \(index): PSCI CPU_OFF at pc=\(hex(pc))")
+        return .park
+    case psciCpuOn, psciCpuOn32:
+        writeRegister(vcpu, HV_REG_X0, cpuOn(index, vcpu, pc: pc))
+    case psciAffinityInfo, psciAffinityInfo32:
+        // Only level 0 is implemented: the affinity of one vCPU.
+        let level = readRegister(vcpu, HV_REG_X2)
+        if level != 0 {
+            writeRegister(vcpu, HV_REG_X0, psciInvalidParameters)
+        } else if let target = vCpuIndex(forMPIDR: argument1) {
+            writeRegister(vcpu, HV_REG_X0, control.phaseCode(target))
+        } else {
+            writeRegister(vcpu, HV_REG_X0, psciInvalidParameters)
+        }
     case psciMigrateInfoType:
         writeRegister(vcpu, HV_REG_X0, 2)  // not required
     case psciSystemOff:
-        print("[v2] PSCI SYSTEM_OFF at pc=\(hex(pc))")
+        print("[v2] vCPU \(index): PSCI SYSTEM_OFF at pc=\(hex(pc))")
+        stopEveryVCpu()
         return .stop
     case psciSystemReset:
         if firmwareMode {
-            print("[v2] PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset requested; stopping)")
+            print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset requested; stopping)")
             control.setExitCode(0)
-            return .stop
+        } else {
+            print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
         }
-        print("[v2] PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
+        stopEveryVCpu()
         return .stop
     case psciFeatures:
         if firmwareMode {
             // Only the functions the machine really implements are reported, so
             // that edk2 does not try SYSTEM_RESET2 or the TRNG interface.
             let known: Set<UInt64> = [
-                psciVersion, psciCpuSuspend, psciCpuOff, psciCpuOn,
+                psciVersion, psciCpuSuspend, psciCpuOff, psciCpuOn, psciCpuOn32,
+                psciAffinityInfo, psciAffinityInfo32,
                 psciSystemOff, psciSystemReset, psciFeatures,
             ]
             writeRegister(vcpu, HV_REG_X0, known.contains(argument1) ? 0 : psciNotSupported)
@@ -1612,10 +1961,37 @@ private func handleHVC(_ vcpu: hv_vcpu_t, firmwareMode: Bool) -> RunOutcome {
     return .keepRunning
 }
 
+/// PSCI CPU_ON (DEN 0022 §5.4): x1 = target MPIDR, x2 = entry, x3 = context.
+/// Returns the PSCI status for x0.
+private func cpuOn(_ index: Int, _ vcpu: hv_vcpu_t, pc: UInt64) -> UInt64 {
+    let target = readRegister(vcpu, HV_REG_X1)
+    let entry = readRegister(vcpu, HV_REG_X2)
+    let context = readRegister(vcpu, HV_REG_X3)
+
+    guard let targetIndex = vCpuIndex(forMPIDR: target) else {
+        print("[v2] vCPU \(index): PSCI CPU_ON for unknown MPIDR \(hex(target)) at pc=\(hex(pc))")
+        return psciInvalidParameters
+    }
+    guard control.requestStart(index: targetIndex, entry: entry, context: context) else {
+        print("[v2] vCPU \(index): PSCI CPU_ON for MPIDR \(hex(target)): already on")
+        return psciAlreadyOn
+    }
+    print("[v2] vCPU \(index): PSCI CPU_ON MPIDR \(hex(target)) -> vCPU \(targetIndex),"
+          + " PC=\(hex(entry)) context=\(hex(context))")
+    return psciSuccess
+}
+
+/// SYSTEM_OFF / SYSTEM_RESET from any vCPU stops the whole machine: every
+/// running vCPU leaves hv_vcpu_run and every OFF one stops waiting.
+private func stopEveryVCpu() {
+    control.requestExit()
+    control.kickAllVCpus()
+}
+
 /// EC 0x18: trapped system register access. V2 answers reads with 0 and
 /// ignores writes, which is enough for the registers a guest probes.
-private func handleSystemRegisterTrap(_ vcpu: hv_vcpu_t, syndrome: UInt64) -> RunOutcome {
-    control.countSystemRegisterTrap()
+private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64) -> RunOutcome {
+    control.countSystemRegisterTrap(index)
 
     // ISS: Op0[21:20] Op2[19:17] Op1[16:14] CRn[13:10] Rt[9:5] CRm[4:1] Direction[0]
     let op0 = (syndrome >> 20) & 0x3
@@ -1644,8 +2020,8 @@ private func handleSystemRegisterTrap(_ vcpu: hv_vcpu_t, syndrome: UInt64) -> Ru
 /// EC 0x01: WFI or WFE. Sleep until the virtual timer expires (at most 10 ms)
 /// or input arrives, so that an idle guest still makes progress and the host
 /// does not spin.
-private func handleWaitForInterrupt(_ vcpu: hv_vcpu_t) -> RunOutcome {
-    control.countWFI()
+private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) -> RunOutcome {
+    control.countWFI(index)
 
     let controlRegister = readSystemRegister(vcpu, HV_SYS_REG_CNTV_CTL_EL0)
     let compareValue = readSystemRegister(vcpu, HV_SYS_REG_CNTV_CVAL_EL0)
