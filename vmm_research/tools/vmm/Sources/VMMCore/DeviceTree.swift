@@ -52,6 +52,11 @@ public struct MachineLayout: Sendable {
     // through PSCI. `cpuCount == 1` reproduces the V2 tree byte for byte.
     public var cpuCount: Int = 1
 
+    // V4a. The fw_cfg MMIO window, present only in firmware mode and only when
+    // the machine really has one (`--no-acpi` leaves it out, as does V3).
+    public var fwCfgBase: UInt64? = nil
+    public var fwCfgSize: UInt64 = 0x18
+
     public init(ramBase: UInt64, ramSize: UInt64, gicDistributorBase: UInt64, gicDistributorSize: UInt64,
                 gicRedistributorBase: UInt64, gicRedistributorSize: UInt64, uartBase: UInt64, uartSize: UInt64,
                 uartSPI: UInt32, initrdStart: UInt64?, initrdEnd: UInt64?, bootArgs: String,
@@ -60,7 +65,8 @@ public struct MachineLayout: Sendable {
                 pcieMMIOSize: UInt64 = 0x2f00_0000, pcieINTxSPIBase: UInt32 = 3,
                 bootMode: BootMode = .kernel, flashBase: UInt64 = 0,
                 flashBankSize: UInt64 = 0x0400_0000, rtcBase: UInt64 = 0x0901_0000,
-                rtcSize: UInt64 = 0x1000, rtcSPI: UInt32 = 2, cpuCount: Int = 1) {
+                rtcSize: UInt64 = 0x1000, rtcSPI: UInt32 = 2, cpuCount: Int = 1,
+                fwCfgBase: UInt64? = nil, fwCfgSize: UInt64 = 0x18) {
         self.ramBase = ramBase
         self.ramSize = ramSize
         self.gicDistributorBase = gicDistributorBase
@@ -86,6 +92,8 @@ public struct MachineLayout: Sendable {
         self.rtcSize = rtcSize
         self.rtcSPI = rtcSPI
         self.cpuCount = cpuCount
+        self.fwCfgBase = fwCfgBase
+        self.fwCfgSize = fwCfgSize
     }
 }
 
@@ -271,6 +279,18 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
         builder.property("clocks", u32s: [apbPClockPhandle])
         builder.property("clock-names", string: "apb_pclk")
         builder.endNode()
+
+        // /fw-cfg: the QEMU firmware configuration MMIO window. It is inside the
+        // 16-byte general purpose register block the specification defines, and
+        // the firmware writes to it through its own MMU, so dma-coherent tells
+        // the OS the device's DMA view matches the CPU's.
+        if let fwCfgBase = layout.fwCfgBase {
+            builder.beginNode("fw-cfg@\(unitAddress(fwCfgBase))")
+            builder.property("compatible", string: "qemu,fw-cfg-mmio")
+            builder.property("reg", u64s: [fwCfgBase, layout.fwCfgSize])
+            builder.flag("dma-coherent")
+            builder.endNode()
+        }
     }
 
     builder.endNode()  // root

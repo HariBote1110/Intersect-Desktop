@@ -329,11 +329,11 @@ public final class FwCfg: @unchecked Sendable {
         var report: WriteReport?
         var failed = false
 
-        guard item(selector) != nil else {
-            // No item has this selector: every operation on it fails.
-            storeDMA(control: DMAControl.error, at: access)
-            return nil
-        }
+        // A selector with no item is not an error on the read and skip paths:
+        // QEMU answers both with success, filling a read with zeros. edk2 relies
+        // on that for items this machine does not provide (FW_CFG_SETUP_SIZE,
+        // 0x17, among others) and dead-loops on a completion word of ERROR. Only
+        // a write needs a place to put the data, so only a write fails.
 
         if control & DMAControl.read != 0 {
             failed = !dmaRead(length: length, address: target)
