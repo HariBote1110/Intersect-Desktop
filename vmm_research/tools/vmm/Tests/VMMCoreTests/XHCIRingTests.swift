@@ -373,7 +373,12 @@ struct XHCIRingTests {
 
         let dw3 = UInt32(bytes[12]) | (UInt32(bytes[13]) << 8)
             | (UInt32(bytes[14]) << 16) | (UInt32(bytes[15]) << 24)
-        #expect((dw3 >> 8) & 0xFF == 3)
+        // Device Address is DW3 bits 7:0 (xHCI 1.2 table 6-4); bits 15:8 are
+        // reserved and must stay zero.
+        // Device Address is DW3 bits 7:0 (xHCI 1.2 table 6-4); bits 15:8 are
+        // reserved and must stay zero.
+        #expect(dw3 & 0xFF == 3)
+        #expect(dw3 & 0xFF00 == 0)
         #expect(dw3 >> 27 == XHCISlotContext.State.addressed.rawValue)
 
         let decoded = XHCISlotContext(bytes: bytes)

@@ -425,7 +425,7 @@ private final class Driver {
             )
         }
 
-        write32(0x0040, 1)          // RUN
+        write32(0x0040, 1 | 4)      // RUN and INTE
         write32(0x1020, 0x2)        // IMAN.IE
         // MSI-X table entry 0 lives in BAR 0: message address then data.
         write64(Driver.msixTable, 0xFEE0_0000)
@@ -456,7 +456,7 @@ private final class Driver {
             )
         }
         write64(0x0058, ram.address(Driver.commandRing) | 1)
-        write32(0x0040, 1)          // RUN
+        write32(0x0040, 1 | 4)      // RUN and INTE
         write32(0x1020, 0x2)        // IMAN.IE
     }
 
@@ -651,7 +651,7 @@ private final class Driver {
             )
         }
         publish(XHCITRB.statusStage(directionIn: !setup.isDeviceToHost), slot: slot, dci: 1)
-        write32(0x2000 + UInt64(slot) * 0x20, 1)
+        write32(0x2000 + UInt64(slot) * 4, 1)
         let events = drainEvents()
         return events.first { $0.type == 32 && $0.eventEndpointID == 1 }
     }
@@ -669,7 +669,7 @@ private final class Driver {
             ),
             slot: slot, dci: dci
         )
-        write32(0x2000 + UInt64(slot) * 0x20, UInt32(dci))
+        write32(0x2000 + UInt64(slot) * 4, UInt32(dci))
         return drainEvents().first { $0.type == 32 && $0.eventEndpointID == UInt8(dci) }
     }
 
@@ -681,7 +681,7 @@ private final class Driver {
             XHCITRB.normal(buffer: ram.address(bufferOffset), length: length, chain: chain),
             slot: slot, dci: dci
         )
-        write32(0x2000 + UInt64(slot) * 0x20, UInt32(dci))
+        write32(0x2000 + UInt64(slot) * 4, UInt32(dci))
     }
 
     /// Appends a TRB to an endpoint's ring at its producer position. Each ring
@@ -972,7 +972,7 @@ struct XHCIEndToEndTests {
             bufferOffset: Driver.buffer + 0x4000, length: 31
         )
 
-        driver.write32(0x2000 + UInt64(slot) * 0x20, 4)
+        driver.write32(0x2000 + UInt64(slot) * 4, 4)
         let events = driver.drainEvents()
         // One Transfer Event for the whole chained descriptor.
         #expect(events.count == 1)
@@ -1078,7 +1078,7 @@ struct XHCIEndToEndTests {
             bufferOffset: Driver.buffer + 0x800, length: 512
         )
         disk.announce()
-        driver.write32(0x2000 + UInt64(slot) * 0x20, 4)
+        driver.write32(0x2000 + UInt64(slot) * 4, 4)
         let recovered = driver.drainEvents()
         #expect(recovered.contains { $0.type == 32 && $0.completionCode == 1 })
         #expect(
@@ -1110,7 +1110,7 @@ struct XHCIEndToEndTests {
 
         // A doorbell for the dead slot is silent.
         keyboard.press([0, 0, 4, 0, 0, 0, 0, 0])
-        driver.write32(0x2000 + UInt64(slot) * 0x20, 4)
+        driver.write32(0x2000 + UInt64(slot) * 4, 4)
         #expect(driver.drainEvents().isEmpty)
     }
 
@@ -1142,7 +1142,7 @@ struct XHCIEndToEndTests {
         trb.commandSlotID = UInt8(slot)
         _ = driver.command(trb)
 
-        driver.write32(0x2000 + UInt64(slot) * 0x20, 4)
+        driver.write32(0x2000 + UInt64(slot) * 4, 4)
         keyboard.press([0, 0, 4, 0, 0, 0, 0, 0])
         #expect(driver.read32(0x00) == 0x0100_0040)
         #expect(driver.read32(0x0044) & 0x1 == 0)

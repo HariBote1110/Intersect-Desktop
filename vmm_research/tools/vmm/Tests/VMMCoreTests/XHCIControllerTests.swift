@@ -114,7 +114,7 @@ private final class FakeDevice: USBDevice, @unchecked Sendable {
         case stalled
     }
 
-    let speed: USBSpeed = .highSpeed
+    let speed: USBSpeed
     let deviceDescriptor: [UInt8] = (0..<18).map { UInt8(0x10 + $0) }
     let endpoints: [USBEndpoint]
 
@@ -129,8 +129,9 @@ private final class FakeDevice: USBDevice, @unchecked Sendable {
     /// Control response for a standard GET_DESCRIPTOR, or nil to stall.
     var controlResponder: ((USBSetup) -> USBControlResponse)?
 
-    init(endpoints: [USBEndpoint] = []) {
+    init(endpoints: [USBEndpoint] = [], speed: USBSpeed = .highSpeed) {
         self.endpoints = endpoints
+        self.speed = speed
     }
 
     var dataEndpoints: [USBEndpoint] { endpoints }
@@ -314,6 +315,8 @@ private final class Fixture {
     }
 
     func interruptEnable() {
+        // A driver sets both gates: USBCMD.INTE (bit 2) and IMAN.IE (bit 1).
+        write32(0x0040, 0x1 | 0x4)
         write32(0x1020, 0x2)
     }
 
@@ -471,14 +474,16 @@ struct XHCIControllerRegisterTests {
 
         #expect(fixture.read32(0x00) == 0x0100_0040)   // CAPLENGTH / HCIVERSION
         #expect(fixture.read32(0x04) == 0x0400_0110)   // MaxPorts / MaxIntrs / MaxSlots
-        #expect(fixture.read32(0x08) == 0x0000_000F)   // ERST Max 15
+        // MaxERST is the number of segments minus one (0xE = 15 segments), which
+        // agrees with `maxEventRingSegments`.
+        #expect(fixture.read32(0x08) == 0x0000_000E)
         #expect(fixture.read32(0x0C) == 0)
         #expect(fixture.read32(0x10) == 0x0008_0001)   // AC64, xECP 0x20
         #expect(fixture.read32(0x14) == 0x0000_2000)   // DBOFF
         #expect(fixture.read32(0x18) == 0x0000_1000)   // RTSOFF
         #expect(fixture.read32(0x1C) == 0)
-        // Supported Protocol: USB 2.0, one capability, ports 1 to 4.
-        #expect(fixture.read32(0x20) == 0x0200_0402)
+        // Supported Protocol: USB 2.0, last in the list, so Next = 0.
+        #expect(fixture.read32(0x20) == 0x0200_0002)
         #expect(fixture.read32(0x24) == 0x2042_5355)
         #expect(fixture.read32(0x28) == 0x0000_0401)
         #expect(fixture.read32(0x2C) == 0)
@@ -522,11 +527,14 @@ struct XHCIControllerRegisterTests {
         #expect(fixture.read64(0x0058) == 0x0000_4000_0000_1001)
     }
 
-    @Test("CONFIG clamps MaxPortsEn to the four implemented ports")
+    @Test("CONFIG clamps MaxSlotsEn to the sixteen implemented slots")
     func configClamp() {
         let fixture = Fixture()
+        // MaxSlotsEn limits slots, not ports: 0xFF is rounded to slotCount.
         fixture.write32(0x0068, 0xFF)
-        #expect(fixture.read32(0x0068) == 4)
+        #expect(fixture.read32(0x0068) == 16)
+        fixture.write32(0x0068, 3)
+        #expect(fixture.read32(0x0068) == 3)
     }
 
     @Test("HCRST restores the operational registers and keeps the runtime ones")
@@ -568,12 +576,35 @@ struct XHCIControllerRegisterTests {
 
 @Suite("xHCI controller ports")
 struct XHCIControllerPortTests {
-    @Test("An empty port reads 0x08A0")
+    @Test("An empty port reads 0x00A0, with no port speed")
     func emptyPort() {
         let fixture = Fixture()
         for port in 0..<4 {
-            #expect(fixture.read32(0x0440 + UInt64(port) * 0x10) == 0x0000_08A0)
+            let portsc = fixture.read32(0x0440 + UInt64(port) * 0x10)
+            // PLS = RxDetect with no device and therefore no port speed.
+            #expect(portsc == 0x0000_00A0)
+            #expect((portsc >> 10) & 0xF == 0)
         }
+    }
+
+    @Test("Port Speed follows the attached device's speed")
+    func portSpeedFollowsDevice() {
+        let fixture = Fixture()
+        let high = FakeDevice(speed: .highSpeed)
+        let full = FakeDevice(speed: .fullSpeed)
+        fixture.attach(high, port: 1)
+        fixture.attach(full, port: 2)
+
+        #expect((fixture.read32(0x0440) >> 10) & 0xF == 3)        // high speed
+        #expect((fixture.read32(0x0440 + 0x10) >> 10) & 0xF == 1) // full speed
+
+        // A reset keeps the speed bits the device reports.
+        fixture.start()
+        fixture.write32(0x0440 + 0x10, 1 << 4)   // PR on the full speed port
+        #expect((fixture.read32(0x0440 + 0x10) >> 10) & 0xF == 1)
+
+        fixture.detach(port: 1)
+        #expect((fixture.read32(0x0440) >> 10) & 0xF == 0)
     }
 
     @Test("Attach sets CCS, speed and CSC, and raises a Port Status Change Event")
@@ -644,8 +675,9 @@ struct XHCIControllerPortTests {
     func unknownDoorbells() {
         let fixture = Fixture()
         fixture.start()
-        fixture.write32(0x2000 + 0x20 * 9, 4)
-        fixture.write32(0x2000 + 0x20 * 20, 4)
+        // Doorbell registers are four bytes apart: DB n sits at DBOFF + 4×n.
+        fixture.write32(0x2000 + 4 * 9, 4)
+        fixture.write32(0x2000 + 4 * 20, 4)
         #expect(fixture.drainEvents().isEmpty)
         #expect(fixture.read32(0x0044) & 0x1 == 0)
     }
@@ -744,7 +776,8 @@ private extension Fixture {
     }
 
     func ringEndpointDoorbell(slot: Int, dci: UInt8) {
-        write32(0x2000 + UInt64(slot) * 0x20, UInt32(dci))
+        // DB n is at DBOFF + 4×n (xHCI 1.2 §5.6).
+        write32(0x2000 + UInt64(slot) * 4, UInt32(dci))
     }
 
     func writeEndpointContext(
@@ -825,7 +858,7 @@ struct XHCICommandTests {
         #expect(ep0.dequeueCycleState)
     }
 
-    @Test("Address Device with BSR=1 keeps the device address at zero")
+    @Test("Address Device with BSR=1 keeps the address at zero and the slot in Default")
     func addressDeviceBlockSetAddress() {
         let fixture = Fixture()
         fixture.attach(FakeDevice(), port: 1)
@@ -841,7 +874,8 @@ struct XHCICommandTests {
             bytes: fixture.ram.readBytes(at: context, count: 32)
         )
         #expect(slotContext.deviceAddress == 0)
-        #expect(slotContext.state == .addressed)
+        // xHCI 1.2 §4.6.5: a BSR=1 Address Device leaves the slot in Default.
+        #expect(slotContext.state == .enabled)
     }
 
     @Test("Commands naming a disabled slot report Slot Not Enabled")
@@ -1402,8 +1436,72 @@ struct XHCIDataTransferTests {
         let slotContext = XHCISlotContext(
             bytes: fixture.ram.readBytes(at: context, count: 32)
         )
-        #expect(slotContext.deviceAddress == UInt8(slot))
-        #expect(slotContext.state == .addressed)
+        // xHCI 1.2 §6.4.3.10: Reset Device returns the slot to Default with
+        // device address zero; the driver re-issues Address Device.
+        #expect(slotContext.deviceAddress == 0)
+        #expect(slotContext.state == .enabled)
+    }
+
+    @Test("Reset Endpoint writes the endpoint context so the guest sees Running")
+    func resetEndpointWritesContext() {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x81, transferType: 3, maxPacketSize: 8, interval: 10)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: 4, kind: .interruptIn, maxPacketSize: 8,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 4))
+        _ = fixture.drainEvents()
+
+        device.queueIn([.stalled])
+        fixture.dataTransfer(
+            slot: slot, dci: 4,
+            trb: XHCITRB.normal(buffer: fixture.ram.address(Fixture.buffer), length: 8)
+        )
+        _ = fixture.drainEvents()
+
+        let base = Fixture.deviceContext + (slot - 1) * 0x80 + 4 * 32
+        #expect(XHCIEndpointContext(bytes: fixture.ram.readBytes(at: base, count: 32))
+            .state == .halted)
+
+        #expect(fixture.simpleCommand(
+            XHCITRBType.resetEndpoint, slot: slot, endpoint: 4
+        ) == 1)
+        #expect(XHCIEndpointContext(bytes: fixture.ram.readBytes(at: base, count: 32))
+            .state == .running)
+    }
+
+    @Test("Stop Endpoint writes the endpoint context so the guest sees Stopped")
+    func stopEndpointWritesContext() {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x81, transferType: 3, maxPacketSize: 8, interval: 10)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: 4, kind: .interruptIn, maxPacketSize: 8,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 4))
+        _ = fixture.drainEvents()
+
+        fixture.dataTransfer(
+            slot: slot, dci: 4,
+            trb: XHCITRB.normal(buffer: fixture.ram.address(Fixture.buffer), length: 8)
+        )
+        #expect(fixture.drainEvents().isEmpty)
+
+        #expect(fixture.simpleCommand(
+            XHCITRBType.stopEndpoint, slot: slot, endpoint: 4
+        ) == 1)
+
+        let base = Fixture.deviceContext + (slot - 1) * 0x80 + 4 * 32
+        let context = XHCIEndpointContext(bytes: fixture.ram.readBytes(at: base, count: 32))
+        #expect(context.state == .stopped)
+        #expect(context.dequeuePointer == fixture.ram.address(Fixture.epRing))
     }
 
     @Test("A transfer ring address outside guest RAM is reported, not fatal")
@@ -1429,6 +1527,131 @@ struct XHCIDataTransferTests {
         #expect(fixture.drainEvents().isEmpty)
         // The controller is still alive and answers registers.
         #expect(fixture.read32(0x00) == 0x0100_0040)
+    }
+}
+
+@Suite("xHCI doorbells and long transfers")
+struct XHCIStrideAndChainTests {
+    private func bulkInDevice() -> FakeDevice {
+        FakeDevice(endpoints: [
+            USBEndpoint(address: 0x81, transferType: 2, maxPacketSize: 512, interval: 0)
+        ])
+    }
+
+    private func configureBulkIn(fixture: Fixture, slot: Int) {
+        fixture.writeEndpointContext(
+            dci: 4, kind: .bulkIn, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 4))
+        _ = fixture.drainEvents()
+    }
+
+    @Test("A slot doorbell at DBOFF + 4 (DB 1) is processed")
+    func slotDoorbellStride() {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x81, transferType: 3, maxPacketSize: 8, interval: 10)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        #expect(slot == 1)
+        fixture.writeEndpointContext(
+            dci: 4, kind: .interruptIn, maxPacketSize: 8,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 4))
+        _ = fixture.drainEvents()
+
+        device.queueIn([.data([1, 2, 3, 4, 5, 6, 7, 8])])
+        fixture.ram.writeTRB(
+            XHCITRB.normal(buffer: fixture.ram.address(Fixture.buffer), length: 8),
+            at: Fixture.epRing
+        )
+        // DB 1 sits at DBOFF + 4×1, not at DBOFF + 0x20 (xHCI 1.2 §5.6).
+        fixture.write32(0x2004, 4)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 8) == [1, 2, 3, 4, 5, 6, 7, 8])
+    }
+
+    @Test("A chained descriptor of more than 64 TRBs completes on one doorbell")
+    func longChainedDescriptor() {
+        let fixture = Fixture()
+        let device = bulkInDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        configureBulkIn(fixture: fixture, slot: slot)
+
+        // Seventy chained Normal TRBs of 512 bytes: one descriptor, one IOC at
+        // the end, one doorbell. The controller must walk the whole chain, not
+        // stop at 64 TRBs.
+        let trbCount = 70
+        let trbLength = 512
+        let payload = (0..<(trbCount * trbLength)).map { UInt8(truncatingIfNeeded: $0 / trbLength) }
+        for index in 0..<trbCount {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(Fixture.buffer + index * trbLength),
+                    length: trbLength,
+                    chain: index < trbCount - 1,
+                    interruptOnCompletion: index == trbCount - 1
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+
+        device.queueIn([.data(payload)])
+        fixture.ringEndpointDoorbell(slot: slot, dci: 4)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(
+            events[0].parameter
+                == fixture.ram.address(Fixture.epRing + (trbCount - 1) * 16)
+        )
+    }
+
+    @Test("A large chained read lands in each TRB buffer in order")
+    func chainedReadOrder() {
+        let fixture = Fixture()
+        let device = bulkInDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        configureBulkIn(fixture: fixture, slot: slot)
+
+        // Eight TRBs of differing lengths, so a slicing bug shows up as data in
+        // the wrong buffer rather than as a length mismatch.
+        let lengths = [512, 512, 128, 512, 64, 512, 256, 512]
+        var payload: [UInt8] = []
+        var offset = 0
+        for (index, length) in lengths.enumerated() {
+            payload.append(contentsOf: [UInt8](repeating: UInt8(index + 1), count: length))
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(Fixture.buffer + offset),
+                    length: length,
+                    chain: index < lengths.count - 1,
+                    interruptOnCompletion: index == lengths.count - 1
+                ),
+                at: Fixture.epRing + index * 16
+            )
+            offset += length
+        }
+
+        device.queueIn([.data(payload)])
+        fixture.ringEndpointDoorbell(slot: slot, dci: 4)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+
+        offset = 0
+        for (index, length) in lengths.enumerated() {
+            let written = fixture.ram.readBytes(at: Fixture.buffer + offset, count: length)
+            #expect(written == [UInt8](repeating: UInt8(index + 1), count: length))
+            offset += length
+        }
     }
 }
 
@@ -1584,5 +1807,64 @@ struct XHCIInterruptTests {
 
         fixture.write64(0x1038, fixture.ram.address(Fixture.eventRingSegment) | 0x8)
         #expect(fixture.read32(0x1020) & 1 == 0)
+    }
+
+    @Test("INTE=0 in USBCMD keeps IP but raises neither line nor message")
+    func usbcmdInterruptEnableGate() {
+        let fixture = Fixture()
+        fixture.start()
+        // IMAN.IE set, USBCMD.INTE clear.
+        fixture.write32(0x1020, 0x2)
+        _ = fixture.postEnableSlot()
+
+        #expect(fixture.read32(0x1020) & 1 != 0)   // IP is a controller state
+        #expect(fixture.msi.count == 0)
+        #expect(fixture.lines.recorded.isEmpty)
+
+        // Turning INTE on now lets the held interrupt through.
+        fixture.write32(0x0040, 0x1 | 0x4)
+        #expect(fixture.lines.level == true)
+    }
+
+    @Test("A full event ring latches Event Ring Full and emits it before the backlog")
+    func eventRingFullIsReported() {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x81, transferType: 3, maxPacketSize: 8, interval: 10)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: 4, kind: .interruptIn, maxPacketSize: 8,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 4))
+        _ = fixture.drainEvents()
+
+        // Twenty completions on one doorbell, against a sixteen slot event
+        // ring: four cannot be placed, and the controller must keep them
+        // instead of dropping the oldest.
+        let completions = 20
+        device.queueIn((0..<completions).map { _ in .data([0x04, 0, 0, 0, 0, 0, 0, 0]) })
+        for index in 0..<completions {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(Fixture.buffer + index * 8), length: 8
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+        fixture.ringEndpointDoorbell(slot: slot, dci: 4)
+
+        // The first pass fills the ring exactly.
+        let firstBatch = fixture.drainEvents(maximum: 64)
+        #expect(firstBatch.count == 16)
+
+        // Freeing space lets the kept events through, and the controller says
+        // it overflowed before handing them over.
+        let secondBatch = fixture.drainEvents(maximum: 64)
+        #expect(secondBatch.first?.completionCode == XHCICompletionCode.eventRingFull)
+        #expect(secondBatch.count == 1 + (completions - 16))
+        #expect(secondBatch.dropFirst().allSatisfy { $0.type == 32 })
+        #expect(secondBatch.dropFirst().allSatisfy { $0.completionCode == 1 })
     }
 }
