@@ -1,6 +1,7 @@
 # vmm_research ノート索引
 
 - [v4-flash-map-results.md](v4-flash-map-results.md) — V4 結果: vars フラッシュの直接マップでデータアボートが 302,602 → 6,360（−98 %）、2 回目 68,781 → 2,969（−96 %）。書き込みは ISV=1 で届く。PMU は M4 では元から PMUVer=0
+- [v4d-integration.md](v4d-integration.md) — V4d 統合結果: `--usb-cdrom` / `--usb-input` を `main.swift` に組み込み、xHCI はスロット 3 + MSI-X（INTID 80/81）で Linux に認識。列挙が止まる原因は VMMCore 側の必須 6 点（USBSTS のビット、DCBAAP/CONFIG、PED、DCI 2、Drop/Add 順、DCI→端点番号）と特定
 - [v4d-xhci.md](v4d-xhci.md) — V4d 設計: xHCI（1.0、USB 2、割り込み器 1）+ HID キーボード・タブレット + BOT CD-ROM（GLM の下書きを Claude が修正）
 - [v4a-acpi-boot.md](v4a-acpi-boot.md) — V4a 結果: fw_cfg + ACPI + SMBIOS + MSI 領域で、ACPI でも DT でも Linux が起動（原因は fw_cfg の DMA の ERROR と AML の長さ）。PCI0 の `_CCA` は 1（`_CCA=0` は不要だった）
 - [v4-research-xhci-pmu.md](v4-research-xhci-pmu.md) — 調査: 最小の xHCI（HID・BOT の CD-ROM）と PMU（EL2 無効 + PMUVer=0 + RAZ/WI を採る）
