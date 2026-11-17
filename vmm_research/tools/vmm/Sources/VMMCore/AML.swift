@@ -146,6 +146,17 @@ enum AML {
         [0x08] + nameSeg(name) + data
     }
 
+    /// Encodes `Method(name, argumentCount, NotSerialized, SyncLevel 0) { body }`.
+    ///
+    /// ACPI 6.5 §20.2.5.2: MethodOp, PkgLength, NameString, MethodFlags, then
+    /// the term list. MethodFlags bits 0-2 hold the argument count, bit 3 marks
+    /// the method serialised (clear here) and bits 4-6 the SyncLevel (zero).
+    static func method(_ name: String, argumentCount: UInt8, _ body: [UInt8]) -> [UInt8] {
+        precondition(argumentCount <= 7, "a method takes at most seven arguments")
+        let payload = nameSeg(name) + [argumentCount] + body
+        return [0x14] + packageLength(bodyLength: payload.count) + payload
+    }
+
     // MARK: - Resource descriptors
     //
     // ACPI 6.5 §6.4.3: every large resource descriptor starts with a one byte
@@ -240,7 +251,10 @@ public func buildDSDT(_ platform: ACPIPlatform) -> [UInt8] {
             AML.dWordMemory(min: platform.mmio32Base,
                             max: platform.mmio32Base &+ platform.mmio32Size &- 1)
         ])),
-        AML.name("_PRT", AML.packageObject(interruptRoutingTable(platform)))
+        AML.name("_PRT", AML.packageObject(interruptRoutingTable(platform))),
+        // Handed to firmware on _OSC; acknowledging Arg3 verbatim accepts every
+        // capability the OS asks for.
+        AML.method("_OSC", argumentCount: 4, [0xA4, 0x6B])
     ]))
 
     let ecamLength = UInt64(truncatingIfNeeded: platform.busCount) * 0x0010_0000
