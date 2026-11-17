@@ -24,8 +24,9 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private static let pageSize = 4096
     private static let blockSize = 512
     private static let namespaceID: UInt32 = 1
+    /// MQES + 1: the largest queue the controller advertises in CAP, and the
+    /// limit that applies to the admin queue as well.
     private static let maximumQueueEntries = 256
-    private static let maximumAdminEntries = 4096
     private static let maximumIOQueues = 15
     private static let msixVectorCount = 16
     private static let maximumDataTransfer: UInt64 = 128 * 1024
@@ -61,11 +62,37 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         static let lbaOutOfRange: UInt16 = 0x0180
         static let writeToReadOnlyRange: UInt16 = 0x0182
         static let invalidNamespace: UInt16 = 0x000B
+        /// Status Code Type 1 (command specific), status code 0x09.
+        static let invalidLogPage: UInt16 = 0x0109
     }
 
+    /// Feature identifiers (NVMe 1.4 §5.21); the ones the controller implements.
     private enum Feature {
+        static let arbitration: UInt8 = 0x01
+        static let powerManagement: UInt8 = 0x02
+        static let temperatureThreshold: UInt8 = 0x04
         static let volatileWriteCache: UInt8 = 0x06
         static let numberOfQueues: UInt8 = 0x07
+        static let interruptCoalescing: UInt8 = 0x08
+        static let interruptVectorConfiguration: UInt8 = 0x09
+        static let writeAtomicity: UInt8 = 0x0A
+        static let asynchronousEventConfiguration: UInt8 = 0x0B
+
+        /// Identifiers the controller implements.
+        static let known: Set<UInt8> = [
+            arbitration, powerManagement, temperatureThreshold, volatileWriteCache,
+            numberOfQueues, interruptCoalescing, interruptVectorConfiguration,
+            writeAtomicity, asynchronousEventConfiguration,
+        ]
+    }
+
+    /// Log page identifiers (NVMe 1.4 §5.14.1.1) the controller answers.
+    private enum LogPage {
+        static let errorInformation: UInt8 = 0x01
+        static let smartHealth: UInt8 = 0x02
+        static let firmwareSlot: UInt8 = 0x03
+
+        static let known: Set<UInt8> = [errorInformation, smartHealth, firmwareSlot]
     }
 
     private enum AdminOpcode {
@@ -237,15 +264,18 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         var effects = Effects()
         lock.lock()
         if offset < 2 {
-            // Message Control: the table size in bits 10:0 is read-only, the
-            // Function Mask (bit 14) and Enable (bit 15) are writable.
+            // Message Control: the table size in bits 10:0 is read-only and so
+            // are the reserved bits; only the Function Mask (bit 14) and
+            // Enable (bit 15) are writable.
             let shift = UInt32(offset * 8)
             let width = UInt32(min(size, 2 - offset) * 8)
             let fieldMask = ((UInt32(1) << width) - 1) << shift
-            let insertion = (value << shift) & fieldMask
+            let writable = UInt32(0xC000) & fieldMask
+            let insertion = (value << shift) & writable
             let wasEnabled = msixEnabled
-            let updated = (UInt32(msixControl) & ~fieldMask) | insertion
-            msixControl = UInt16(truncatingIfNeeded: updated) | (msixControl & 0x07FF)
+            let updated = (UInt32(msixControl) & ~writable) | insertion
+            // The table size field is read only and stays as it was.
+            msixControl = UInt16(truncatingIfNeeded: updated)
             if wasEnabled && !msixEnabled {
                 // MSI-X gave way to INTx, so held messages are dropped.
                 pendingVectors = 0
@@ -334,9 +364,6 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private func writeRegistersLocked(offset: Int, size: Int, value: UInt64) -> Effects {
         let wasEnabled = controllerEnabled
         let wasMask = interruptMask
-        // The shutdown notification has to be captured before the write clears
-        // the controller configuration register.
-        let shutdown = controllerConfiguration >> 14 & 0x3
 
         for index in 0..<size {
             let register = offset + index
@@ -351,7 +378,14 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             return enableLocked()
         }
         if wasEnabled && !isEnabled {
-            return disableLocked(shutdown: shutdown)
+            return disableLocked()
+        }
+        // A shutdown notification while EN stays set stops the queues and
+        // reports completion (NVMe 1.4 §3.1.4).
+        let touchesConfiguration = offset < Register.controllerConfiguration + 4
+            && offset + size > Register.controllerConfiguration
+        if isEnabled, touchesConfiguration, controllerConfiguration >> 14 & 0x3 != 0 {
+            return shutdownLocked()
         }
 
         var effects = Effects()
@@ -377,10 +411,11 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         case Register.controllerConfiguration..<(Register.controllerConfiguration + 4):
             registers[register] = value
 
-        case Register.adminQueueAttributes..<(Register.adminQueueAttributes + 4):
-            registers[register] = value
-
-        case Register.adminSubmissionQueue..<(Register.adminSubmissionQueue + 16):
+        case Register.adminQueueAttributes..<(Register.adminQueueAttributes + 20):
+            // AQA (0x24), ASQ (0x28) and ACQ (0x30) are only writable while
+            // the controller is disabled (NVMe 1.4 §3.1.4); a write with
+            // EN = 1 is ignored.
+            guard !controllerEnabled else { return }
             registers[register] = value
 
         default:
@@ -436,8 +471,8 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         let submission = adminSubmissionAddress
         let completion = adminCompletionAddress
 
-        guard entries >= 2, entries <= Self.maximumAdminEntries,
-              completionEntries >= 2, completionEntries <= Self.maximumAdminEntries,
+        guard entries >= 2, entries <= Self.maximumQueueEntries,
+              completionEntries >= 2, completionEntries <= Self.maximumQueueEntries,
               submission != 0, completion != 0,
               submission & 0xFFF == 0, completion & 0xFFF == 0,
               memory.contains(submission, length: entries * 64),
@@ -465,14 +500,27 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         return effects
     }
 
-    private func disableLocked(shutdown: UInt32) -> Effects {
+    private func disableLocked() -> Effects {
         queues = [Queue?](repeating: nil, count: Self.msixVectorCount)
         pendingVectors = 0
         pendingEventRequests = 0
+        // Clearing EN is a reset: RDY, CFS and SHST all return to zero
+        // (NVMe 1.4 §3.1.4).
         status = 0
-        if shutdown != 0 {
-            status |= 0b1000 // SHST = 2 (complete)
-        }
+        var effects = Effects()
+        effects.line = updateLineLocked()
+        return effects
+    }
+
+    /// Handles a shutdown notification (CC.SHN ≠ 0) while EN stays set.
+    ///
+    /// NVMe 1.4 §3.1.4: the controller stops processing commands and deletes
+    /// every I/O queue, then reports shutdown complete. EN is not touched.
+    private func shutdownLocked() -> Effects {
+        queues = [Queue?](repeating: nil, count: Self.msixVectorCount)
+        pendingVectors = 0
+        pendingEventRequests = 0
+        status = 0b01 | 0b1000 // RDY = 1, SHST = 2 (complete)
         var effects = Effects()
         effects.line = updateLineLocked()
         return effects
@@ -488,14 +536,25 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         }
 
         if index % 2 == 0 {
+            // A submission queue only exists once its ring has a size; a
+            // doorbell for a half-created pair is ignored.
+            guard queue.submissionEntries > 0, queue.completionEntries > 0 else {
+                return Effects()
+            }
             queue.submissionTail = Int(value) % queue.submissionEntries
             queues[queueIndex] = queue
             return processSubmissionQueueLocked(queueIndex)
         }
 
+        guard queue.completionEntries > 0 else { return Effects() }
         queue.completionHead = Int(value) % queue.completionEntries
         queues[queueIndex] = queue
-        return Effects(line: updateLineLocked())
+
+        // A freed slot lets the entries held back by a full ring complete now.
+        let resumed = processSubmissionQueueLocked(queueIndex)
+        var effects = Effects(messages: resumed.messages)
+        effects.line = updateLineLocked() ?? resumed.line
+        return effects
     }
 
     // MARK: - Command processing
@@ -503,6 +562,11 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private func processSubmissionQueueLocked(_ queueIndex: Int) -> Effects {
         var effects = Effects()
         while let queue = queues[queueIndex], queue.submissionHead != queue.submissionTail {
+            // A completion ring is full when the next tail would catch the
+            // driver's head. The command stays in the submission queue and is
+            // retried when a head doorbell frees a slot (NVMe 1.4 §4.1).
+            guard hasCompletionRoom(queue) else { break }
+
             let address = queue.submission + UInt64(queue.submissionHead * 64)
             guard memory.contains(address, length: 64) else {
                 // A submission entry outside guest RAM stops the queue.
@@ -527,6 +591,12 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             effects.line = completionEffects.line ?? effects.line
         }
         return effects
+    }
+
+    /// True while the completion ring has a free slot for the next entry.
+    private func hasCompletionRoom(_ queue: Queue) -> Bool {
+        guard queue.completionEntries > 0 else { return false }
+        return (queue.completionTail + 1) % queue.completionEntries != queue.completionHead
     }
 
     private struct SubmissionEntry {
@@ -754,9 +824,12 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
 
         switch identifier {
         case Feature.numberOfQueues:
-            let submissionQueues = min(Int(value & 0xFFFF), Self.maximumIOQueues)
-            let completionQueues = min(Int((value >> 16) & 0xFFFF), Self.maximumIOQueues)
-            let granted = UInt32(submissionQueues) | (UInt32(completionQueues) << 16)
+            // NSQR / NCQR hold the requested count minus one; the reply is
+            // also zero based and no larger than the fifteen queues offered
+            // (NVMe 1.4 §5.21.1.4).
+            let submissionQueues = min(Int(value & 0xFFFF) + 1, Self.maximumIOQueues)
+            let completionQueues = min(Int((value >> 16) & 0xFFFF) + 1, Self.maximumIOQueues)
+            let granted = UInt32(submissionQueues - 1) | (UInt32(completionQueues - 1) << 16)
             features[identifier] = granted
             return CommandResult(status: Status.success, value: granted)
 
@@ -764,28 +837,37 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             features[identifier] = 1
             return CommandResult(status: Status.success, value: 1)
 
-        default:
-            // Every other feature only remembers the value it was given.
+        case Feature.arbitration, Feature.powerManagement, Feature.temperatureThreshold,
+             Feature.interruptCoalescing, Feature.interruptVectorConfiguration,
+             Feature.writeAtomicity, Feature.asynchronousEventConfiguration:
+            // Accepted, and the last value is remembered for Get Features.
             features[identifier] = value
             return CommandResult(status: Status.success, value: value)
+
+        default:
+            return CommandResult(status: Status.invalidField)
         }
     }
 
     private func getFeaturesLocked(command: SubmissionEntry) -> CommandResult {
         let identifier = UInt8(truncatingIfNeeded: command.commandWords[0] & 0xFF)
-        switch identifier {
-        case Feature.volatileWriteCache:
-            return CommandResult(status: Status.success, value: features[identifier] ?? 1)
-        case Feature.numberOfQueues:
-            return CommandResult(status: Status.success, value: features[identifier] ?? 0)
-        default:
-            return CommandResult(status: Status.success, value: features[identifier] ?? 0)
+        guard Feature.known.contains(identifier) else {
+            return CommandResult(status: Status.invalidField)
         }
+        if identifier == Feature.volatileWriteCache {
+            return CommandResult(status: Status.success, value: features[identifier] ?? 1)
+        }
+        return CommandResult(status: Status.success, value: features[identifier] ?? 0)
     }
 
     private func getLogPageLocked(command: SubmissionEntry) -> CommandResult {
-        // NUMDL is CDW10 bits 31:16 and NUMDU is CDW11 bits 15:0; the count is
-        // one based and measured in double words.
+        // LID is CDW10 bits 7:0; NUMDL is CDW10 bits 31:16 and NUMDU is CDW11
+        // bits 15:0. The count is one based and measured in double words.
+        let identifier = UInt8(truncatingIfNeeded: command.commandWords[0] & 0xFF)
+        guard LogPage.known.contains(identifier) else {
+            return CommandResult(status: Status.invalidLogPage)
+        }
+
         let low = (command.commandWords[0] >> 16) & 0xFFFF
         let high = command.commandWords[1] & 0xFFFF
         let length = (Int(high) << 16 | Int(low)) + 1
@@ -794,8 +876,24 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         guard let chunks = transferChunksLocked(command: command, length: bytes) else {
             return CommandResult(status: Status.invalidField)
         }
-        write(chunks: chunks, bytes: [UInt8](repeating: 0, count: bytes))
+        var content = [UInt8](repeating: 0, count: bytes)
+        if identifier == LogPage.smartHealth {
+            // The fixed values of the SMART / Health Information log
+            // (NVMe 1.4 §5.14.1.2, figure 205).
+            writeHealth(&content)
+        }
+        write(chunks: chunks, bytes: content)
         return CommandResult(status: Status.success)
+    }
+
+    /// Fills the part of the SMART / Health log this controller reports.
+    private func writeHealth(_ bytes: inout [UInt8]) {
+        guard bytes.count > 5 else { return }
+        bytes[0] = 0                                 // Critical Warning
+        store16(&bytes, at: 1, 300)                  // Composite Temperature, K
+        bytes[3] = 100                               // Available Spare, %
+        bytes[4] = 10                                // Available Spare Threshold
+        bytes[5] = 0                                 // Percentage Used
     }
 
     // MARK: - I/O commands
@@ -814,10 +912,10 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
 
         let startingBlock = UInt64(command.commandWords[0]) | (UInt64(command.commandWords[1]) << 32)
         let blockCount = UInt64(command.commandWords[2] & 0xFFFF) + 1
-        let bytes = blockCount * UInt64(Self.blockSize)
 
         switch command.opcode {
         case IOOpcode.read, IOOpcode.write:
+            let bytes = blockCount * UInt64(Self.blockSize)
             guard bytes <= Self.maximumDataTransfer else {
                 return CommandResult(status: Status.invalidField)
             }
@@ -843,13 +941,106 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             }
             return CommandResult(status: Status.success)
 
-        case IOOpcode.writeZeroes, IOOpcode.datasetManagement:
-            // Both are accepted without changing the backing file.
+        case IOOpcode.writeZeroes:
+            // The range is checked exactly like Read and Write; the data is
+            // written as zeroes rather than copied from the guest.
+            guard blockCount * UInt64(Self.blockSize) <= Self.maximumDataTransfer else {
+                return CommandResult(status: Status.invalidField)
+            }
+            guard startingBlock < capacity, blockCount <= capacity - startingBlock else {
+                return CommandResult(status: Status.lbaOutOfRange)
+            }
+            guard !readOnly else {
+                return CommandResult(status: Status.writeToReadOnlyRange)
+            }
+            let offset = Int64(startingBlock * UInt64(Self.blockSize))
+            guard fillZeroes(at: offset, length: Int(blockCount) * Self.blockSize) else {
+                return CommandResult(status: Status.dataTransferError)
+            }
             return CommandResult(status: Status.success)
+
+        case IOOpcode.datasetManagement:
+            return deallocateLocked(command: command)
 
         default:
             return CommandResult(status: Status.invalidOpcode)
         }
+    }
+
+    /// Checks the range descriptors of a Dataset Management command. The
+    /// controller reports DLFEAT = 0, so a deallocated range keeps its contents
+    /// and no block is written.
+    private func deallocateLocked(command: SubmissionEntry) -> CommandResult {
+        // NDR is CDW10 bits 7:0 (zero based); each descriptor is 16 bytes:
+        // context attributes, zero based block count and the starting LBA.
+        let ranges = Int(command.commandWords[0] & 0xFF) + 1
+        let descriptorBytes = ranges * 16
+        guard let chunks = transferChunksLocked(command: command, length: descriptorBytes) else {
+            return CommandResult(status: Status.invalidField)
+        }
+
+        var descriptor = [UInt8](repeating: 0, count: descriptorBytes)
+        read(chunks: chunks, into: &descriptor)
+
+        for index in 0..<ranges {
+            let base = index * 16
+            let count = UInt64(load32(descriptor, at: base + 4)) + 1
+            let startingBlock = load64(descriptor, at: base + 8)
+            guard startingBlock < capacity, count <= capacity - startingBlock else {
+                return CommandResult(status: Status.lbaOutOfRange)
+            }
+        }
+        return CommandResult(status: Status.success)
+    }
+
+    /// Copies guest memory described by `chunks` into `bytes`.
+    private func read(chunks: [(UInt64, Int)], into bytes: inout [UInt8]) {
+        var offset = 0
+        for chunk in chunks where chunk.1 > 0 {
+            guard offset < bytes.count,
+                  let source = memory.pointer(at: chunk.0, length: chunk.1) else {
+                return
+            }
+            let count = min(chunk.1, bytes.count - offset)
+            bytes.withUnsafeMutableBytes { destination in
+                destination.baseAddress!.advanced(by: offset)
+                    .copyMemory(from: UnsafeRawPointer(source), byteCount: count)
+            }
+            offset += count
+        }
+    }
+
+    /// Writes `length` zero bytes at `offset` in the backing file.
+    private func fillZeroes(at offset: Int64, length: Int) -> Bool {
+        let chunkSize = 4096
+        let block = [UInt8](repeating: 0, count: chunkSize)
+        var position = offset
+        var remaining = length
+        while remaining > 0 {
+            let count = min(chunkSize, remaining)
+            let written: Int = block.withUnsafeBytes { buffer in
+                var done = 0
+                while done < count {
+                    let result = pwrite(
+                        fileDescriptor,
+                        buffer.baseAddress!.advanced(by: done),
+                        count - done,
+                        off_t(position + Int64(done))
+                    )
+                    if result < 0 {
+                        if errno == EINTR { continue }
+                        return -1
+                    }
+                    if result == 0 { return -1 }
+                    done += result
+                }
+                return done
+            }
+            guard written == count else { return false }
+            position += Int64(count)
+            remaining -= count
+        }
+        return true
     }
 
     // MARK: - Completions
@@ -986,8 +1177,12 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private func updateLineLocked() -> Bool? {
         var pending = false
         if !msixEnabled {
-            for (index, queue) in queues.enumerated() {
-                guard let queue, queue.completionHead != queue.completionTail else { continue }
+            for queue in queues {
+                guard let queue, queue.completionEntries > 0 else { continue }
+                // A queue created without interrupts (IEN = 0) never asserts
+                // INTx; the admin queue is created with interrupts on.
+                guard queue.interrupts else { continue }
+                guard queue.completionHead != queue.completionTail else { continue }
                 guard interruptMask & (UInt32(1) << UInt32(queue.vector)) == 0 else { continue }
                 pending = true
                 break
@@ -1130,8 +1325,13 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         store16(&bytes, at: 0x00, 0x1AF4)                    // VID
         store16(&bytes, at: 0x02, 0x1AF4)                    // SSVID
         copy(serial, into: &bytes, at: 0x04)                 // SN (20)
-        copy(Array("Intersect NVMe".utf8), into: &bytes, at: 0x14) // MN (40)
-        copy(Array("0.1".utf8), into: &bytes, at: 0x24)      // FR (8)
+        copy(Array("Intersect NVMe".utf8), into: &bytes, at: 0x18) // MN (40)
+        copy(Array("0.1".utf8), into: &bytes, at: 0x40)      // FR (8)
+        // The textual fields are left aligned and padded with spaces
+        // (NVMe 1.4 §5.15.2.2, figures 249 to 251).
+        padWithSpaces(&bytes, at: 0x04, length: 20)
+        padWithSpaces(&bytes, at: 0x18, length: 40)
+        padWithSpaces(&bytes, at: 0x40, length: 8)
         bytes[0x4D] = 5                                      // MDTS: 128 KiB
         store32(&bytes, at: 0x50, 0x0001_0400)               // VER
         bytes[0x200] = 0x66                                  // SQES: 64 bytes
@@ -1139,7 +1339,21 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         store32(&bytes, at: 0x204, 1)                        // NN
         store16(&bytes, at: 0x208, 0x000C)                   // ONCS: Write Zeroes, DSM
         bytes[0x20E] = 1                                     // VWC
+        // AERL holds the base 2 logarithm of the number of Asynchronous Event
+        // Requests the controller keeps pending. Four are accepted, so the
+        // field reads 3 (NVMe 1.4 §5.15.2.2; a value of 3 covers eight AERs in
+        // the specification's encoding, which is wider than this model).
+        bytes[0x20F] = 3
         return bytes
+    }
+
+    /// Replaces the zeroes after the text with spaces up to `length` bytes.
+    private func padWithSpaces(_ bytes: inout [UInt8], at offset: Int, length: Int) {
+        let end = min(offset + length, bytes.count)
+        guard offset < end else { return }
+        for index in offset..<end where bytes[index] == 0 {
+            bytes[index] = 0x20
+        }
     }
 
     private func identifyNamespace() -> [UInt8] {
