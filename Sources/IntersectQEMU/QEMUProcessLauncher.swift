@@ -111,6 +111,9 @@ private final class FoundationChildProcess: QEMUChildProcess, @unchecked Sendabl
     }
 
     func kill() {
+        // The child may die between this check and the signal below, and its
+        // process identifier may then be reused: the window is very small on macOS
+        // and is left as an accepted risk.
         guard process.isRunning else { return }
         Darwin.kill(process.processIdentifier, SIGKILL)
     }

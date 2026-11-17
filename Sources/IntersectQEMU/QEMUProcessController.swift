@@ -33,6 +33,9 @@ public enum QEMUControllerError: Error, Equatable, Sendable {
 // MARK: - Controller
 
 /// Owns the swtpm and qemu children of one bundle and the QMP connection to qemu.
+///
+/// Call `stop()` before dropping the controller: `deinit` only closes the bundle
+/// lock, so children left running would outlive the object.
 public final class QEMUProcessController: @unchecked Sendable {
 
     /// How often the socket paths and the children are checked, in seconds.
@@ -65,16 +68,61 @@ public final class QEMUProcessController: @unchecked Sendable {
     private var qmp: QMPSession?
     private var swtpm: QEMUChildProcess?
     private var qemu: QEMUChildProcess?
+    /// Keeps the exit closure's child reference alive without a retain cycle.
+    private var swtpmSlot = ChildSlot()
+    private var qemuSlot = ChildSlot()
     /// The descriptor holding `flock` on `qemu/run.lock`, or -1 when none is held.
     private var lockFileDescriptor: Int32 = -1
     private var swtpmExitStatus: Int32?
     private var qemuExitStatus: Int32?
     /// True from the beginning of `start()` until it returns or throws.
     private var isStarting = false
+    /// The thread inside `start()`, so a `stop()` from its own notification does
+    /// not wait for itself.
+    private var startingThread: Thread?
+    /// Set by `stop()` to make an in-flight `start()` give up.
+    private var cancelRequested = false
     /// True while `stop()` runs, so child exits are recorded rather than handled.
     private var isStopping = false
     /// True while a child exit is being turned into `.exited`.
     private var isShuttingDown = false
+    /// The thread handling a child exit, for the same reason as `startingThread`.
+    private var shuttingDownThread: Thread?
+
+    /// Holds the child an exit closure belongs to. The closure refers to this
+    /// weakly, so a child and its own closure never keep each other alive. A fresh
+    /// slot per launch is what separates this run's child from the last one's.
+    private final class ChildSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: QEMUChildProcess?
+
+        init(child: QEMUChildProcess? = nil) {
+            stored = child
+        }
+
+        var child: QEMUChildProcess? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return stored
+            }
+            set {
+                lock.lock()
+                stored = newValue
+                lock.unlock()
+            }
+        }
+    }
+
+    deinit {
+        // The flock is released when the descriptor closes. The children are not
+        // stopped here, so callers must always call `stop()`.
+        lock.lock()
+        let descriptor = lockFileDescriptor
+        lockFileDescriptor = -1
+        lock.unlock()
+        if descriptor >= 0 { close(descriptor) }
+    }
 
     public init(
         bundle: VMBundle,
@@ -115,25 +163,28 @@ public final class QEMUProcessController: @unchecked Sendable {
     // MARK: - start()
 
     public func start() throws {
-        // 1. State.
+        // 1. State, and the mark that this controller is starting. One section,
+        // so two callers can never both pass the check.
         lock.lock()
         let current = currentState
         let busy = isStarting || isStopping || isShuttingDown
-        lock.unlock()
-
         guard !busy, Self.isTerminal(current) else {
+            lock.unlock()
             throw QEMUControllerError.invalidState("start")
         }
-
-        lock.lock()
         isStarting = true
+        startingThread = Thread.current
+        cancelRequested = false
         swtpmExitStatus = nil
         qemuExitStatus = nil
         lock.unlock()
 
         defer {
+            // Only this `start()` clears its own mark.
             lock.lock()
             isStarting = false
+            startingThread = nil
+            cancelRequested = false
             lock.unlock()
         }
 
@@ -149,7 +200,7 @@ public final class QEMUProcessController: @unchecked Sendable {
             try clearSocket(at: plan.swtpmSocket)
 
             // 4. swtpm.
-            let swtpmChild = try launch(
+            try launch(
                 executable: plan.swtpmExecutable,
                 arguments: plan.swtpmArguments,
                 workingDirectory: plan.swtpmWorkingDirectory,
@@ -158,9 +209,7 @@ public final class QEMUProcessController: @unchecked Sendable {
             )
 
             // 5. Its socket.
-            try waitForSocket(at: plan.swtpmSocket, name: "swtpm") { [weak self] in
-                self?.exitStatus(of: .swtpm)
-            }
+            try waitForSocket(at: plan.swtpmSocket, name: "swtpm", kind: .swtpm)
 
             // 6. qemu.
             try launch(
@@ -171,9 +220,7 @@ public final class QEMUProcessController: @unchecked Sendable {
                 kind: .qemu
             )
 
-            try waitForSocket(at: plan.qmpSocket, name: "qemu") { [weak self] in
-                self?.exitStatus(of: .qemu)
-            }
+            try waitForSocket(at: plan.qmpSocket, name: "qemu", kind: .qemu)
 
             // 7. QMP.
             let session = makeQMP(plan.qmpSocket)
@@ -182,7 +229,9 @@ public final class QEMUProcessController: @unchecked Sendable {
             lock.unlock()
             try connectWithRetries(session)
 
-            // 8. The state the guest starts in.
+            // 8. The state the guest starts in, unless `stop()` asked us to give up
+            // while the last connection attempt was in flight.
+            try throwIfCancelled()
             setState(plan.qemuArguments.contains("-S") ? .paused : .running)
         } catch {
             cleanUpAfterFailedStart()
@@ -196,14 +245,16 @@ public final class QEMUProcessController: @unchecked Sendable {
     public func resume() throws {
         let session = try session(for: .paused, operation: "resume")
         _ = try session.execute("cont", arguments: nil)
-        setState(.running)
+        // The guest may have ended while the command was in flight: only a state
+        // that is still `.paused` becomes `.running`.
+        setState(.running, from: .paused)
     }
 
     /// running → paused, through QMP `stop`.
     public func pause() throws {
         let session = try session(for: .running, operation: "pause")
         _ = try session.execute("stop", arguments: nil)
-        setState(.paused)
+        setState(.paused, from: .running)
     }
 
     /// Asks the guest for an ACPI power button press, through QMP `system_powerdown`.
@@ -231,8 +282,25 @@ public final class QEMUProcessController: @unchecked Sendable {
     /// Stops both children, whatever the state. Harmless when already stopped.
     public func stop(timeout: TimeInterval = 5) {
         lock.lock()
+        // A child-driven shutdown owns the children; wait for it to finish rather
+        // than return while qemu may still be writing to the disk.
+        if isShuttingDown {
+            let ownThread = shuttingDownThread === Thread.current
+            lock.unlock()
+            if !ownThread { waitForShutdownToFinish() }
+            return
+        }
+        // A start in flight is cancelled and awaited: its own clean-up puts the
+        // controller back to `.stopped`.
+        if isStarting {
+            let ownThread = startingThread === Thread.current
+            cancelRequested = true
+            lock.unlock()
+            if !ownThread { waitForStartToFinish() }
+            return
+        }
         let current = currentState
-        if Self.isTerminal(current) || isStopping || isShuttingDown {
+        if Self.isTerminal(current) || isStopping {
             lock.unlock()
             return
         }
@@ -259,21 +327,38 @@ public final class QEMUProcessController: @unchecked Sendable {
 
         // 5. The connection, the bundle lock and the state.
         session?.close()
-
-        lock.lock()
-        qmp = nil
-        qemu = nil
-        swtpm = nil
-        let descriptor = lockFileDescriptor
-        lockFileDescriptor = -1
-        lock.unlock()
-
-        releaseBundleLock(descriptor)
-        setState(.stopped)
+        releaseResources()
 
         lock.lock()
         isStopping = false
         lock.unlock()
+    }
+
+    /// Waits for an in-flight `start()` to return, which also cancels it.
+    private func waitForStartToFinish() {
+        poll(until: { [weak self] in
+            guard let self else { return true }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return !self.isStarting
+        })
+    }
+
+    /// Waits out a child-driven shutdown, which ends in a terminal state.
+    private func waitForShutdownToFinish() {
+        poll(until: { [weak self] in
+            guard let self else { return true }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return !self.isShuttingDown
+        })
+    }
+
+    /// Polls `condition` while it is false. No lock is held between checks.
+    private func poll(until condition: () -> Bool) {
+        while !condition() {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
     }
 
     // MARK: - Starting helpers
@@ -315,21 +400,22 @@ public final class QEMUProcessController: @unchecked Sendable {
         guard (status.st_mode & S_IFMT) == S_IFSOCK else {
             throw QEMUControllerError.socketPathOccupied(url.path)
         }
-        unlink(url.path)
+        guard unlink(url.path) == 0 else {
+            throw QEMUControllerError.socketPathOccupied(url.path)
+        }
     }
 
     /// Waits for a socket to appear, watching the child that should create it.
-    private func waitForSocket(
-        at url: URL,
-        name: String,
-        exitStatus: () -> Int32?
-    ) throws {
+    /// The child's exit is checked before the socket: a child that binds and then
+    /// dies at once leaves its socket behind, and must still be reported.
+    private func waitForSocket(at url: URL, name: String, kind: ChildKind) throws {
         let deadline = Date().addingTimeInterval(socketTimeout)
         while true {
-            if Self.isSocket(at: url) { return }
-            if let status = exitStatus() {
+            try throwIfCancelled()
+            if let status = exitStatus(of: kind) {
                 throw QEMUControllerError.childExited(name: name, status: status)
             }
+            if Self.isSocket(at: url) { return }
             if Date() >= deadline {
                 throw QEMUControllerError.socketTimeout(url.path)
             }
@@ -337,10 +423,12 @@ public final class QEMUProcessController: @unchecked Sendable {
         }
     }
 
-    /// Connects, retrying a refused connection a few times.
+    /// Connects, retrying a refused connection a few times: the first attempt plus
+    /// `connectionRetryLimit` retries. Each attempt re-checks for cancellation.
     private func connectWithRetries(_ session: QMPSession) throws {
         var retries = 0
         while true {
+            try throwIfCancelled()
             do {
                 try session.connect()
                 return
@@ -355,15 +443,32 @@ public final class QEMUProcessController: @unchecked Sendable {
         }
     }
 
+    /// Throws when `stop()` asked an in-flight `start()` to give up.
+    private func throwIfCancelled() throws {
+        lock.lock()
+        let cancelled = cancelRequested
+        lock.unlock()
+        if cancelled { throw QEMUControllerError.invalidState("start") }
+    }
+
     /// Starts one child and remembers it. A launcher failure becomes `.launchFailed`.
-    @discardableResult
     private func launch(
         executable: URL,
         arguments: [String],
         workingDirectory: URL?,
         logFile: URL,
         kind: ChildKind
-    ) throws -> QEMUChildProcess {
+    ) throws {
+        // A fresh slot per launch: an exit notification that refers to an older
+        // slot is from a previous run and must be ignored.
+        let slot = ChildSlot()
+        lock.lock()
+        switch kind {
+        case .swtpm: swtpmSlot = slot
+        case .qemu: qemuSlot = slot
+        }
+        lock.unlock()
+
         let child: QEMUChildProcess
         do {
             child = try launcher.launch(
@@ -371,13 +476,15 @@ public final class QEMUProcessController: @unchecked Sendable {
                 arguments: arguments,
                 workingDirectory: workingDirectory,
                 logFile: logFile,
-                onExit: { [weak self] status in
-                    self?.childExited(kind, status: status)
+                onExit: { [weak self, weak slot] status in
+                    guard let slot else { return }
+                    self?.childExited(kind, from: slot, status: status)
                 }
             )
         } catch {
             throw QEMUControllerError.launchFailed(executable.path)
         }
+        slot.child = child
 
         lock.lock()
         switch kind {
@@ -385,7 +492,6 @@ public final class QEMUProcessController: @unchecked Sendable {
         case .qemu: qemu = child
         }
         lock.unlock()
-        return child
     }
 
     /// Undoes a partly finished `start()`: children, QMP, lock, state.
@@ -397,6 +503,8 @@ public final class QEMUProcessController: @unchecked Sendable {
         qmp = nil
         qemu = nil
         swtpm = nil
+        swtpmSlot = ChildSlot()
+        qemuSlot = ChildSlot()
         let descriptor = lockFileDescriptor
         lockFileDescriptor = -1
         lock.unlock()
@@ -404,6 +512,22 @@ public final class QEMUProcessController: @unchecked Sendable {
         if let qemuChild { forceStop(qemuChild) }
         if let swtpmChild { forceStop(swtpmChild) }
         session?.close()
+        releaseBundleLock(descriptor)
+        setState(.stopped)
+    }
+
+    /// Forgets the children, the connection and the bundle lock, then says `.stopped`.
+    private func releaseResources() {
+        lock.lock()
+        qmp = nil
+        qemu = nil
+        swtpm = nil
+        swtpmSlot = ChildSlot()
+        qemuSlot = ChildSlot()
+        let descriptor = lockFileDescriptor
+        lockFileDescriptor = -1
+        lock.unlock()
+
         releaseBundleLock(descriptor)
         setState(.stopped)
     }
@@ -435,9 +559,25 @@ public final class QEMUProcessController: @unchecked Sendable {
 
     // MARK: - Child exit
 
-    /// Called by the launcher, on a thread of its own, once per child.
-    private func childExited(_ kind: ChildKind, status: Int32) {
+    /// Called by the launcher, on a thread of its own, once per child. `from` names
+    /// the launch the notification belongs to: anything from an earlier run is
+    /// discarded, so a late exit cannot be mistaken for this run's child.
+    private func childExited(_ kind: ChildKind, from slot: ChildSlot, status: Int32) {
         lock.lock()
+        let currentSlot = kind == .swtpm ? swtpmSlot : qemuSlot
+        let current = kind == .swtpm ? swtpm : qemu
+        // The notification must belong to the current launch, and to the child that
+        // launch produced: an earlier run's notification is dropped. A child that
+        // died inside `launch` has no stored child yet, so identity is checked only
+        // when there is one.
+        guard slot === currentSlot else {
+            lock.unlock()
+            return
+        }
+        if let current, let produced = slot.child, produced !== current {
+            lock.unlock()
+            return
+        }
         switch kind {
         case .swtpm: swtpmExitStatus = status
         case .qemu: qemuExitStatus = status
@@ -451,6 +591,7 @@ public final class QEMUProcessController: @unchecked Sendable {
             return
         }
         isShuttingDown = true
+        shuttingDownThread = Thread.current
 
         let session = qmp
         let qemuChild = qemu
@@ -481,10 +622,16 @@ public final class QEMUProcessController: @unchecked Sendable {
         }
 
         releaseBundleLock(descriptor)
+        lock.lock()
+        swtpmSlot = ChildSlot()
+        qemuSlot = ChildSlot()
+        lock.unlock()
+
         setState(.exited(status))
 
         lock.lock()
         isShuttingDown = false
+        shuttingDownThread = nil
         lock.unlock()
     }
 
@@ -499,17 +646,24 @@ public final class QEMUProcessController: @unchecked Sendable {
 
     // MARK: - State
 
-    private func setState(_ newState: QEMURunState) {
+    /// Replaces the state and notifies, in that order, under one lock, so the
+    /// notifications arrive in the order of the state writes.
+    private func setState(_ newState: QEMURunState, from expected: QEMURunState? = nil) {
+        notificationLock.lock()
+        defer { notificationLock.unlock() }
+
         lock.lock()
+        if let expected, currentState != expected {
+            lock.unlock()
+            return
+        }
         let changed = currentState != newState
         currentState = newState
         let handler = stateChangeHandler
         lock.unlock()
 
         guard changed, let handler else { return }
-        notificationLock.lock()
         handler(newState)
-        notificationLock.unlock()
     }
 
     /// The QMP session, provided the controller is in the state the command needs.
