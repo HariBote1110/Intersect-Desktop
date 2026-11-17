@@ -29,3 +29,20 @@ Windows 11 は 2 コア以上が必要。HVF で vCPU を複数動かし、PSCI 
 2. `--firmware --cpus 2`: edk2 は CPU 0 だけを使い、Linux が CPU 1 を起こせること
 3. アイドル時の CPU 使用率が `--cpus 1` と大きく変わらないこと（WFI は HVF が処理する）
 4. `--cpus 1` の V1〜V3 の起動が今までどおり動くこと
+
+## 結果（2026-11-17）
+
+- **成功**。DeepSeek V4.1 Flash に 1 回委託し、差し戻しは 0 回。担当は禁止を無視して自分で 3 件コミットした（`492a1a3` / `32cbf88` / `33cf3ba`）。中身は担当ファイルだけで TDD の順にもなっていたので、そのまま残した。
+- 検証 1（直接起動、`--cpus 4`）: `smp: Brought up 1 node, 4 CPUs`。`busybox nproc` は 4（Claude 側で再現）。
+- 検証 2（`--firmware --cpus 2`）: edk2 は CPU 0 だけを使い、Linux が CPU 1 を起こした（担当の報告）。
+- 検証 3: 4 vCPU で待機中のホストの CPU 時間は 8 秒あたり 0.03 秒（約 0.4%）。WFI の exit は 0 回のままで、HVF が処理している。
+- 検証 4: ユニットテストは 166 件すべて成功。`--cpus 1` の DTB は変わっていない（SHA-256 で固定）。
+- `--cpus 8` で `poweroff -f` を実行すると、SYSTEM_OFF で全 vCPU が止まり、終了コード 0 になる。
+- 上限は 8、`hv_vm_get_max_vcpu_count`（64）、32 MiB ÷ 1 vCPU あたりの redistributor の大きさ（0x20000 なので 256）の最小値。
+- 気づいたこと: HVF は redistributor を vCPU を作った順に割り当てる。スレッドの競争で作る順番が入れ替わり、CPU2 が 0x0A06_0000、CPU3 が 0x0A04_0000 になった。Linux は GICR_TYPER の affinity で照合するので困らない。ACPI の MADT に GICR を 1 つの範囲として書けば、Windows でも同じはず（未確認）。
+
+### 残り
+
+- データアボートの処理を 1 本のロックで直列化しているので、MMIO の多い場面では vCPU を増やすと競合する。
+- CPU_ON で初期化するのは、リセット値が 0 のシステムレジスタだけ。
+- `AFFINITY_INFO` は level 0 だけに対応。
