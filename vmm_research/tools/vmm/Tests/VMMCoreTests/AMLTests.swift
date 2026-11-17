@@ -102,11 +102,16 @@ private func scopeBody(of dsdt: [UInt8]) -> Range<Int> {
 }
 
 /// Collects the top-level `Name(name, data)` declarations of a device body and
-/// returns the offset of each data object, keyed by name.
+/// returns the offset of each data object, keyed by name. Methods are skipped;
+/// their encoding is checked separately.
 private func nameValues(_ bytes: [UInt8], in body: Range<Int>) -> [String: Int] {
     var values: [String: Int] = [:]
     var position = body.lowerBound
     while position < body.upperBound {
+        if bytes[position] == 0x14 { // MethodOp
+            position += 1 + readPackageLength(bytes, at: position + 1).value
+            continue
+        }
         #expect(bytes[position] == 0x08) // NameOp
         let name = readNameSeg(bytes, at: position + 1)
         let dataOffset = position + 5
@@ -115,6 +120,19 @@ private func nameValues(_ bytes: [UInt8], in body: Range<Int>) -> [String: Int] 
     }
     return values
 }
+
+/// Every offset at which `sequence` occurs in `bytes`.
+private func occurrences(of sequence: [UInt8], in bytes: [UInt8]) -> [Int] {
+    guard !sequence.isEmpty, bytes.count >= sequence.count else { return [] }
+    return (0...(bytes.count - sequence.count)).filter {
+        Array(bytes[$0..<($0 + sequence.count)]) == sequence
+    }
+}
+
+/// The `_OSC` method this DSDT gives to PCI0: it acknowledges every capability
+/// it is handed.
+private let oscMethod: [UInt8] = [0x14, 0x08, 0x5F, 0x4F, 0x53, 0x43,
+                                  0x04, 0xA4, 0x6B]
 
 private func deviceBody(_ name: String, in dsdt: [UInt8]) -> Range<Int> {
     let devices = parseDevices(dsdt, in: scopeBody(of: dsdt))
@@ -215,6 +233,33 @@ private let testPlatform = ACPIPlatform(cpuCount: 2)
     #expect(AML.name("_UID", [0x00]) == [0x08, 0x5F, 0x55, 0x49, 0x44, 0x00])
 }
 
+// MARK: - Methods
+
+@Test func methodEncodesTheOSCStub() {
+    // 14 08 = MethodOp and a PkgLength of 8 (itself and the 7 bytes after it),
+    // then the NameSeg, MethodFlags 04 and the body `Return (Arg3)`.
+    #expect(AML.method("_OSC", argumentCount: 4, [0xA4, 0x6B]) == oscMethod)
+    #expect(oscMethod.count == 9)
+}
+
+@Test func methodFlagsCarryTheArgumentCount() {
+    // Bit 3 is Serialized (clear here), bits 4-6 are the SyncLevel (zero here),
+    // so the flags byte is the argument count alone.
+    #expect(AML.method("_OSC", argumentCount: 0, []) == [0x14, 0x06, 0x5F, 0x4F, 0x53, 0x43, 0x00])
+    #expect(AML.method("_OSC", argumentCount: 7, [0xA4, 0x6B])
+            == [0x14, 0x08, 0x5F, 0x4F, 0x53, 0x43, 0x07, 0xA4, 0x6B])
+}
+
+@Test func methodPackageLengthCoversItsOwnEncoding() {
+    let body: [UInt8] = Array(repeating: 0xA4, count: 70)
+    let encoded = AML.method("_OSC", argumentCount: 4, body)
+    #expect(encoded[0] == 0x14)
+    let (value, size) = readPackageLength(encoded, at: 1)
+    #expect(value == encoded.count - 1)
+    #expect(size == 2) // 73 bytes of payload no longer fit one byte
+    #expect(Array(encoded[(1 + size + 4 + 1)...]) == body)
+}
+
 // MARK: - EISAID
 
 @Test func eisaIdentifiersAreDWords() {
@@ -301,6 +346,33 @@ private let testPlatform = ACPIPlatform(cpuCount: 2)
     #expect(readDWord(dsdt, at: 24) == 1)      // OEM Revision
     #expect(String(bytes: dsdt[28..<32], encoding: .ascii) == "INTR")
     #expect(readDWord(dsdt, at: 32) == 1)      // Creator Revision
+}
+
+@Test func dsdtLengthMatchesTheEncodedBytes() {
+    for platform in [testPlatform, ACPIPlatform(cpuCount: 1),
+                     ACPIPlatform(cpuCount: 16, busCount: 256)] {
+        let dsdt = buildDSDT(platform)
+        #expect(readDWord(dsdt, at: 4) == UInt32(truncatingIfNeeded: dsdt.count))
+    }
+}
+
+@Test func pciRootHasExactlyOneOSCMethod() {
+    let dsdt = buildDSDT(testPlatform)
+    #expect(occurrences(of: oscMethod, in: dsdt).count == 1)
+}
+
+@Test func pciRootOSCMethodClosesTheDevice() {
+    let dsdt = buildDSDT(testPlatform)
+    let body = deviceBody("PCI0", in: dsdt)
+    let offset = occurrences(of: oscMethod, in: dsdt)[0]
+    #expect(body.contains(offset), "_OSC belongs to PCI0")
+    // It comes after every Name the device declares, so it closes the body.
+    let values = nameValues(dsdt, in: body)
+    #expect(values.count == 9)
+    let lastObject = values.values.max()!
+    let lastEnd = lastObject + dataObjectLength(dsdt, at: lastObject)
+    #expect(offset == lastEnd)
+    #expect(offset + oscMethod.count == body.upperBound)
 }
 
 // MARK: - DSDT structure
