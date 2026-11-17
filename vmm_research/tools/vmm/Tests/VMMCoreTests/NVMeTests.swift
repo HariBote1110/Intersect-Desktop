@@ -502,6 +502,57 @@ private final class NVMeHarness {
         [0x00 | (commandID << 16), 1]
     }
 
+    /// Write Zeroes names a block range in CDW10, CDW11 and CDW12 and carries no
+    /// data.
+    func writeZeroes(commandID: UInt32, block: UInt64, count: UInt16) -> [UInt32] {
+        [
+            0x08 | (commandID << 16),
+            1,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            UInt32(truncatingIfNeeded: block),
+            UInt32(truncatingIfNeeded: block >> 32),
+            UInt32(count - 1),
+        ]
+    }
+
+    /// Dataset Management with a data buffer of `ranges` 16 byte range
+    /// descriptors (NVMe 1.4 §6.7: attributes, zero based block count, LBA).
+    func datasetManagement(commandID: UInt32, ranges: UInt32, prp1: UInt64) -> [UInt32] {
+        [
+            0x09 | (commandID << 16),
+            1,
+            0, 0, 0, 0,
+            UInt32(prp1 & 0xFFFF_FFFF),
+            UInt32(prp1 >> 32),
+            0, 0,
+            ranges - 1,   // NDR: number of ranges minus one
+            0,
+        ]
+    }
+
+    /// Writes one Dataset Management range descriptor.
+    func writeRangeDescriptor(at offset: Int, block: UInt64, count: UInt32) {
+        ram.pointer.storeBytes(of: UInt32(0).littleEndian, toByteOffset: offset, as: UInt32.self)
+        ram.pointer.storeBytes(
+            of: (count - 1).littleEndian, toByteOffset: offset + 4, as: UInt32.self
+        )
+        ram.pointer.storeBytes(of: block.littleEndian, toByteOffset: offset + 8, as: UInt64.self)
+    }
+
+    /// Get Log Page with `doubleWords` of output in `buffer`.
+    @discardableResult
+    func getLogPage(lid: UInt32, doubleWords: UInt32, buffer: Int) -> Completion {
+        adminCommand([
+            0x02 | (nextAdminCommandID << 16), 1,
+            0, 0, 0, 0,
+            UInt32(ram.address(buffer) & 0xFFFF_FFFF),
+            UInt32(ram.address(buffer) >> 32),
+            0, 0,
+            ((doubleWords - 1) << 16) | (lid & 0xFF),
+            0,
+        ])
+    }
+
     /// Submits an I/O command to queue 1 and reads the matching completion.
     func submitIO(_ words: [UInt32], queue: inout QueueDriver, completionIndex: Int) -> Completion {
         submit(words, to: &queue)
@@ -519,6 +570,15 @@ private final class NVMeHarness {
     func pendingBits() -> UInt64 {
         read(QueueOffset.pba, size: 8)
     }
+
+    /// Offset of an I/O queue doorbell inside the BAR.
+    static func doorbell(submissionQueue index: Int) -> Int {
+        QueueOffset.doorbells + index * 8
+    }
+
+    static func doorbell(completionQueue index: Int) -> Int {
+        QueueOffset.doorbells + index * 8 + 4
+    }
 }
 
 private func makePattern(count: Int, seed: UInt8 = 5) -> [UInt8] {
@@ -526,7 +586,12 @@ private func makePattern(count: Int, seed: UInt8 = 5) -> [UInt8] {
 }
 
 private func string(from bytes: ArraySlice<UInt8>) -> String {
-    let trimmed = bytes.prefix { $0 != 0 }
+    // The controller pads the textual fields with spaces (NVMe 1.4 §5.15.2.2),
+    // so only the padding at the end is dropped.
+    var trimmed = ArraySlice(bytes)
+    while let last = trimmed.last, last == 0 || last == 0x20 {
+        trimmed = trimmed.dropLast()
+    }
     return String(decoding: trimmed, as: UTF8.self)
 }
 
@@ -562,6 +627,25 @@ struct NVMeTests {
         #expect(harness.readMessageControl() & 0x07FF == 15)
         #expect(harness.configRead(register: 0x44) == 0x2000)
         #expect(harness.configRead(register: 0x48) == 0x3000)
+    }
+
+    @Test("Message Control only keeps the Enable and Function Mask bits")
+    func messageControlReservedBits() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+
+        // Bit 13 and every other reserved bit must read back as zero; the table
+        // size in bits 10:0 is not affected either.
+        harness.writeMessageControl(0xE000)
+        #expect(harness.readMessageControl() == 0xC00F)
+
+        harness.writeMessageControl(0x8000)
+        #expect(harness.readMessageControl() == 0x800F)
+
+        harness.writeMessageControl(0xC000)
+        #expect(harness.readMessageControl() == 0xC00F)
+
+        harness.writeMessageControl(0)
+        #expect(harness.readMessageControl() == 0x000F)
     }
 
     @Test("CAP reports the queue limits, the NVM command set and the timeout")
@@ -617,8 +701,8 @@ struct NVMeTests {
         #expect(UInt16(bytes[0]) | UInt16(bytes[1]) << 8 == 0x1AF4)
         #expect(UInt16(bytes[2]) | UInt16(bytes[3]) << 8 == 0x1AF4)
         #expect(string(from: bytes[4..<24]) == "test-serial")
-        #expect(string(from: bytes[0x14..<0x3C]) == "Intersect NVMe")
-        #expect(string(from: bytes[0x24..<0x2C]) == "0.1")
+        #expect(string(from: bytes[0x18..<0x40]) == "Intersect NVMe")
+        #expect(string(from: bytes[0x40..<0x48]) == "0.1")
         #expect(bytes[0x4D] == 5)
 
         func word(_ offset: Int) -> UInt32 {
@@ -633,6 +717,34 @@ struct NVMeTests {
         #expect(word(0x204) == 1)
         #expect(UInt16(bytes[0x208]) | UInt16(bytes[0x209]) << 8 == 0x000C)
         #expect(bytes[0x20E] == 1)
+        // AERL is the log2 of the maximum number of AERs (four are accepted):
+        // NVMe 1.4 §5.15.2.2, figure 251.
+        #expect(bytes[0x20F] & 0x07 == 3)
+        // SN, MN and FR are padded with spaces, not zero bytes.
+        #expect(bytes[4..<24].allSatisfy { $0 != 0 })
+        #expect(bytes[0x18..<0x40].allSatisfy { $0 != 0 })
+        #expect(bytes[0x40..<0x48].allSatisfy { $0 != 0 })
+        #expect(bytes[23] == 0x20)
+        #expect(bytes[0x3F] == 0x20)
+        #expect(bytes[0x47] == 0x20)
+    }
+
+    @Test("The admin queue may grow to MQES + 1 entries")
+    func adminQueueSizeFollowsCap() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        let cap = harness.read(NVMeHarness.Register.capabilities, size: 8)
+        #expect((cap & 0xFFFF) + 1 == 256)   // MQES + 1
+        // The CAP limit is now the admin queue limit as well, so 256 entries
+        // (which the old 4096 limit also allowed) must still be accepted and
+        // 257 must not be.
+        harness.bringUp(adminEntries: 256)
+        #expect(harness.isReady)
+        #expect(harness.readStatus() & 0b10 == 0)
+
+        let tooLarge = try NVMeHarness(content: makePattern(count: blockSize))
+        tooLarge.bringUp(adminEntries: 257)
+        #expect(!tooLarge.isReady)
+        #expect(tooLarge.readStatus() & 0b10 != 0)
     }
 
     @Test("A submission entry follows the NVMe 1.4 byte layout")
@@ -702,11 +814,14 @@ struct NVMeTests {
 
     // MARK: - Features
 
-    @Test("Set Features grants the requested queue count, capped at 15")
+    @Test("Set Features reports the queue counts zero based, capped at fourteen")
     func numberOfQueues() throws {
         let harness = try NVMeHarness(content: makePattern(count: blockSize))
         harness.bringUp()
 
+        // NVMe 1.4 §5.21.1.4: NSQR / NCQR and NSQA / NCQA are both the queue
+        // count minus one. Fifteen I/O queues are offered, so the largest value
+        // the controller may return is 14.
         let granted = harness.adminCommand([
             0x09 | (1 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 4 | (4 << 16),
         ])
@@ -716,7 +831,91 @@ struct NVMeTests {
         let capped = harness.adminCommand([
             0x09 | (2 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 40 | (40 << 16),
         ])
-        #expect(capped.result == 15 | (15 << 16))
+        #expect(capped.result == 14 | (14 << 16))
+
+        // Get Features repeats the same zero based count.
+        let readBack = harness.adminCommand([
+            0x0A | (3 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07,
+        ])
+        #expect(readBack.result == 14 | (14 << 16))
+    }
+
+    @Test("Set Features rejects the identifiers the controller does not implement")
+    func unsupportedFeatureIdentifiers() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.bringUp()
+
+        for identifier in [UInt32(0x00), 0x03, 0x05, 0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x7F] {
+            let completion = harness.adminCommand([
+                0x09 | (identifier << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, identifier, 1,
+            ])
+            #expect(!completion.succeeded, "feature 0x\(String(identifier, radix: 16))")
+            #expect(completion.status == 0x002)
+        }
+
+        // Arbitration, Power Management, Temperature Threshold, Volatile Write
+        // Cache, Number of Queues, Interrupt Coalescing, Interrupt Vector
+        // Configuration, Write Atomicity and Async Event Configuration are the
+        // identifiers the controller accepts.
+        for identifier in [UInt32(0x01), 0x02, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B] {
+            let completion = harness.adminCommand([
+                0x09 | (identifier << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, identifier, 1,
+            ])
+            #expect(completion.succeeded, "feature 0x\(String(identifier, radix: 16))")
+        }
+    }
+
+    @Test("An unsupported log page fails with Invalid Log Page")
+    func unsupportedLogPage() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.bringUp()
+        let completion = harness.getLogPage(
+            lid: 4, doubleWords: 16, buffer: NVMeHarness.Layout.identify
+        )
+        #expect(!completion.succeeded)
+        // Status Code Type 1 (command specific), status code 0x09.
+        #expect(completion.status == 0x109)
+    }
+
+    @Test("The SMART / Health log reports the fixed controller values")
+    func smartHealthLog() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.bringUp()
+        harness.ram.writeBytes(
+            [UInt8](repeating: 0xFF, count: 512), at: NVMeHarness.Layout.identify
+        )
+
+        let completion = harness.getLogPage(
+            lid: 2, doubleWords: 128, buffer: NVMeHarness.Layout.identify
+        )
+        #expect(completion.succeeded)
+
+        let bytes = harness.ram.readBytes(at: NVMeHarness.Layout.identify, count: 512)
+        #expect(bytes[0] == 0)                                    // Critical Warning
+        // Composite Temperature, in kelvin, in bytes 1:2.
+        #expect(UInt16(bytes[1]) | UInt16(bytes[2]) << 8 == 300)
+        #expect(bytes[3] == 100)                                  // Available Spare
+        #expect(bytes[4] == 10)                                   // Spare Threshold
+        #expect(bytes[5] == 0)                                    // Percentage Used
+        #expect(Array(bytes[6...]) == [UInt8](repeating: 0, count: 506))
+    }
+
+    @Test("The error and firmware log pages are empty")
+    func errorAndFirmwareLogs() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.bringUp()
+
+        for lid in [UInt32(1), 3] {
+            harness.ram.writeBytes(
+                [UInt8](repeating: 0xFF, count: 64), at: NVMeHarness.Layout.identify
+            )
+            let completion = harness.getLogPage(
+                lid: lid, doubleWords: 16, buffer: NVMeHarness.Layout.identify
+            )
+            #expect(completion.succeeded, "log page \(lid)")
+            #expect(harness.ram.readBytes(at: NVMeHarness.Layout.identify, count: 64)
+                    == [UInt8](repeating: 0, count: 64))
+        }
     }
 
     @Test("Get Features reports the volatile write cache as enabled")
@@ -736,15 +935,11 @@ struct NVMeTests {
         harness.bringUp()
         harness.ram.writeBytes([0xFF, 0xFF, 0xFF, 0xFF], at: NVMeHarness.Layout.identify)
 
-        // 16 double words = 64 bytes.
-        let completion = harness.adminCommand([
-            0x02 | (1 << 16), 1,
-            0, 0, 0, 0,
-            UInt32(harness.ram.address(NVMeHarness.Layout.identify)),
-            UInt32(harness.ram.address(NVMeHarness.Layout.identify) >> 32),
-            0, 0,
-            15 << 16, 0,
-        ])
+        // 16 double words = 64 bytes from the Error Information log (LID 1),
+        // which this controller reports as empty.
+        let completion = harness.getLogPage(
+            lid: 1, doubleWords: 16, buffer: NVMeHarness.Layout.identify
+        )
         #expect(completion.succeeded)
         #expect(harness.ram.readBytes(at: NVMeHarness.Layout.identify, count: 64)
                 == [UInt8](repeating: 0, count: 64))
@@ -827,6 +1022,80 @@ struct NVMeTests {
         ])
         #expect(!completion.succeeded)
         #expect(completion.status == 0x002)
+    }
+
+    // MARK: - Doorbell robustness
+
+    @Test("A doorbell for a half-created queue pair is ignored")
+    func doorbellOnHalfQueue() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize * 4))
+        harness.bringUp()
+
+        // Completion queue 1 without its submission queue: ringing the SQ tail
+        // must not trap (there is no ring to divide by).
+        let completionQueue = harness.ram.address(NVMeHarness.Layout.ioCompletion)
+        let createCompletion = harness.adminCommand([
+            0x05 | (1 << 16), 0,
+            0, 0, 0, 0,
+            UInt32(completionQueue & 0xFFFF_FFFF),
+            UInt32(completionQueue >> 32),
+            0, 0,
+            1 | (7 << 16),
+            1 | 2,
+        ])
+        #expect(createCompletion.succeeded)
+
+        harness.write(NVMeHarness.doorbell(submissionQueue: 1), 1)
+        harness.write(NVMeHarness.doorbell(completionQueue: 1), 0)
+        #expect(harness.isReady)
+
+        // Submission queue 2 without its completion queue: ringing the CQ head
+        // must be ignored as well.
+        let submissionQueue = harness.ram.address(NVMeHarness.Layout.ioSubmission)
+        let createSubmission = harness.adminCommand([
+            0x01 | (2 << 16), 0,
+            0, 0, 0, 0,
+            UInt32(submissionQueue & 0xFFFF_FFFF),
+            UInt32(submissionQueue >> 32),
+            0, 0,
+            2 | (7 << 16),
+            1 | (1 << 16),
+        ])
+        #expect(createSubmission.succeeded)
+
+        harness.write(NVMeHarness.doorbell(completionQueue: 2), 0)
+        harness.write(NVMeHarness.doorbell(submissionQueue: 2), 1)
+        // The submission had no completion queue, so nothing was served.
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.ioCompletion, count: 16)
+                == [UInt8](repeating: 0, count: 16))
+        #expect(harness.isReady)
+    }
+
+    @Test("AQA, ASQ and ACQ are read only while the controller is enabled")
+    func adminQueueRegistersAfterEnable() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize * 4))
+        harness.bringUp()
+
+        // Point the admin queue somewhere else while EN = 1. NVMe 1.4 §3.1.4:
+        // these registers are only writable while the controller is disabled.
+        let originalSubmission = harness.read(NVMeHarness.Register.adminSubmission, size: 8)
+        let originalCompletion = harness.read(NVMeHarness.Register.adminCompletion, size: 8)
+        let originalAttributes = harness.read(NVMeHarness.Register.adminQueueAttributes)
+        harness.write(NVMeHarness.Register.adminQueueAttributes, 3 | (3 << 16))
+        harness.write(
+            NVMeHarness.Register.adminSubmission,
+            harness.ram.address(NVMeHarness.Layout.pageA)
+        )
+        harness.write(
+            NVMeHarness.Register.adminCompletion,
+            harness.ram.address(NVMeHarness.Layout.pageB)
+        )
+        #expect(harness.read(NVMeHarness.Register.adminSubmission, size: 8) == originalSubmission)
+        #expect(harness.read(NVMeHarness.Register.adminCompletion, size: 8) == originalCompletion)
+        #expect(harness.read(NVMeHarness.Register.adminQueueAttributes) == originalAttributes)
+
+        // The original admin queue still serves commands.
+        #expect(harness.identify(cns: 1, buffer: NVMeHarness.Layout.identify).succeeded)
     }
 }
 
@@ -1042,7 +1311,7 @@ struct NVMeDataPathTests {
         #expect(completion.status == 0x001)
     }
 
-    @Test("Flush, Write Zeroes and Dataset Management succeed without touching the data")
+    @Test("Flush succeeds and Dataset Management leaves the data alone")
     func maintenanceCommands() throws {
         let original = makePattern(count: blockSize * 2)
         let (harness, base) = try ready(content: original)
@@ -1051,22 +1320,115 @@ struct NVMeDataPathTests {
         let flush = harness.submitIO(harness.flush(), queue: &queue, completionIndex: 0)
         #expect(flush.succeeded)
 
-        // Write Zeroes names a block range but leaves the file alone.
-        let zeroes = harness.submitIO(
-            [0x08 | (2 << 16), 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            queue: &queue, completionIndex: 1
-        )
-        #expect(zeroes.succeeded)
-
-        // Dataset Management (deallocate) is accepted as well.
+        // Dataset Management (deallocate) is accepted and writes nothing back:
+        // the namespace reports DLFEAT = 0, so deallocated blocks keep their
+        // contents.
+        harness.writeRangeDescriptor(at: NVMeHarness.Layout.prpList, block: 0, count: 1)
         let dataset = harness.submitIO(
-            [0x09 | (3 << 16), 1, UInt32(harness.ram.address(NVMeHarness.Layout.prpList)),
-             UInt32(harness.ram.address(NVMeHarness.Layout.prpList) >> 32),
-             0, 0, 0, 0, 0, 0, 1, 0],
-            queue: &queue, completionIndex: 2
+            harness.datasetManagement(
+                commandID: 3, ranges: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.prpList)
+            ),
+            queue: &queue, completionIndex: 1
         )
         #expect(dataset.succeeded)
 
+        #expect(harness.disk.contents() == original)
+    }
+
+    @Test("Write Zeroes stores zeroes in the named block range")
+    func writeZeroesWritesZeroes() throws {
+        let original = makePattern(count: blockSize * 4, seed: 12)
+        let (harness, base) = try ready(content: original)
+        var queue = base
+
+        let completion = harness.submitIO(
+            harness.writeZeroes(commandID: 1, block: 1, count: 2),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(completion.succeeded)
+
+        let stored = harness.disk.contents()
+        #expect(Array(stored[0..<blockSize]) == Array(original[0..<blockSize]))
+        #expect(Array(stored[blockSize..<(blockSize * 3)])
+                == [UInt8](repeating: 0, count: blockSize * 2))
+        #expect(Array(stored[(blockSize * 3)..<(blockSize * 4)])
+                == Array(original[(blockSize * 3)..<(blockSize * 4)]))
+    }
+
+    @Test("Write Zeroes outside the namespace reports LBA Out of Range")
+    func writeZeroesOutOfRange() throws {
+        let original = makePattern(count: blockSize * 4)
+        let (harness, base) = try ready(content: original)
+        var queue = base
+
+        let beyond = harness.submitIO(
+            harness.writeZeroes(commandID: 1, block: 4, count: 1),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(beyond.status == 0x180)
+
+        let overshoot = harness.submitIO(
+            harness.writeZeroes(commandID: 2, block: 3, count: 2),
+            queue: &queue, completionIndex: 1
+        )
+        #expect(overshoot.status == 0x180)
+
+        #expect(harness.disk.contents() == original)
+    }
+
+    @Test("Write Zeroes on a read-only disk fails with Write to Read Only Range")
+    func writeZeroesReadOnly() throws {
+        let original = makePattern(count: blockSize * 2)
+        let (harness, base) = try ready(content: original, readOnly: true)
+        var queue = base
+
+        let completion = harness.submitIO(
+            harness.writeZeroes(commandID: 1, block: 0, count: 1),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(completion.status == 0x182)
+        #expect(harness.disk.contents() == original)
+    }
+
+    @Test("Dataset Management ranges are checked against the namespace")
+    func datasetManagementRange() throws {
+        let original = makePattern(count: blockSize * 2)
+        let (harness, base) = try ready(content: original)
+        var queue = base
+
+        let descriptor = NVMeHarness.Layout.prpList
+        // One descriptor: attributes, zero based block count, starting LBA.
+        harness.writeRangeDescriptor(at: descriptor, block: 2, count: 1)
+        let beyond = harness.submitIO(
+            harness.datasetManagement(
+                commandID: 1, ranges: 1, prp1: harness.ram.address(descriptor)
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(beyond.status == 0x180)
+
+        // A range that only touches the last block is fine.
+        harness.writeRangeDescriptor(at: descriptor, block: 1, count: 1)
+        let last = harness.submitIO(
+            harness.datasetManagement(
+                commandID: 2, ranges: 1, prp1: harness.ram.address(descriptor)
+            ),
+            queue: &queue, completionIndex: 1
+        )
+        #expect(last.succeeded)
+
+        // A block count that runs off the end is rejected too.
+        harness.writeRangeDescriptor(at: descriptor, block: 1, count: 2)
+        let overshoot = harness.submitIO(
+            harness.datasetManagement(
+                commandID: 3, ranges: 1, prp1: harness.ram.address(descriptor)
+            ),
+            queue: &queue, completionIndex: 2
+        )
+        #expect(overshoot.status == 0x180)
+
+        // Deallocate does not change the backing file (DLFEAT stays 0).
         #expect(harness.disk.contents() == original)
     }
 
@@ -1077,7 +1439,9 @@ struct NVMeDataPathTests {
         let (harness, base) = try ready(content: makePattern(count: blockSize * 2), entries: 4)
         var queue = base
 
-        // Four entries fill the ring before it wraps.
+        // Four entries fill the ring before it wraps. Each completion is
+        // acknowledged straight away, because a full ring would otherwise hold
+        // the next completion back (NVMe 1.4 §4.1).
         for index in 0..<4 {
             let completion = harness.submitIO(
                 harness.readBlocks(
@@ -1088,6 +1452,7 @@ struct NVMeDataPathTests {
             )
             #expect(completion.phase)
             #expect(completion.commandID == UInt16(index + 1))
+            harness.ringCompletionHead((index + 1) % queue.size, on: queue)
         }
 
         // The fifth entry reuses slot 0 with the inverted phase.
@@ -1322,6 +1687,86 @@ struct NVMeDataPathTests {
         #expect(harness.lines.recorded == [true, false])
     }
 
+    @Test("A completion on a queue without interrupts does not raise INTx")
+    func intxIgnoresQueuesWithoutInterrupts() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize * 2))
+        harness.bringUp()
+        let queues = harness.createIOQueues(interrupts: false)
+        #expect(queues.completion.succeeded)
+        var queue = queues.submission
+
+        harness.lines.reset()
+        let completion = harness.submitIO(
+            harness.readBlocks(
+                commandID: 1, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(completion.succeeded)
+        #expect(harness.lines.recorded.isEmpty)
+
+        // INTx is recomputed when the mask changes; the unconsumed entry in a
+        // queue with IEN = 0 must not count (NVMe 1.4 §3.1.3.2).
+        harness.write(NVMeHarness.Register.interruptMaskSet, 1)
+        harness.write(NVMeHarness.Register.interruptMaskClear, 1)
+        #expect(harness.lines.recorded.isEmpty)
+    }
+
+    @Test("A full completion queue holds further completions until the head moves")
+    func fullCompletionQueue() throws {
+        let (harness, base) = try ready(content: makePattern(count: blockSize * 2), entries: 4)
+        var queue = base
+
+        // Four entries hold three completions while the driver's head is still
+        // at zero: the next tail would catch the head, so the ring is full.
+        for index in 0..<3 {
+            let completion = harness.submitIO(
+                harness.readBlocks(
+                    commandID: UInt32(index + 1), block: 0, count: 1,
+                    prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+                ),
+                queue: &queue, completionIndex: index
+            )
+            #expect(completion.succeeded)
+        }
+
+        // The fourth command is not completed: slot 0 must keep the entry the
+        // driver has not read yet.
+        let held = harness.submitIO(
+            harness.readBlocks(
+                commandID: 4, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(held.commandID == 1)
+        #expect(held.phase)
+        #expect(harness.completion(of: queue, at: 3).commandID == 0)
+
+        // Acknowledging the first entry frees a slot, so the held command is
+        // completed without another submission.
+        harness.ringCompletionHead(1, on: queue)
+        let released = harness.completion(of: queue, at: 3)
+        #expect(released.commandID == 4)
+        #expect(released.succeeded)
+        // The submission head wrapped back to slot 0 after four commands.
+        #expect(released.submissionHead == 0)
+
+        // The ring now wraps: the next command lands in slot 0 with the
+        // inverted phase.
+        harness.ringCompletionHead(2, on: queue)
+        let wrapped = harness.submitIO(
+            harness.readBlocks(
+                commandID: 5, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(wrapped.commandID == 5)
+        #expect(!wrapped.phase)
+    }
+
     // MARK: - Reset
 
     @Test("Clearing CC.EN deletes the queues, clears RDY and stops interrupts")
@@ -1359,19 +1804,42 @@ struct NVMeDataPathTests {
         #expect(harness.isReady)
     }
 
-    @Test("A clean shutdown reports SHST = 2 after the controller stops")
+    @Test("A shutdown request stops the queues and reports SHST = 2 with EN still set")
     func shutdownNotification() throws {
         let harness = try NVMeHarness(content: makePattern(count: blockSize))
         harness.bringUp()
 
-        // SHN = normal shutdown (1).
+        // SHN = normal shutdown (1) while EN stays 1. NVMe 1.4 §3.1.4: the
+        // controller stops processing commands and reports shutdown complete in
+        // CSTS.SHST, but EN is left alone.
         harness.write(NVMeHarness.Register.configuration, UInt64(1 | (1 << 14) | (6 << 16) | (4 << 20)))
-        #expect(harness.isReady)
-        #expect((harness.readStatus() >> 2) & 0x3 == 0)
+        #expect(harness.read(NVMeHarness.Register.configuration) & 1 == 1)
+        #expect(harness.readStatus() & 0b11 == 0b01)
+        #expect((harness.readStatus() >> 2) & 0x3 == 2)
 
+        // The admin queue is gone, so an identify command no longer completes.
+        let before = harness.ram.readBytes(at: NVMeHarness.Layout.adminCompletion, count: 16)
+        harness.submitAdmin([0x06 | (1 << 16), 1, 0, 0, 0, 0,
+                             UInt32(harness.ram.address(NVMeHarness.Layout.identify)),
+                             UInt32(harness.ram.address(NVMeHarness.Layout.identify) >> 32),
+                             0, 0, 1])
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.adminCompletion, count: 16) == before)
+
+        // Clearing EN clears RDY and SHST.
         harness.disable()
         #expect(harness.readStatus() & 1 == 0)
+        #expect((harness.readStatus() >> 2) & 0x3 == 0)
+    }
+
+    @Test("An abort shutdown request also reports SHST = 2")
+    func abortShutdownNotification() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.bringUp()
+
+        // SHN = abort (2).
+        harness.write(NVMeHarness.Register.configuration, UInt64(1 | (2 << 14) | (6 << 16) | (4 << 20)))
         #expect((harness.readStatus() >> 2) & 0x3 == 2)
+        #expect(harness.readStatus() & 1 == 1)
     }
 }
 
