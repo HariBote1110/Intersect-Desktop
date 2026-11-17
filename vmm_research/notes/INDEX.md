@@ -1,13 +1,14 @@
 # vmm_research ノート索引
 
+- [v4-flash-map-results.md](v4-flash-map-results.md) — V4 結果: vars フラッシュの直接マップでデータアボートが 302,602 → 6,360（−98 %）、2 回目 68,781 → 2,969（−96 %）。書き込みは ISV=1 で届く。PMU は M4 では元から PMUVer=0
 - [v4d-xhci.md](v4d-xhci.md) — V4d 設計: xHCI（1.0、USB 2、割り込み器 1）+ HID キーボード・タブレット + BOT CD-ROM（GLM の下書きを Claude が修正）
-- [v4a-acpi-boot.md](v4a-acpi-boot.md) — V4a 結果: fw_cfg + ACPI + SMBIOS + MSI 領域で、ACPI でも DT でも Linux が起動（原因は fw_cfg の DMA の ERROR と AML の長さ）
+- [v4a-acpi-boot.md](v4a-acpi-boot.md) — V4a 結果: fw_cfg + ACPI + SMBIOS + MSI 領域で、ACPI でも DT でも Linux が起動（原因は fw_cfg の DMA の ERROR と AML の長さ）。PCI0 の `_CCA` は 1（`_CCA=0` は不要だった）
 - [v4-research-xhci-pmu.md](v4-research-xhci-pmu.md) — 調査: 最小の xHCI（HID・BOT の CD-ROM）と PMU（EL2 無効 + PMUVer=0 + RAZ/WI を採る）
 - [v4-flash-direct-map.md](v4-flash-direct-map.md) — 設計: vars フラッシュを read-array の間だけ読み取り専用でマップし、データアボートを減らす
 - [v4-design.md](v4-design.md) — V4 設計: Windows Setup までの段階（V4a fw_cfg+ACPI+SMBIOS+MSI 〜 V4f）
 - [v4-interfaces.md](v4-interfaces.md) — V4a 部品間インターフェース（固定）
-- [v4b-ramfb.md](v4b-ramfb.md) — V4b 設計: ramfb（GOP フレームバッファ）と PNG 書き出し
-- [v4c-nvme.md](v4c-nvme.md) — V4c 設計: NVMe コントローラと PCI の MSI-X
+- [v4b-ramfb.md](v4b-ramfb.md) — V4b 設計と結果: ramfb（GOP フレームバッファ）と PNG 書き出し（800×600・66 色・SIGUSR1 と終了時の 2 経路で書けた）
+- [v4c-nvme.md](v4c-nvme.md) — V4c 設計と結果: NVMe コントローラと PCI の MSI-X（4 MiB / 64 MiB の md5 一致、書き込みの読み戻し、edk2 から Linux 起動。SQE の PRP の位置の不具合を修正）
 - [v4-research-fwcfg-acpi.md](v4-research-fwcfg-acpi.md) — 調査原文: fw_cfg・ACPI loader・ramfb・SMBIOS
 - [v4-research-windows.md](v4-research-windows.md) — 調査原文: Windows ARM64 の ACPI・MSI（HVF は GICv2m 形式）・PMU・既知の問題
 - [v4-smp.md](v4-smp.md) — V4 準備: 複数 vCPU（成功）
