@@ -1,0 +1,1918 @@
+import Foundation
+
+/// xHCI 1.0 host controller on one 32 bit MMIO BAR (xHCI 1.2 chapters 5 and 6).
+///
+/// The model is deliberately small: four USB 2 high speed root ports, sixteen
+/// slots, one interrupter, 32 byte contexts, no scratchpads, no streams and no
+/// hub emulation. It is a `PCIDevice` with a one vector MSI-X capability and an
+/// INTx pin, following the same shape as `NVMeController`: a single lock guards
+/// all state, and interrupt work is collected into an `Effects` value that is
+/// applied after the lock has been released.
+///
+/// The controller stays ignorant of device classes: everything it knows about
+/// the attached hardware comes from the `USBDevice` protocol.
+public final class XHCIController: PCIDevice, @unchecked Sendable {
+    // MARK: - Public constants
+
+    /// Size of the BAR exposed by the controller.
+    public static let barSize: UInt64 = 0x4000
+    /// Number of root ports (HCSPARAMS1 MaxPorts).
+    public static let portCount = 4
+    /// Number of device slots (HCSPARAMS1 MaxSlots).
+    public static let slotCount = 16
+    /// Number of event ring segment table entries (HCSPARAMS2 MaxERST).
+    public static let maxEventRingSegments = 15
+
+    // MARK: - Fixed layout
+
+    private enum Region {
+        static let capability: UInt64 = 0x0000
+        static let operational: UInt64 = 0x0040
+        static let ports: UInt64 = 0x0440
+        static let runtime: UInt64 = 0x1000
+        static let doorbells: UInt64 = 0x2000
+        static let msixTable: UInt64 = 0x3000
+        static let pba: UInt64 = 0x3800
+    }
+
+    /// Operational register offsets, relative to `Region.operational`.
+    private enum Operational {
+        static let usbcmd: UInt64 = 0x00
+        static let usbsts: UInt64 = 0x04
+        static let pagesize: UInt64 = 0x08
+        static let dnctrl: UInt64 = 0x14
+        static let crcr: UInt64 = 0x18
+        static let dcbaap: UInt64 = 0x20
+        static let config: UInt64 = 0x28
+    }
+
+    /// Runtime register offsets, absolute within the BAR.
+    private enum Runtime {
+        static let iman: UInt64 = 0x1020
+        static let imod: UInt64 = 0x1024
+        static let erstsz: UInt64 = 0x1028
+        static let erstba: UInt64 = 0x1030
+        static let erdp: UInt64 = 0x1038
+    }
+
+    private enum CommandBits {
+        static let run: UInt32 = 1 << 0
+        static let reset: UInt32 = 1 << 1
+        static let interruptEnable: UInt32 = 1 << 2
+    }
+
+    private enum StatusBits {
+        static let halted: UInt32 = 1 << 0
+        static let eventInterrupt: UInt32 = 1 << 2
+        static let portChange: UInt32 = 1 << 3
+        static let slotEnabled: UInt32 = 1 << 4
+    }
+
+    private enum PortBits {
+        static let connectStatus: UInt32 = 1 << 0
+        static let enabled: UInt32 = 1 << 1
+        static let portReset: UInt32 = 1 << 4
+        static let connectChange: UInt32 = 1 << 17
+        static let enableChange: UInt32 = 1 << 18
+        static let resetChange: UInt32 = 1 << 21
+        /// Change bits a guest clears by writing ones.
+        static let changeMask: UInt32 = connectChange | enableChange | resetChange
+            | (1 << 19) | (1 << 20) | (1 << 22) | (1 << 23)
+        /// Read value of a powered but empty port.
+        static let empty: UInt32 = 0x0000_08A0
+        /// Read value of a connected high speed port before a reset. The design
+        /// note's literal 0x0CA0 omits CCS (bit 0), which contradicts its own
+        /// bit map; V4d keeps the note's reserved bits and adds CCS.
+        static let connected: UInt32 = 0x0000_0CA1
+    }
+
+    private enum InterrupterBits {
+        static let pending: UInt32 = 1 << 0
+        static let enabled: UInt32 = 1 << 1
+    }
+
+    // MARK: - Nested state
+
+    private final class EndpointState {
+        let dci: Int
+        var kind: XHCIEndpointContext.Kind
+        var endpointNumber: Int
+        var maxPacketSize: Int
+        var interval: UInt8
+        var walker: XHCIRingWalker
+        var halted = false
+        var stopped = false
+        /// Set when the device answered noData: the descriptor is still queued
+        /// and `pollDevice` will retry it.
+        var awaitingDevice = false
+        /// Bytes the device returned that the current Transfer Descriptor has not
+        /// consumed yet. A device hands over a whole payload, while a chained
+        /// descriptor is split over several Normal TRBs, so the tail is carried
+        /// into the following TRBs (and following descriptors) rather than lost.
+        var pendingData: [UInt8] = []
+
+        // Accumulators for the Transfer Descriptor being walked. A descriptor is
+        // one Normal TRB, or a run of them joined by the Chain bit; it produces
+        // exactly one Transfer Event, at the last TRB.
+        var inDescriptor = false
+        var descriptorLength = 0
+        var descriptorTransferred = 0
+        var descriptorShort = false
+        var descriptorBufferError = false
+
+        /// Forgets the partially walked descriptor.
+        func resetDescriptor() {
+            inDescriptor = false
+            descriptorLength = 0
+            descriptorTransferred = 0
+            descriptorShort = false
+            descriptorBufferError = false
+        }
+
+        init(
+            dci: Int,
+            kind: XHCIEndpointContext.Kind,
+            maxPacketSize: Int,
+            interval: UInt8,
+            walker: XHCIRingWalker
+        ) {
+            self.dci = dci
+            self.kind = kind
+            self.endpointNumber = (max(dci, 1) - 1) / 2
+            self.maxPacketSize = maxPacketSize
+            self.interval = interval
+            self.walker = walker
+        }
+
+        /// bEndpointAddress as the device sees it.
+        var endpointAddress: UInt8 {
+            UInt8(endpointNumber) | (kind.isIn ? 0x80 : 0x00)
+        }
+    }
+
+    private final class Slot {
+        var enabled = false
+        var device: USBDevice?
+        var port = 0
+        var address: UInt8 = 0
+        var context = XHCISlotContext(
+            speed: .highSpeed, contextEntries: 1, rootHubPortNumber: 0
+        )
+        var deviceContextAddress: UInt64 = 0
+        var endpoints: [Int: EndpointState] = [:]
+    }
+
+    private final class Port {
+        var device: USBDevice?
+        var changeBits: UInt32 = 0
+        var enabled = false
+        var portPowerManagement: UInt32 = 0
+        var linkPowerManagementControl: UInt32 = 0
+    }
+
+    /// Interrupt work collected under the lock and performed after unlocking.
+    private struct Effects {
+        var line: Bool?
+        var messages: [(address: UInt64, data: UInt32)] = []
+    }
+
+    private struct MSIXEntry {
+        var address: UInt64 = 0
+        var data: UInt32 = 0
+        var masked = false
+    }
+
+    // MARK: - State
+
+    private let memory: GuestMemory
+    private let lock = NSLock()
+
+    private var interruptHandler: ((Bool) -> Void)?
+    private var msiSignal: ((UInt64, UInt32) -> Void)?
+    private var lineActive = false
+    /// Whether an MSI-X message was sent for the current IP level.
+    private var messageSignalled = false
+
+    // Operational registers.
+    private var usbcmd: UInt32 = 0
+    private var halted = true
+    private var eventInterrupt = false
+    private var portChange = false
+    private var dnctrl: UInt32 = 0
+    private var crcr: UInt64 = 0
+    private var dcbaap: UInt64 = 0
+    private var config: UInt32 = 0
+
+    // Runtime registers. They survive a host controller reset.
+    private var iman: UInt32 = 0
+    private var imod: UInt32 = 0
+    private var erstsz: UInt32 = 0
+    private var erstba: UInt64 = 0
+    private var erdp: UInt64 = 0
+    private var eventRing: XHCIEventRing?
+    private var eventQueue: [XHCITRB] = []
+    private static let maximumQueuedEvents = 64
+
+    private var commandRing = XHCIRingWalker(address: 0, cycle: true)
+
+    private var ports = (0..<XHCIController.portCount).map { _ in Port() }
+    private var slots = (0..<XHCIController.slotCount).map { _ in Slot() }
+
+    // MSI-X capability state: one vector, table size minus one is zero.
+    private var msixControl: UInt16 = 0
+    private var msixTable = [MSIXEntry()]
+    private var pendingVectors: UInt32 = 0
+
+    // MARK: - Init and PCI identity
+
+    public init(memory: GuestMemory) {
+        self.memory = memory
+    }
+
+    public var vendorID: UInt16 { 0x5848 }
+    public var deviceID: UInt16 { 0x0003 }
+    public var revisionID: UInt8 { 0x01 }
+    /// Base class 0x0C (serial bus), subclass 0x03 (USB), interface 0x30 (xHCI).
+    public var classCode: UInt32 { 0x0C_03_30 }
+    public var subsystemVendorID: UInt16 { 0x5848 }
+    public var subsystemID: UInt16 { 0x0003 }
+    public var interruptPin: UInt8 { 1 }
+
+    public var bars: [PCIBar?] {
+        var bars: [PCIBar?] = [PCIBar(size: Self.barSize)]
+        bars.append(contentsOf: Array(repeating: nil, count: 5))
+        return bars
+    }
+
+    public var capabilities: [PCICapability] {
+        lock.lock()
+        let body = msixCapabilityBodyLocked()
+        lock.unlock()
+        return [PCICapability(id: 0x11, body: body)]
+    }
+
+    /// Installs the MSI-X delivery callback; `data` is the INTID.
+    public func connectMSI(_ signal: @escaping (_ address: UInt64, _ data: UInt32) -> Void) {
+        lock.lock()
+        msiSignal = signal
+        lock.unlock()
+    }
+
+    public func connectInterrupt(_ setLevel: @escaping (Bool) -> Void) {
+        lock.lock()
+        interruptHandler = setLevel
+        lock.unlock()
+    }
+
+    // MARK: - Capability
+
+    private func msixCapabilityBodyLocked() -> [UInt8] {
+        var body: [UInt8] = []
+        append16(&body, msixControl)
+        append32(&body, UInt32(Region.msixTable))
+        append32(&body, UInt32(Region.pba))
+        return body
+    }
+
+    public func capabilityBody(capabilityIndex: Int) -> [UInt8] {
+        guard capabilityIndex == 0 else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        return msixCapabilityBodyLocked()
+    }
+
+    public func capabilityWrite(capabilityIndex: Int, offset: Int, size: Int, value: UInt32) {
+        guard capabilityIndex == 0, size > 0, offset < 10 else { return }
+
+        var effects = Effects()
+        lock.lock()
+        let wasEnabled = msixEnabled
+        for index in 0..<size {
+            let position = offset + index
+            guard position < 2 else { break }
+            let byte = UInt8(truncatingIfNeeded: value >> (8 * UInt32(index)))
+            applyMSIXControlByte(position, byte)
+        }
+        if wasEnabled && !msixEnabled {
+            // MSI-X gave way to INTx, so held messages are dropped.
+            pendingVectors = 0
+            messageSignalled = false
+        }
+        effects.messages.append(contentsOf: deliverPendingMessagesLocked())
+        updateInterruptLocked(effects: &effects)
+        lock.unlock()
+        apply(effects)
+    }
+
+    private func applyMSIXControlByte(_ position: Int, _ byte: UInt8) {
+        switch position {
+        case 0:
+            // Bits 10:0 are the table size and read only.
+            msixControl = (msixControl & 0xFF00) | UInt16(byte)
+        case 1:
+            let tableSize = msixControl & 0x07FF
+            let low = msixControl & 0x00FF
+            msixControl = low | (UInt16(byte) << 8) | tableSize
+        default:
+            break
+        }
+    }
+
+    // MARK: - Attach and detach
+
+    /// Attaches a device to a root port (1 based). Attaching over an occupied
+    /// port detaches the old device first.
+    public func attach(_ device: USBDevice, port: Int) {
+        guard port >= 1, port <= Self.portCount else { return }
+        var effects = Effects()
+        lock.lock()
+        attachLocked(device, port: port, effects: &effects)
+        lock.unlock()
+        apply(effects)
+    }
+
+    /// Detaches whatever occupies the port (port 0 detaches nothing).
+    public func detach(port: Int) {
+        guard port >= 1, port <= Self.portCount else { return }
+        var effects = Effects()
+        lock.lock()
+        detachLocked(port: port, effects: &effects)
+        lock.unlock()
+        apply(effects)
+    }
+
+    private func attachLocked(_ device: USBDevice, port: Int, effects: inout Effects) {
+        if ports[port - 1].device != nil {
+            detachLocked(port: port, effects: &effects)
+        }
+        let entry = ports[port - 1]
+        entry.device = device
+        entry.enabled = false
+        entry.changeBits |= PortBits.connectChange
+
+        device.setDataReady { [weak self] device in
+            self?.pollDevice(device)
+        }
+
+        if !halted {
+            portChange = true
+            enqueueEventLocked(XHCITRB.portStatusChangeEvent(port: UInt8(port)), effects: &effects)
+        }
+    }
+
+    private func detachLocked(port: Int, effects: inout Effects) {
+        let entry = ports[port - 1]
+        guard entry.device != nil else { return }
+        entry.device?.setDataReady(nil)
+        entry.device = nil
+        entry.enabled = false
+        entry.changeBits |= PortBits.connectChange
+
+        for slot in slots where slot.enabled && slot.port == port {
+            completePendingLocked(
+                slot: slot,
+                code: XHCICompletionCode.stopped,
+                effects: &effects
+            )
+            disableSlotLocked(slot: slot, zeroContext: true, effects: &effects)
+        }
+
+        if !halted {
+            portChange = true
+            enqueueEventLocked(XHCITRB.portStatusChangeEvent(port: UInt8(port)), effects: &effects)
+        }
+    }
+
+    // MARK: - Polling
+
+    /// Re-polls a device's endpoints after the device announced data. Called
+    /// from the host UI thread through the `setDataReady` callback.
+    public func pollDevice(_ device: USBDevice) {
+        var effects = Effects()
+        lock.lock()
+        guard !halted else {
+            lock.unlock()
+            return
+        }
+        for (index, slot) in slots.enumerated() where slot.enabled && slot.device === device {
+            for dci in slot.endpoints.keys.sorted() {
+                guard let endpoint = slot.endpoints[dci], endpoint.kind.isIn else { continue }
+                processEndpointLocked(
+                    slot: slot,
+                    slotID: index + 1,
+                    endpoint: endpoint,
+                    effects: &effects
+                )
+            }
+        }
+        lock.unlock()
+        apply(effects)
+    }
+
+    // MARK: - BAR access
+
+    public func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64 {
+        guard bar == 0, size > 0, offset < Self.barSize else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var value: UInt64 = 0
+        var index = 0
+        while index < size {
+            let position = offset + UInt64(index)
+            let aligned = position & ~UInt64(3)
+            let shift = Int(position & 3) * 8
+            let take = min(4 - Int(position & 3), size - index)
+            let dword = UInt64(readDwordLocked(at: aligned))
+            let mask: UInt64 = take >= 4 ? 0xFFFF_FFFF : ((UInt64(1) << (take * 8)) - 1)
+            value |= ((dword >> shift) & mask) << (8 * index)
+            index += take
+        }
+        return value
+    }
+
+    public func barWrite(bar: Int, offset: UInt64, size: Int, value: UInt64) {
+        guard bar == 0, size > 0, offset < Self.barSize else { return }
+        var effects = Effects()
+        lock.lock()
+        var index = 0
+        while index < size {
+            let position = offset + UInt64(index)
+            let aligned = position & ~UInt64(3)
+            let byteOffset = Int(position & 3)
+            let take = min(4 - byteOffset, size - index)
+
+            var merged = readDwordLocked(at: aligned)
+            var byteMask: UInt32 = 0
+            for step in 0..<take {
+                let shift = UInt32((byteOffset + step) * 8)
+                let byte = UInt8(truncatingIfNeeded: value >> (8 * UInt64(index + step)))
+                merged = (merged & ~(UInt32(0xFF) << shift)) | (UInt32(byte) << shift)
+                byteMask |= UInt32(0xFF) << shift
+            }
+            writeDwordLocked(at: aligned, value: merged, byteMask: byteMask, effects: &effects)
+            index += take
+        }
+        lock.unlock()
+        apply(effects)
+    }
+
+    // MARK: - Register reads
+
+    private func readDwordLocked(at offset: UInt64) -> UInt32 {
+        switch offset {
+        case Region.capability..<Region.operational:
+            return capabilityDwordLocked(at: Int(offset))
+        case Region.operational..<Region.ports:
+            return operationalDwordLocked(at: offset - Region.operational)
+        case Region.ports..<(Region.ports + UInt64(Self.portCount * 0x10)):
+            let relative = Int(offset - Region.ports)
+            return portDwordLocked(port: relative / 0x10, index: relative % 0x10)
+        case Region.runtime..<(Region.runtime + 0x40):
+            return runtimeDwordLocked(at: offset - Region.runtime)
+        case Region.doorbells..<(Region.doorbells + 0x100):
+            return 0
+        case Region.msixTable..<Region.pba:
+            return msixTableDwordLocked(at: Int(offset - Region.msixTable))
+        case Region.pba..<Self.barSize:
+            return pbaDwordLocked(at: Int(offset - Region.pba))
+        default:
+            return 0
+        }
+    }
+
+    private func capabilityDwordLocked(at offset: Int) -> UInt32 {
+        switch offset {
+        case 0x00:
+            // CAPLENGTH 0x40 in bits 7:0, HCIVERSION 0x0100 in bits 31:16.
+            return 0x0100_0040
+        case 0x04:
+            return UInt32(Self.portCount) << 24 | UInt32(1) << 8 | UInt32(Self.slotCount)
+        case 0x08:
+            // ERST Max = 15 in bits 3:0, SPR and scratchpad buffers zero.
+            return 0x0000_000F
+        case 0x0C:
+            return 0
+        case 0x10:
+            // AC64, CSZ=0, PPC=0, xECP = 0x20.
+            return 0x0008_0001
+        case 0x14:
+            return UInt32(Region.doorbells)
+        case 0x18:
+            return UInt32(Region.runtime)
+        case 0x1C:
+            return 0
+        case 0x20:
+            // One Supported Protocol capability (USB 2.0), last in the list.
+            return 0x0200_0402
+        case 0x24:
+            return 0x2042_5355
+        case 0x28:
+            // CPO = 1, CPC = 4 (all four ports are USB 2).
+            return 0x0000_0401
+        case 0x2C:
+            return 0
+        default:
+            return 0
+        }
+    }
+
+    private func operationalDwordLocked(at offset: UInt64) -> UInt32 {
+        switch offset {
+        case Operational.usbcmd:
+            return usbcmd & ~CommandBits.reset
+        case Operational.usbsts:
+            var value: UInt32 = halted ? StatusBits.halted : 0
+            if eventInterrupt { value |= StatusBits.eventInterrupt }
+            if portChange { value |= StatusBits.portChange }
+            if slots.contains(where: { $0.enabled }) { value |= StatusBits.slotEnabled }
+            return value
+        case Operational.pagesize:
+            return 1
+        case Operational.dnctrl:
+            return dnctrl
+        case Operational.crcr:
+            return UInt32(truncatingIfNeeded: crcr)
+        case Operational.crcr + 4:
+            return UInt32(truncatingIfNeeded: crcr >> 32)
+        case Operational.dcbaap:
+            return UInt32(truncatingIfNeeded: dcbaap)
+        case Operational.dcbaap + 4:
+            return UInt32(truncatingIfNeeded: dcbaap >> 32)
+        case Operational.config:
+            return config
+        default:
+            return 0
+        }
+    }
+
+    private func portDwordLocked(port: Int, index: Int) -> UInt32 {
+        let entry = ports[port]
+        switch index {
+        case 0x0:
+            var value = entry.device == nil ? PortBits.empty : PortBits.connected
+            if entry.enabled { value |= PortBits.enabled }
+            value |= entry.changeBits
+            return value
+        case 0x4:
+            return entry.portPowerManagement
+        case 0x8:
+            return 0
+        case 0xC:
+            return entry.linkPowerManagementControl
+        default:
+            return 0
+        }
+    }
+
+    private func runtimeDwordLocked(at offset: UInt64) -> UInt32 {
+        switch offset {
+        case 0x00:
+            return 0
+        case 0x20:
+            return iman
+        case 0x24:
+            return imod
+        case 0x28:
+            return erstsz
+        case 0x30:
+            return UInt32(truncatingIfNeeded: erstba)
+        case 0x34:
+            return UInt32(truncatingIfNeeded: erstba >> 32)
+        case 0x38:
+            return UInt32(truncatingIfNeeded: erdp)
+        case 0x3C:
+            return UInt32(truncatingIfNeeded: erdp >> 32)
+        default:
+            return 0
+        }
+    }
+
+    private func msixTableDwordLocked(at offset: Int) -> UInt32 {
+        let entry = msixTable[0]
+        switch offset {
+        case 0x0:
+            return UInt32(truncatingIfNeeded: entry.address)
+        case 0x4:
+            return UInt32(truncatingIfNeeded: entry.address >> 32)
+        case 0x8:
+            return entry.data
+        case 0xC:
+            return entry.masked ? 1 : 0
+        default:
+            return 0
+        }
+    }
+
+    private func pbaDwordLocked(at offset: Int) -> UInt32 {
+        offset == 0 && pendingVectors & 1 != 0 ? 1 : 0
+    }
+
+    // MARK: - Register writes
+
+    private func writeDwordLocked(
+        at offset: UInt64,
+        value: UInt32,
+        byteMask: UInt32,
+        effects: inout Effects
+    ) {
+        if offset >= Region.doorbells && offset < Region.doorbells + 0x100 {
+            handleDoorbellLocked(offset: offset, value: value, effects: &effects)
+            return
+        }
+
+        switch offset {
+        case Region.operational + Operational.usbcmd:
+            writeCommandRegisterLocked(value: value, byteMask: byteMask, effects: &effects)
+
+        case Region.operational + Operational.usbsts:
+            // EINT and PCD are write-one-to-clear.
+            if byteMask & 0xFF != 0 {
+                if value & StatusBits.eventInterrupt != 0 { eventInterrupt = false }
+                if value & StatusBits.portChange != 0 { portChange = false }
+            }
+            updateInterruptLocked(effects: &effects)
+
+        case Region.operational + Operational.dnctrl:
+            dnctrl = value
+
+        case Region.operational + Operational.crcr:
+            guard halted else { return }
+            let high = UInt32(truncatingIfNeeded: crcr >> 32)
+            crcr = (UInt64(high) << 32) | UInt64(value)
+            commandRing = XHCIRingWalker(address: crcr & ~UInt64(0x3F), cycle: crcr & 1 != 0)
+
+        case Region.operational + Operational.crcr + 4:
+            guard halted else { return }
+            let low = UInt32(truncatingIfNeeded: crcr)
+            crcr = (UInt64(value) << 32) | UInt64(low)
+            commandRing = XHCIRingWalker(address: crcr & ~UInt64(0x3F), cycle: crcr & 1 != 0)
+
+        case Region.operational + Operational.dcbaap:
+            dcbaap = (dcbaap & 0xFFFF_FFFF_0000_0000) | UInt64(value)
+
+        case Region.operational + Operational.dcbaap + 4:
+            dcbaap = (dcbaap & 0x0000_0000_FFFF_FFFF) | (UInt64(value) << 32)
+
+        case Region.operational + Operational.config:
+            config = min(value & 0xFF, UInt32(Self.portCount))
+
+        case Region.ports..<(Region.ports + UInt64(Self.portCount * 0x10)):
+            let relative = Int(offset - Region.ports)
+            handlePortWriteLocked(
+                port: relative / 0x10,
+                index: relative % 0x10,
+                value: value,
+                byteMask: byteMask,
+                effects: &effects
+            )
+
+        case Runtime.iman:
+            if byteMask & 0xFF != 0 && value & InterrupterBits.pending != 0 {
+                iman &= ~InterrupterBits.pending
+                messageSignalled = false
+            }
+            if byteMask & 0xFF00 != 0 {
+                if value & InterrupterBits.enabled != 0 {
+                    iman |= InterrupterBits.enabled
+                } else {
+                    iman &= ~InterrupterBits.enabled
+                }
+            }
+            updateInterruptLocked(effects: &effects)
+
+        case Runtime.imod:
+            imod = value
+
+        case Runtime.erstsz:
+            erstsz = value & 0xFFFF
+            eventRing = nil
+            flushEventsLocked(effects: &effects)
+
+        case Runtime.erstba:
+            erstba = (erstba & 0xFFFF_FFFF_0000_0000) | UInt64(value)
+            eventRing = nil
+            flushEventsLocked(effects: &effects)
+
+        case Runtime.erstba + 4:
+            erstba = (erstba & 0x0000_0000_FFFF_FFFF) | (UInt64(value) << 32)
+            eventRing = nil
+            flushEventsLocked(effects: &effects)
+
+        case Runtime.erdp:
+            erdp = (erdp & 0xFFFF_FFFF_0000_0000) | UInt64(value & ~UInt32(0xF))
+            eventRing?.dequeuePointer = erdp
+            iman &= ~InterrupterBits.pending
+            messageSignalled = false
+            flushEventsLocked(effects: &effects)
+            updateInterruptLocked(effects: &effects)
+
+        case Runtime.erdp + 4:
+            erdp = (erdp & 0x0000_0000_FFFF_FFFF) | (UInt64(value) << 32)
+            eventRing?.dequeuePointer = erdp
+            iman &= ~InterrupterBits.pending
+            messageSignalled = false
+            flushEventsLocked(effects: &effects)
+            updateInterruptLocked(effects: &effects)
+
+        case Region.msixTable..<Region.pba:
+            writeMSIXTableLocked(
+                offset: Int(offset - Region.msixTable),
+                value: value,
+                byteMask: byteMask
+            )
+            effects.messages.append(contentsOf: deliverPendingMessagesLocked())
+            updateInterruptLocked(effects: &effects)
+
+        default:
+            break
+        }
+    }
+
+    private func writeCommandRegisterLocked(
+        value: UInt32,
+        byteMask: UInt32,
+        effects: inout Effects
+    ) {
+        // HCRST is write-one-to-reset and self clearing.
+        if byteMask & 0xFF != 0 && value & CommandBits.reset != 0 {
+            hostControllerResetLocked(effects: &effects)
+            return
+        }
+
+        let run = value & CommandBits.run != 0
+        let wasRunning = !halted
+
+        usbcmd = value & (CommandBits.run | CommandBits.interruptEnable | 0xC0)
+        usbcmd &= ~CommandBits.reset
+
+        if run && halted {
+            halted = false
+            commandRing = XHCIRingWalker(address: crcr & ~UInt64(0x3F), cycle: crcr & 1 != 0)
+            flushLatchedPortChangesLocked(effects: &effects)
+        } else if !run && wasRunning {
+            halted = true
+        }
+        updateInterruptLocked(effects: &effects)
+    }
+
+    private func handlePortWriteLocked(
+        port: Int,
+        index: Int,
+        value: UInt32,
+        byteMask: UInt32,
+        effects: inout Effects
+    ) {
+        let entry = ports[port]
+        switch index {
+        case 0x0:
+            // Change bits are write-one-to-clear.
+            entry.changeBits &= ~(value & PortBits.changeMask & byteMask)
+
+            // A guest write of zero to PED disables the port and reports PEC.
+            if byteMask & 0x02 != 0 && value & PortBits.enabled == 0 && entry.enabled {
+                entry.enabled = false
+                entry.changeBits |= PortBits.enableChange
+                portChange = true
+                enqueueEventLocked(
+                    XHCITRB.portStatusChangeEvent(port: UInt8(port + 1)),
+                    effects: &effects
+                )
+            }
+
+            // PR is write-one-to-start; V4d completes the reset inside the write.
+            if byteMask & 0x10 != 0 && value & PortBits.portReset != 0 {
+                if entry.device != nil {
+                    performPortResetLocked(port: port, effects: &effects)
+                }
+            }
+        case 0x4:
+            entry.portPowerManagement = value
+        case 0xC:
+            entry.linkPowerManagementControl = value
+        default:
+            break
+        }
+    }
+
+    private func performPortResetLocked(port: Int, effects: inout Effects) {
+        let entry = ports[port]
+        guard let device = entry.device else { return }
+        device.reset()
+        entry.enabled = true
+        entry.changeBits |= PortBits.resetChange
+
+        // A reset restarts the device's transfer rings from the guest's view:
+        // pending descriptors are abandoned with Stopped.
+        for slot in slots where slot.enabled && slot.port == port + 1 {
+            completePendingLocked(
+                slot: slot,
+                code: XHCICompletionCode.stopped,
+                effects: &effects
+            )
+        }
+
+        portChange = true
+        enqueueEventLocked(XHCITRB.portStatusChangeEvent(port: UInt8(port + 1)), effects: &effects)
+    }
+
+    private func flushLatchedPortChangesLocked(effects: inout Effects) {
+        for (index, entry) in ports.enumerated()
+        where entry.changeBits & PortBits.connectChange != 0 {
+            portChange = true
+            enqueueEventLocked(
+                XHCITRB.portStatusChangeEvent(port: UInt8(index + 1)),
+                effects: &effects
+            )
+        }
+    }
+
+    // MARK: - Host controller reset
+
+    private func hostControllerResetLocked(effects: inout Effects) {
+        usbcmd = 0
+        halted = true
+        eventInterrupt = false
+        portChange = false
+        dnctrl = 0
+        crcr = 0
+        dcbaap = 0
+        config = 0
+        commandRing = XHCIRingWalker(address: 0, cycle: true)
+        eventQueue.removeAll()
+
+        for slot in slots {
+            slot.enabled = false
+            slot.device = nil
+            slot.port = 0
+            slot.address = 0
+            slot.deviceContextAddress = 0
+            slot.endpoints.removeAll()
+        }
+
+        for entry in ports {
+            entry.enabled = false
+            // The devices stay attached; only the connect change is kept.
+            entry.changeBits &= PortBits.connectChange
+            entry.portPowerManagement = 0
+            entry.linkPowerManagementControl = 0
+        }
+
+        updateInterruptLocked(effects: &effects)
+    }
+
+    // MARK: - Doorbells
+
+    private func handleDoorbellLocked(offset: UInt64, value: UInt32, effects: inout Effects) {
+        guard offset & 0x3 == 0, (offset - Region.doorbells) % 0x20 == 0 else { return }
+        guard !halted else { return }
+
+        let index = Int((offset - Region.doorbells) / 0x20)
+        if index == 0 {
+            processCommandRingLocked(effects: &effects)
+            return
+        }
+        guard index >= 1, index <= Self.slotCount else { return }
+        let slot = slots[index - 1]
+        guard slot.enabled else { return }
+
+        let dci = Int(value & 0xFF)
+        guard dci >= 1 else { return }
+        processEndpointDoorbellLocked(slot: slot, slotID: index, dci: dci, effects: &effects)
+    }
+
+    private func processEndpointDoorbellLocked(
+        slot: Slot,
+        slotID: Int,
+        dci: Int,
+        effects: inout Effects
+    ) {
+        if dci <= 2 {
+            processControlLocked(slot: slot, slotID: slotID, effects: &effects)
+            return
+        }
+        guard let endpoint = slot.endpoints[dci] else { return }
+        processEndpointLocked(slot: slot, slotID: slotID, endpoint: endpoint, effects: &effects)
+    }
+
+    // MARK: - Command ring
+
+    private func processCommandRingLocked(effects: inout Effects) {
+        var guardCount = 0
+        while guardCount < 64 {
+            guardCount += 1
+            guard let trb = commandRing.peek(memory: memory) else { break }
+            let address = commandRing.address
+            guard commandRing.step(memory: memory) != nil else { break }
+
+            // A Link TRB is ring plumbing, not a command: the walker has already
+            // moved to the new segment and flipped the cycle state if asked.
+            guard trb.type != XHCITRBType.link else { continue }
+            executeCommandLocked(trb: trb, address: address, effects: &effects)
+            if halted { break }
+        }
+    }
+
+    private func executeCommandLocked(trb: XHCITRB, address: UInt64, effects: inout Effects) {
+        let slotID = Int(trb.commandSlotID)
+        let code: UInt8
+
+        switch trb.type {
+        case XHCITRBType.enableSlot:
+            code = enableSlotLocked(trb: trb, address: address, effects: &effects)
+            return
+
+        case XHCITRBType.disableSlot:
+            code = withSlot(slotID) { slot in
+                guard slot.enabled else { return XHCICompletionCode.slotNotEnabled }
+                completePendingLocked(
+                    slot: slot, code: XHCICompletionCode.stopped, effects: &effects
+                )
+                disableSlotLocked(slot: slot, zeroContext: true, effects: &effects)
+                return XHCICompletionCode.success
+            }
+
+        case XHCITRBType.addressDevice:
+            code = addressDeviceLocked(trb: trb, slotID: slotID, effects: &effects)
+
+        case XHCITRBType.configureEndpoint:
+            code = configureEndpointLocked(trb: trb, slotID: slotID, effects: &effects)
+
+        case XHCITRBType.evaluateContext:
+            code = evaluateContextLocked(trb: trb, slotID: slotID)
+
+        case XHCITRBType.resetEndpoint:
+            code = withSlot(slotID) { slot in
+                guard slot.enabled else { return XHCICompletionCode.slotNotEnabled }
+                let dci = Int(trb.commandEndpointID)
+                guard dci >= 1, let endpoint = slot.endpoints[dci] else {
+                    return XHCICompletionCode.endpointNotEnabled
+                }
+                endpoint.halted = false
+                endpoint.stopped = false
+                return XHCICompletionCode.success
+            }
+
+        case XHCITRBType.stopEndpoint:
+            code = stopEndpointLocked(trb: trb, slotID: slotID, effects: &effects)
+
+        case XHCITRBType.setTRDequeuePointer:
+            code = setTRDequeuePointerLocked(trb: trb, slotID: slotID, effects: &effects)
+
+        case XHCITRBType.resetDevice:
+            code = resetDeviceLocked(slotID: slotID, effects: &effects)
+
+        case XHCITRBType.noOpCommand:
+            code = XHCICompletionCode.success
+
+        default:
+            code = XHCICompletionCode.trbError
+        }
+
+        enqueueEventLocked(
+            XHCITRB.commandCompletionEvent(
+                slot: UInt8(truncatingIfNeeded: slotID), trbAddress: address, code: code
+            ),
+            effects: &effects
+        )
+    }
+
+    private func withSlot(_ slotID: Int, _ body: (Slot) -> UInt8) -> UInt8 {
+        guard slotID >= 1, slotID <= Self.slotCount else { return XHCICompletionCode.slotNotEnabled }
+        return body(slots[slotID - 1])
+    }
+
+    private func enableSlotLocked(
+        trb: XHCITRB,
+        address: UInt64,
+        effects: inout Effects
+    ) -> UInt8 {
+        guard let index = slots.firstIndex(where: { !$0.enabled }) else {
+            enqueueEventLocked(
+                XHCITRB.commandCompletionEvent(
+                    slot: 0, trbAddress: address, code: XHCICompletionCode.noSlotsAvailable
+                ),
+                effects: &effects
+            )
+            return XHCICompletionCode.noSlotsAvailable
+        }
+
+        let slot = slots[index]
+        slot.enabled = true
+        slot.device = nil
+        slot.port = 0
+        slot.address = 0
+        slot.deviceContextAddress = 0
+        slot.endpoints.removeAll()
+        slot.context = XHCISlotContext(
+            speed: .highSpeed, contextEntries: 1, rootHubPortNumber: 0
+        )
+
+        enqueueEventLocked(
+            XHCITRB.commandCompletionEvent(
+                slot: UInt8(index + 1), trbAddress: address, code: XHCICompletionCode.success
+            ),
+            effects: &effects
+        )
+        return XHCICompletionCode.success
+    }
+
+    private func addressDeviceLocked(
+        trb: XHCITRB,
+        slotID: Int,
+        effects: inout Effects
+    ) -> UInt8 {
+        guard slotID >= 1, slotID <= Self.slotCount, slots[slotID - 1].enabled else {
+            return XHCICompletionCode.slotNotEnabled
+        }
+        let slot = slots[slotID - 1]
+        let blockSetAddress = trb.control & (1 << 9) != 0
+
+        guard let input = readInputContextLocked(address: trb.parameter & ~UInt64(0xF)) else {
+            return XHCICompletionCode.trbError
+        }
+
+        let port = Int(input.slotContext.rootHubPortNumber)
+        guard port >= 1, port <= Self.portCount, let device = ports[port - 1].device else {
+            return XHCICompletionCode.usbTransactionError
+        }
+        guard input.endpointZero != nil else { return XHCICompletionCode.trbError }
+
+        slot.device = device
+        slot.port = port
+        slot.address = blockSetAddress ? 0 : UInt8(slotID)
+        slot.context = input.slotContext
+        slot.context.deviceAddress = slot.address
+        slot.context.speed = device.speed
+        slot.context.state = .addressed
+        slot.context.rootHubPortNumber = UInt8(port)
+        if slot.context.contextEntries < 1 { slot.context.contextEntries = 1 }
+
+        let endpointContext = input.endpointZero ?? XHCIEndpointContext()
+        let endpoint = EndpointState(
+            dci: 1,
+            kind: .control,
+            maxPacketSize: Int(endpointContext.maxPacketSize == 0 ? 64 : endpointContext.maxPacketSize),
+            interval: 0,
+            walker: XHCIRingWalker(
+                address: endpointContext.dequeuePointer & ~UInt64(0xF),
+                cycle: endpointContext.dequeueCycleState
+            )
+        )
+        endpoint.stopped = false
+        endpoint.halted = false
+        slot.endpoints = [1: endpoint]
+
+        writeDeviceContextLocked(slot: slot, slotID: slotID)
+        return XHCICompletionCode.success
+    }
+
+    private func configureEndpointLocked(
+        trb: XHCITRB,
+        slotID: Int,
+        effects: inout Effects
+    ) -> UInt8 {
+        guard slotID >= 1, slotID <= Self.slotCount, slots[slotID - 1].enabled else {
+            return XHCICompletionCode.slotNotEnabled
+        }
+        let slot = slots[slotID - 1]
+        guard slot.device != nil else { return XHCICompletionCode.contextStateError }
+        guard let input = readInputContextLocked(address: trb.parameter & ~UInt64(0xF)) else {
+            return XHCICompletionCode.trbError
+        }
+
+        // The DC (deconfigure) flag is bit 0 of the Input Control Context's
+        // dword 3 (xHCI 1.2 §6.2.5).
+        let deconfigure = input.controlContext[3] & 1 != 0
+        if deconfigure {
+            for dci in slot.endpoints.keys where dci != 1 {
+                completePendingLocked(
+                    slot: slot,
+                    code: XHCICompletionCode.stopped,
+                    effects: &effects,
+                    onlyEndpoint: dci
+                )
+                slot.endpoints[dci] = nil
+            }
+            slot.context.contextEntries = 1
+            writeDeviceContextLocked(slot: slot, slotID: slotID)
+            return XHCICompletionCode.success
+        }
+
+        for dci in 2...31 where input.addFlags & (UInt32(1) << UInt32(dci)) != 0 {
+            guard let endpointContext = input.endpoints[dci] else { continue }
+            let kind = endpointContext.kind
+            if kind.isIn == false && kind != .control && kind == .interruptOut {
+                // V4d has no interrupt OUT endpoint.
+                return XHCICompletionCode.trbError
+            }
+            let endpoint = EndpointState(
+                dci: dci,
+                kind: kind,
+                maxPacketSize: Int(endpointContext.maxPacketSize == 0
+                    ? (kind.isIn ? 64 : 512) : endpointContext.maxPacketSize),
+                interval: endpointContext.interval,
+                walker: XHCIRingWalker(
+                    address: endpointContext.dequeuePointer & ~UInt64(0xF),
+                    cycle: endpointContext.dequeueCycleState
+                )
+            )
+            slot.endpoints[dci] = endpoint
+        }
+
+        // Drop flags remove endpoints (EP0 cannot be dropped).
+        for dci in 2...31 where input.dropFlags & (UInt32(1) << UInt32(dci)) != 0 {
+            if slot.endpoints[dci] != nil {
+                completePendingLocked(
+                    slot: slot,
+                    code: XHCICompletionCode.stopped,
+                    effects: &effects,
+                    onlyEndpoint: dci
+                )
+                slot.endpoints[dci] = nil
+            }
+        }
+
+        let highest = slot.endpoints.keys.max() ?? 1
+        slot.context.contextEntries = XHCISlotContext.contextEntries(forHighestDCI: highest)
+        if input.slotContext.state != .disabled || input.addFlags & 1 != 0 {
+            slot.context.deviceAddress = slot.address
+            slot.context.state = .configured
+        }
+        writeDeviceContextLocked(slot: slot, slotID: slotID)
+        return XHCICompletionCode.success
+    }
+
+    private func evaluateContextLocked(trb: XHCITRB, slotID: Int) -> UInt8 {
+        guard slotID >= 1, slotID <= Self.slotCount, slots[slotID - 1].enabled else {
+            return XHCICompletionCode.slotNotEnabled
+        }
+        let slot = slots[slotID - 1]
+        guard let input = readInputContextLocked(address: trb.parameter & ~UInt64(0xF)) else {
+            return XHCICompletionCode.trbError
+        }
+
+        slot.context.interrupterTarget = input.slotContext.interrupterTarget
+        slot.context.maxExitLatency = input.slotContext.maxExitLatency
+        if input.addFlags & (UInt32(1) << 1) != 0, let context = input.endpointZero {
+            if let endpoint = slot.endpoints[1], context.maxPacketSize != 0 {
+                endpoint.maxPacketSize = Int(context.maxPacketSize)
+            }
+        }
+        writeDeviceContextLocked(slot: slot, slotID: slotID)
+        return XHCICompletionCode.success
+    }
+
+    private func stopEndpointLocked(
+        trb: XHCITRB,
+        slotID: Int,
+        effects: inout Effects
+    ) -> UInt8 {
+        guard slotID >= 1, slotID <= Self.slotCount, slots[slotID - 1].enabled else {
+            return XHCICompletionCode.slotNotEnabled
+        }
+        let slot = slots[slotID - 1]
+        let dci = Int(trb.commandEndpointID)
+        guard dci >= 1, let endpoint = slot.endpoints[dci] else {
+            return XHCICompletionCode.endpointNotEnabled
+        }
+        completePendingEndpointLocked(
+            slot: slot,
+            dci: dci,
+            endpoint: endpoint,
+            code: XHCICompletionCode.stopped,
+            effects: &effects
+        )
+        endpoint.stopped = true
+        return XHCICompletionCode.success
+    }
+
+    private func setTRDequeuePointerLocked(
+        trb: XHCITRB,
+        slotID: Int,
+        effects: inout Effects
+    ) -> UInt8 {
+        guard slotID >= 1, slotID <= Self.slotCount, slots[slotID - 1].enabled else {
+            return XHCICompletionCode.slotNotEnabled
+        }
+        let slot = slots[slotID - 1]
+        let dci = Int(trb.commandEndpointID)
+        guard dci >= 1, let endpoint = slot.endpoints[dci] else {
+            return XHCICompletionCode.endpointNotEnabled
+        }
+
+        completePendingEndpointLocked(
+            slot: slot,
+            dci: dci,
+            endpoint: endpoint,
+            code: XHCICompletionCode.stopped,
+            effects: &effects
+        )
+
+        let pointer = trb.parameter & ~UInt64(0xF)
+        let cycle = trb.parameter & 1 != 0
+        endpoint.walker.setDequeuePointer(address: pointer, cycle: cycle)
+        endpoint.halted = false
+        endpoint.stopped = false
+        writeDeviceContextLocked(slot: slot, slotID: slotID)
+        return XHCICompletionCode.success
+    }
+
+    private func resetDeviceLocked(slotID: Int, effects: inout Effects) -> UInt8 {
+        guard slotID >= 1, slotID <= Self.slotCount, slots[slotID - 1].enabled else {
+            return XHCICompletionCode.slotNotEnabled
+        }
+        let slot = slots[slotID - 1]
+
+        for (dci, endpoint) in slot.endpoints where dci != 1 {
+            completePendingEndpointLocked(
+                slot: slot,
+                dci: dci,
+                endpoint: endpoint,
+                code: XHCICompletionCode.stopped,
+                effects: &effects
+            )
+            slot.endpoints[dci] = nil
+        }
+
+        if let endpoint = slot.endpoints[1] {
+            endpoint.halted = false
+            endpoint.stopped = false
+            endpoint.awaitingDevice = false
+        }
+        slot.context.state = .addressed
+        slot.context.deviceAddress = UInt8(slotID)
+        slot.address = UInt8(slotID)
+        slot.device?.reset()
+        writeDeviceContextLocked(slot: slot, slotID: slotID)
+        return XHCICompletionCode.success
+    }
+
+    private func disableSlotLocked(slot: Slot, zeroContext: Bool, effects: inout Effects) {
+        _ = effects
+        if zeroContext, slot.deviceContextAddress != 0 || dcbaap != 0 {
+            let index = slots.firstIndex(where: { $0 === slot }).map { $0 + 1 } ?? 0
+            if index >= 1 {
+                writeSlotPointerLocked(slotID: index, pointer: 0)
+            }
+        }
+        slot.enabled = false
+        slot.device = nil
+        slot.port = 0
+        slot.address = 0
+        slot.deviceContextAddress = 0
+        slot.endpoints.removeAll()
+        slot.context.state = .disabled
+    }
+
+    // MARK: - Control transfers
+
+    private func processControlLocked(slot: Slot, slotID: Int, effects: inout Effects) {
+        guard let endpoint = slot.endpoints[1], let device = slot.device else { return }
+        if endpoint.halted {
+            // A new Setup TRB clears a previous stall; anything else is ignored.
+            guard let next = endpoint.walker.peek(memory: memory),
+                  next.type == XHCITRBType.setupStage else { return }
+            endpoint.halted = false
+        }
+        guard let setupTRB = endpoint.walker.peek(memory: memory),
+              setupTRB.type == XHCITRBType.setupStage else {
+            return
+        }
+
+        var setupBytes = [UInt8](repeating: 0, count: 8)
+        for index in 0..<8 {
+            setupBytes[index] = UInt8(truncatingIfNeeded: setupTRB.parameter >> (8 * UInt64(index)))
+        }
+        let setup = USBSetup(bytes: setupBytes)
+        let setupAddress = endpoint.walker.address
+
+        // Consume the Setup TRB.
+        _ = endpoint.walker.step(memory: memory)
+
+        // Collect the data stage entries.
+        var dataEntries: [(address: UInt64, trb: XHCITRB)] = []
+        while let trb = endpoint.walker.peek(memory: memory),
+              trb.type == XHCITRBType.dataStage {
+            dataEntries.append((endpoint.walker.address, trb))
+            _ = endpoint.walker.step(memory: memory)
+        }
+
+        var statusAddress = endpoint.walker.address
+        var statusTRB: XHCITRB?
+        if let trb = endpoint.walker.peek(memory: memory), trb.type == XHCITRBType.statusStage {
+            statusTRB = trb
+            statusAddress = endpoint.walker.address
+            _ = endpoint.walker.step(memory: memory)
+        }
+
+        let dataIn = setup.isDeviceToHost
+        var collectedOut: [UInt8] = []
+        let totalDataCapacity = dataEntries.reduce(0) { $0 + Int($1.trb.transferLength) }
+
+        if !dataIn && !dataEntries.isEmpty {
+            for entry in dataEntries {
+                let length = Int(entry.trb.transferLength)
+                collectedOut.append(contentsOf: readGuestBytes(address: entry.trb.parameter, length: length))
+            }
+        }
+
+        let response = device.controlTransfer(
+            setup: setup,
+            dataOut: dataIn ? [] : collectedOut,
+            dataInCapacity: dataIn ? min(Int(setup.length), totalDataCapacity) : 0
+        )
+
+        let reportTRB = statusTRB ?? dataEntries.last?.trb ?? setupTRB
+        let reportAddress = statusTRB != nil ? statusAddress
+            : (dataEntries.last?.address ?? setupAddress)
+
+        switch response {
+        case .stall:
+            endpoint.halted = true
+            enqueueEventLocked(
+                XHCITRB.transferEvent(
+                    slot: UInt8(slotID), endpoint: 1, trbAddress: reportAddress,
+                    code: XHCICompletionCode.stallError
+                ),
+                effects: &effects
+            )
+            _ = reportTRB
+
+        case .none, .dataAccepted:
+            enqueueEventLocked(
+                XHCITRB.transferEvent(
+                    slot: UInt8(slotID), endpoint: 1, trbAddress: reportAddress,
+                    code: XHCICompletionCode.success
+                ),
+                effects: &effects
+            )
+
+        case .dataIn(let payload):
+            var remaining = min(payload.count, Int(setup.length))
+            var written = 0
+            for entry in dataEntries {
+                let capacity = Int(entry.trb.transferLength)
+                guard remaining > 0, capacity > 0 else { continue }
+                let count = min(capacity, remaining)
+                let slice = Array(payload[written..<(written + count)])
+                if writeGuestBytes(address: entry.trb.parameter, bytes: slice) {
+                    written += count
+                    remaining -= count
+                } else {
+                    enqueueEventLocked(
+                        XHCITRB.transferEvent(
+                            slot: UInt8(slotID), endpoint: 1, trbAddress: entry.address,
+                            code: XHCICompletionCode.dataBufferError
+                        ),
+                        effects: &effects
+                    )
+                    return
+                }
+            }
+            let requested = totalDataCapacity
+            let code: UInt8 = written < requested
+                ? XHCICompletionCode.shortPacket : XHCICompletionCode.success
+            enqueueEventLocked(
+                XHCITRB.transferEvent(
+                    slot: UInt8(slotID), endpoint: 1, trbAddress: reportAddress, code: code
+                ),
+                effects: &effects
+            )
+        }
+    }
+
+    // MARK: - Bulk and interrupt transfers
+
+    private func processEndpointLocked(
+        slot: Slot,
+        slotID: Int,
+        endpoint: EndpointState,
+        effects: inout Effects
+    ) {
+        guard let device = slot.device else { return }
+        guard !endpoint.halted, !endpoint.stopped else { return }
+
+        var iterations = 0
+        while iterations < 64 {
+            iterations += 1
+            guard !halted else { return }
+            guard let trb = endpoint.walker.peek(memory: memory) else { return }
+
+            switch trb.type {
+            case XHCITRBType.noOpTransfer:
+                let address = endpoint.walker.address
+                _ = endpoint.walker.step(memory: memory)
+                enqueueEventLocked(
+                    XHCITRB.transferEvent(
+                        slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
+                        trbAddress: address, code: XHCICompletionCode.success
+                    ),
+                    effects: &effects
+                )
+                return
+
+            case XHCITRBType.normal:
+                let address = endpoint.walker.address
+                let length = Int(trb.transferLength)
+                let buffer = trb.parameter
+                let endpointAddress = endpoint.endpointAddress
+
+                if endpoint.kind.isIn {
+                    // Take data from the device only when the buffer for this
+                    // TRB is not already full: a device hands over one payload
+                    // per IN token, and a chained descriptor needs as many
+                    // tokens as it has TRBs.
+                    if endpoint.pendingData.isEmpty {
+                        let result = device.endpointIn(address: endpointAddress)
+                        switch result {
+                        case .noData:
+                            // NAK: the descriptor stays queued at this TRB, so
+                            // the walker does not advance and `pollDevice` will
+                            // find it again.
+                            endpoint.awaitingDevice = true
+                            return
+                        case .stalled:
+                            _ = endpoint.walker.step(memory: memory)
+                            endpoint.halted = true
+                            endpoint.resetDescriptor()
+                            endpoint.pendingData.removeAll()
+                            enqueueEventLocked(
+                                XHCITRB.transferEvent(
+                                    slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
+                                    trbAddress: address, code: XHCICompletionCode.stallError
+                                ),
+                                effects: &effects
+                            )
+                            return
+                        case .data(let payload):
+                            endpoint.awaitingDevice = false
+                            endpoint.pendingData.append(contentsOf: payload)
+                        }
+                    }
+
+                    let count = min(endpoint.pendingData.count, length)
+                    let slice = Array(endpoint.pendingData.prefix(count))
+                    endpoint.pendingData.removeFirst(count)
+
+                    _ = endpoint.walker.step(memory: memory)
+                    endpoint.inDescriptor = true
+                    endpoint.descriptorLength += length
+
+                    if slice.isEmpty || !writeGuestBytes(address: buffer, bytes: slice) {
+                        endpoint.descriptorBufferError = true
+                    } else {
+                        endpoint.descriptorTransferred += slice.count
+                    }
+                    if count < length {
+                        // The device returned less than this TRB could hold, so
+                        // the descriptor ends here however far the chain says.
+                        endpoint.descriptorShort = true
+                    }
+
+                    if trb.chain && !endpoint.descriptorShort {
+                        continue
+                    }
+                    // A short packet ends the descriptor at this TRB: the
+                    // remaining chained TRBs are consumed without events.
+                    if trb.chain {
+                        skipChainedTailLocked(endpoint: endpoint)
+                    }
+                    finishDescriptorLocked(
+                        slotID: slotID, endpoint: endpoint, trbAddress: address,
+                        effects: &effects
+                    )
+                    continue
+
+                } else {
+                    // Bulk or interrupt OUT.
+                    guard let source = memory.pointer(at: buffer, length: length) else {
+                        _ = endpoint.walker.step(memory: memory)
+                        endpoint.resetDescriptor()
+                        enqueueEventLocked(
+                            XHCITRB.transferEvent(
+                                slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
+                                trbAddress: address, code: XHCICompletionCode.dataBufferError
+                            ),
+                            effects: &effects
+                        )
+                        return
+                    }
+                    let bytes = Array(
+                        UnsafeRawBufferPointer(start: source, count: length)
+                    )
+                    let result = device.endpointOut(address: endpointAddress, data: bytes)
+                    switch result {
+                    case .accepted:
+                        _ = endpoint.walker.step(memory: memory)
+                        endpoint.inDescriptor = true
+                        endpoint.descriptorLength += length
+                        endpoint.descriptorTransferred += length
+                        if trb.chain {
+                            continue
+                        }
+                        finishDescriptorLocked(
+                            slotID: slotID, endpoint: endpoint, trbAddress: address,
+                            effects: &effects
+                        )
+                        continue
+                    case .notReady:
+                        return
+                    case .stalled:
+                        _ = endpoint.walker.step(memory: memory)
+                        endpoint.halted = true
+                        endpoint.resetDescriptor()
+                        enqueueEventLocked(
+                            XHCITRB.transferEvent(
+                                slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
+                                trbAddress: address, code: XHCICompletionCode.stallError
+                            ),
+                            effects: &effects
+                        )
+                        return
+                    }
+                }
+
+            case XHCITRBType.link:
+                // The walker performs the jump and the cycle flip itself.
+                _ = endpoint.walker.step(memory: memory)
+                continue
+
+            default:
+                // Reserved or unsupported transfer type: skip it safely.
+                _ = endpoint.walker.step(memory: memory)
+                return
+            }
+        }
+    }
+
+    // MARK: - Transfer descriptors
+
+    /// Consumes the remaining chained TRBs of a descriptor that ended early
+    /// because the device sent a short packet. They belong to a descriptor the
+    /// controller has already finished, so they produce no further events.
+    private func skipChainedTailLocked(endpoint: EndpointState) {
+        var guardCount = 0
+        while guardCount < 64 {
+            guardCount += 1
+            guard let trb = endpoint.walker.peek(memory: memory),
+                  trb.type == XHCITRBType.normal, trb.chain else { return }
+            _ = endpoint.walker.step(memory: memory)
+        }
+    }
+
+    /// Emits the single Transfer Event for the descriptor that just finished and
+    /// clears the accumulators.
+    private func finishDescriptorLocked(
+        slotID: Int,
+        endpoint: EndpointState,
+        trbAddress: UInt64,
+        effects: inout Effects
+    ) {
+        let code: UInt8
+        var residual: UInt32 = 0
+        if endpoint.descriptorBufferError {
+            code = XHCICompletionCode.dataBufferError
+            residual = UInt32(endpoint.descriptorLength)
+        } else if endpoint.descriptorTransferred < endpoint.descriptorLength {
+            code = XHCICompletionCode.shortPacket
+            residual = UInt32(endpoint.descriptorLength - endpoint.descriptorTransferred)
+        } else {
+            code = XHCICompletionCode.success
+        }
+        endpoint.resetDescriptor()
+        enqueueEventLocked(
+            XHCITRB.transferEvent(
+                slot: UInt8(slotID),
+                endpoint: UInt8(endpoint.dci),
+                trbAddress: trbAddress,
+                code: code,
+                residual: residual
+            ),
+            effects: &effects
+        )
+    }
+
+    // MARK: - Pending descriptor completion
+
+    /// Completes (with `code`) every descriptor still queued on an endpoint and
+    /// leaves the walker on the first TRB the guest has not published yet.
+    private func completePendingEndpointLocked(
+        slot: Slot,
+        dci: Int,
+        endpoint: EndpointState,
+        code: UInt8,
+        effects: inout Effects
+    ) {
+        guard let index = slots.firstIndex(where: { $0 === slot }) else { return }
+        endpoint.awaitingDevice = false
+        endpoint.resetDescriptor()
+        endpoint.pendingData.removeAll()
+
+        // One event per queued descriptor. A descriptor is one Normal TRB here
+        // (the chain bit is honoured by the walker below, and V4d guests only
+        // chain for bulk reads where a single TRB is the completion unit).
+        var iterations = 0
+        while iterations < 64 {
+            iterations += 1
+            guard let trb = endpoint.walker.peek(memory: memory) else { break }
+            if trb.type != XHCITRBType.normal {
+                break
+            }
+            let address = endpoint.walker.address
+            let length = Int(trb.transferLength)
+            _ = endpoint.walker.step(memory: memory)
+            enqueueEventLocked(
+                XHCITRB.transferEvent(
+                    slot: UInt8(index + 1),
+                    endpoint: UInt8(dci),
+                    trbAddress: address,
+                    code: code,
+                    residual: UInt32(length)
+                ),
+                effects: &effects
+            )
+        }
+    }
+
+    private func completePendingLocked(
+        slot: Slot,
+        code: UInt8,
+        effects: inout Effects,
+        onlyEndpoint: Int? = nil
+    ) {
+        for (dci, endpoint) in slot.endpoints {
+            if let onlyEndpoint, onlyEndpoint != dci { continue }
+            completePendingEndpointLocked(
+                slot: slot, dci: dci, endpoint: endpoint, code: code, effects: &effects
+            )
+        }
+    }
+
+    // MARK: - Events
+
+    private func enqueueEventLocked(_ event: XHCITRB, effects: inout Effects) {
+        if event.type == XHCITRBType.portStatusChangeEvent {
+            portChange = true
+        }
+        if eventQueue.count >= Self.maximumQueuedEvents {
+            eventQueue.removeFirst()
+        }
+        eventQueue.append(event)
+        flushEventsLocked(effects: &effects)
+    }
+
+    private func flushEventsLocked(effects: inout Effects) {
+        guard !eventQueue.isEmpty else { return }
+        if eventRing == nil {
+            rebuildEventRingLocked()
+        }
+        guard var ring = eventRing else { return }
+
+        var placed = false
+        while let event = eventQueue.first, ring.hasSpace {
+            guard ring.write(event, memory: memory) else { break }
+            eventQueue.removeFirst()
+            placed = true
+        }
+        eventRing = ring
+
+        if placed {
+            iman |= InterrupterBits.pending
+            eventInterrupt = true
+            updateInterruptLocked(effects: &effects)
+        }
+    }
+
+    private func rebuildEventRingLocked() {
+        guard erstsz > 0, erstba != 0, erstba & 0xF == 0 else { return }
+        var segments: [XHCIEventRing.Segment] = []
+        let count = min(Int(erstsz), Self.maxEventRingSegments)
+        for index in 0..<count {
+            let entry = erstba + UInt64(index) * 16
+            guard let base = memory.read64(entry),
+                  let size = memory.read32(entry + 8),
+                  size > 0, base & 0xF == 0,
+                  memory.contains(base, length: Int(size) * 16) else {
+                return
+            }
+            segments.append(XHCIEventRing.Segment(base: base, size: size))
+        }
+        guard !segments.isEmpty else { return }
+        eventRing = XHCIEventRing(segments: segments, dequeuePointer: erdp & ~UInt64(0xF))
+    }
+
+    // MARK: - Interrupts
+
+    private var msixEnabled: Bool { msixControl & 0x8000 != 0 }
+    private var msixFunctionMasked: Bool { msixControl & 0x4000 != 0 }
+
+    private func updateInterruptLocked(effects: inout Effects) {
+        let pending = (iman & InterrupterBits.pending != 0) && (iman & InterrupterBits.enabled != 0)
+
+        if msixEnabled {
+            if pending && !messageSignalled {
+                if !msixFunctionMasked && !msixTable[0].masked {
+                    effects.messages.append((msixTable[0].address, msixTable[0].data))
+                } else {
+                    pendingVectors |= 1
+                }
+                messageSignalled = true
+            } else if !pending {
+                messageSignalled = false
+            }
+        } else {
+            messageSignalled = false
+        }
+
+        let level = !msixEnabled && pending
+        if level != lineActive {
+            lineActive = level
+            effects.line = level
+        }
+    }
+
+    private func deliverPendingMessagesLocked() -> [(address: UInt64, data: UInt32)] {
+        guard msixEnabled, !msixFunctionMasked, !msixTable[0].masked else { return [] }
+        guard pendingVectors & 1 != 0 else { return [] }
+        pendingVectors &= ~UInt32(1)
+        return [(msixTable[0].address, msixTable[0].data)]
+    }
+
+    private func writeMSIXTableLocked(offset: Int, value: UInt32, byteMask: UInt32) {
+        guard offset < 16 else { return }
+        for step in 0..<4 where byteMask & (UInt32(0xFF) << UInt32(step * 8)) != 0 {
+            let position = offset + step
+            guard position < 16 else { break }
+            let byte = UInt8(truncatingIfNeeded: value >> (8 * UInt32(step)))
+            switch position {
+            case 0..<8:
+                let shift = UInt64(position * 8)
+                var address = msixTable[0].address
+                address &= ~(UInt64(0xFF) << shift)
+                address |= UInt64(byte) << shift
+                msixTable[0].address = address
+            case 8..<12:
+                let shift = UInt32((position - 8) * 8)
+                var data = msixTable[0].data
+                data &= ~(UInt32(0xFF) << shift)
+                data |= UInt32(byte) << shift
+                msixTable[0].data = data
+            case 12:
+                msixTable[0].masked = byte & 1 != 0
+            default:
+                break
+            }
+        }
+    }
+
+    // MARK: - Guest memory helpers
+
+    private struct InputContext {
+        var controlContext: [UInt32]
+        /// Drop Context flags, Input Control Context dword 0.
+        var dropFlags: UInt32
+        /// Add Context flags, Input Control Context dword 1.
+        var addFlags: UInt32
+        var slotContext: XHCISlotContext
+        var endpoints: [Int: XHCIEndpointContext]
+
+        var endpointZero: XHCIEndpointContext? { endpoints[1] }
+    }
+
+    private func readInputContextLocked(address: UInt64) -> InputContext? {
+        guard address & 0x3F == 0, memory.contains(address, length: 32 + 32 * 32) else {
+            return nil
+        }
+        var control: [UInt32] = []
+        for index in 0..<8 {
+            guard let word = memory.read32(address + UInt64(index * 4)) else { return nil }
+            control.append(word)
+        }
+        let dropFlags = control[0]
+        let addFlags = control[1]
+
+        let slotBase = address + 32
+        var slotBytes = [UInt8](repeating: 0, count: 32)
+        for index in 0..<32 {
+            slotBytes[index] = memory.readByte(slotBase + UInt64(index))
+        }
+        let slotContext = XHCISlotContext(bytes: slotBytes)
+
+        var endpoints: [Int: XHCIEndpointContext] = [:]
+        for dci in 1...31 {
+            let base = address + 32 + UInt64(dci) * 32
+            guard memory.contains(base, length: 32) else { break }
+            var bytes = [UInt8](repeating: 0, count: 32)
+            for index in 0..<32 {
+                bytes[index] = memory.readByte(base + UInt64(index))
+            }
+            endpoints[dci] = XHCIEndpointContext(bytes: bytes)
+        }
+
+        return InputContext(
+            controlContext: control,
+            dropFlags: dropFlags,
+            addFlags: addFlags,
+            slotContext: slotContext,
+            endpoints: endpoints
+        )
+    }
+
+    private func writeDeviceContextLocked(slot: Slot, slotID: Int) {
+        guard dcbaap != 0 else { return }
+        let pointerAddress = dcbaap + UInt64(slotID * 8)
+        guard let base = memory.read64(pointerAddress), base != 0,
+              memory.contains(base, length: 64) else { return }
+        slot.deviceContextAddress = base
+
+        let slotBytes = slot.context.bytes
+        if let destination = memory.pointer(at: base, length: 32) {
+            slotBytes.withUnsafeBytes { source in
+                destination.copyMemory(from: source.baseAddress!, byteCount: 32)
+            }
+        }
+        if let endpoint = slot.endpoints[1] {
+            var context = XHCIEndpointContext()
+            context.state = endpoint.halted ? .halted : (endpoint.stopped ? .stopped : .running)
+            context.kind = .control
+            context.maxPacketSize = UInt16(endpoint.maxPacketSize)
+            context.errorCount = 3
+            context.dequeuePointer = endpoint.walker.address
+            context.dequeueCycleState = endpoint.walker.cycle
+            context.averageTRBLength = 8
+            let bytes = context.bytes
+            if let destination = memory.pointer(at: base + 32, length: 32) {
+                bytes.withUnsafeBytes { source in
+                    destination.copyMemory(from: source.baseAddress!, byteCount: 32)
+                }
+            }
+        }
+        for (dci, endpoint) in slot.endpoints where dci != 1 {
+            var context = XHCIEndpointContext()
+            context.state = endpoint.halted ? .halted : (endpoint.stopped ? .stopped : .running)
+            context.kind = endpoint.kind
+            context.maxPacketSize = UInt16(endpoint.maxPacketSize)
+            context.interval = endpoint.interval
+            context.errorCount = 3
+            context.dequeuePointer = endpoint.walker.address
+            context.dequeueCycleState = endpoint.walker.cycle
+            context.averageTRBLength = endpoint.kind.isIn ? 8 : 3072
+            let bytes = context.bytes
+            let contextAddress = base + UInt64(dci) * 32
+            if let destination = memory.pointer(at: contextAddress, length: 32) {
+                bytes.withUnsafeBytes { source in
+                    destination.copyMemory(from: source.baseAddress!, byteCount: 32)
+                }
+            }
+        }
+    }
+
+    private func writeSlotPointerLocked(slotID: Int, pointer: UInt64) {
+        guard dcbaap != 0 else { return }
+        memory.pointer(at: dcbaap + UInt64(slotID * 8), length: 8)?.storeBytes(of: pointer.littleEndian, toByteOffset: 0, as: UInt64.self)
+    }
+
+    private func readGuestBytes(address: UInt64, length: Int) -> [UInt8] {
+        guard length > 0, let pointer = memory.pointer(at: address, length: length) else {
+            return []
+        }
+        return Array(UnsafeRawBufferPointer(start: pointer, count: length))
+    }
+
+    private func writeGuestBytes(address: UInt64, bytes: [UInt8]) -> Bool {
+        guard !bytes.isEmpty else { return true }
+        guard let destination = memory.pointer(at: address, length: bytes.count) else {
+            return false
+        }
+        bytes.withUnsafeBytes { source in
+            destination.copyMemory(from: source.baseAddress!, byteCount: bytes.count)
+        }
+        return true
+    }
+
+    // MARK: - Effects
+
+    private func apply(_ effects: Effects) {
+        for message in effects.messages {
+            msiSignal?(message.address, message.data)
+        }
+        if let line = effects.line {
+            interruptHandler?(line)
+        }
+    }
+
+    // MARK: - Byte helpers
+
+    private func append16(_ bytes: inout [UInt8], _ value: UInt16) {
+        for index in 0..<2 {
+            bytes.append(UInt8(truncatingIfNeeded: value >> (8 * UInt64(index))))
+        }
+    }
+
+    private func append32(_ bytes: inout [UInt8], _ value: UInt32) {
+        for index in 0..<4 {
+            bytes.append(UInt8(truncatingIfNeeded: value >> (8 * UInt64(index))))
+        }
+    }
+}
