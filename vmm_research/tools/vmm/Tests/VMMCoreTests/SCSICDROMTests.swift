@@ -187,13 +187,50 @@ private func getEventStatus(
     ]
 }
 
-private func getConfiguration(allocationLength: UInt16) -> [UInt8] {
+private func getConfiguration(
+    reportType: UInt8 = 0,
+    startFeature: UInt16 = 0,
+    allocationLength: UInt16
+) -> [UInt8] {
     [
-        0x46, 0x00, 0x00, 0x00,
+        0x46, reportType & 0x03,
+        UInt8((startFeature >> 8) & 0xFF), UInt8(startFeature & 0xFF),
         0x00, 0x00, 0x00,
         UInt8((allocationLength >> 8) & 0xFF), UInt8(allocationLength & 0xFF),
         0x00,
     ]
+}
+
+/// READ DISC INFORMATION: byte 1 holds the data type, bytes 7...8 the
+/// allocation length (34 bytes of payload).
+private func readDiscInformation(dataType: UInt8 = 0, allocationLength: UInt16 = 0x0024) -> [UInt8] {
+    [
+        0x51, dataType & 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
+        UInt8((allocationLength >> 8) & 0xFF), UInt8(allocationLength & 0xFF),
+        0x00,
+    ]
+}
+
+/// READ TRACK INFORMATION: byte 1 holds the address type in bits 1:0, bytes
+/// 2...5 the track number or LBA, bytes 7...8 the allocation length (36 bytes
+/// of payload).
+private func readTrackInformation(
+    addressType: UInt8,
+    address: UInt32,
+    allocationLength: UInt16 = 0x0024
+) -> [UInt8] {
+    [
+        0x52, addressType & 0x03,
+        UInt8((address >> 24) & 0xFF), UInt8((address >> 16) & 0xFF),
+        UInt8((address >> 8) & 0xFF), UInt8(address & 0xFF),
+        0x00,
+        UInt8((allocationLength >> 8) & 0xFF), UInt8(allocationLength & 0xFF),
+        0x00,
+    ]
+}
+
+private func requestSense(allocationLength: UInt8) -> [UInt8] {
+    [0x03, 0x00, 0x00, 0x00, allocationLength, 0x00]
 }
 
 private func readTOC(format: UInt8, track: UInt8, allocationLength: UInt16, msf: Bool = false) -> [UInt8] {
@@ -310,6 +347,14 @@ struct SCSICDROMTests {
         #expect(result == .status(phase: invalidFieldInCDB))
     }
 
+    /// SPC-3 §6.4.1: with EVPD = 0 the page code must be zero.
+    @Test func inquiryWithAPageCodeButWithoutEVPDIsRefused() throws {
+        let (rom, _) = try makeROM()
+        let command: [UInt8] = [0x12, 0x00, 0x55, 0x00, 0x24, 0x00]
+        #expect(rom.execute(command: command, outData: []) == .status(phase: invalidFieldInCDB))
+        #expect(rom.pendingSense == invalidFieldInCDB)
+    }
+
     // MARK: TEST UNIT READY
 
     @Test func testUnitReadyIsGood() throws {
@@ -399,6 +444,18 @@ struct SCSICDROMTests {
         #expect(rom.pendingSense == invalidFieldInCDB)
     }
 
+    /// Page 3Fh ("return all pages") answers the only page the drive has.
+    @Test func modeSensePage3FReturnsTheCDROMPage() throws {
+        let (rom, _) = try makeROM()
+        let all6 = rom.execute(command: modeSense6(page: 0x3F), outData: [])
+        let page6 = rom.execute(command: modeSense6(page: 0x2A), outData: [])
+        #expect(all6 == page6)
+        let all10 = rom.execute(command: modeSense10(page: 0x3F), outData: [])
+        let page10 = rom.execute(command: modeSense10(page: 0x2A), outData: [])
+        #expect(all10 == page10)
+        #expect(rom.pendingSense == noSense)
+    }
+
     /// Page control 2 (default values) answers the same page as the current
     /// values: nothing distinguishes them on this drive.
     @Test func modeSenseWithDefaultValuesReportsTheCurrentPage() throws {
@@ -454,26 +511,133 @@ struct SCSICDROMTests {
 
     // MARK: GET CONFIGURATION
 
-    @Test func getConfigurationReportsTheCDROMProfile() throws {
+    /// The 8-byte header plus the four features the design pins, in order.
+    ///
+    /// Each feature descriptor is: feature code (u16 BE), then a byte whose
+    /// bits 5:2 are the version and bits 1:0 are Persistent and Current
+    /// (MMC-6 Table 96), then the additional length and its payload.
+    private static let expectedFeatures: [[UInt8]] = [
+        [0x00, 0x00, 0x03, 0x04, 0x00, 0x08, 0x01, 0x00],
+        [0x00, 0x01, 0x0B, 0x08, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00],
+        [0x00, 0x03, 0x03, 0x04, 0x29, 0x00, 0x00, 0x00],
+        [0x00, 0x10, 0x01, 0x08, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00],
+    ]
+
+    @Test func getConfigurationReportsTheProfileListAndTheThreeFeatures() throws {
         let (rom, _) = try makeROM()
         let result = rom.execute(command: getConfiguration(allocationLength: 0xFFFF), outData: [])
         guard case .dataIn(let bytes) = result else {
             Issue.record("GET CONFIGURATION must return data, got \(result)")
             return
         }
-        #expect(bytes.count == 16)
-        // Data length counts every byte after the four length bytes.
-        #expect(Array(bytes[0..<4]) == [0x00, 0x00, 0x00, 0x0C])
-        // Eight-byte header: reserved word, then the current profile.
-        #expect(Array(bytes[4..<6]) == [0x00, 0x00])
+        var expected: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08]
+        for feature in Self.expectedFeatures {
+            expected.append(contentsOf: feature)
+        }
+        // The data length counts everything after the four length bytes.
+        expected[3] = UInt8(expected.count - 4)
+        #expect(bytes == expected)
+        #expect(bytes.count == 8 + 8 + 12 + 8 + 12)
+        // The current profile in the header is CD-ROM (0008h).
         #expect(Array(bytes[6..<8]) == [0x00, 0x08])
-        // Feature 0000h (profile list), version 1, current, four-byte payload.
-        #expect(Array(bytes[8..<10]) == [0x00, 0x00])
-        #expect(bytes[10] == 0x03)
-        #expect(bytes[11] == 0x04)
-        // Its single profile descriptor: profile number 0008h, then a byte
-        // whose bit 0 is CurrentP, then a reserved byte.
-        #expect(Array(bytes[12..<16]) == [0x00, 0x08, 0x01, 0x00])
+        #expect(rom.pendingSense == noSense)
+    }
+
+    @Test func getConfigurationFeatureZeroIsTheProfileList() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(command: getConfiguration(allocationLength: 0xFFFF), outData: [])
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("GET CONFIGURATION must return data, got \(result)")
+            return
+        }
+        // Feature 0000h: version 0 in bits 7:2, persistent (bit 1) and current
+        // (bit 0), then a four-byte payload holding the profile descriptor.
+        #expect(Array(bytes[8..<16]) == [0x00, 0x00, 0x03, 0x04, 0x00, 0x08, 0x01, 0x00])
+    }
+
+    @Test func getConfigurationReportTypeZeroStartsAtTheFeatureNumber() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(
+            command: getConfiguration(reportType: 0, startFeature: 0x0003, allocationLength: 0xFFFF),
+            outData: []
+        )
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("GET CONFIGURATION must return data, got \(result)")
+            return
+        }
+        #expect(Array(bytes[8...]) == Self.expectedFeatures[2] + Self.expectedFeatures[3])
+        // 8-byte header plus the 20 bytes of the two features, less the four
+        // length bytes.
+        #expect(Array(bytes[0..<4]) == [0x00, 0x00, 0x00, 0x18])
+    }
+
+    @Test func getConfigurationReportTypeOneSkipsNothingBecauseAllIsCurrent() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(
+            command: getConfiguration(reportType: 1, startFeature: 0x0000, allocationLength: 0xFFFF),
+            outData: []
+        )
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("GET CONFIGURATION must return data, got \(result)")
+            return
+        }
+        // Same payload as RT=0: every feature here is current.
+        #expect(bytes.count == 8 + 8 + 12 + 8 + 12)
+    }
+
+    @Test func getConfigurationReportTypeOneAlsoHonoursTheFeatureNumber() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(
+            command: getConfiguration(reportType: 1, startFeature: 0x0010, allocationLength: 0xFFFF),
+            outData: []
+        )
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("GET CONFIGURATION must return data, got \(result)")
+            return
+        }
+        #expect(Array(bytes[8...]) == Self.expectedFeatures[3])
+    }
+
+    @Test func getConfigurationReportTypeTwoReturnsOnlyTheNamedFeature() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(
+            command: getConfiguration(reportType: 2, startFeature: 0x0010, allocationLength: 0xFFFF),
+            outData: []
+        )
+        #expect(result == .dataIn([0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x08]
+            + Self.expectedFeatures[3]))
+        #expect(rom.pendingSense == noSense)
+    }
+
+    @Test func getConfigurationReportTypeTwoForAnUnknownFeatureReturnsOnlyTheHeader() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(
+            command: getConfiguration(reportType: 2, startFeature: 0x0099, allocationLength: 0xFFFF),
+            outData: []
+        )
+        #expect(result == .dataIn([0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x08]))
+        #expect(rom.pendingSense == noSense)
+    }
+
+    /// RT = 01b starts at the feature number as well, so a number above every
+    /// feature leaves only the eight-byte header.
+    @Test func getConfigurationReportTypeOneAboveTheLastFeatureReturnsOnlyTheHeader() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(
+            command: getConfiguration(reportType: 1, startFeature: 0x00FF, allocationLength: 0xFFFF),
+            outData: []
+        )
+        #expect(result == .dataIn([0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x08]))
+    }
+
+    @Test func getConfigurationWithTheReservedReportTypeIsRefused() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(
+            command: getConfiguration(reportType: 3, startFeature: 0, allocationLength: 0xFFFF),
+            outData: []
+        )
+        #expect(result == .status(phase: invalidFieldInCDB))
+        #expect(rom.pendingSense == invalidFieldInCDB)
     }
 
     @Test func getConfigurationHonoursTheAllocationLength() throws {
@@ -485,41 +649,63 @@ struct SCSICDROMTests {
         }
         #expect(bytes.count == 8)
         // The data length still reports the whole response.
-        #expect(Array(bytes[0..<4]) == [0x00, 0x00, 0x00, 0x0C])
+        #expect(Array(bytes[0..<4]) == [0x00, 0x00, 0x00, 0x2C])
         #expect(Array(bytes[4..<8]) == [0x00, 0x00, 0x00, 0x08])
     }
 
     // MARK: READ TOC
 
-    @Test func readTOCFormatZeroDescribesOneTrack() throws {
+    @Test func readTOCFormatZeroDescribesTheTrackAndTheLeadOut() throws {
         let (rom, _) = try makeROM(sectors: 100)
         let result = rom.execute(command: readTOC(format: 0, track: 1, allocationLength: 0xFFFF), outData: [])
         guard case .dataIn(let bytes) = result else {
             Issue.record("READ TOC must return data, got \(result)")
             return
         }
-        #expect(bytes.count == 12)
-        #expect(Array(bytes[0..<2]) == [0x00, 0x0A])
-        #expect(bytes[2] == 1)
-        #expect(bytes[3] == 1)
-        // One data-track descriptor starting at LBA 0.
-        #expect(bytes[4] == 0x00)
-        #expect(bytes[5] == 0x14)
-        #expect(bytes[6] == 0x01)
-        #expect(bytes[7] == 0x00)
-        #expect(Array(bytes[8..<12]) == [0x00, 0x00, 0x00, 0x00])
+        // Data length 0x0012, first/last track 1, then two descriptors.
+        #expect(bytes == [
+            0x00, 0x12, 0x01, 0x01,
+            0x00, 0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x14, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x64,
+        ])
         #expect(rom.pendingSense == noSense)
+    }
+
+    /// Track 0 asks for the whole table, exactly like track 1 on a one-track
+    /// disc.
+    @Test func readTOCFormatZeroWithTrackZeroMatchesTrackOne() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        let whole = rom.execute(command: readTOC(format: 0, track: 0, allocationLength: 0xFFFF), outData: [])
+        let first = rom.execute(command: readTOC(format: 0, track: 1, allocationLength: 0xFFFF), outData: [])
+        #expect(whole == first)
     }
 
     @Test func readTOCFormatZeroCanUseMSFAddresses() throws {
         let (rom, _) = try makeROM(sectors: 100)
         let result = rom.execute(command: readTOC(format: 0, track: 1, allocationLength: 0xFFFF, msf: true), outData: [])
-        guard case .dataIn(let bytes) = result else {
-            Issue.record("READ TOC with MSF must return data, got \(result)")
+        guard case .dataIn(let bytes) = result, bytes.count == 20 else {
+            Issue.record("READ TOC with MSF must return a 20-byte payload, got \(result)")
             return
         }
-        // LBA 0 addresses as 00:02:00 (a reserved byte, then minute/second/frame).
-        #expect(Array(bytes[9..<12]) == [0x00, 0x02, 0x00])
+        // LBA 0 addresses as 00:02:00 (a reserved byte, then minute/second/frame
+        // as binary values, not BCD).
+        #expect(Array(bytes[8..<12]) == [0x00, 0x00, 0x02, 0x00])
+        // The lead-out is LBA 100, i.e. frame 250 of the MSF timeline: 00:03:25.
+        #expect(Array(bytes[16..<20]) == [0x00, 0x00, 0x03, 0x19])
+    }
+
+    /// Above 100 minutes the minute field is still binary (0x50 = 80 minutes).
+    @Test func readTOCMSFMinutesStayBinary() throws {
+        let (rom, _) = try makeROM(sectors: 80 * 60 * 75)
+        let result = rom.execute(
+            command: readTOC(format: 0, track: 0xAA, allocationLength: 0xFFFF, msf: true),
+            outData: []
+        )
+        guard case .dataIn(let bytes) = result, bytes.count == 12 else {
+            Issue.record("READ TOC lead-out must return a 12-byte payload, got \(result)")
+            return
+        }
+        #expect(Array(bytes[8..<12]) == [0x00, 0x50, 0x02, 0x00])
     }
 
     @Test func readTOCHonoursTheAllocationLength() throws {
@@ -530,7 +716,8 @@ struct SCSICDROMTests {
             return
         }
         #expect(bytes.count == 8)
-        #expect(Array(bytes[0..<2]) == [0x00, 0x0A])
+        // The data length still reports the full response.
+        #expect(Array(bytes[0..<2]) == [0x00, 0x12])
     }
 
     @Test func readTOCLeadOutStartsWithTheCapacity() throws {
@@ -540,16 +727,183 @@ struct SCSICDROMTests {
             Issue.record("READ TOC lead-out must return data, got \(result)")
             return
         }
-        #expect(bytes.count == 12)
-        #expect(Array(bytes[0..<2]) == [0x00, 0x0A])
-        #expect(bytes[6] == 0xAA)
-        #expect(Array(bytes[8..<12]) == [0x00, 0x00, 0x00, 0x64])
+        // Only the lead-out descriptor, so the data length covers 2 + 8 bytes.
+        #expect(bytes == [
+            0x00, 0x0A, 0x01, 0x01,
+            0x00, 0x14, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x64,
+        ])
     }
 
     @Test func readTOCWithAnUnsupportedFormatIsRefused() throws {
         let (rom, _) = try makeROM()
         #expect(rom.execute(command: readTOC(format: 1, track: 1, allocationLength: 0xFFFF), outData: []) == .status(phase: invalidFieldInCDB))
         #expect(rom.execute(command: readTOC(format: 2, track: 1, allocationLength: 0xFFFF), outData: []) == .status(phase: invalidFieldInCDB))
+    }
+
+    /// A track number that does not exist is an invalid field of the CDB.
+    @Test func readTOCForATrackAboveTheLastTrackIsRefused() throws {
+        let (rom, _) = try makeROM()
+        #expect(
+            rom.execute(command: readTOC(format: 0, track: 2, allocationLength: 0xFFFF), outData: [])
+                == .status(phase: invalidFieldInCDB)
+        )
+        #expect(
+            rom.execute(command: readTOC(format: 0, track: 0xA9, allocationLength: 0xFFFF), outData: [])
+                == .status(phase: invalidFieldInCDB)
+        )
+    }
+
+    // MARK: READ DISC INFORMATION / READ TRACK INFORMATION / SET CD SPEED
+
+    @Test func readDiscInformationDescribesOneCompleteSession() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        let result = rom.execute(command: readDiscInformation(), outData: [])
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("READ DISC INFORMATION must return data, got \(result)")
+            return
+        }
+        #expect(bytes.count == 34)
+        // Data length 0x0020 counts the 32 bytes that follow.
+        #expect(Array(bytes[0..<2]) == [0x00, 0x20])
+        // Disc status 10b (complete), last session state 11b (complete) and
+        // Erasable clear in byte 2, data type 000b.
+        #expect(bytes[2] == 0x0E)
+        // First track 1, one session, tracks 1...1 in the last session.
+        #expect(bytes[3] == 0x01)
+        #expect(bytes[4] == 0x01)
+        #expect(bytes[5] == 0x01)
+        #expect(bytes[6] == 0x01)
+        // DID_V, DBC_V, URU and DAC_V clear, disc type 00h.
+        #expect(bytes[7] == 0x00)
+        #expect(bytes[8] == 0x00)
+        // Disc identification and last session lead-in stay zero.
+        #expect(Array(bytes[9..<17]) == [UInt8](repeating: 0, count: 8))
+        // Last possible lead-out start = FFFFFFFFh (unknown), bytes 20...23.
+        #expect(Array(bytes[20..<24]) == [0xFF, 0xFF, 0xFF, 0xFF])
+        // Everything else, including bar code and application code, is zero.
+        #expect(Array(bytes[17..<20]) == [0x00, 0x00, 0x00])
+        #expect(Array(bytes[24..<34]) == [UInt8](repeating: 0, count: 10))
+        #expect(rom.pendingSense == noSense)
+    }
+
+    @Test func readDiscInformationWithANonZeroDataTypeIsRefused() throws {
+        let (rom, _) = try makeROM()
+        let result = rom.execute(command: readDiscInformation(dataType: 1), outData: [])
+        #expect(result == .status(phase: invalidFieldInCDB))
+        #expect(rom.pendingSense == invalidFieldInCDB)
+    }
+
+    @Test func readTrackInformationDescribesTrackOneByTrackNumber() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        let result = rom.execute(
+            command: readTrackInformation(addressType: 0x01, address: 1),
+            outData: []
+        )
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("READ TRACK INFORMATION must return data, got \(result)")
+            return
+        }
+        #expect(bytes.count == 36)
+        #expect(Array(bytes[0..<2]) == [0x00, 0x22])
+        // Track 1 in session 1, track mode 4 (data, uninterrupted), data mode 1.
+        #expect(bytes[2] == 0x01)
+        #expect(bytes[3] == 0x01)
+        #expect(bytes[5] == 0x04)
+        #expect(bytes[6] == 0x01)
+        // Track start 0, track size = the sector count.
+        #expect(Array(bytes[8..<12]) == [0x00, 0x00, 0x00, 0x00])
+        #expect(Array(bytes[24..<28]) == [0x00, 0x00, 0x00, 0x64])
+        #expect(rom.pendingSense == noSense)
+    }
+
+    @Test func readTrackInformationAcceptsAnLBAInsideTheDisc() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        let result = rom.execute(
+            command: readTrackInformation(addressType: 0x00, address: 99),
+            outData: []
+        )
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("READ TRACK INFORMATION must return data, got \(result)")
+            return
+        }
+        #expect(bytes[2] == 0x01)
+        #expect(Array(bytes[24..<28]) == [0x00, 0x00, 0x00, 0x64])
+    }
+
+    @Test func readTrackInformationBeyondTheDiscIsRefused() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        // Track 2 does not exist.
+        #expect(
+            rom.execute(command: readTrackInformation(addressType: 0x01, address: 2), outData: [])
+                == .status(phase: logicalBlockOutOfRange)
+        )
+        #expect(rom.pendingSense == logicalBlockOutOfRange)
+        // An LBA past the last sector does not either.
+        #expect(
+            rom.execute(command: readTrackInformation(addressType: 0x00, address: 100), outData: [])
+                == .status(phase: logicalBlockOutOfRange)
+        )
+    }
+
+    /// GET PERFORMANCE stays unsupported, as the design pins.
+    @Test func getPerformanceIsStillAnIllegalRequest() throws {
+        let (rom, _) = try makeROM()
+        let command: [UInt8] = [
+            0xAC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+        #expect(rom.execute(command: command, outData: []) == .status(phase: illegalRequest))
+    }
+
+    @Test func setCDSpeedIsAccepted() throws {
+        let (rom, _) = try makeROM()
+        let command: [UInt8] = [
+            0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+        #expect(rom.execute(command: command, outData: []) == .status(phase: noSense))
+        #expect(rom.pendingSense == noSense)
+    }
+
+    // MARK: Allocation length zero
+
+    /// A zero allocation length means "no data stage", not "an empty one": the
+    /// BOT layer would take an empty `.dataIn` for a phase error.
+    @Test func dataInCommandsWithZeroAllocationLengthAreGoodWithoutData() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        let zeroAllocation: [(String, [UInt8])] = [
+            ("INQUIRY", inquiry(allocationLength: 0)),
+            ("INQUIRY VPD", inquiryVPD(page: 0x00, allocationLength: 0)),
+            ("MODE SENSE(6)", modeSense6(page: 0x2A, allocationLength: 0)),
+            ("MODE SENSE(10)", modeSense10(page: 0x2A, allocationLength: 0)),
+            ("GET CONFIGURATION", getConfiguration(allocationLength: 0)),
+            ("READ TOC", readTOC(format: 0, track: 1, allocationLength: 0)),
+            ("GET EVENT STATUS NOTIFICATION", getEventStatus(polled: true, classes: 0x10, allocationLength: 0)),
+            ("READ DISC INFORMATION", readDiscInformation(allocationLength: 0)),
+            ("READ TRACK INFORMATION", readTrackInformation(addressType: 1, address: 1, allocationLength: 0)),
+            ("REQUEST SENSE", requestSense(allocationLength: 0)),
+        ]
+        for (name, command) in zeroAllocation {
+            #expect(rom.execute(command: command, outData: []) == .status(phase: noSense), "\(name)")
+        }
+    }
+
+    /// A REQUEST SENSE with a zero allocation length reports nothing, so it
+    /// must not consume the latched sense either.
+    @Test func requestSenseWithZeroAllocationLengthKeepsTheSense() throws {
+        let (rom, _) = try makeROM(sectors: 16)
+        _ = rom.execute(command: read10(lba: 99, blocks: 1), outData: [])
+        #expect(rom.pendingSense == logicalBlockOutOfRange)
+
+        #expect(rom.execute(command: requestSense(allocationLength: 0), outData: []) == .status(phase: noSense))
+        #expect(rom.pendingSense == logicalBlockOutOfRange)
+
+        // The following full REQUEST SENSE still reports it.
+        let result = rom.execute(command: requestSense(allocationLength: 18), outData: [])
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("REQUEST SENSE must return data, got \(result)")
+            return
+        }
+        #expect(bytes[12] == 0x21)
     }
 
     // MARK: GET EVENT STATUS NOTIFICATION

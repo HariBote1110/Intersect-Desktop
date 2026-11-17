@@ -200,6 +200,22 @@ struct USBKeyboardTests {
         #expect(keyboard.stringDescriptor(1, language: 0x0407) == nil)
     }
 
+    /// The LANGID list of index 0 is not language-specific: it must answer for
+    /// any wIndex (USB 2.0 §9.6.7).
+    @Test("String descriptor zero answers for any language index")
+    func languageListIgnoresTheIndex() {
+        let keyboard = USBKeyboard()
+        #expect(keyboard.stringDescriptor(0, language: 0x0000) == [0x04, 0x03, 0x09, 0x04])
+        #expect(keyboard.stringDescriptor(0, language: 0x0407) == [0x04, 0x03, 0x09, 0x04])
+
+        let response = keyboard.controlTransfer(
+            setup: keyboardGetDescriptor(0x0300, index: 0x0000),
+            dataOut: [],
+            dataInCapacity: 255
+        )
+        #expect(response == .dataIn([0x04, 0x03, 0x09, 0x04]))
+    }
+
     @Test("String descriptors are served through GET_DESCRIPTOR as well")
     func stringDescriptorRequest() {
         let keyboard = USBKeyboard()
@@ -270,7 +286,7 @@ struct USBKeyboardTests {
         #expect(invalid == .stall)
     }
 
-    @Test("GET_STATUS returns two zero bytes for the device and the interface")
+    @Test("GET_STATUS returns two zero bytes for the interface")
     func getStatusRequests() {
         let keyboard = USBKeyboard()
 
@@ -283,6 +299,39 @@ struct USBKeyboardTests {
             setup: keyboardRequest(0x81, 0x00, index: 0, length: 2), dataOut: [], dataInCapacity: 2
         )
         #expect(interface == .dataIn([0x00, 0x00]))
+    }
+
+    /// DEVICE_REMOTE_WAKEUP (feature selector 1) is reflected in bit 1 of the
+    /// device's GET_STATUS until CLEAR_FEATURE turns it off again.
+    @Test("GET_STATUS reflects DEVICE_REMOTE_WAKEUP")
+    func remoteWakeupStatus() {
+        let keyboard = USBKeyboard()
+
+        let set = keyboard.controlTransfer(
+            setup: keyboardRequest(0x00, 0x03, value: 0x0001), dataOut: [], dataInCapacity: 0
+        )
+        #expect(set == .none)
+
+        let armed = keyboard.controlTransfer(
+            setup: keyboardRequest(0x80, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+        )
+        #expect(armed == .dataIn([0x02, 0x00]))
+
+        // The interface status is unaffected by a device feature.
+        let interface = keyboard.controlTransfer(
+            setup: keyboardRequest(0x81, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+        )
+        #expect(interface == .dataIn([0x00, 0x00]))
+
+        let clear = keyboard.controlTransfer(
+            setup: keyboardRequest(0x00, 0x01, value: 0x0001), dataOut: [], dataInCapacity: 0
+        )
+        #expect(clear == .none)
+
+        let disarmed = keyboard.controlTransfer(
+            setup: keyboardRequest(0x80, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+        )
+        #expect(disarmed == .dataIn([0x00, 0x00]))
     }
 
     @Test("SET_ADDRESS and SET_FEATURE are accepted without a data stage")
@@ -562,6 +611,9 @@ struct USBKeyboardTests {
         _ = keyboard.controlTransfer(
             setup: keyboardRequest(0x00, 0x09, value: 1), dataOut: [], dataInCapacity: 0
         )
+        _ = keyboard.controlTransfer(
+            setup: keyboardRequest(0x00, 0x03, value: 0x0001), dataOut: [], dataInCapacity: 0
+        )
 
         keyboard.reset()
 
@@ -576,6 +628,12 @@ struct USBKeyboardTests {
             setup: keyboardRequest(0x80, 0x08, length: 1), dataOut: [], dataInCapacity: 1
         )
         #expect(configuration == .dataIn([0x00]))
+
+        // A remote-wakeup arm does not survive the reset either.
+        let status = keyboard.controlTransfer(
+            setup: keyboardRequest(0x80, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+        )
+        #expect(status == .dataIn([0x00, 0x00]))
 
         // A press after the reset starts from an empty state again.
         keyboard.keyDown(usage: 0x04)

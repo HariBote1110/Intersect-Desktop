@@ -257,6 +257,21 @@ struct USBTabletTests {
         #expect(tablet.stringDescriptor(2, language: 0x0404) == nil)
     }
 
+    /// The LANGID list of index 0 is not language-specific (USB 2.0 §9.6.7).
+    @Test("String descriptor zero answers for any language index")
+    func languageListIgnoresTheIndex() {
+        let tablet = USBTablet()
+        #expect(tablet.stringDescriptor(0, language: 0x0000) == [0x04, 0x03, 0x09, 0x04])
+        #expect(tablet.stringDescriptor(0, language: 0x0404) == [0x04, 0x03, 0x09, 0x04])
+
+        let response = tablet.controlTransfer(
+            setup: tabletGetDescriptor(0x0300, index: 0x0000),
+            dataOut: [],
+            dataInCapacity: 255
+        )
+        #expect(response == .dataIn([0x04, 0x03, 0x09, 0x04]))
+    }
+
     @Test("GET_DESCRIPTOR serves the device and configuration descriptors")
     func getDescriptorRequests() {
         let tablet = USBTablet()
@@ -309,7 +324,7 @@ struct USBTabletTests {
         )
     }
 
-    @Test("GET_STATUS returns two zero bytes for the device and the interface")
+    @Test("GET_STATUS returns two zero bytes for the interface")
     func getStatusRequests() {
         let tablet = USBTablet()
         #expect(
@@ -320,6 +335,34 @@ struct USBTabletTests {
         #expect(
             tablet.controlTransfer(
                 setup: tabletRequest(0x81, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+            ) == .dataIn([0x00, 0x00])
+        )
+    }
+
+    /// DEVICE_REMOTE_WAKEUP (feature selector 1) shows up in bit 1 of the
+    /// device's GET_STATUS until CLEAR_FEATURE turns it off again.
+    @Test("GET_STATUS reflects DEVICE_REMOTE_WAKEUP")
+    func remoteWakeupStatus() {
+        let tablet = USBTablet()
+
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x00, 0x03, value: 0x0001), dataOut: [], dataInCapacity: 0
+            ) == .none
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x80, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+            ) == .dataIn([0x02, 0x00])
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x00, 0x01, value: 0x0001), dataOut: [], dataInCapacity: 0
+            ) == .none
+        )
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x80, 0x00, length: 2), dataOut: [], dataInCapacity: 2
             ) == .dataIn([0x00, 0x00])
         )
     }
@@ -366,6 +409,14 @@ struct USBTabletTests {
         #expect(
             tablet.endpointIn(address: 0x81)
                 == .data(tabletReport(x: 32_767, y: 32_767, buttons: 0, wheel: 127))
+        )
+
+        // The descriptor's logical range for the wheel is -127...127, so the
+        // Int8 minimum is clamped to -127 rather than sent out of range.
+        tablet.pointerMove(x: 0, y: 0, buttons: 0, wheel: Int8.min)
+        #expect(
+            tablet.endpointIn(address: 0x81)
+                == .data(tabletReport(x: 0, y: 0, buttons: 0, wheel: -127))
         )
     }
 
@@ -498,6 +549,28 @@ struct USBTabletTests {
         #expect(response == .dataAccepted(count: 1))
     }
 
+    /// The report descriptor defines an input report only, so GET_REPORT of an
+    /// output or feature report stalls.
+    @Test("GET_REPORT of a non-input report type stalls")
+    func getReportOfANonInputTypeStalls() {
+        let tablet = USBTablet()
+        for type: UInt16 in [0x0200, 0x0300] {
+            let response = tablet.controlTransfer(
+                setup: tabletRequest(0xA1, 0x01, value: type, length: 8),
+                dataOut: [],
+                dataInCapacity: 8
+            )
+            #expect(response == .stall, "report type \(type >> 8)")
+        }
+        // The input report still answers.
+        let input = tablet.controlTransfer(
+            setup: tabletRequest(0xA1, 0x01, value: 0x0100, length: 8),
+            dataOut: [],
+            dataInCapacity: 8
+        )
+        #expect(input == .dataIn([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+    }
+
     @Test("SET_IDLE and GET_IDLE latch the duration")
     func idleRequests() {
         let tablet = USBTablet()
@@ -548,10 +621,19 @@ struct USBTabletTests {
         _ = tablet.controlTransfer(
             setup: tabletRequest(0x00, 0x09, value: 1), dataOut: [], dataInCapacity: 0
         )
+        _ = tablet.controlTransfer(
+            setup: tabletRequest(0x00, 0x03, value: 0x0001), dataOut: [], dataInCapacity: 0
+        )
 
         tablet.reset()
 
         #expect(tablet.endpointIn(address: 0x81) == .noData)
+        // The remote-wakeup arm does not survive the reset.
+        #expect(
+            tablet.controlTransfer(
+                setup: tabletRequest(0x80, 0x00, length: 2), dataOut: [], dataInCapacity: 2
+            ) == .dataIn([0x00, 0x00])
+        )
         #expect(
             tablet.controlTransfer(
                 setup: tabletRequest(0xA1, 0x03, length: 1), dataOut: [], dataInCapacity: 1
