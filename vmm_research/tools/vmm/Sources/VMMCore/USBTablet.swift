@@ -148,6 +148,7 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         state.configuration = 0
         state.protocolValue = 0
         state.idleDuration = 0
+        state.remoteWakeup = false
         queue = []
         lastReport = USBTablet.makeReport(x: 0, y: 0, buttons: 0, wheel: 0)
         lastButtons = 0
@@ -164,18 +165,22 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
     // MARK: - Host input
 
     /// Queues one pointer report. `x` and `y` are clamped to 0...32767 and
-    /// `wheel` to -128...127 (it is already an `Int8`). Buttons are simple
-    /// on/off bits; only bits 0...2 have a meaning in the report.
+    /// `wheel` to -127...127, the logical range the report descriptor declares.
+    /// Buttons are simple on/off bits; only bits 0...2 have a meaning in the
+    /// report.
     ///
     /// A pure motion report (same buttons as the newest queued report, wheel 0)
     /// replaces that report instead of appending, so fast pointer motion does
     /// not overflow the queue. A button or wheel change is always appended.
     public func pointerMove(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8) {
+        // The descriptor's wheel range is -127...127, one less than Int8 can
+        // hold at the bottom, so clamp it before it reaches the report.
+        let clampedWheel = max(wheel, -127)
         let report = USBTablet.makeReport(
             x: min(x, USBTablet.maximumCoordinate),
             y: min(y, USBTablet.maximumCoordinate),
             buttons: buttons & 0x07,
-            wheel: wheel
+            wheel: clampedWheel
         )
 
         var callback: (@Sendable (USBDevice) -> Void)?
@@ -188,7 +193,7 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
 
         let wasEmpty = queue.isEmpty
         if !wasEmpty,
-           wheel == 0,
+           clampedWheel == 0,
            lastWheel == 0,
            (buttons & 0x07) == lastButtons {
             queue[queue.index(before: queue.endIndex)] = report
@@ -201,7 +206,7 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
 
         lastReport = report
         lastButtons = buttons & 0x07
-        lastWheel = wheel
+        lastWheel = clampedWheel
 
         if wasEmpty {
             callback = dataReady

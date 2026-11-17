@@ -27,6 +27,9 @@ struct HIDControlState {
     var idleDuration: UInt8 = 0
     /// Last output report byte (the keyboard's LED bitmap).
     var leds: UInt8 = 0
+    /// DEVICE_REMOTE_WAKEUP armed through SET_FEATURE, reported in bit 1 of the
+    /// device's GET_STATUS and cleared by CLEAR_FEATURE or a bus reset.
+    var remoteWakeup = false
 
     /// The nine-byte HID descriptor taken out of the configuration bundle.
     var hidDescriptor: [UInt8] {
@@ -60,12 +63,23 @@ struct HIDControlState {
     private mutating func respondToStandard(_ setup: USBSetup) -> USBControlResponse {
         switch setup.request {
         case 0x00: // GET_STATUS
-            return .dataIn([0x00, 0x00])
+            // Bit 1 is Remote Wakeup, but only for the device recipient: the
+            // interface and endpoint selectors have no such bit.
+            let status: UInt8 = setup.recipient == 0 && remoteWakeup ? 0x02 : 0x00
+            return .dataIn([status, 0x00])
 
-        case 0x01: // CLEAR_FEATURE: endpoint halt and remote wakeup are no-ops
+        case 0x01: // CLEAR_FEATURE
+            // DEVICE_REMOTE_WAKEUP (selector 1) disarms; a halted endpoint is
+            // already clear because nothing here sets a halt.
+            if setup.recipient == 0 && setup.value == 0x0001 {
+                remoteWakeup = false
+            }
             return .none
 
         case 0x03: // SET_FEATURE
+            if setup.recipient == 0 && setup.value == 0x0001 {
+                remoteWakeup = true
+            }
             return .none
 
         case 0x05: // SET_ADDRESS: the controller owns the address
@@ -95,11 +109,12 @@ struct HIDControlState {
         switch setup.request {
         case 0x01: // GET_REPORT
             // The high byte of wValue is the report type: 1 = input,
-            // 2 = output, 3 = feature. Only these two exist.
+            // 2 = output, 3 = feature. An output report (the keyboard's LED
+            // byte) exists only on the keyboard.
             switch setup.value >> 8 {
             case 0x01:
                 return .dataIn(inputReport)
-            case 0x02:
+            case 0x02 where storesOutputReport:
                 return .dataIn([leds])
             default:
                 return .stall
@@ -160,12 +175,15 @@ struct HIDControlState {
         }
     }
 
-    /// Language 0x0409 strings at indices 0 (language list), 1, 2 and 3.
+    /// Language 0x0409 strings at indices 1, 2 and 3, plus the language list at
+    /// index 0 (which is not language dependent, USB 2.0 §9.6.7).
     func stringDescriptor(index: UInt8, language: UInt16) -> [UInt8]? {
+        // Index 0 is the LANGID list itself: it must answer for any wIndex.
+        if index == 0 {
+            return [0x04, 0x03, 0x09, 0x04]
+        }
         guard language == 0x0409 else { return nil }
         switch index {
-        case 0:
-            return [0x04, 0x03, 0x09, 0x04]
         case 1:
             return HIDControlState.utf16Descriptor(manufacturer)
         case 2:
@@ -305,6 +323,7 @@ public final class USBKeyboard: USBDevice, @unchecked Sendable {
         state.protocolValue = 0
         state.idleDuration = 0
         state.leds = 0
+        state.remoteWakeup = false
         modifiers = 0
         heldKeys = []
         queue = []

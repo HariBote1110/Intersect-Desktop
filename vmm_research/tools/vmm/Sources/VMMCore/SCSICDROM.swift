@@ -48,8 +48,11 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         static let readTOC: UInt8 = 0x43
         static let getConfiguration: UInt8 = 0x46
         static let getEventStatusNotification: UInt8 = 0x4A
+        static let readDiscInformation: UInt8 = 0x51
+        static let readTrackInformation: UInt8 = 0x52
         static let modeSense10: UInt8 = 0x5A
         static let read12: UInt8 = 0xA8
+        static let setCDSpeed: UInt8 = 0xBB
     }
 
     private enum Sense {
@@ -133,7 +136,7 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         case Opcode.testUnitReady:
             return completeStatus()
         case Opcode.requestSense:
-            return success(senseData())
+            return requestSense(command)
         case Opcode.inquiry:
             return inquiry(command)
         case Opcode.readCapacity10:
@@ -146,9 +149,13 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
             return getConfiguration(command)
         case Opcode.readTOC:
             return readTOC(command)
+        case Opcode.readDiscInformation:
+            return readDiscInformation(command)
+        case Opcode.readTrackInformation:
+            return readTrackInformation(command)
         case Opcode.getEventStatusNotification:
             return getEventStatus(command)
-        case Opcode.preventAllowRemoval, Opcode.startStopUnit:
+        case Opcode.preventAllowRemoval, Opcode.startStopUnit, Opcode.setCDSpeed:
             return completeStatus()
         case Opcode.read10:
             return read(command, lbaOffset: 2, blocksOffset: 7, blocksLength: 2)
@@ -167,9 +174,13 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
 
     /// A GOOD completion: clears the sense, then answers with the payload (which
     /// is already truncated to the allocation length by the caller).
+    ///
+    /// A payload that the allocation length truncated away to nothing means
+    /// "no data stage" (SPC-3: a zero allocation length is not an error); an
+    /// empty `.dataIn` would be a phase error at the BOT layer.
     private func success(_ data: [UInt8]) -> BOTMediaResult {
         pendingSense = Sense.noSense
-        return .dataIn(data)
+        return data.isEmpty ? .status(phase: Sense.noSense) : .dataIn(data)
     }
 
     /// A GOOD completion with no data phase at all (TEST UNIT READY and the two
@@ -216,6 +227,10 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
                 return failure(Sense.invalidField)
             }
         } else {
+            // SPC-3 §6.4.1: without EVPD the page code field must be zero.
+            guard page == 0 else {
+                return failure(Sense.invalidField)
+            }
             var standard = [UInt8](repeating: 0, count: Inquiry.standardLength)
             standard[0] = Inquiry.peripheralDeviceType
             // RMB: removable medium.
@@ -261,7 +276,8 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         if pageControl == 3 {
             return failure(Sense.savingNotSupported)
         }
-        guard pageCode == 0x2A else {
+        // Page 3Fh asks for every supported page; the only one here is 2Ah.
+        guard pageCode == 0x2A || pageCode == 0x3F else {
             return failure(Sense.invalidField)
         }
 
@@ -288,23 +304,63 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
 
     // MARK: - GET CONFIGURATION
 
+    /// The feature descriptors this drive has, in feature-code order
+    /// (MMC-6 §6.5.1: Profile List, Core, Removable Medium, Random Readable).
+    ///
+    /// Each descriptor: feature code (u16 BE), a byte with the version in bits
+    /// 5:2 plus Persistent (bit 1) and Current (bit 0), the additional length,
+    /// then the feature-specific payload.
+    private static let features: [[UInt8]] = [
+        // 0000h Profile List: version 0, persistent, current; one profile
+        // descriptor (CD-ROM, current).
+        [0x00, 0x00, 0x03, 0x04, 0x00, 0x08, 0x01, 0x00],
+        // 0001h Core: version 2, persistent, current; Physical Interface
+        // Standard = 00000008h (USB), DBE set (DeviceBusy Events supported).
+        [0x00, 0x01, 0x0B, 0x08, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00],
+        // 0003h Removable Medium: version 0, persistent, current; loading
+        // mechanism 001b (tray), Eject and Lock both supported.
+        [0x00, 0x03, 0x03, 0x04, 0x29, 0x00, 0x00, 0x00],
+        // 0010h Random Readable: version 0, current; block size 2048,
+        // blocking 1 block, PP clear.
+        [0x00, 0x10, 0x01, 0x08, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00],
+    ]
+
+    /// GET CONFIGURATION (MMC-6 §6.5.1.3). Byte 1 bits 1:0 are RT, bytes 2…3
+    /// the starting feature number:
+    /// - RT = 00b: every feature from the starting number upwards.
+    /// - RT = 01b: the same, restricted to current features (all of them here).
+    /// - RT = 10b: exactly the named feature, or the bare header if absent.
+    /// - RT = 11b: reserved.
     private func getConfiguration(_ command: [UInt8]) -> BOTMediaResult {
         let allocationLength = Int(Self.bigEndianUInt16(command, at: 7))
-        let profile = Self.bigEndian(UInt16(0x0008)) // CD-ROM
+        let reportType = byte(command, 1) & 0x03
+        let startFeature = Self.bigEndianUInt16(command, at: 2)
+
+        let selected: [[UInt8]]
+        switch reportType {
+        case 0:
+            selected = Self.features.filter { Self.featureCode($0) >= startFeature }
+        case 1:
+            // Every feature here is current, so this matches RT = 00b; the test
+            // is still made against the Current bit rather than assumed.
+            selected = Self.features.filter {
+                Self.featureCode($0) >= startFeature && Self.isCurrent($0)
+            }
+        case 2:
+            selected = Self.features.filter { Self.featureCode($0) == startFeature }
+        default:
+            return failure(Sense.invalidField)
+        }
 
         var data: [UInt8] = []
-        // Header: data length (filled in last), one reserved word, then the
-        // current profile (MMC-3 §5.3.2: eight bytes before the features).
+        // Header: data length (filled in last), two reserved bytes, then the
+        // current profile (CD-ROM, 0008h).
         data.append(contentsOf: [0, 0, 0, 0])
         data.append(contentsOf: [0, 0])
-        data.append(contentsOf: profile)
-        // Feature 0000h: the profile list, version 1, current, four bytes of
-        // payload.
-        data.append(contentsOf: [0x00, 0x00, 0x03, 0x04])
-        data.append(contentsOf: profile)
-        // Profile descriptor: profile number (u16 BE), then a byte whose bit 0
-        // is CurrentP, then a reserved byte (MMC-3 §5.3.2).
-        data.append(contentsOf: [0x01, 0x00])
+        data.append(contentsOf: Self.bigEndian(UInt16(0x0008)))
+        for feature in selected {
+            data.append(contentsOf: feature)
+        }
 
         let dataLength = UInt32(data.count - 4)
         data[0] = UInt8((dataLength >> 24) & 0xFF)
@@ -313,6 +369,17 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         data[3] = UInt8(dataLength & 0xFF)
 
         return success(Self.truncate(data, to: allocationLength))
+    }
+
+    /// The feature code of a feature descriptor, from its first two bytes.
+    private static func featureCode(_ descriptor: [UInt8]) -> UInt16 {
+        (UInt16(descriptor[0]) << 8) | UInt16(descriptor[1])
+    }
+
+    /// Whether a feature descriptor has its Current bit (bit 0 of the third
+    /// byte) set.
+    private static func isCurrent(_ descriptor: [UInt8]) -> Bool {
+        descriptor.count > 2 && descriptor[2] & 0x01 != 0
     }
 
     // MARK: - READ TOC
@@ -328,25 +395,22 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         }
 
         let capacity = sectorCount
-        // Track 0 and 0xAA (lead-out) are the only descriptors of a single
-        // data track starting at LBA 0.
-        let descriptorTrack: UInt8
-        let start: UInt32
+        // A single data track starts at LBA 0 and the lead-out at the sector
+        // count. Track 0 and 1 both ask for the whole table, which on a
+        // one-track disc is the track descriptor plus the lead-out (MMC-6
+        // §6.3.3); Track AAh asks for the lead-out alone.
+        var descriptors: [UInt8] = []
         if track == 0xAA {
-            descriptorTrack = 0xAA
-            start = capacity
+            descriptors.append(contentsOf: Self.tocDescriptor(track: 0xAA, start: capacity, msf: msf))
         } else if track == 0 || track == 1 {
-            descriptorTrack = 1
-            start = 0
+            descriptors.append(contentsOf: Self.tocDescriptor(track: 1, start: 0, msf: msf))
+            descriptors.append(contentsOf: Self.tocDescriptor(track: 0xAA, start: capacity, msf: msf))
         } else {
             return failure(Sense.invalidField)
         }
 
         var data: [UInt8] = [0, 0, 0x01, 0x01]
-        // Descriptor: reserved, ADR 1 with the control nibble 4 (data track),
-        // track number, reserved, then the start address.
-        data.append(contentsOf: [0x00, 0x14, descriptorTrack, 0x00])
-        data.append(contentsOf: address(start, msf: msf))
+        data.append(contentsOf: descriptors)
 
         let dataLength = UInt16(data.count - 2)
         data[0] = UInt8(dataLength >> 8)
@@ -355,9 +419,20 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         return success(Self.truncate(data, to: allocationLength))
     }
 
+    /// One READ TOC descriptor: reserved, ADR 1 with the control nibble 4
+    /// (data track), track number, reserved, then the start address.
+    private static func tocDescriptor(track: UInt8, start: UInt32, msf: Bool) -> [UInt8] {
+        var bytes: [UInt8] = [0x00, 0x14, track, 0x00]
+        bytes.append(contentsOf: address(start, msf: msf))
+        return bytes
+    }
+
     /// LBA form (four big-endian bytes) or the MSF form (a reserved byte then
     /// minute, second, frame) of a track start address.
-    private func address(_ lba: UInt32, msf: Bool) -> [UInt8] {
+    ///
+    /// The MSF fields stay plain binary, matching QEMU's `lba_to_msf`: the
+    /// byte values are 0...99 rather than BCD.
+    private static func address(_ lba: UInt32, msf: Bool) -> [UInt8] {
         guard msf else { return Self.bigEndian(lba) }
         // Two seconds of lead-in precede LBA 0 in the MSF form.
         let frames = UInt64(lba) + 150
@@ -365,6 +440,87 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         let seconds = UInt8((frames / 75) % 60)
         let frame = UInt8(frames % 75)
         return [0x00, minutes, seconds, frame]
+    }
+
+    // MARK: - READ DISC INFORMATION
+
+    /// The 34-byte disc information block of one complete session (MMC-6
+    /// §6.23): data length 0x0020, disc status 10b (complete), last session
+    /// state 11b (complete), one session holding track 1, an unknown last
+    /// possible lead-out start (FFFFFFFFh).
+    private func readDiscInformation(_ command: [UInt8]) -> BOTMediaResult {
+        let allocationLength = Int(Self.bigEndianUInt16(command, at: 7))
+        let dataType = byte(command, 1) & 0x07
+        guard dataType == 0 else {
+            return failure(Sense.invalidField)
+        }
+
+        var data = [UInt8](repeating: 0, count: 34)
+        data[0] = 0x00
+        data[1] = 0x20
+        // Disc status (bits 1:0) = 10b complete, last session state (bits 3:2)
+        // = 11b complete, Erasable (bit 4) clear and data type 0.
+        data[2] = 0x0E
+        data[3] = 0x01 // number of the first track on the disc
+        data[4] = 0x01 // number of sessions
+        data[5] = 0x01 // first track number in the last session
+        data[6] = 0x01 // last track number in the last session
+        // data[7]: DID_V/DBC_V/URU/DAC_V and the MRW status stay clear.
+        // data[8]: disc type 00h.
+        // Last possible lead-out start at bytes 20…23, unknown.
+        data[20] = 0xFF
+        data[21] = 0xFF
+        data[22] = 0xFF
+        data[23] = 0xFF
+
+        return success(Self.truncate(data, to: allocationLength))
+    }
+
+    // MARK: - READ TRACK INFORMATION
+
+    /// The 36-byte track information block (MMC-6 §6.31) of the only track on
+    /// the disc. Address type 01b names the track, 00b an LBA inside it.
+    private func readTrackInformation(_ command: [UInt8]) -> BOTMediaResult {
+        let allocationLength = Int(Self.bigEndianUInt16(command, at: 7))
+        let addressType = byte(command, 1) & 0x03
+        let address = Self.bigEndianUInt32(command, at: 2)
+
+        // Track 1 starts at LBA 0, so an LBA addresses it when it lies inside
+        // the medium.
+        let lastLBA = sectorCount - 1
+        switch addressType {
+        case 0x01:
+            guard address == 1 else {
+                return failure(Sense.lbaOutOfRange)
+            }
+        case 0x00:
+            guard address <= lastLBA else {
+                return failure(Sense.lbaOutOfRange)
+            }
+        default:
+            return failure(Sense.invalidField)
+        }
+
+        var data = [UInt8](repeating: 0, count: 36)
+        data[0] = 0x00
+        data[1] = 0x22
+        data[2] = 0x01 // track number
+        data[3] = 0x01 // session number
+        // data[4]: Copy, Damage, reserved and the RT/Blank/Packet/FP track
+        // status bits all clear.
+        data[5] = 0x04 // track mode 4: data, uninterrupted
+        data[6] = 0x01 // data mode 1: mode 1 data
+        // data[7]: NWA_V, LRA_V and the reserved bits stay clear because the
+        // disc is complete and the next writable address is meaningless.
+        // Track start address 0 at bytes 8…11 stays zero.
+        // Next writable address and free blocks stay zero.
+        // Track size: the whole image, at bytes 24…27.
+        data[24] = UInt8((sectorCount >> 24) & 0xFF)
+        data[25] = UInt8((sectorCount >> 16) & 0xFF)
+        data[26] = UInt8((sectorCount >> 8) & 0xFF)
+        data[27] = UInt8(sectorCount & 0xFF)
+
+        return success(Self.truncate(data, to: allocationLength))
     }
 
     // MARK: - GET EVENT STATUS NOTIFICATION
@@ -458,6 +614,17 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
     }
 
     // MARK: - REQUEST SENSE
+
+    /// REQUEST SENSE hands over the latched status and then clears it (SPC-3
+    /// §6.20). A zero allocation length means the host has no room for the
+    /// data, so the sense must stay latched for the next request.
+    private func requestSense(_ command: [UInt8]) -> BOTMediaResult {
+        let allocationLength = Int(byte(command, 4))
+        guard allocationLength > 0 else {
+            return .status(phase: Sense.noSense)
+        }
+        return success(Self.truncate(senseData(), to: allocationLength))
+    }
 
     /// The 18-byte fixed-format sense data of the latched status.
     private func senseData() -> [UInt8] {
