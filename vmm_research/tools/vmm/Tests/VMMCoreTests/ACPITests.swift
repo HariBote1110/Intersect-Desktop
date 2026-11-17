@@ -233,14 +233,14 @@ struct ACPITests {
 
     // MARK: - Table directory
 
-    @Test("The tables file holds XSDT, FADT, DSDT, MADT, GTDT, MCFG and SPCR, 8 byte aligned")
+    @Test("The tables file holds XSDT, FADT, DSDT, MADT, GTDT, MCFG, SPCR, IORT, PPTT and DBG2, 8 byte aligned")
     func tableDirectory() {
         for cpuCount in cpuCounts {
             let (files, _) = load(cpuCount: cpuCount)
             let directory = acpiTableDirectory(files.tables)
 
             #expect(directory.map(\.signature)
-                == ["XSDT", "FACP", "DSDT", "APIC", "GTDT", "MCFG", "SPCR"])
+                == ["XSDT", "FACP", "DSDT", "APIC", "GTDT", "MCFG", "SPCR", "IORT", "PPTT", "DBG2"])
             #expect(directory.first?.offset == 0)
 
             for table in directory {
@@ -279,7 +279,7 @@ struct ACPITests {
         }
     }
 
-    @Test("The XSDT lists the five address tables and leaves the DSDT to the FADT")
+    @Test("The XSDT lists the eight address tables and leaves the DSDT to the FADT")
     func xsdtEntries() throws {
         for cpuCount in cpuCounts {
             let (files, machine) = load(cpuCount: cpuCount)
@@ -288,11 +288,11 @@ struct ACPITests {
 
             #expect(xsdt.signature == "XSDT")
             #expect(xsdt.bytes[8] == 1)                  // revision
-            #expect(xsdt.bytes.count == 36 + 5 * 8)
+            #expect(xsdt.bytes.count == 36 + 8 * 8)
             #expect(dword(xsdt.bytes, 4) == UInt32(xsdt.bytes.count))
 
-            let expected = ["FACP", "APIC", "GTDT", "MCFG", "SPCR"]
-            let resolved = try (0..<5).map { index -> String in
+            let expected = ["FACP", "APIC", "GTDT", "MCFG", "SPCR", "IORT", "PPTT", "DBG2"]
+            let resolved = try (0..<8).map { index -> String in
                 let address = qword(xsdt.bytes, 36 + index * 8)
                 let table = try #require(machine.table(at: address))
                 let entry = try #require(directory.first { $0.signature == table.signature })
@@ -302,7 +302,7 @@ struct ACPITests {
             #expect(resolved == expected)
 
             let dsdt = try #require(directory.first { $0.signature == "DSDT" })
-            let addresses = (0..<5).map { qword(xsdt.bytes, 36 + $0 * 8) }
+            let addresses = (0..<8).map { qword(xsdt.bytes, 36 + $0 * 8) }
             #expect(!addresses.contains(LoaderSimulator.tablesBase + UInt64(dsdt.offset)))
         }
     }
@@ -527,6 +527,168 @@ struct ACPITests {
         #expect(dword(files.tables, offset + 54) == 40)
     }
 
+    // MARK: - IORT
+
+    @Test("The IORT is a revision 3 table with one root complex node and no ID mappings")
+    func iortFields() throws {
+        for cpuCount in cpuCounts {
+            let (files, machine) = load(cpuCount: cpuCount)
+            let directory = acpiTableDirectory(files.tables)
+            let offset = try #require(directory.first { $0.signature == "IORT" }).offset
+            let iort = try #require(machine.table(at: LoaderSimulator.tablesBase + UInt64(offset)))
+            let bytes = iort.bytes
+
+            // Header, then the node array. QEMU puts the first node at 48.
+            #expect(bytes.count == 84)
+            #expect(bytes[8] == 3)                       // revision
+            #expect(dword(bytes, 36) == 1)               // node count
+            #expect(dword(bytes, 40) == 48)              // node offset
+            #expect(dword(bytes, 44) == 0)               // reserved
+
+            // Table 17, root complex node.
+            #expect(bytes[48] == 0x02)                   // root complex
+            #expect(word(bytes, 49) == 36)               // node length
+            #expect(bytes[51] == 3)                      // node revision
+            #expect(dword(bytes, 52) == 0)               // identifier
+            #expect(dword(bytes, 56) == 0)               // no ID mappings
+            #expect(dword(bytes, 60) == 36)              // mapping array offset
+
+            // Table 14, memory access properties: fully coherent.
+            #expect(dword(bytes, 64) == 1)               // CCA
+            #expect(bytes[68] == 0)                      // allocation hints
+            #expect(word(bytes, 69) == 0)                // reserved
+            // Table 15, memory access flags: CCA, CPM and DACS.
+            #expect(bytes[71] == 0x3)
+            #expect(dword(bytes, 72) == 0)               // ATS not supported
+            #expect(dword(bytes, 76) == 0)               // PCI segment 0
+            #expect(bytes[80] == 64)                     // memory address size limit
+            #expect(bytes[81..<84].allSatisfy { $0 == 0 })  // reserved
+        }
+    }
+
+    @Test("The IORT is reachable from the XSDT and needs no loader pointer")
+    func iortFromXsdt() throws {
+        let (files, machine) = load(cpuCount: 2)
+        let xsdt = try rootTable(machine)
+        let signatures = try (0..<8).map { index -> String in
+            let address = qword(xsdt.bytes, 36 + index * 8)
+            return try #require(machine.table(at: address)).signature
+        }
+        #expect(signatures.contains("IORT"))
+        #expect(machine.pointers.allSatisfy { $0.size == 8 })
+        #expect(acpiTableDirectory(files.tables).filter { $0.signature == "IORT" }.count == 1)
+    }
+
+    // MARK: - PPTT
+
+    @Test("The PPTT is a revision 2 package with one leaf per vCPU and no caches")
+    func ppttFields() throws {
+        for cpuCount in cpuCounts {
+            let (files, machine) = load(cpuCount: cpuCount)
+            let directory = acpiTableDirectory(files.tables)
+            let offset = try #require(directory.first { $0.signature == "PPTT" }).offset
+            let pptt = try #require(machine.table(at: LoaderSimulator.tablesBase + UInt64(offset)))
+            let bytes = pptt.bytes
+
+            // Header, one physical package node, then one leaf per CPU.
+            #expect(bytes.count == 36 + 20 + cpuCount * 20)
+            #expect(bytes[8] == 2)                       // revision
+
+            // The package node: physical package and identical implementation.
+            #expect(bytes[36] == 0)                      // processor hierarchy node
+            #expect(bytes[37] == 20)                     // node length
+            #expect(word(bytes, 38) == 0)                // reserved
+            #expect(dword(bytes, 40) == 0x11)            // physical package | identical
+            #expect(dword(bytes, 44) == 0)               // no parent
+            #expect(dword(bytes, 48) == 0)               // processor ID unused
+            #expect(dword(bytes, 52) == 0)               // no private resources
+
+            var leafOffset = 56
+            for index in 0..<cpuCount {
+                #expect(bytes[leafOffset] == 0)          // processor hierarchy node
+                #expect(bytes[leafOffset + 1] == 20)
+                #expect(word(bytes, leafOffset + 2) == 0)
+                // ACPI processor ID valid | leaf, but not a thread.
+                #expect(dword(bytes, leafOffset + 4) == 0x0A)
+                #expect(dword(bytes, leafOffset + 8) == 36)          // parent: package
+                #expect(dword(bytes, leafOffset + 12) == UInt32(index))  // ACPI processor ID
+                #expect(dword(bytes, leafOffset + 16) == 0)          // no private resources
+                leafOffset += 20
+                #expect(leafOffset <= bytes.count)
+            }
+            #expect(leafOffset == bytes.count)
+        }
+    }
+
+    @Test("Every PPTT leaf's ACPI processor ID matches the MADT GICC UID")
+    func ppttIdsMatchMadt() throws {
+        for cpuCount in cpuCounts {
+            let (files, machine) = load(cpuCount: cpuCount)
+            let directory = acpiTableDirectory(files.tables)
+
+            let madtOffset = try #require(directory.first { $0.signature == "APIC" }).offset
+            let ppttOffset = try #require(directory.first { $0.signature == "PPTT" }).offset
+
+            let giccUIDs = (0..<cpuCount).map {
+                dword(files.tables, madtOffset + 44 + $0 * 80 + 8)
+            }
+            let leaves = (0..<cpuCount).map {
+                dword(files.tables, ppttOffset + 56 + $0 * 20 + 12)
+            }
+            #expect(leaves == giccUIDs)
+            #expect(giccUIDs == (0..<cpuCount).map { UInt32($0) })
+        }
+    }
+
+    // MARK: - DBG2
+
+    @Test("The DBG2 describes the PL011 as a 4 KiB 32 bit serial port")
+    func dbg2Fields() throws {
+        for cpuCount in cpuCounts {
+            let (files, machine) = load(cpuCount: cpuCount)
+            let directory = acpiTableDirectory(files.tables)
+            let offset = try #require(directory.first { $0.signature == "DBG2" }).offset
+            let dbg2 = try #require(machine.table(at: LoaderSimulator.tablesBase + UInt64(offset)))
+            let bytes = dbg2.bytes
+
+            // Header, then one debug device info structure at 44.
+            #expect(bytes.count == 87)
+            #expect(bytes[8] == 0)                       // revision
+            #expect(dword(bytes, 36) == 44)              // info offset
+            #expect(dword(bytes, 40) == 1)               // info count
+
+            #expect(bytes[44] == 0)                      // device revision
+            #expect(word(bytes, 45) == 43)               // device length
+            #expect(bytes[47] == 1)                      // one base address register
+            #expect(word(bytes, 48) == 5)                // namespace length
+            #expect(word(bytes, 50) == 38)               // namespace offset
+            #expect(word(bytes, 52) == 0)                // no OEM data
+            #expect(word(bytes, 54) == 0)
+            #expect(word(bytes, 56) == 0x8000)           // serial port
+            #expect(word(bytes, 58) == 0x0003)           // ARM PL011
+            #expect(word(bytes, 60) == 0)                // reserved
+            #expect(word(bytes, 62) == 22)               // base address offset
+            #expect(word(bytes, 64) == 34)               // address size offset
+
+            // Generic address structure: system memory, 32 bit, byte access.
+            #expect(bytes[66] == 0)
+            #expect(bytes[67] == 32)
+            #expect(bytes[68] == 0)
+            #expect(bytes[69] == 3)
+            #expect(qword(bytes, 70) == 0x0900_0000)
+            #expect(dword(bytes, 78) == 4096)            // 4 KiB
+            #expect(text(bytes, 82, 4) == "COM0")
+            #expect(bytes[86] == 0)                      // NUL terminator
+        }
+    }
+
+    @Test("The DBG2 follows the platform's UART base")
+    func dbg2FollowsPlatform() throws {
+        let files = buildACPI(ACPIPlatform(cpuCount: 1, uartBase: 0x0910_0000))
+        let offset = acpiTableDirectory(files.tables).first { $0.signature == "DBG2" }!.offset
+        #expect(qword(files.tables, offset + 70) == 0x0910_0000)
+    }
+
     // MARK: - Checksums
 
     @Test("The loader's checksums make every table and the RSDP sum to zero")
@@ -589,11 +751,12 @@ struct ACPITests {
             let xsdt = directory.first { $0.signature == "XSDT" }!
             let fadt = directory.first { $0.signature == "FACP" }!
 
-            // The RSDP's XSDT address, then the five XSDT entries, then X_DSDT.
-            let expectedOffsets: [UInt32] = [24, 36, 44, 52, 60, 68, UInt32(fadt.offset + 140)]
+            // The RSDP's XSDT address, then the eight XSDT entries, then X_DSDT.
+            let expectedOffsets: [UInt32] = [24, 36, 44, 52, 60, 68, 76, 84, 92,
+                                             UInt32(fadt.offset + 140)]
             #expect(pointers.map(\.offset) == expectedOffsets)
             #expect(pointers.allSatisfy { $0.file == "etc/acpi/rsdp" || $0.file == "etc/acpi/tables" })
-            #expect(xsdt.length == 76)
+            #expect(xsdt.length == 100)
         }
     }
 
