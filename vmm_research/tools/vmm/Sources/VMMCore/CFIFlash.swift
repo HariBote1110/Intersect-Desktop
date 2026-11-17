@@ -61,10 +61,22 @@ public final class CFIFlash: @unchecked Sendable {
     /// Largest buffered programme accepted; far above what edk2 writes.
     private static let maximumBufferedWords = 0x1000
 
+    /// Mapping granularity of the host memory: one page is 16 KiB.
+    private static let pageSize = 16 * 1024
+
     private let lock = NSLock()
     private let windowSize: UInt64
-    private var backing: [UInt8]
+    /// Number of bytes the device holds, as given to `init(contents:windowSize:)`.
+    private let contentCount: Int
+    /// Page aligned host memory holding the contents; the tail of the last page
+    /// reads as 0xFF. At least one page is allocated so the pointer is always
+    /// valid, even for empty contents.
+    private let storage: UnsafeMutableRawPointer
+    /// Bytes allocated at `storage`.
+    private let storageSize: Int
     private var state: State = .readMode
+    /// The read-array mode last reported to `onReadArrayModeChange`.
+    private var reportedReadArrayMode = true
 
     /// Creates a flash model.
     /// - Parameters:
@@ -73,18 +85,58 @@ public final class CFIFlash: @unchecked Sendable {
     ///   - windowSize: size of the MMIO window, which must be at least
     ///     `contents.count`.
     public init(contents: [UInt8], windowSize: UInt64) {
-        self.backing = contents
         self.windowSize = windowSize
+        self.contentCount = contents.count
+        let mapped = Self.roundedUpToPage(contents.count)
+        self.storageSize = max(mapped, Self.pageSize)
+        self.storage = UnsafeMutableRawPointer.allocate(
+            byteCount: storageSize, alignment: Self.pageSize
+        )
+        storage.initializeMemory(as: UInt8.self, repeating: 0xFF, count: storageSize)
+        if !contents.isEmpty {
+            contents.withUnsafeBytes { source in
+                storage.copyMemory(from: source.baseAddress!, byteCount: contents.count)
+            }
+        }
+    }
+
+    deinit {
+        storage.deallocate()
     }
 
     /// Receives a warning for every unexpected command or access.
     public var onWarning: ((String) -> Void)?
 
+    /// Receives the new read-array mode whenever the model enters or leaves it.
+    /// Called after the lock has been released, so it may read the model. The
+    /// initial state is not reported.
+    public var onReadArrayModeChange: ((Bool) -> Void)?
+
     /// The current contents, `contents.count` bytes long.
     public var contents: [UInt8] {
         lock.lock()
         defer { lock.unlock() }
-        return backing
+        return (0..<contentCount).map { byte(at: $0) }
+    }
+
+    /// Page aligned host memory whose first `contents.count` bytes are the
+    /// contents; the rest of `mappableSize` reads as 0xFF. Valid for the
+    /// lifetime of the model and updated in place by writes.
+    public var mappablePointer: UnsafeMutableRawPointer {
+        storage
+    }
+
+    /// `contents.count` rounded up to a multiple of 16 KiB. Zero when the
+    /// contents are empty.
+    public var mappableSize: Int {
+        Self.roundedUpToPage(contentCount)
+    }
+
+    /// Whether the part is in read-array mode, where reads see the contents.
+    public var isInReadArrayMode: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return readArrayMode
     }
 
     // MARK: - Bus access
@@ -94,8 +146,19 @@ public final class CFIFlash: @unchecked Sendable {
     /// contents read as 0xFF.
     public func read(offset: UInt64, size: Int) -> UInt64 {
         lock.lock()
-        defer { lock.unlock() }
 
+        let value = readLocked(offset: offset, size: size)
+        let transition = takeReadArrayModeChange()
+
+        lock.unlock()
+
+        if let transition {
+            onReadArrayModeChange?(transition)
+        }
+        return value
+    }
+
+    private func readLocked(offset: UInt64, size: Int) -> UInt64 {
         switch state {
         case .awaitingStatusRead:
             state = .readMode
@@ -115,8 +178,8 @@ public final class CFIFlash: @unchecked Sendable {
         for index in 0..<max(size, 0) {
             let position = offset &+ UInt64(index)
             let byte: UInt8
-            if position < windowSize, position < UInt64(backing.count) {
-                byte = backing[Int(position)]
+            if position < windowSize, position < UInt64(contentCount) {
+                byte = self.byte(at: Int(position))
             } else {
                 byte = 0xFF
             }
@@ -142,15 +205,49 @@ public final class CFIFlash: @unchecked Sendable {
         lock.lock()
         changed = writeLocked(offset: offset, size: size, value: value, warning: &warning)
         let handler = onWarning
+        let transition = takeReadArrayModeChange()
         lock.unlock()
 
         if let warning {
             handler?(warning)
         }
+        if let transition {
+            onReadArrayModeChange?(transition)
+        }
         return changed
     }
 
     // MARK: - Locked helpers
+
+    /// The byte at `position`, which must be within `contents.count`.
+    private func byte(at position: Int) -> UInt8 {
+        storage.load(fromByteOffset: position, as: UInt8.self)
+    }
+
+    private func store(_ byte: UInt8, at position: Int) {
+        storage.storeBytes(of: byte, toByteOffset: position, as: UInt8.self)
+    }
+
+    /// Whether the part currently answers reads from the array.
+    private var readArrayMode: Bool {
+        if case .readMode = state { return true }
+        return false
+    }
+
+    /// Returns the mode to report, or `nil` when it has not changed since the
+    /// last report. Must be called with the lock held, and the result reported
+    /// after the lock has been released.
+    private func takeReadArrayModeChange() -> Bool? {
+        let mode = readArrayMode
+        guard mode != reportedReadArrayMode else { return nil }
+        reportedReadArrayMode = mode
+        return mode
+    }
+
+    private static func roundedUpToPage(_ count: Int) -> Int {
+        let page = pageSize
+        return (count + page - 1) / page * page
+    }
 
     private func writeLocked(
         offset: UInt64, size: Int, value: UInt64, warning: inout String?
@@ -273,7 +370,7 @@ public final class CFIFlash: @unchecked Sendable {
     /// ANDs the low bytes of `value` into the contents at `base`. Returns the
     /// span of the write when any byte changed.
     private func applyAND(base: UInt64, size: Int, value: UInt64) -> Range<Int>? {
-        let limit = Int(min(windowSize, UInt64(backing.count)))
+        let limit = Int(min(windowSize, UInt64(contentCount)))
         let start = Int(min(base, UInt64(limit)))
         let end = min(start + size, limit)
         guard start < end else { return nil }
@@ -281,9 +378,9 @@ public final class CFIFlash: @unchecked Sendable {
         var changed = false
         for position in start..<end {
             let data = UInt8(truncatingIfNeeded: value >> (8 * (position - start)))
-            let programmed = backing[position] & data
-            if programmed != backing[position] {
-                backing[position] = programmed
+            let programmed = byte(at: position) & data
+            if programmed != byte(at: position) {
+                store(programmed, at: position)
                 changed = true
             }
         }
@@ -294,7 +391,7 @@ public final class CFIFlash: @unchecked Sendable {
     /// ANDs the collected words into the contents at `base`. Returns the span
     /// of the write when any byte changed.
     private func commitBuffered(base: UInt64, words: [UInt32]) -> Range<Int>? {
-        let limit = Int(min(windowSize, UInt64(backing.count)))
+        let limit = Int(min(windowSize, UInt64(contentCount)))
         let start = Int(min(base, UInt64(limit)))
         let end = min(start + 4 * words.count, limit)
         guard start < end else { return nil }
@@ -303,9 +400,9 @@ public final class CFIFlash: @unchecked Sendable {
         for position in start..<end {
             let index = position - start
             let data = UInt8(truncatingIfNeeded: words[index / 4] >> (8 * (index % 4)))
-            let programmed = backing[position] & data
-            if programmed != backing[position] {
-                backing[position] = programmed
+            let programmed = byte(at: position) & data
+            if programmed != byte(at: position) {
+                store(programmed, at: position)
                 changed = true
             }
         }
@@ -317,13 +414,13 @@ public final class CFIFlash: @unchecked Sendable {
     /// erase when any byte changed.
     private func eraseBlock(containing offset: UInt64) -> Range<Int>? {
         let start = offset - offset % UInt64(Self.blockSize)
-        let limit = Int(min(windowSize, UInt64(backing.count)))
+        let limit = Int(min(windowSize, UInt64(contentCount)))
         let end = min(Int(start) + Self.blockSize, limit)
         guard Int(start) < end else { return nil }
 
         var changed = false
-        for position in Int(start)..<end where backing[position] != 0xFF {
-            backing[position] = 0xFF
+        for position in Int(start)..<end where byte(at: position) != 0xFF {
+            store(0xFF, at: position)
             changed = true
         }
 
