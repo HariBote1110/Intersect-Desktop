@@ -1,5 +1,6 @@
 # progress 索引
 
+- [research-windows-clipboard.md](research-windows-clipboard.md) — 調査: Windows のクリップボード（Phase A は qemu-vdagent + Cocoa、その先は VD_AGENT のホスト側を自前で）
 - [research-windows-network.md](research-windows-network.md) — 調査: Windows ゲストのネットワーク（QEMU は slirp + virtio-net、自作 VMM は USB CDC-NCM + libslirp → virtio-net）
 - [research-windows-shared-folder.md](research-windows-shared-folder.md) — 調査: Windows ゲストの共有フォルダ（Phase A は macOS のファイル共有の SMB、自作 VMM では内蔵 virtio-fs）
 - [cli-start.md](cli-start.md) — `intersect start`（QEMU で Windows VM を前面で動かす。Ctrl-C で電源ボタン、2 回目で強制停止）
