@@ -185,8 +185,8 @@ struct VMDefinitionValidationTests {
 
     @Test("schemaVersion other than 1 is rejected")
     func unsupportedSchemaVersion() {
-        #expect(throws: VMDefinitionError.unsupportedSchemaVersion(2)) {
-            try decode(json(overrides: ["schemaVersion": "2"]))
+        #expect(throws: VMDefinitionError.unsupportedSchemaVersion(3)) {
+            try decode(json(overrides: ["schemaVersion": "3"]))
         }
         #expect(throws: VMDefinitionError.unsupportedSchemaVersion(0)) {
             try decode(json(overrides: ["schemaVersion": "0"]))
@@ -390,8 +390,8 @@ struct VMDefinitionValidationOrderTests {
 
     @Test("schemaVersion is checked before the name")
     func schemaVersionBeforeName() {
-        #expect(throws: VMDefinitionError.unsupportedSchemaVersion(2)) {
-            try decode(json(overrides: ["schemaVersion": "2", "name": "\"\""]))
+        #expect(throws: VMDefinitionError.unsupportedSchemaVersion(3)) {
+            try decode(json(overrides: ["schemaVersion": "3", "name": "\"\""]))
         }
     }
 
