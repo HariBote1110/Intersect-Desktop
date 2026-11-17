@@ -434,6 +434,36 @@ private final class Control: @unchecked Sendable {
         }
     }
 
+    /// System registers already reported by the PMU trace, with their access
+    /// counts. Guarded by `mutex`.
+    private var performanceMonitorRegisters: [String: Int] = [:]
+
+    /// Records one trapped PMU register. Returns the line to print when this
+    /// is the first access to that register, nil otherwise.
+    func notePerformanceMonitorRegister(op0: UInt64, op1: UInt64, crn: UInt64,
+                                        crm: UInt64, op2: UInt64) -> String? {
+        let key = String(format: "S%llu_%llu_C%llu_C%llu_%llu", op0, op1, crn, crm, op2)
+        return mutex.withLock {
+            performanceMonitorRegisters[key, default: 0] += 1
+            guard performanceMonitorRegisters[key] == 1 else { return nil }
+            return "[v2] trapped performance monitor register \(key)"
+                + " (PMUVer is advertised as 0; reads return 0, writes are ignored)"
+        }
+    }
+
+    /// One line per distinct PMU register that trapped, for the summary.
+    func performanceMonitorSummary() -> String? {
+        mutex.withLock {
+            guard !performanceMonitorRegisters.isEmpty else { return nil }
+            let registers = performanceMonitorRegisters
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key) x\($0.value)" }
+                .joined(separator: ", ")
+            return "PMU register traps: \(performanceMonitorRegisters.reduce(0) { $0 + $1.value })"
+                + " in \(performanceMonitorRegisters.count) register(s): \(registers)"
+        }
+    }
+
     /// True the first time the guest writes to the read-only code flash.
     func firstCodeWrite() -> Bool {
         mutex.withLock {
@@ -556,6 +586,12 @@ private struct Options {
     var noACPI = false
     /// `--trace-fw-cfg`: log every fw_cfg select, data access and DMA request.
     var traceFwCfg = false
+    /// `--screenshot <path.png>`: write the ramfb frame here at exit and on SIGUSR1.
+    var screenshotPath: String?
+    /// `--nvme <file>`: expose the file as an NVMe namespace in PCI slot 2.
+    var nvmePath: String?
+    /// `--nvme-readonly`: open the NVMe backing file read only.
+    var nvmeReadOnly = false
 }
 
 private func printUsage() {
@@ -564,7 +600,7 @@ private func printUsage() {
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--cpus <n>]
            v2 --firmware <code.fd> --vars <file> [--memory-mib <n>] [--no-acpi]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
-              [--cpus <n>]
+              [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -578,6 +614,11 @@ private func printUsage() {
       --cpus <n>           number of vCPUs, 1...8 (default: 1); CPU_ON brings up the rest
       --no-acpi            firmware mode without fw_cfg, ACPI tables or the MSI frame,
                            i.e. the V3 device-tree only boot
+      --screenshot <path>  write the ramfb frame as a PNG to this path when the VMM
+                           stops and whenever SIGUSR1 arrives (firmware mode)
+      --nvme <file>        raw image exposed as an NVMe namespace (/dev/nvme0n1) in
+                           PCI slot 2, driven over MSI-X
+      --nvme-readonly      open the NVMe image read only
       --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
@@ -632,6 +673,12 @@ private func parseOptions() -> Options {
             options.diskReadOnly = true
         case "--no-acpi":
             options.noACPI = true
+        case "--screenshot":
+            options.screenshotPath = value()
+        case "--nvme":
+            options.nvmePath = value()
+        case "--nvme-readonly":
+            options.nvmeReadOnly = true
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -905,7 +952,179 @@ private func openVariableStore(_ path: String) -> (store: VariableStore, content
     return (store, contents)
 }
 
-// MARK: - Devices
+// MARK: - Screenshot (V4b ramfb)
+
+/// The ramfb model and the path from `--screenshot`, if given. The signal
+/// handler runs with almost nothing safe to do, so SIGUSR1 only records that a
+/// frame was asked for; the orchestrator loop writes the PNG.
+private final class ScreenshotRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ramfbValue: RamFB?
+    private var pathValue: URL?
+    private var pending = false
+    private var writtenCount = 0
+
+    func configure(ramfb: RamFB?, path: String?) {
+        lock.lock()
+        ramfbValue = ramfb
+        pathValue = path.map { URL(fileURLWithPath: $0) }
+        lock.unlock()
+    }
+
+    func ask() {
+        lock.lock()
+        pending = true
+        lock.unlock()
+    }
+
+    func consume() -> (ramfb: RamFB?, path: URL?)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pending else { return nil }
+        pending = false
+        return (ramfbValue, pathValue)
+    }
+
+    /// Writes one frame. Returns a short line for the console, or nil when
+    /// there was nothing to do.
+    @discardableResult
+    func writeFrame(reason: String) -> String? {
+        lock.lock()
+        let ramfb = ramfbValue
+        let path = pathValue
+        lock.unlock()
+        guard let ramfb, let path else { return nil }
+        do {
+            try ramfb.writePNG(to: path)
+            lock.lock()
+            writtenCount += 1
+            let number = writtenCount
+            lock.unlock()
+            return "[v2] screenshot \(number) (\(reason)): \(path.path)"
+        } catch {
+            return "[v2] screenshot (\(reason)) failed: \(error)"
+        }
+    }
+
+    func summary() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pathValue != nil else { return nil }
+        return "\(writtenCount) frame(s) written to \(pathValue!.path)"
+    }
+}
+
+private let screenshot = ScreenshotRequest()
+
+// MARK: - vars flash direct mapping (V4a follow-up)
+
+/// Keeps the vars flash bank (bank 1) mapped read-only while the CFI model is
+/// in read-array mode, so that edk2's variable reads do not leave the guest.
+///
+/// CFIFlash reports transitions outside its own lock, so two vCPUs can deliver
+/// "left" and "entered" in either order. The notification handler therefore
+/// re-reads `isInReadArrayMode` under this lock and trusts the state, never
+/// the argument (vmm_research/notes/v4-flash-direct-map.md, 実装メモ).
+private final class VarsFlashMapping: @unchecked Sendable {
+    private let lock = NSLock()
+    private let flash: CFIFlash
+    private let guestBase: UInt64
+    private var mapped = false
+    private var transitionsWrongOrder = 0
+    private var mapCount = 0
+    private var unmapCount = 0
+    private var bank1Aborts = 0
+    private var bank1WriteAborts = 0
+    private var bank1WriteAbortsWithValidSyndrome = 0
+
+    init(flash: CFIFlash, guestBase: UInt64) {
+        self.flash = flash
+        self.guestBase = guestBase
+    }
+
+    /// Maps the bank read-only while the model is in read-array mode.
+    private func setMapping(_ wanted: Bool) {
+        lock.lock()
+        if mapped == wanted {
+            if wanted { mapCount += 1 } else { unmapCount += 1 }
+            lock.unlock()
+            return
+        }
+        mapped = wanted
+        lock.unlock()
+
+        if wanted {
+            let pointer = flash.mappablePointer
+            let size = flash.mappableSize
+            guard size > 0 else { return }
+            let result = hv_vm_map(pointer, guestBase, size, hv_memory_flags_t(HV_MEMORY_READ))
+            lock.lock()
+            mapCount += 1
+            if result != 0 {
+                mapped = false
+                lock.unlock()
+                FileHandle.standardError.write(Data(("ERROR: hv_vm_map of the vars flash failed"
+                    + " with \(hex32(UInt32(bitPattern: result)))\n").utf8))
+                return
+            }
+            lock.unlock()
+        } else {
+            let size = flash.mappableSize
+            guard size > 0 else { return }
+            let result = hv_vm_unmap(guestBase, size)
+            if result != 0 {
+                FileHandle.standardError.write(Data(("ERROR: hv_vm_unmap of the vars flash failed"
+                    + " with \(hex32(UInt32(bitPattern: result)))\n").utf8))
+            }
+            lock.lock()
+            unmapCount += 1
+            lock.unlock()
+        }
+    }
+
+    /// Called on every transition notification: re-read the mode, then match
+    /// the mapping to it. A notification whose argument disagrees with the
+    /// re-read state is out of order; it is counted for the summary.
+    func notification(_ entered: Bool) {
+        lock.lock()
+        let actual = flash.isInReadArrayMode
+        if actual != entered { transitionsWrongOrder += 1 }
+        lock.unlock()
+        setMapping(actual)
+    }
+
+    /// The initial state (read-array) is never reported, so the bank is mapped
+    /// once before the vCPUs start.
+    func install() {
+        lock.lock()
+        let initial = flash.isInReadArrayMode
+        lock.unlock()
+        setMapping(initial)
+    }
+
+    /// Counts one data abort that the bank still produced in spite of the
+    /// mapping: writes while in read-array mode, everything while outside it.
+    func noteDataAbort(isWrite: Bool, validSyndrome: Bool) {
+        lock.lock()
+        bank1Aborts += 1
+        if isWrite {
+            bank1WriteAborts += 1
+            if validSyndrome { bank1WriteAbortsWithValidSyndrome += 1 }
+        }
+        lock.unlock()
+    }
+
+    func summary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "\(mapCount) map, \(unmapCount) unmap, \(transitionsWrongOrder)"
+            + " out-of-order notifications, \(bank1Aborts) aborts on the bank"
+            + " (\(bank1WriteAborts) writes, \(bank1WriteAbortsWithValidSyndrome) with ISV=1)"
+    }
+}
+
+nonisolated(unsafe) private var varsFlashMapping: VarsFlashMapping?
+
 
 /// Everything the exception handlers need to reach.
 private struct Devices: @unchecked Sendable {
@@ -1499,8 +1718,10 @@ private func main() {
         firmwareMappedSize = rounded
         print("[v2] mapped firmware at \(hex(flashBase))..\(hex(flashBase + rounded)) (RX)")
 
-        // The variable store is not mapped: every access arrives as a data
-        // abort and is emulated by CFIFlash, which writes changes back.
+        // In read-array mode the bank reads like ordinary memory, so it is
+        // mapped read-only for the guest whenever the model is in that mode;
+        // a write (a CFI command) arrives as a data abort and is emulated by
+        // CFIFlash, which writes changes back to the file.
         guard let varsPath else {
             fail("--firmware requires --vars")
         }
@@ -1511,8 +1732,24 @@ private func main() {
             print("[v2] \(message)")
         }
         flash = model
-        print("[v2] CFI flash bank 1 at \(hex(flashBase + flashBankSize))"
-              + "..\(hex(flashBase + 2 * flashBankSize)) (window \(flashBankSize))")
+        let bank1Base = flashBase + flashBankSize
+        let mapping = VarsFlashMapping(flash: model, guestBase: bank1Base)
+        // VMM_FLASH_DIRECT_MAP=0 leaves the bank unmapped so that every
+        // access is emulated: the before/after measurement for this change,
+        // and the documented fallback if a read-only mapping ever proves
+        // unusable on some host.
+        if ProcessInfo.processInfo.environment["VMM_FLASH_DIRECT_MAP"] == "0" {
+            print("[v2] CFI flash bank 1 direct map disabled (VMM_FLASH_DIRECT_MAP=0)")
+        } else {
+            model.onReadArrayModeChange = { entered in
+                mapping.notification(entered)
+            }
+            mapping.install()
+            varsFlashMapping = mapping
+        }
+        print("[v2] CFI flash bank 1 at \(hex(bank1Base))"
+              + "..\(hex(flashBase + 2 * flashBankSize)) (window \(flashBankSize)),"
+              + " read-only direct map \(model.mappableSize) bytes while in read-array mode")
     }
 
     // -- 7. Devices -------------------------------------------------------
@@ -1587,7 +1824,77 @@ private func main() {
         print("[v2] fw_cfg: etc/smbios/smbios-anchor \(smbios.anchor.count) bytes,"
               + " etc/smbios/smbios-tables \(smbios.tables.count) bytes (UUID \(uuid.uuidString))")
 
+        // V4b ramfb. The record is writable, so QemuRamfbDxe can publish the
+        // frame buffer it chose; a change reconfigures the model at once.
+        let ramfb = RamFB(memory: memory)
+        ramfb.onWarning = { message in
+            print("[v2] \(message)")
+        }
+        device.addFile("etc/ramfb",
+                       contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
+                       writable: true,
+                       onWrite: { contents in
+                           ramfb.configure(contents)
+                       })
+        print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
+        screenshot.configure(ramfb: ramfb, path: options.screenshotPath)
+
         fwCfg = device
+    }
+
+    // -- 6d. NVMe (V4c): a second disk on MSI-X ---------------------------
+    var nvmeDescriptor: Int32 = -1
+    if let nvmePath = options.nvmePath {
+        let flags = options.nvmeReadOnly ? O_RDONLY : O_RDWR
+        let descriptor = open(nvmePath, flags)
+        guard descriptor >= 0 else {
+            fail("cannot open \(nvmePath): errno \(errno)")
+        }
+        var status = stat()
+        guard fstat(descriptor, &status) == 0 else {
+            fail("fstat on \(nvmePath) failed")
+        }
+        guard (status.st_mode & S_IFMT) == S_IFREG else {
+            close(descriptor)
+            fail("--nvme expects a regular file, \(nvmePath) is not one")
+        }
+        guard status.st_size > 0, status.st_size % 512 == 0 else {
+            close(descriptor)
+            fail("NVMe image \(nvmePath) is \(status.st_size) bytes;"
+                 + " it must be a non-zero multiple of 512")
+        }
+        nvmeDescriptor = descriptor
+        do {
+            let serial = URL(fileURLWithPath: nvmePath).lastPathComponent
+            let controller = try NVMeController(fileDescriptor: descriptor,
+                                                 readOnly: options.nvmeReadOnly,
+                                                 memory: memory, serial: serial)
+            // hv_gic.h: "@param intid Interrupt identifier for the message
+            // based SPI." The GICv2m frame the MADT publishes (base 80, 64
+            // vectors) makes Linux compose messages with data = the INTID
+            // itself, so the model's payload goes through unchanged; the
+            // observed value is 80 for the first vector (see the trace).
+            nonisolated(unsafe) var tracedMSIMessages = 0
+            controller.connectMSI { address, intid in
+                if tracedMSIMessages < 8 {
+                    tracedMSIMessages += 1
+                    print("[v2] nvme MSI: address=\(hex(address)) data(=INTID)=\(intid)")
+                }
+                let result = hv_gic_send_msi(address, intid)
+                if result != 0 {
+                    FileHandle.standardError.write(Data(("ERROR: hv_gic_send_msi(address "
+                        + hex(address) + ", intid \(intid)) failed with "
+                        + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+                }
+            }
+            pciBridge.attach(controller, slot: 2)
+            print("[v2] nvme: \(nvmePath) \(status.st_size / 1024 / 1024) MiB"
+                  + " (\(status.st_size / 512) blocks, serial \(serial),"
+                  + " \(options.nvmeReadOnly ? "read-only" : "read-write")), slot 2, MSI-X")
+        } catch {
+            close(descriptor)
+            fail("NVMe controller setup failed: \(error)")
+        }
     }
 
     var blockBackend: VirtioBlockBackend?
@@ -1642,6 +1949,13 @@ private func main() {
     let started = monotonicNanos()
     while !control.shouldExit && signalReceived == 0 {
         usleep(10_000)
+        // SIGUSR1 only sets a flag; the frame is written here, off the signal
+        // handler, so that ImageIO never runs inside it.
+        if screenshot.consume() != nil {
+            if let line = screenshot.writeFrame(reason: "SIGUSR1") {
+                print(line)
+            }
+        }
     }
     let elapsed = monotonicNanos() - started
 
@@ -1653,6 +1967,17 @@ private func main() {
         pthread_join(thread, nil)
     }
     pthread_join(stdinThreadID, nil)
+
+    // The last frame is written once the vCPUs have stopped, while guest RAM
+    // is still mapped: the frame buffer lives in guest RAM, so this has to
+    // happen before the teardown below pulls it out from under ImageIO.
+    if screenshot.writeFrame(reason: "exit") != nil {
+        // The line is printed below, with the rest of the summary.
+    }
+
+    if nvmeDescriptor >= 0 {
+        close(nvmeDescriptor)
+    }
 
     hv_vm_destroy()
     munmap(ramPointer, Int(ramSize))
@@ -1668,6 +1993,13 @@ private func main() {
         close(variableStore.descriptor)
     }
 
+    if let summary = screenshot.summary() {
+        print("[v2] screenshot: \(summary)")
+    }
+    if let varsFlashMapping {
+        print("[v2] vars flash mapping: \(varsFlashMapping.summary())")
+    }
+
     let exitCode = control.currentExitCode()
     print("")
     print("[v2] stopped after \(String(format: "%.2f", Double(elapsed) / 1e9)) s: \(control.summary())")
@@ -1676,6 +2008,9 @@ private func main() {
     }
     if let variableStore {
         print("[v2] variable store: \(variableStore.summary())")
+    }
+    if let pmu = control.performanceMonitorSummary() {
+        print("[v2] \(pmu)")
     }
     printMMIOStatistics()
     if signalReceived != 0 {
@@ -1700,6 +2035,15 @@ private func installSignalHandlers() {
     for number in [SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGALRM] {
         sigaction(number, &action, nil)
     }
+    // SIGUSR1 asks for a screenshot; it must not stop the VMM, so it is
+    // handled separately from the signals that do.
+    var userAction = sigaction()
+    userAction.__sigaction_u.__sa_handler = { _ in
+        screenshot.ask()
+    }
+    sigemptyset(&userAction.sa_mask)
+    userAction.sa_flags = 0
+    sigaction(SIGUSR1, &userAction, nil)
     atexit {
         restoreTerminal()
     }
@@ -1794,6 +2138,23 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     let mpidr = 0x8000_0000 | UInt64(index)
     check("hv_vcpu_set_sys_reg(MPIDR_EL1)",
           hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, mpidr))
+
+    // V4e decision (c): EL2 stays disabled and the PMU is not advertised.
+    // ID_AA64DFR0_EL1.PMUVer (bits 11:8) is cleared before the first run, so
+    // guests see "no PMU" and every PMU register access still traps to the
+    // VMM, where the generic path answers 0 and ignores writes.
+    let dfr0 = readSystemRegister(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1)
+    let pmuVerZero = dfr0 & ~UInt64(0xF << 8)
+    if pmuVerZero != dfr0 {
+        check("hv_vcpu_set_sys_reg(ID_AA64DFR0_EL1.PMUVer=0)",
+              hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1, pmuVerZero))
+        if index == 0 {
+            print("[v2] vCPU 0: ID_AA64DFR0_EL1 \(hex(dfr0)) -> \(hex(pmuVerZero))"
+                  + " (PMUVer 0; EL2 stays disabled and PMU accesses trap)")
+        }
+    } else if index == 0 {
+        print("[v2] vCPU 0: ID_AA64DFR0_EL1 already reports PMUVer 0 (\(hex(dfr0)))")
+    }
 
     // hv_vcpu.h: while the VTimer mask is set the vCPU does not exit when the
     // timer expires. Clear it once at start-up so the very first expiry is
@@ -2027,6 +2388,13 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     }
 
     guard isValid == 1 else {
+        // A write to the read-only mapped vars bank with ISV=0 could not be
+        // emulated at all; the counter makes such a break visible in the
+        // summary instead of it disappearing into the skip below.
+        if devices.firmwareMode, address >= flashBase + flashBankSize,
+           address < flashBase + 2 * flashBankSize {
+            varsFlashMapping?.noteDataAbort(isWrite: isWrite == 1, validSyndrome: false)
+        }
         print("[v2] data abort without a valid syndrome register (ISV=0) at \(hex(address));"
               + " skipping the instruction")
         return .keepRunning
@@ -2115,6 +2483,10 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     if let flash = devices.flash, address >= flashBank1Base,
        address + UInt64(width) <= flashBase + 2 * flashBankSize {
         mmioStatistics.record(address, isWrite: isWrite == 1)
+        // Only writes reach this branch while the read-only direct map is in
+        // place; the counter records how much the mapping actually removed
+        // and whether the abort carried a usable syndrome (ISV=1).
+        varsFlashMapping?.noteDataAbort(isWrite: isWrite == 1, validSyndrome: isValid == 1)
         let offset = address - flashBank1Base
         if isWrite == 1 {
             if let changed = flash.write(offset: offset, size: width, value: transferValue()) {
@@ -2285,7 +2657,15 @@ private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
     let crm = (syndrome >> 1) & 0xf
     let isWrite = syndrome & 0x1
 
-    if control.firstSystemRegisterTrap() {
+    // The PMU registers are reported once per register (V4e decision: PMUVer
+    // is advertised as 0 and the registers themselves are RAZ/WI, but every
+    // access is logged the first time so that the next surprise is visible).
+    if isPerformanceMonitorRegister(op0: op0, op1: op1, crn: crn, crm: crm, op2: op2) {
+        if let line = control.notePerformanceMonitorRegister(op0: op0, op1: op1, crn: crn,
+                                                             crm: crm, op2: op2) {
+            print(line)
+        }
+    } else if control.firstSystemRegisterTrap() {
         print(String(format: "[v2] trapped system register S%d_%d_C%d_C%d_%d (x%d, %@);"
                      + " reads return 0 and writes are ignored",
                      op0, op1, crn, crm, op2, rt, isWrite == 1 ? "write" : "read"))
@@ -2298,6 +2678,22 @@ private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
     let pc = readRegister(vcpu, HV_REG_PC)
     writeRegister(vcpu, HV_REG_PC, pc &+ 4)
     return .keepRunning
+}
+
+/// Whether an ISS-encoded system register belongs to the performance monitor
+/// (PMU) family. With EL2 disabled every one of these traps to the VMM, so they
+/// must be recognised here rather than left to the generic path.
+private func isPerformanceMonitorRegister(op0: UInt64, op1: UInt64, crn: UInt64,
+                                          crm: UInt64, op2: UInt64) -> Bool {
+    // The PMU registers live at S3_0_C9_C12...C14 (PMCR, PMCNTEN, PMOVS,
+    // PMSELR, PMCEID, PMCCNTR), S3_0_C9_C7 (PMUSERENR) and the extended
+    // counter and selection registers at S3_0_C14_CRm 8...15. The generic
+    // timers share CRn 14 at CRm 0...3, but the framework virtualises them,
+    // so a trap there would mean something else is wrong.
+    guard op0 == 3, op1 == 0 else { return false }
+    if crn == 9 { return crm == 7 || crm >= 12 }
+    if crn == 14 { return crm >= 8 }
+    return false
 }
 
 /// EC 0x01: WFI or WFE. Sleep until the virtual timer expires (at most 10 ms)
