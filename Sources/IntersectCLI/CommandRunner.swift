@@ -2,6 +2,7 @@
 
 import Foundation
 import IntersectCore
+import IntersectQEMU
 
 /// Interprets a command line and returns the process exit code.
 public struct CommandRunner {
@@ -16,11 +17,19 @@ public struct CommandRunner {
       create <definition.json>      Create a VM from a definition file
       show <name>                   Print the stored definition of a VM
       delete <name> [--permanent]   Delete a VM (moved to the Trash by default)
+      start <name> [options]        Run a Windows VM on the QEMU backend until it ends
       help                          Show this help
 
     Options:
       --root <directory>            Store location; defaults to INTERSECT_ROOT, then
                                     ~/Library/Application Support/Intersect/VMs
+
+    Options for start:
+      --install-media <path>        Attach an ISO as a CD-ROM; may be repeated
+      --graphics ramfb|virtio-gpu   Display device; defaults to ramfb
+      --clipboard                   Share the clipboard with the guest
+
+    Press Ctrl-C once to request a shutdown, twice to force the VM to stop.
 
     """
 
@@ -46,19 +55,25 @@ public struct CommandRunner {
         arguments: [String],
         environment: [String: String],
         standardOutput: (String) -> Void,
-        standardError: (String) -> Void
+        standardError: @escaping (String) -> Void,
+        factory: VMRunnerFactory = .live
     ) -> Int32 {
         do {
             try perform(
                 arguments: arguments,
                 environment: environment,
-                standardOutput: standardOutput
+                standardOutput: standardOutput,
+                standardError: standardError,
+                factory: factory
             )
             return 0
         } catch let failure as UsageFailure {
             standardError("error: \(failure.message)\n")
             standardError(usage)
             return 64
+        } catch let failure as StartFailure {
+            standardError("error: \(failure.message)\n")
+            return failure.exitCode
         } catch {
             standardError("error: \(describe(error))\n")
             return 1
@@ -70,7 +85,9 @@ public struct CommandRunner {
     private static func perform(
         arguments: [String],
         environment: [String: String],
-        standardOutput: (String) -> Void
+        standardOutput: (String) -> Void,
+        standardError: @escaping (String) -> Void,
+        factory: VMRunnerFactory
     ) throws {
         var operands: [Operand] = []
         var rootFromFlag: String?
@@ -175,12 +192,90 @@ public struct CommandRunner {
             }
             try store.delete(named: names[0], mode: permanent ? .permanent : .moveToTrash)
 
+        case "start":
+            let options = try parseStartOptions(commandOperands)
+            try StartCommand.run(
+                options: options,
+                store: store,
+                environment: environment,
+                factory: factory,
+                standardOutput: standardOutput,
+                standardError: standardError
+            )
+
         default:
             throw UsageFailure(message: "unknown command '\(command.text)'")
         }
     }
 
     // MARK: - Argument helpers
+
+    /// Reads `start`'s operands: exactly one VM name, plus the repeatable
+    /// `--install-media`, `--graphics` and `--clipboard`.
+    private static func parseStartOptions(_ commandOperands: [Operand]) throws -> StartCommand.Options {
+        var name: String?
+        var installMedia: [URL] = []
+        var graphics: QEMUGraphics = .ramfb
+        var clipboard = false
+        var index = 0
+
+        func value(after option: String) throws -> String {
+            guard index + 1 < commandOperands.count else {
+                throw UsageFailure(message: "option '\(option)' requires a value")
+            }
+            let operand = commandOperands[index + 1]
+            guard !operand.isOption else {
+                throw UsageFailure(message: "option '\(option)' requires a value")
+            }
+            guard !operand.text.isEmpty else {
+                throw UsageFailure(message: "option '\(option)' requires a non-empty value")
+            }
+            index += 1
+            return operand.text
+        }
+
+        while index < commandOperands.count {
+            let operand = commandOperands[index]
+            if operand.isOption {
+                switch operand.text {
+                case "--install-media":
+                    let path = try value(after: operand.text)
+                    installMedia.append(URL(fileURLWithPath: path))
+                case "--graphics":
+                    let value = try value(after: operand.text)
+                    switch value {
+                    case "ramfb":
+                        graphics = .ramfb
+                    case "virtio-gpu":
+                        graphics = .virtioGPU
+                    default:
+                        throw UsageFailure(
+                            message: "'\(value)' is not a display device; use ramfb or virtio-gpu"
+                        )
+                    }
+                case "--clipboard":
+                    clipboard = true
+                default:
+                    throw UsageFailure(message: "unknown option '\(operand.text)'")
+                }
+            } else if name == nil {
+                name = operand.text
+            } else {
+                throw UsageFailure(message: "'start' takes exactly one VM name")
+            }
+            index += 1
+        }
+
+        guard let name else {
+            throw UsageFailure(message: "'start' takes exactly one VM name")
+        }
+        return StartCommand.Options(
+            name: name,
+            installMedia: installMedia,
+            graphics: graphics,
+            clipboard: clipboard
+        )
+    }
 
     private static func requireNoOperands(_ commandOperands: [Operand], command: String) throws {
         guard let operand = commandOperands.first else { return }
@@ -230,6 +325,24 @@ public struct CommandRunner {
             return "invalid VM definition: \(describe(error))"
         }
 
+        // Errors the QEMU backend defines, shared with `intersect start`.
+        if let description = StartCommand.errorDescription(for: error) {
+            return description
+        }
+
+        if let error = error as? QEMUControllerError {
+            switch error {
+            case .alreadyRunning(let path):
+                return "the VM at \(path) is already running"
+            case .socketTimeout(let path):
+                return "QEMU did not open \(path) in time"
+            case .childExited(let name, let status):
+                return "\(name) exited with status \(status) during start-up"
+            case .invalidState, .socketPathOccupied, .launchFailed:
+                return error.localizedDescription
+            }
+        }
+
         return error.localizedDescription
     }
 
@@ -251,6 +364,10 @@ public struct CommandRunner {
             return "'\(tag)' is not a valid shared folder tag"
         case .duplicateSharedFolderTag(let tag):
             return "the shared folder tag '\(tag)' is used twice"
+        case .backendRequiresSchemaVersion2:
+            return "the backend needs schema version 2"
+        case .unsupportedBackend(let guest, let backend):
+            return "\(guest.rawValue) cannot run on the \(backend.rawValue) backend"
         }
     }
 }

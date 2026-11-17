@@ -14,11 +14,14 @@ let package = Package(
         .target(name: "IntersectCore"),
         .target(name: "IntersectVZ", dependencies: ["IntersectCore"]),
         .target(name: "IntersectQEMU", dependencies: ["IntersectCore"]),
-        .target(name: "IntersectCLI", dependencies: ["IntersectCore"]),
+        .target(name: "IntersectCLI", dependencies: ["IntersectCore", "IntersectQEMU"]),
         .executableTarget(name: "intersect", dependencies: ["IntersectCLI"]),
         .testTarget(name: "IntersectCoreTests", dependencies: ["IntersectCore"]),
         .testTarget(name: "IntersectVZTests", dependencies: ["IntersectVZ", "IntersectCore"]),
         .testTarget(name: "IntersectQEMUTests", dependencies: ["IntersectQEMU", "IntersectCore"]),
-        .testTarget(name: "IntersectCLITests", dependencies: ["IntersectCLI", "IntersectCore"])
+        .testTarget(
+            name: "IntersectCLITests",
+            dependencies: ["IntersectCLI", "IntersectCore", "IntersectQEMU"]
+        )
     ]
 )
