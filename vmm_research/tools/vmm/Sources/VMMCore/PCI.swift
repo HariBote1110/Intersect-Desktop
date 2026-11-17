@@ -47,6 +47,40 @@ public protocol PCIDevice: AnyObject {
     func connectInterrupt(_ setLevel: @escaping (Bool) -> Void)
     func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64
     func barWrite(bar: Int, offset: UInt64, size: Int, value: UInt64)
+    /// Handles a configuration space write that falls inside the body of a
+    /// capability. The default implementation ignores it.
+    func capabilityWrite(capabilityIndex: Int, offset: Int, size: Int, value: UInt32)
+    /// Current bytes of a capability body. The default returns the static body
+    /// supplied by `capabilities`.
+    func capabilityBody(capabilityIndex: Int) -> [UInt8]
+}
+
+public extension PCIDevice {
+    /// Handles a configuration space write that falls inside the body of a
+    /// capability.
+    ///
+    /// `offset` counts from the first byte after the `id` and `next` header
+    /// bytes that the host bridge owns, and `size` is the width of the access.
+    /// The default implementation ignores the write, which keeps functions with
+    /// read-only capabilities (such as virtio-pci) unchanged.
+    func capabilityWrite(capabilityIndex: Int, offset: Int, size: Int, value: UInt32) {
+        _ = capabilityIndex
+        _ = offset
+        _ = size
+        _ = value
+    }
+
+    /// Current bytes of a capability body, without the `id` and `next` header.
+    ///
+    /// The host bridge asks for this on every configuration space read, so a
+    /// function that keeps writable state in a capability (for example the MSI-X
+    /// message control word) reports the live value. The default is the static
+    /// body of `capabilities[capabilityIndex]`.
+    func capabilityBody(capabilityIndex: Int) -> [UInt8] {
+        let entries = capabilities
+        guard entries.indices.contains(capabilityIndex) else { return [] }
+        return entries[capabilityIndex].body
+    }
 }
 
 /// ECAM host bridge with a single root bus.
@@ -90,15 +124,19 @@ public final class PCIHostBridge: @unchecked Sendable {
     }
 
     private final class CapabilityEntry {
+        let index: Int
         let offset: Int
         let id: UInt8
-        let body: [UInt8]
+        /// Number of body bytes the function supplied; the stored span rounds
+        /// this up to a four byte boundary.
+        let bodyLength: Int
         var next: UInt8 = 0
 
-        init(offset: Int, id: UInt8, body: [UInt8]) {
+        init(index: Int, offset: Int, id: UInt8, bodyLength: Int) {
+            self.index = index
             self.offset = offset
             self.id = id
-            self.body = body
+            self.bodyLength = bodyLength
         }
     }
 
@@ -124,12 +162,17 @@ public final class PCIHostBridge: @unchecked Sendable {
 
             var capabilities: [CapabilityEntry] = []
             var offset = PCIHostBridge.firstCapabilityOffset
-            for capability in device.capabilities {
+            for (index, capability) in device.capabilities.enumerated() {
                 // id + next + body, rounded up to a four byte boundary.
                 let span = (2 + capability.body.count + 3) & ~3
                 guard offset + span <= PCIHostBridge.configurationSpaceSize else { break }
                 capabilities.append(
-                    CapabilityEntry(offset: offset, id: capability.id, body: capability.body)
+                    CapabilityEntry(
+                        index: index,
+                        offset: offset,
+                        id: capability.id,
+                        bodyLength: capability.body.count
+                    )
                 )
                 offset += span
             }
@@ -325,13 +368,64 @@ public final class PCIHostBridge: @unchecked Sendable {
                 }
             }
 
+            // A write that lies wholly inside one capability body is forwarded
+            // as a single access, so the function sees the width it asked for.
+            let remaining = size - index
+            if let hit = capabilitySpan(slot, register: register, size: remaining) {
+                slot.device.capabilityWrite(
+                    capabilityIndex: hit.entry.index,
+                    offset: hit.offset,
+                    size: remaining,
+                    value: UInt32(truncatingIfNeeded: value >> (8 * index))
+                )
+                index += remaining
+                continue
+            }
+
             let byte = UInt8(truncatingIfNeeded: value >> (8 * index))
             writeConfigurationByte(slot, register: register, value: byte)
             index += 1
         }
     }
 
+    /// Maps a configuration space offset and width to a capability body write.
+    ///
+    /// Returns nil unless the whole access lies inside one capability body; the
+    /// header bytes (`id`, `next`) and the padding after the body stay with the
+    /// host bridge and are ignored.
+    private func capabilitySpan(
+        _ slot: Slot, register: Int, size: Int
+    ) -> (entry: CapabilityEntry, offset: Int)? {
+        guard size > 0 else { return nil }
+        for entry in slot.capabilities {
+            let start = entry.offset + 2
+            guard register >= start, register + size <= start + entry.bodyLength else {
+                continue
+            }
+            return (entry, register - start)
+        }
+        return nil
+    }
+
+    /// Maps one configuration space byte to a capability body write, if the byte
+    /// belongs to a body.
+    private func capabilityByte(
+        _ slot: Slot, register: Int
+    ) -> (entry: CapabilityEntry, offset: Int)? {
+        capabilitySpan(slot, register: register, size: 1)
+    }
+
     private func writeConfigurationByte(_ slot: Slot, register: Int, value: UInt8) {
+        if let hit = capabilityByte(slot, register: register) {
+            slot.device.capabilityWrite(
+                capabilityIndex: hit.entry.index,
+                offset: hit.offset,
+                size: 1,
+                value: UInt32(value)
+            )
+            return
+        }
+
         switch register {
         case 0x04:
             slot.command = (slot.command & 0xFF00) | UInt16(value)
@@ -401,8 +495,10 @@ public final class PCIHostBridge: @unchecked Sendable {
         for capability in slot.capabilities {
             bytes[capability.offset] = capability.id
             bytes[capability.offset + 1] = capability.next
-            for (index, byte) in capability.body.enumerated() {
-                bytes[capability.offset + 2 + index] = byte
+            let body = slot.device.capabilityBody(capabilityIndex: capability.index)
+            let count = min(capability.bodyLength, body.count)
+            for index in 0..<count {
+                bytes[capability.offset + 2 + index] = body[index]
             }
         }
         return bytes
