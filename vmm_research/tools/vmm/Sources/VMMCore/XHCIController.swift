@@ -78,12 +78,18 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         /// Change bits a guest clears by writing ones.
         static let changeMask: UInt32 = connectChange | enableChange | resetChange
             | (1 << 19) | (1 << 20) | (1 << 22) | (1 << 23)
-        /// Read value of a powered but empty port.
-        static let empty: UInt32 = 0x0000_08A0
-        /// Read value of a connected high speed port before a reset. The design
-        /// note's literal 0x0CA0 omits CCS (bit 0), which contradicts its own
-        /// bit map; V4d keeps the note's reserved bits and adds CCS.
-        static let connected: UInt32 = 0x0000_0CA1
+        /// Read value of a powered but empty port: PP set, PLS = RxDetect and
+        /// no port speed, because nothing is attached.
+        static let empty: UInt32 = 0x0000_00A0
+        /// Read value of a connected port before a reset: PP and CCS set,
+        /// PLS = RxDetect. The port speed bits (13:10) are added from the
+        /// attached device, so a full speed device reads as full speed.
+        static let connected: UInt32 = 0x0000_00A1
+
+        /// PORTSC Port Speed encoding (xHCI 1.2 table 5-27).
+        static func speedBits(_ speed: USBSpeed) -> UInt32 {
+            UInt32(speed.rawValue & 0xF) << 10
+        }
     }
 
     private enum InterrupterBits {
@@ -102,6 +108,10 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         var walker: XHCIRingWalker
         var halted = false
         var stopped = false
+        /// First TRB of a Transfer Descriptor that Stop Endpoint abandoned. The
+        /// endpoint context reports this as the dequeue pointer, because a
+        /// stopped descriptor has not been consumed.
+        var stoppedDequeue: UInt64?
         /// Set when the device answered noData: the descriptor is still queued
         /// and `pollDevice` will retry it.
         var awaitingDevice = false
@@ -110,6 +120,29 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         /// descriptor is split over several Normal TRBs, so the tail is carried
         /// into the following TRBs (and following descriptors) rather than lost.
         var pendingData: [UInt8] = []
+        /// Read cursor into `pendingData`. Advancing it per TRB keeps the large
+        /// payload single copy; `trimPending()` reclaims the consumed prefix.
+        var pendingOffset = 0
+
+        /// Bytes still waiting for a TRB buffer.
+        var pendingCount: Int { pendingData.count - pendingOffset }
+
+        /// Drops the bytes already handed to the guest. Copying the remainder
+        /// once per descriptor keeps the walk linear in the payload size.
+        func trimPending() {
+            if pendingOffset >= pendingData.count {
+                pendingData.removeAll(keepingCapacity: true)
+                pendingOffset = 0
+            } else if pendingOffset > 0 && pendingOffset >= pendingData.count / 2 {
+                pendingData.removeFirst(pendingOffset)
+                pendingOffset = 0
+            }
+        }
+
+        func discardPending() {
+            pendingData.removeAll(keepingCapacity: true)
+            pendingOffset = 0
+        }
 
         // Accumulators for the Transfer Descriptor being walked. A descriptor is
         // one Normal TRB, or a run of them joined by the Chain bit; it produces
@@ -212,6 +245,15 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     private var eventRing: XHCIEventRing?
     private var eventQueue: [XHCITRB] = []
     private static let maximumQueuedEvents = 64
+    /// Set when the event ring (or the internal queue) had no room, so the
+    /// guest is told with an Event Ring Full event as soon as space appears.
+    private var eventRingFullLatched = false
+    /// Safety bound for one doorbell write. The controller drains a ring until
+    /// it runs dry, so this never limits ordinary work; it only stops a
+    /// livelock caused by a wrong cycle bit (a ring that keeps handing back
+    /// owned TRBs). Sixteen thousand TRBs is many times any ring a guest
+    /// builds, so a long chained descriptor is never cut short.
+    private static let maximumRingWalk = 16384
 
     private var commandRing = XHCIRingWalker(address: 0, cycle: true)
 
@@ -489,8 +531,10 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         case 0x04:
             return UInt32(Self.portCount) << 24 | UInt32(1) << 8 | UInt32(Self.slotCount)
         case 0x08:
-            // ERST Max = 15 in bits 3:0, SPR and scratchpad buffers zero.
-            return 0x0000_000F
+            // MaxERST is the number of event ring segments minus one, so 0xE
+            // advertises the fifteen segments `maxEventRingSegments` allows.
+            // SPR and scratchpad buffers are zero.
+            return UInt32(Self.maxEventRingSegments - 1)
         case 0x0C:
             return 0
         case 0x10:
@@ -503,8 +547,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         case 0x1C:
             return 0
         case 0x20:
-            // One Supported Protocol capability (USB 2.0), last in the list.
-            return 0x0200_0402
+            // One Supported Protocol capability (USB 2.0), last in the list, so
+            // the Next Capability Pointer (bits 15:8) is zero.
+            return 0x0200_0002
         case 0x24:
             return 0x2042_5355
         case 0x28:
@@ -550,7 +595,12 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         let entry = ports[port]
         switch index {
         case 0x0:
-            var value = entry.device == nil ? PortBits.empty : PortBits.connected
+            var value: UInt32
+            if let device = entry.device {
+                value = PortBits.connected | PortBits.speedBits(device.speed)
+            } else {
+                value = PortBits.empty
+            }
             if entry.enabled { value |= PortBits.enabled }
             value |= entry.changeBits
             return value
@@ -655,7 +705,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             dcbaap = (dcbaap & 0x0000_0000_FFFF_FFFF) | (UInt64(value) << 32)
 
         case Region.operational + Operational.config:
-            config = min(value & 0xFF, UInt32(Self.portCount))
+            // MaxSlotsEn limits slots, not ports (xHCI 1.2 §5.4.7).
+            config = min(value & 0xFF, UInt32(Self.slotCount))
 
         case Region.ports..<(Region.ports + UInt64(Self.portCount * 0x10)):
             let relative = Int(offset - Region.ports)
@@ -840,6 +891,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         config = 0
         commandRing = XHCIRingWalker(address: 0, cycle: true)
         eventQueue.removeAll()
+        eventRingFullLatched = false
 
         for slot in slots {
             slot.enabled = false
@@ -864,15 +916,17 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     // MARK: - Doorbells
 
     private func handleDoorbellLocked(offset: UInt64, value: UInt32, effects: inout Effects) {
-        guard offset & 0x3 == 0, (offset - Region.doorbells) % 0x20 == 0 else { return }
+        // DB n lives at DBOFF + 4×n (xHCI 1.2 §5.6); DB 0 is the command ring.
+        let relative = offset - Region.doorbells
+        guard offset & 0x3 == 0, relative < 0x100 else { return }
         guard !halted else { return }
 
-        let index = Int((offset - Region.doorbells) / 0x20)
+        let index = Int(relative / 4)
         if index == 0 {
             processCommandRingLocked(effects: &effects)
             return
         }
-        guard index >= 1, index <= Self.slotCount else { return }
+        guard index <= Self.slotCount else { return }
         let slot = slots[index - 1]
         guard slot.enabled else { return }
 
@@ -898,8 +952,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     // MARK: - Command ring
 
     private func processCommandRingLocked(effects: inout Effects) {
+        // xHCI hardware drains the ring until it runs dry; a guest never
+        // re-rings a command it already published. `maximumRingWalk` only
+        // stops a livelock when a cycle bit is wrong.
         var guardCount = 0
-        while guardCount < 64 {
+        while guardCount < Self.maximumRingWalk {
             guardCount += 1
             guard let trb = commandRing.peek(memory: memory) else { break }
             let address = commandRing.address
@@ -950,6 +1007,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 }
                 endpoint.halted = false
                 endpoint.stopped = false
+                endpoint.stoppedDequeue = nil
+                writeDeviceContextLocked(slot: slot, slotID: slotID)
                 return XHCICompletionCode.success
             }
 
@@ -1044,7 +1103,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         slot.context = input.slotContext
         slot.context.deviceAddress = slot.address
         slot.context.speed = device.speed
-        slot.context.state = .addressed
+        // xHCI 1.2 §4.6.5: with BSR=1 the slot stays in Default (the address is
+        // not set yet); otherwise it moves to Addressed.
+        slot.context.state = blockSetAddress ? .enabled : .addressed
         slot.context.rootHubPortNumber = UInt8(port)
         if slot.context.contextEntries < 1 { slot.context.contextEntries = 1 }
 
@@ -1176,6 +1237,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         guard dci >= 1, let endpoint = slot.endpoints[dci] else {
             return XHCICompletionCode.endpointNotEnabled
         }
+        let stoppedAt = endpoint.walker.address
         completePendingEndpointLocked(
             slot: slot,
             dci: dci,
@@ -1184,6 +1246,12 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             effects: &effects
         )
         endpoint.stopped = true
+        // A stopped descriptor has not been consumed, so the context reports the
+        // TRB it was abandoned at, not the one after it.
+        endpoint.stoppedDequeue = stoppedAt
+        // The guest reads the endpoint state from the device context, so publish
+        // the new state and the dequeue pointer it stopped at.
+        writeDeviceContextLocked(slot: slot, slotID: slotID)
         return XHCICompletionCode.success
     }
 
@@ -1214,6 +1282,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         endpoint.walker.setDequeuePointer(address: pointer, cycle: cycle)
         endpoint.halted = false
         endpoint.stopped = false
+        endpoint.stoppedDequeue = nil
         writeDeviceContextLocked(slot: slot, slotID: slotID)
         return XHCICompletionCode.success
     }
@@ -1240,9 +1309,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             endpoint.stopped = false
             endpoint.awaitingDevice = false
         }
-        slot.context.state = .addressed
-        slot.context.deviceAddress = UInt8(slotID)
-        slot.address = UInt8(slotID)
+        // xHCI 1.2 §6.4.3.10: Reset Device returns the slot to Default with a
+        // device address of zero; the driver re-issues Address Device.
+        slot.context.state = .enabled
+        slot.context.deviceAddress = 0
+        slot.address = 0
         slot.device?.reset()
         writeDeviceContextLocked(slot: slot, slotID: slotID)
         return XHCICompletionCode.success
@@ -1330,6 +1401,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         switch response {
         case .stall:
             endpoint.halted = true
+            writeDeviceContextLocked(slot: slot, slotID: slotID)
             enqueueEventLocked(
                 XHCITRB.transferEvent(
                     slot: UInt8(slotID), endpoint: 1, trbAddress: reportAddress,
@@ -1394,7 +1466,10 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         guard !endpoint.halted, !endpoint.stopped else { return }
 
         var iterations = 0
-        while iterations < 64 {
+        // Drain the endpoint ring until the guest has published nothing more;
+        // only a wrong cycle bit can livelock, hence the safety bound. A long
+        // chained descriptor completes on this one doorbell.
+        while iterations < Self.maximumRingWalk {
             iterations += 1
             guard !halted else { return }
             guard let trb = endpoint.walker.peek(memory: memory) else { return }
@@ -1423,7 +1498,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     // TRB is not already full: a device hands over one payload
                     // per IN token, and a chained descriptor needs as many
                     // tokens as it has TRBs.
-                    if endpoint.pendingData.isEmpty {
+                    if endpoint.pendingCount == 0 {
                         let result = device.endpointIn(address: endpointAddress)
                         switch result {
                         case .noData:
@@ -1436,7 +1511,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                             _ = endpoint.walker.step(memory: memory)
                             endpoint.halted = true
                             endpoint.resetDescriptor()
-                            endpoint.pendingData.removeAll()
+                            endpoint.discardPending()
+                            writeDeviceContextLocked(slot: slot, slotID: slotID)
                             enqueueEventLocked(
                                 XHCITRB.transferEvent(
                                     slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
@@ -1447,13 +1523,20 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                             return
                         case .data(let payload):
                             endpoint.awaitingDevice = false
+                            endpoint.discardPending()
                             endpoint.pendingData.append(contentsOf: payload)
                         }
                     }
 
-                    let count = min(endpoint.pendingData.count, length)
-                    let slice = Array(endpoint.pendingData.prefix(count))
-                    endpoint.pendingData.removeFirst(count)
+                    // Hand over `count` bytes from the read cursor instead of
+                    // copying the whole remaining payload per TRB: a 16 MiB
+                    // payload would otherwise be memcpy'd thousands of times.
+                    let count = min(endpoint.pendingCount, length)
+                    let start = endpoint.pendingOffset
+                    let slice = Array(
+                        endpoint.pendingData[start..<(start + count)]
+                    )
+                    endpoint.pendingOffset += count
 
                     _ = endpoint.walker.step(memory: memory)
                     endpoint.inDescriptor = true
@@ -1522,6 +1605,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                         _ = endpoint.walker.step(memory: memory)
                         endpoint.halted = true
                         endpoint.resetDescriptor()
+                        writeDeviceContextLocked(slot: slot, slotID: slotID)
                         enqueueEventLocked(
                             XHCITRB.transferEvent(
                                 slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
@@ -1553,7 +1637,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     /// controller has already finished, so they produce no further events.
     private func skipChainedTailLocked(endpoint: EndpointState) {
         var guardCount = 0
-        while guardCount < 64 {
+        while guardCount < Self.maximumRingWalk {
             guardCount += 1
             guard let trb = endpoint.walker.peek(memory: memory),
                   trb.type == XHCITRBType.normal, trb.chain else { return }
@@ -1581,6 +1665,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             code = XHCICompletionCode.success
         }
         endpoint.resetDescriptor()
+        // The descriptor is done: hand the consumed prefix back to the
+        // allocator in one go rather than once per TRB.
+        endpoint.trimPending()
         enqueueEventLocked(
             XHCITRB.transferEvent(
                 slot: UInt8(slotID),
@@ -1607,13 +1694,14 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         guard let index = slots.firstIndex(where: { $0 === slot }) else { return }
         endpoint.awaitingDevice = false
         endpoint.resetDescriptor()
-        endpoint.pendingData.removeAll()
+        endpoint.discardPending()
 
         // One event per queued descriptor. A descriptor is one Normal TRB here
         // (the chain bit is honoured by the walker below, and V4d guests only
-        // chain for bulk reads where a single TRB is the completion unit).
+        // chain for bulk reads where a single TRB is the completion unit). The
+        // bound is the ring-walk safety limit, not a descriptor count.
         var iterations = 0
-        while iterations < 64 {
+        while iterations < Self.maximumRingWalk {
             iterations += 1
             guard let trb = endpoint.walker.peek(memory: memory) else { break }
             if trb.type != XHCITRBType.normal {
@@ -1655,7 +1743,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         if event.type == XHCITRBType.portStatusChangeEvent {
             portChange = true
         }
+        // Nothing is discarded silently: an event the guest has not read yet
+        // stays queued. The queue itself is only a memory bound, and losing an
+        // entry there is reported to the guest as Event Ring Full.
         if eventQueue.count >= Self.maximumQueuedEvents {
+            eventRingFullLatched = true
             eventQueue.removeFirst()
         }
         eventQueue.append(event)
@@ -1663,17 +1755,30 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     }
 
     private func flushEventsLocked(effects: inout Effects) {
-        guard !eventQueue.isEmpty else { return }
         if eventRing == nil {
             rebuildEventRingLocked()
         }
         guard var ring = eventRing else { return }
 
         var placed = false
+        if eventRingFullLatched && ring.hasSpace {
+            let overflow = XHCITRB.transferEvent(
+                slot: 0, endpoint: 0, trbAddress: 0,
+                code: XHCICompletionCode.eventRingFull
+            )
+            if ring.write(overflow, memory: memory) {
+                eventRingFullLatched = false
+                placed = true
+            }
+        }
+
         while let event = eventQueue.first, ring.hasSpace {
             guard ring.write(event, memory: memory) else { break }
             eventQueue.removeFirst()
             placed = true
+        }
+        if !eventQueue.isEmpty && !ring.hasSpace {
+            eventRingFullLatched = true
         }
         eventRing = ring
 
@@ -1708,7 +1813,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     private var msixFunctionMasked: Bool { msixControl & 0x4000 != 0 }
 
     private func updateInterruptLocked(effects: inout Effects) {
-        let pending = (iman & InterrupterBits.pending != 0) && (iman & InterrupterBits.enabled != 0)
+        // xHCI 1.2 §5.4.1: an interrupt needs both the host controller gate
+        // (USBCMD.INTE) and the interrupter gate (IMAN.IE).
+        let gates = (usbcmd & CommandBits.interruptEnable != 0)
+            && (iman & InterrupterBits.enabled != 0)
+        let pending = gates && (iman & InterrupterBits.pending != 0)
 
         if msixEnabled {
             if pending && !messageSignalled {
@@ -1838,7 +1947,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             context.kind = .control
             context.maxPacketSize = UInt16(endpoint.maxPacketSize)
             context.errorCount = 3
-            context.dequeuePointer = endpoint.walker.address
+            context.dequeuePointer = endpoint.stopped
+                ? (endpoint.stoppedDequeue ?? endpoint.walker.address)
+                : endpoint.walker.address
             context.dequeueCycleState = endpoint.walker.cycle
             context.averageTRBLength = 8
             let bytes = context.bytes
@@ -1855,7 +1966,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             context.maxPacketSize = UInt16(endpoint.maxPacketSize)
             context.interval = endpoint.interval
             context.errorCount = 3
-            context.dequeuePointer = endpoint.walker.address
+            context.dequeuePointer = endpoint.stopped
+                ? (endpoint.stoppedDequeue ?? endpoint.walker.address)
+                : endpoint.walker.address
             context.dequeueCycleState = endpoint.walker.cycle
             context.averageTRBLength = endpoint.kind.isIn ? 8 : 3072
             let bytes = context.bytes

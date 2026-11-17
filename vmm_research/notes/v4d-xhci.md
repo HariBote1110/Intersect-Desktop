@@ -528,11 +528,13 @@ Interrupter register set 0 at runtime+0x20 (only set; MaxIntrs=1):
 ### 2.5 Doorbells (0x2000…0x20FF)
 
 DB 0 (offset 0x2000): command ring doorbell, value ignored. DB slot n at
-0x2000 + 0x20×n (n = 1…MaxSlots): bits 7:0 = endpoint-id (1 = EP0 OUT ctrl,
+0x2000 + 4×n (n = 1…MaxSlots): bits 7:0 = endpoint-id (1 = EP0 OUT ctrl,
 2 = EP0 IN, 3 = EP1 OUT ... 4 = EP1 IN per DCI numbering xHCI §4.6.2), bits 15:8
 stream ID = 0. Doorbell writes for unknown slots/endpoints produce no event and no
 exception (log under a debug flag: an OS in trouble rings non-existent doorbells).
-DB stride 0x20 with the high 0x1C bytes reading 0 (QEMU style).
+DB stride 4 with the following 28 bytes reading 0 (xHCI 1.2 §5.6: DB n lives at
+DBOFF + 4×n; Linux `dba->doorbell[slot]` and edk2 `DBOff + SlotId*sizeof(UINT32)`
+both use the 32-bit stride).
 
 ### 2.6 MSI-X table / PBA (BAR0 0x3000 / 0x3800)
 

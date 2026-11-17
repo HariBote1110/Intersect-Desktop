@@ -51,9 +51,9 @@ public enum XHCICompletionCode {
     public static let endpointNotEnabled: UInt8 = 12
     public static let shortPacket: UInt8 = 13
     public static let contextStateError: UInt8 = 19
-    /// The event ring had no space. V4d keeps events in an internal queue
-    /// instead of dropping them (see `XHCIEventRing`), so this code is part of
-    /// the guest visible enumeration but never produced.
+    /// The event ring had no space. The controller keeps the events it could
+    /// not place in an internal queue and reports this once the guest has made
+    /// room again (see `XHCIController.flushEventsLocked`).
     public static let eventRingFull: UInt8 = 21
     public static let commandAborted: UInt8 = 25
     public static let stopped: UInt8 = 26
@@ -503,7 +503,7 @@ public struct XHCIEventRing: Sendable {
 /// - DW0: route string 19:0, speed 23:20, context entries 31:27.
 /// - DW1: max exit latency 15:0, root hub port number 23:16, number of ports 31:24.
 /// - DW2: interrupter target 31:22.
-/// - DW3: device address 15:8, slot state 31:27.
+/// - DW3: device address 7:0, slot state 31:27.
 ///
 /// The slot state encoding is V4d's own consistent numbering
 /// (0 disabled, 1 enabled, 2 addressed, 3 configured); guests read it for
@@ -563,7 +563,7 @@ public struct XHCISlotContext: Equatable, Sendable {
         maxExitLatency = UInt16(truncatingIfNeeded: dw1 & 0xFFFF)
         rootHubPortNumber = UInt8(truncatingIfNeeded: (dw1 >> 16) & 0xFF)
         interrupterTarget = UInt8(truncatingIfNeeded: (dw2 >> 22) & 0xFF)
-        deviceAddress = UInt8(truncatingIfNeeded: (dw3 >> 8) & 0xFF)
+        deviceAddress = UInt8(truncatingIfNeeded: dw3 & 0xFF)
         state = State(rawValue: UInt8((dw3 >> 27) & 0x1F)) ?? .disabled
     }
 
@@ -574,7 +574,7 @@ public struct XHCISlotContext: Equatable, Sendable {
         dw0 |= UInt32(contextEntries & 0x1F) << 27
         let dw1 = UInt32(maxExitLatency) | (UInt32(rootHubPortNumber) << 16)
         let dw2 = UInt32(interrupterTarget) << 22
-        var dw3 = UInt32(deviceAddress) << 8
+        var dw3 = UInt32(deviceAddress)
         dw3 |= UInt32(state.rawValue & 0x1F) << 27
 
         for (index, value) in [dw0, dw1, dw2, dw3].enumerated() {
