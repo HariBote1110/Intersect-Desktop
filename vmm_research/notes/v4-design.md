@@ -46,7 +46,7 @@ QEMU の `docs/specs/fw_cfg.rst` の公開仕様に合わせる（コードは�
 DMA は、ゲスト RAM 上の 16 バイトの構造（すべて BE: u32 control、u32 length、u64 address）で受ける。
 
 - control のビット: 0 ERROR、1 READ、2 SKIP、3 SELECT（上位 16 ビットが項目番号）、4 WRITE。処理は SELECT → READ / SKIP / WRITE の順。
-- 終わったら control を 0 に書き戻す。失敗した場合（範囲外、書き込めない項目、無い項目）は 1 にする。
+- 終わったら control を 0 に書き戻す。**無い項目の READ は宛先を 0 で埋めて成功扱いにする**（QEMU と同じ。edk2 は ERROR を受けると `CpuDeadLoop` で止まる。QemuKernelLoaderFsDxe が無い項目 0x17 = FW_CFG_SETUP_SIZE などを読むため。2026-11-17 の統合で判明）。無い項目の SKIP も成功。ERROR（1）にするのは、ゲスト RAM の範囲外と、書き込めない項目への WRITE だけ。
 - WRITE は書き込み可のファイルにだけ効き、今の位置から length バイトを書き換える。項目の末尾を超える部分は切り捨てる。書き換えたら、そのファイルの `onWrite` を呼ぶ。
 
 ### ACPI（`buildACPI`）
