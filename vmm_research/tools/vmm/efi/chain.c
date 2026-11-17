@@ -142,9 +142,10 @@ static CHAR16 targetName[] = {
 };
 static CHAR16 commandLine[] = {
     'i', 'n', 'i', 't', 'r', 'd', '=', '\\', 'i', 'n', 'i', 't', 'r', 'a',
-    'm', 'f', 's', '-', 'v', 'i', 'r', 't',
-    ' ', 'c', 'o', 'n', 's', 'o', 'l', 'e', '=', 't', 't', 'y', 'A', 'M', 'A', '0',
-    ' ', 'r', 'd', 'i', 'n', 'i', 't', '=', '/', 'b', 'i', 'n', '/', 's', 'h', 0,
+    'm', 'f', 's', '-', 'v', 'i', 'r', 't', ' ',
+    'e', 'a', 'r', 'l', 'y', 'c', 'o', 'n', '=', 'p', 'l', '0', '1', '1',
+    ',', '0', 'x', '0', '9', '0', '0', '0', '0', '0', '0', ' ',
+    'r', 'd', 'i', 'n', 'i', 't', '=', '/', 'b', 'i', 'n', '/', 's', 'h', 0,
 };
 
 static void printStatus(TEXT_OUTPUT *out, const char *label, EFI_STATUS status) {

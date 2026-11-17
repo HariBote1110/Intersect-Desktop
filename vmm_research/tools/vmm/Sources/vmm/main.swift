@@ -9,6 +9,11 @@
 // thread, and PSCI CPU_ON / CPU_OFF start and stop them. Every vCPU but the
 // first waits in an OFF state until the guest asks for it.
 //
+// v4a adds ACPI: in firmware mode the machine also exposes a QEMU fw_cfg MMIO
+// window (QEMU `docs/specs/fw_cfg.rst`) with the ACPI and SMBIOS tables on it,
+// and gives the GIC device an MSI frame so that PCI devices can use MSI instead
+// of INTx. `--no-acpi` leaves the window out and returns to the V3 DT-only boot.
+//
 // Clean-room: written from the specifications below. No QEMU / crosvm /
 // cloud-hypervisor source was copied, and none is linked.
 //
@@ -54,6 +59,15 @@ private let rtcSPI: UInt32 = 2
 /// The firmware looks for the device tree at the start of RAM and keeps its SEC
 /// stack at RAM + 0x7C000, so the blob has to stay below that.
 private let firmwareDTBLimit: UInt64 = 0x7_C000
+
+// V4a. The fw_cfg MMIO window sits between the RTC and the UART; the GICv2m
+// style MSI frame sits just above the distributor. The MSI INTIDs (80...143)
+// must not collide with the wired SPIs (PL011 33, PL031 34, INTx 35...38).
+private let fwCfgBase: UInt64 = 0x0902_0000
+private let fwCfgSize: UInt64 = 0x18
+private let msiFrameBase: UInt64 = 0x0802_0000
+private let msiINTIDBase: UInt32 = 80
+private let msiINTIDCount: UInt32 = 64
 
 // PCIe. The ECAM window is one 1 MiB configuration space per bus.
 private let pcieECAMBase: UInt64 = 0x3f00_0000
@@ -538,14 +552,19 @@ private struct Options {
     var varsPath: String?
     var appendGiven = false
     var cpuCount = 1
+    /// `--no-acpi`: firmware mode without fw_cfg, ACPI or the MSI frame (V3).
+    var noACPI = false
+    /// `--trace-fw-cfg`: log every fw_cfg select, data access and DMA request.
+    var traceFwCfg = false
 }
 
 private func printUsage() {
     let text = """
     usage: v2 --kernel <Image> [--initrd <file>] [--append <bootargs>] [--memory-mib <n>]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--cpus <n>]
-           v2 --firmware <code.fd> --vars <file> [--memory-mib <n>]
-              [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--cpus <n>]
+           v2 --firmware <code.fd> --vars <file> [--memory-mib <n>] [--no-acpi]
+              [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
+              [--cpus <n>]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -557,6 +576,10 @@ private func printUsage() {
       --disk <file>        raw disk image exposed as a virtio-blk device (/dev/vda)
       --disk-readonly      open the disk image read only (sets VIRTIO_BLK_F_RO)
       --cpus <n>           number of vCPUs, 1...8 (default: 1); CPU_ON brings up the rest
+      --no-acpi            firmware mode without fw_cfg, ACPI tables or the MSI frame,
+                           i.e. the V3 device-tree only boot
+      --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
+                           the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
                            print the ten busiest when the VMM stops
     """
@@ -607,6 +630,10 @@ private func parseOptions() -> Options {
             options.diskPath = value()
         case "--disk-readonly":
             options.diskReadOnly = true
+        case "--no-acpi":
+            options.noACPI = true
+        case "--trace-fw-cfg":
+            options.traceFwCfg = true
         case "--trace-mmio-stats":
             options.traceMMIOStats = true
         case "-h", "--help":
@@ -681,6 +708,91 @@ private func inspectImageHeader(_ data: Data) -> ImageHeader {
 private let variableStoreSize: UInt64 = 0x000C_0000
 
 nonisolated(unsafe) private var firmwareBootMode = false
+/// True when the machine presents fw_cfg, the ACPI/SMBIOS tables and the MSI
+/// frame, i.e. firmware mode without `--no-acpi`. Used by the diagnostics that
+/// classify a stray guest physical address.
+nonisolated(unsafe) private var fwCfgBootMode = false
+/// Size of the GIC MSI region as HVF reports it, for the data-abort diagnostics.
+nonisolated(unsafe) private var msiRegionSizeValue: UInt64 = 0
+
+/// `--trace-fw-cfg`: log every fw_cfg select, data access, DMA request and the
+/// completion word the device wrote back. Off by default; it is the only way to
+/// see what the firmware asked for when a boot stalls at a fw_cfg access.
+nonisolated(unsafe) private var fwCfgTrace = false
+
+/// Offsets of the fw_cfg registers the trace decodes (QEMU `docs/specs/fw_cfg.rst`).
+private enum FwCfgRegister {
+    static let data: UInt64 = 0x00
+    static let selector: UInt64 = 0x08
+    static let dmaAddress: UInt64 = 0x10
+    static let dmaAddressLower: UInt64 = 0x14
+}
+
+/// Guest physical address of the DMA access structure the last store described,
+/// so the trace can read back the completion word after the model has run.
+nonisolated(unsafe) private var lastDMATraceAddress: UInt64 = 0
+
+/// Logs one fw_cfg register write, decoding the selector and the DMA structure
+/// when the write is one of those. Only called with `--trace-fw-cfg`.
+private func traceFwCfgWrite(offset: UInt64, size: Int, value: UInt64, memory: GuestMemory) {
+    switch offset {
+    case FwCfgRegister.selector where size == 2:
+        print("[v2] fw_cfg select \(hex(UInt64(UInt16(truncatingIfNeeded: value).byteSwapped)))")
+
+    case FwCfgRegister.data:
+        print("[v2] fw_cfg data write size=\(size) value=\(hex(value)) (ignored)")
+
+    default:
+        if offset != FwCfgRegister.dmaAddress && offset != FwCfgRegister.dmaAddressLower {
+            print("[v2] fw_cfg write +\(hex(offset)) size=\(size) value=\(hex(value))")
+            return
+        }
+        // The address register is big endian, and the low half alone only
+        // executes when the upper half was already written.
+        let address: UInt64?
+        if offset == FwCfgRegister.dmaAddress, size == 8 {
+            address = value.byteSwapped
+        } else if offset == FwCfgRegister.dmaAddressLower, size == 4 {
+            let lower = UInt64(UInt32(truncatingIfNeeded: value).byteSwapped)
+            address = lastDMATraceAddress & ~0xFFFF_FFFF | lower
+        } else {
+            lastDMATraceAddress = UInt64(UInt32(truncatingIfNeeded: value).byteSwapped) << 32
+            print("[v2] fw_cfg dma address upper half \(hex(lastDMATraceAddress))")
+            return
+        }
+        guard let address, let access = memory.pointer(at: address, length: 16) else {
+            print("[v2] fw_cfg dma at \(hex(lastDMATraceAddress)): structure is outside guest RAM")
+            return
+        }
+        lastDMATraceAddress = address
+        let control = UInt32(bigEndian: access.loadUnaligned(as: UInt32.self))
+        let length = UInt32(bigEndian: access.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+        let target = UInt64(bigEndian: access.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
+        var operations: [String] = []
+        if control & 0x08 != 0 { operations.append("select \(hex(UInt64(control >> 16)))") }
+        if control & 0x02 != 0 { operations.append("read") }
+        if control & 0x04 != 0 { operations.append("skip") }
+        if control & 0x10 != 0 { operations.append("write") }
+        if control & 0x01 != 0 { operations.append("error") }
+        print("[v2] fw_cfg dma at \(hex(address)): \(operations.joined(separator: "+"))"
+              + " length=\(length) target=\(hex(target))")
+    }
+}
+
+/// Logs the completion word the model wrote back into the DMA access structure,
+/// plus the first bytes of a file directory transfer.
+private func traceFwCfgCompletion(address: UInt64, memory: GuestMemory) {
+    guard address != 0, let access = memory.pointer(at: address, length: 16) else { return }
+    let control = UInt32(bigEndian: access.loadUnaligned(as: UInt32.self))
+    let target = UInt64(bigEndian: access.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
+    print("[v2] fw_cfg dma done: control=\(hex(UInt64(control)))"
+          + (control & 0x01 != 0 ? " (ERROR)" : ""))
+    // Selector 0x19 is the file directory; the first 64 bytes show its header.
+    if control == 0, let buffer = memory.pointer(at: target, length: 16) {
+        let bytes = (0..<16).map { buffer.loadUnaligned(fromByteOffset: $0, as: UInt8.self) }
+        print("[v2]   target \(hex(target)): \(bytes.map { String(format: "%02x", $0) }.joined())")
+    }
+}
 
 /// The `--vars` file, kept open so that every commit lands on disk.
 private final class VariableStore: @unchecked Sendable {
@@ -804,6 +916,8 @@ private struct Devices: @unchecked Sendable {
     let flash: CFIFlash?
     let variableStore: VariableStore?
     let rtc: PL031?
+    let fwCfg: FwCfg?
+    let memory: GuestMemory
     let firmwareMode: Bool
 }
 
@@ -893,6 +1007,13 @@ private func classifyMMIO(_ address: UInt64) -> String {
     if firmwareBootMode, address >= rtcBase, address < rtcBase + rtcSize {
         return "PL031 RTC+\(hex(address - rtcBase))"
     }
+    if fwCfgBootMode, address >= fwCfgBase, address < fwCfgBase + fwCfgSize {
+        return "fw_cfg+\(hex(address - fwCfgBase))"
+    }
+    if fwCfgBootMode, address >= msiFrameBase,
+       address < msiFrameBase + UInt64(max(msiRegionSizeValue, 1)) {
+        return "GIC MSI frame+\(hex(address - msiFrameBase))"
+    }
     if firmwareBootMode, address >= flashBase, address < flashBase + 2 * flashBankSize {
         let bank = (address - flashBase) / flashBankSize
         return "CFI flash bank \(bank)+\(hex((address - flashBase) % flashBankSize))"
@@ -958,8 +1079,18 @@ private func main() {
             printUsage()
             exit(2)
         }
+        guard !options.noACPI else {
+            FileHandle.standardError.write(Data("ERROR: --no-acpi is only valid with --firmware\n".utf8))
+            printUsage()
+            exit(2)
+        }
     }
     firmwareBootMode = firmwareMode
+    // fw_cfg, the ACPI/SMBIOS tables and the MSI frame all arrive together: with
+    // `--no-acpi` the machine is the V3 one, which the guest boots from the DT.
+    let acpiEnabled = firmwareMode && !options.noACPI
+    fwCfgBootMode = acpiEnabled
+    fwCfgTrace = options.traceFwCfg
     if options.traceMMIOStats {
         mmioStatistics.enable()
     }
@@ -1131,6 +1262,52 @@ private func main() {
              + " reaches the PCI MMIO window at \(hex(pcieMMIOBase))")
     }
 
+    // -- 3b. GIC MSI frame (V4a): size and alignment come from HVF ----------
+    var msiRegionSize = 0
+    var msiRegionAlignment = 0
+    check("hv_gic_get_msi_region_size", hv_gic_get_msi_region_size(&msiRegionSize))
+    check("hv_gic_get_msi_region_base_alignment",
+          hv_gic_get_msi_region_base_alignment(&msiRegionAlignment))
+    var spiINTIDBase: UInt32 = 0
+    var spiINTIDCount: UInt32 = 0
+    check("hv_gic_get_spi_interrupt_range", hv_gic_get_spi_interrupt_range(&spiINTIDBase, &spiINTIDCount))
+
+    print("[v2] GIC MSI region: size=\(hex(UInt64(msiRegionSize)))"
+          + " base_alignment=\(hex(UInt64(msiRegionAlignment)))"
+          + " (HVF SPI range \(spiINTIDBase)..\(spiINTIDBase + spiINTIDCount - 1))")
+    msiRegionSizeValue = UInt64(msiRegionSize)
+
+    if acpiEnabled {
+        guard msiRegionSize > 0, msiRegionAlignment > 0 else {
+            fail("the GIC MSI region reports size \(msiRegionSize) and alignment"
+                 + " \(msiRegionAlignment); both must be non-zero")
+        }
+        let msiSize = UInt64(msiRegionSize)
+        let msiAlignment = UInt64(msiRegionAlignment)
+        guard msiFrameBase % msiAlignment == 0 else {
+            fail("MSI frame base \(hex(msiFrameBase)) is not aligned to \(hex(msiAlignment))")
+        }
+        // The frame lives between the distributor and the redistributors, which
+        // is the only hole in the interrupt-controller region.
+        guard msiFrameBase >= distributorEnd else {
+            fail("MSI frame \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)) overlaps the"
+                 + " distributor region, which ends at \(hex(distributorEnd))")
+        }
+        guard msiFrameBase + msiSize <= gicRedistributorBase else {
+            fail("MSI frame \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)) does not fit"
+                 + " below the redistributor base \(hex(gicRedistributorBase))")
+        }
+        guard msiINTIDBase >= spiINTIDBase,
+              msiINTIDBase + msiINTIDCount <= spiINTIDBase + spiINTIDCount else {
+            fail("MSI INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1) are outside"
+                 + " the HVF SPI range \(spiINTIDBase)..\(spiINTIDBase + spiINTIDCount - 1)")
+        }
+        print("[v2] MSI frame at \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)),"
+              + " INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1)")
+    } else {
+        print("[v2] MSI frame: disabled (--no-acpi)")
+    }
+
     // -- 4. Guest memory placement ---------------------------------------
     var dtbAddress: UInt64
     if firmwareMode {
@@ -1154,6 +1331,19 @@ private func main() {
         }
         guard rtcBase >= uartBase + uartSize, rtcBase + rtcSize <= gicRedistributorBase else {
             fail("the PL031 at \(hex(rtcBase)) does not fit between the UART and the redistributors")
+        }
+        if acpiEnabled {
+            // The fw_cfg window sits right above the RTC, in the hole between the
+            // UART and the redistributors.
+            guard fwCfgBase >= rtcBase + rtcSize, fwCfgBase + fwCfgSize <= gicRedistributorBase else {
+                fail("the fw_cfg window \(hex(fwCfgBase))..\(hex(fwCfgBase + fwCfgSize))"
+                     + " does not fit between the PL031 (ends \(hex(rtcBase + rtcSize)))"
+                     + " and the redistributors (\(hex(gicRedistributorBase)))")
+            }
+            print("[v2] fw_cfg at \(hex(fwCfgBase))..\(hex(fwCfgBase + fwCfgSize))"
+                  + " (ACPI and SMBIOS tables)")
+        } else {
+            print("[v2] fw_cfg: disabled (--no-acpi), the guest boots from the device tree")
         }
     } else {
         let kernelAddress = kernelEntryAddress
@@ -1196,6 +1386,14 @@ private func main() {
           hv_gic_config_set_distributor_base(gicConfig, gicDistributorBase))
     check("hv_gic_config_set_redistributor_base",
           hv_gic_config_set_redistributor_base(gicConfig, gicRedistributorBase))
+    if acpiEnabled {
+        check("hv_gic_config_set_msi_region_base",
+              hv_gic_config_set_msi_region_base(gicConfig, msiFrameBase))
+        check("hv_gic_config_set_msi_interrupt_range",
+              hv_gic_config_set_msi_interrupt_range(gicConfig, msiINTIDBase, msiINTIDCount))
+        print("[v2] GIC MSI region configured: base \(hex(msiFrameBase)),"
+              + " INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1)")
+    }
     check("hv_gic_create", hv_gic_create(gicConfig))
     print("[v2] GICv3 created")
 
@@ -1256,7 +1454,9 @@ private func main() {
         rtcBase: rtcBase,
         rtcSize: rtcSize,
         rtcSPI: rtcSPI,
-        cpuCount: options.cpuCount
+        cpuCount: options.cpuCount,
+        fwCfgBase: acpiEnabled ? fwCfgBase : nil,
+        fwCfgSize: fwCfgSize
     )
     let deviceTree = buildDeviceTree(layout)
     let dtbLimit = firmwareMode ? firmwareDTBLimit : dtbRegionSize
@@ -1345,6 +1545,51 @@ private func main() {
     print("[v2] PCIe host bridge: class 0x060000 in slot 0")
 
     let memory = GuestMemory(base: ramBase, pointer: ramPointer, size: Int(ramSize))
+
+    // -- 6c. fw_cfg (V4a): ACPI and SMBIOS tables -------------------------
+    var fwCfg: FwCfg?
+    if acpiEnabled {
+        let device = FwCfg(memory: memory)
+
+        // ACPI. edk2's AcpiPlatformDxe processes the loader script and installs
+        // the leaf tables again through EFI_ACPI_TABLE_PROTOCOL; the RSDP and
+        // the XSDT in the file are only there for the firmware to find.
+        let acpiPlatform = ACPIPlatform(
+            cpuCount: options.cpuCount,
+            gicDistributorBase: gicDistributorBase,
+            gicRedistributorBase: gicRedistributorBase,
+            gicRedistributorStride: perVCpuSize,
+            msiFrameBase: msiFrameBase,
+            msiSPIBase: msiINTIDBase,
+            msiSPICount: msiINTIDCount,
+            uartBase: uartBase,
+            uartINTID: 32 + uartSPI,
+            ecamBase: pcieECAMBase,
+            busCount: pcieBusCount,
+            mmio32Base: pcieMMIOBase,
+            mmio32Size: pcieMMIOSize,
+            intxINTIDBase: 32 + pcieINTxSPIBase)
+        let acpi = buildACPI(acpiPlatform)
+        device.addFile("etc/acpi/rsdp", contents: acpi.rsdp)
+        device.addFile("etc/acpi/tables", contents: acpi.tables)
+        device.addFile("etc/table-loader", contents: acpi.loader)
+        print("[v2] fw_cfg: etc/acpi/rsdp \(acpi.rsdp.count) bytes,"
+              + " etc/acpi/tables \(acpi.tables.count) bytes,"
+              + " etc/table-loader \(acpi.loader.count) bytes (\(options.cpuCount) CPUs)")
+
+        // SMBIOS. The UUID is fresh on every boot, which is what a real machine
+        // does when it is not keeping one in NVRAM.
+        let uuid = UUID()
+        let smbios = buildSMBIOS(SMBIOSPlatform(
+            cpuCount: options.cpuCount, ramBase: ramBase, ramSize: ramSize, uuid: uuid))
+        device.addFile("etc/smbios/smbios-anchor", contents: smbios.anchor)
+        device.addFile("etc/smbios/smbios-tables", contents: smbios.tables)
+        print("[v2] fw_cfg: etc/smbios/smbios-anchor \(smbios.anchor.count) bytes,"
+              + " etc/smbios/smbios-tables \(smbios.tables.count) bytes (UUID \(uuid.uuidString))")
+
+        fwCfg = device
+    }
+
     var blockBackend: VirtioBlockBackend?
     if diskDescriptor >= 0 {
         do {
@@ -1364,7 +1609,7 @@ private func main() {
 
     let devices = Devices(pl011: pl011, pci: pciBridge, blockBackend: blockBackend,
                           diskDescriptor: diskDescriptor, flash: flash,
-                          variableStore: variableStore, rtc: rtc,
+                          variableStore: variableStore, rtc: rtc, fwCfg: fwCfg, memory: memory,
                           firmwareMode: firmwareMode)
 
     // -- 8. Threads -------------------------------------------------------
@@ -1630,7 +1875,6 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         lastESR = exit.exception.syndrome
         lastFAR = exit.exception.virtual_address
         lastIPA = exit.exception.physical_address
-
         switch exit.reason {
         case HV_EXIT_REASON_EXCEPTION:
             consecutiveVTimerExits = 0
@@ -1824,6 +2068,45 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         } else {
             storeResult(rtc.read(offset: offset, size: width) & valueMask)
         }
+        return .keepRunning
+    }
+
+    // -- fw_cfg (V4a, firmware mode only) ---------------------------------
+    if let fwCfg = devices.fwCfg, address >= fwCfgBase, address + UInt64(width) <= fwCfgBase + fwCfgSize {
+        mmioStatistics.record(address, isWrite: isWrite == 1)
+        let offset = address - fwCfgBase
+        if isWrite == 1 {
+            let value = transferValue()
+            if fwCfgTrace {
+                traceFwCfgWrite(offset: offset, size: width, value: value,
+                                memory: devices.memory)
+            }
+            fwCfg.write(offset: offset, size: width, value: value)
+            if fwCfgTrace, offset == FwCfgRegister.dmaAddress || offset == FwCfgRegister.dmaAddressLower {
+                traceFwCfgCompletion(address: lastDMATraceAddress, memory: devices.memory)
+            }
+        } else {
+            let value = fwCfg.read(offset: offset, size: width)
+            if fwCfgTrace {
+                print("[v2] fw_cfg read +\(hex(offset)) size=\(width) -> \(hex(value))")
+            }
+            storeResult(value & valueMask)
+        }
+        return .keepRunning
+    }
+
+    // -- GIC MSI frame (V4a) ----------------------------------------------
+    // The hypervisor normally consumes writes to the MSI frame itself, so an
+    // access that reaches here means it did not: record the address and the
+    // value, because they are the whole of the diagnosis.
+    if fwCfgBootMode, address >= msiFrameBase, address < msiFrameBase + UInt64(max(msiRegionSizeValue, 1)) {
+        mmioStatistics.record(address, isWrite: isWrite == 1)
+        let direction = isWrite == 1 ? "write" : "read"
+        print("[v2] MSI frame \(direction): address=\(hex(address))"
+              + " (frame+\(hex(address - msiFrameBase))) \(width) byte\(width == 1 ? "" : "s")"
+              + " value=\(hex(isWrite == 1 ? transferValue() : 0))"
+              + " offset=\(hex(address - msiFrameBase))")
+        storeResult(0)
         return .keepRunning
     }
 
