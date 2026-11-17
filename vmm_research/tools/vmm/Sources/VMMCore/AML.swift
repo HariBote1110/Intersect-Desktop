@@ -147,42 +147,62 @@ enum AML {
     }
 
     // MARK: - Resource descriptors
+    //
+    // ACPI 6.5 §6.4.3: every large resource descriptor starts with a one byte
+    // tag and a two byte little endian length that counts only the bytes after
+    // those three, so the fixed header is `tag, lengthLow, lengthHigh`.
 
     /// Wraps resource descriptors in a Buffer ending with the end tag.
     static func resourceTemplate(_ descriptors: [[UInt8]]) -> [UInt8] {
         buffer(descriptors.flatMap { $0 } + [0x79, 0x00])
     }
 
+    /// The two length bytes of a large descriptor whose remaining body is
+    /// `bodyLength` bytes long.
+    private static func largeDescriptorLength(_ bodyLength: Int) -> [UInt8] {
+        precondition(bodyLength >= 0 && bodyLength <= 0xFFFF,
+                     "a large resource descriptor is at most 65535 bytes")
+        return [UInt8(truncatingIfNeeded: bodyLength),
+                UInt8(truncatingIfNeeded: bodyLength >> 8)]
+    }
+
     /// Memory32Fixed, read/write.
     static func memory32Fixed(base: UInt64, length: UInt64) -> [UInt8] {
-        [0x86, 0x09, 0x01] + littleEndian(base, width: 4) + littleEndian(length, width: 4)
+        let body = [0x01]                                   // information: RW
+            + littleEndian(base, width: 4)
+            + littleEndian(length, width: 4)
+        return [0x86] + largeDescriptorLength(body.count) + body
     }
 
     /// Extended interrupt, consumer, level triggered, active high, exclusive.
     static func interrupt(_ gsi: UInt32) -> [UInt8] {
-        [0x89, 0x06, 0x01, 0x01] + littleEndian(UInt64(gsi), width: 4)
+        let body = [0x01, 0x01]                             // flags, count
+            + littleEndian(UInt64(gsi), width: 4)
+        return [0x89] + largeDescriptorLength(body.count) + body
     }
 
     /// WordBusNumber with fixed minimum and maximum.
     static func wordBusNumber(min minimum: UInt16, max maximum: UInt16) -> [UInt8] {
         let length = maximum - minimum &+ 1
-        return [0x88, 0x0D, 0x02, 0x0C, 0x00]
+        let body = [0x02, 0x0C, 0x00]                       // bus type, general flags, type specific
             + littleEndian(0, width: 2)                     // granularity
             + littleEndian(UInt64(minimum), width: 2)
             + littleEndian(UInt64(maximum), width: 2)
             + littleEndian(0, width: 2)                     // translation
             + littleEndian(UInt64(length), width: 2)
+        return [0x88] + largeDescriptorLength(body.count) + body
     }
 
     /// DWordMemory with fixed minimum and maximum, non-cacheable, read/write.
     static func dWordMemory(min minimum: UInt64, max maximum: UInt64) -> [UInt8] {
         let length = maximum - minimum &+ 1
-        return [0x87, 0x17, 0x00, 0x0C, 0x01]
+        let body = [0x00, 0x0C, 0x01]                       // memory type, general flags, type specific
             + littleEndian(0, width: 4)                     // granularity
             + littleEndian(minimum, width: 4)
             + littleEndian(maximum, width: 4)
             + littleEndian(0, width: 4)                     // translation
             + littleEndian(length, width: 4)
+        return [0x87] + largeDescriptorLength(body.count) + body
     }
 }
 
