@@ -73,11 +73,11 @@ public final class QEMUProcessController: @unchecked Sendable {
 
 1. 状態が `.stopped` か `.exited` でなければ `.invalidState("start")`
 2. バンドルのロック: `<bundle>/qemu/run.lock` を作って開き、`flock(LOCK_EX | LOCK_NB)`。取れなければ `.alreadyRunning(bundle.url.path)`。ロックは stop() か qemu の終了まで持つ
-3. 古いソケットの片付け: `plan.qmpSocket` と `plan.swtpmSocket` について、無ければ何もしない。ソケットなら `unlink`。それ以外があれば `.socketPathOccupied(path)`（シンボリックリンクは辿らずに判定）
+3. 古いソケットの片付け: `plan.qmpSocket` と `plan.swtpmSocket` について、無ければ何もしない。ソケットなら `unlink`（失敗したら `.socketPathOccupied(path)`）。それ以外があれば `.socketPathOccupied(path)`（シンボリックリンクは辿らずに判定）
 4. swtpm を起動する（`plan.swtpmExecutable`、`plan.swtpmArguments`、作業ディレクトリ `plan.swtpmWorkingDirectory`、ログ `<bundle>/qemu/swtpm.log`）。起動できなければ `.launchFailed`
-5. `plan.swtpmSocket` にソケットが現れるまで 50 ミリ秒ごとに確かめ、最大 `socketTimeout` 秒待つ。その前に swtpm が終わったら `.childExited(name: "swtpm", status:)`、時間切れなら `.socketTimeout(path)`
+5. `plan.swtpmSocket` にソケットが現れるまで 50 ミリ秒ごとに確かめ、最大 `socketTimeout` 秒待つ。その前に swtpm が終わったら `.childExited(name: "swtpm", status:)`（**毎回、ソケットより先に子の終了を確かめる**。bind 直後に落ちた子のソケットが残っていても見逃さないため）、時間切れなら `.socketTimeout(path)`
 6. qemu を起動する（`plan.qemuExecutable`、`plan.qemuArguments`、作業ディレクトリ無し、ログ `<bundle>/qemu/qemu.log`）。`plan.qmpSocket` について 5 と同じく待つ（名前は "qemu"）
-7. `makeQMP(plan.qmpSocket)` で QMP を作って `connect()`。`QMPError.connectionFailed` なら 100 ミリ秒空けて最大 3 回まで試す。それでもだめならその QMPError をそのまま投げる
+7. `makeQMP(plan.qmpSocket)` で QMP を作って `connect()`。`QMPError.connectionFailed` なら 100 ミリ秒空けて再試行する（最初の 1 回 + 再試行 3 回 = 最大 4 回）。それでもだめならその QMPError をそのまま投げる
 8. 状態を、`plan.qemuArguments` に `-S` があれば `.paused`、無ければ `.running` にする
 
 4〜7 のどこかで失敗したら、起動済みの子をすべて止め（terminate、1 秒待っても生きていれば kill）、QMP を閉じ、ロックを外し、状態を `.stopped` に戻してから投げる。
@@ -94,6 +94,17 @@ public final class QEMUProcessController: @unchecked Sendable {
 3. qemu の終了を最大 `timeout` 秒待つ。生きていれば terminate、さらに 1 秒待って kill
 4. swtpm が生きていれば terminate、1 秒待って kill
 5. QMP を閉じ、ロックを外し、状態を `.stopped` にする
+
+### 2026-11-17 GLM 5.3 レビューで追加した規則
+
+- **状態の遷移は予期した元の状態からだけ行う**。`resume()` は QMP の `cont` が成功した後、ロックの中で状態がまだ `.paused` のときだけ `.running` にする（その間に qemu が終わって `.exited` になっていたら、上書きしない）。`pause()` も同様。
+- **子の終了通知には、どの子かを付ける**。`onExit` のクロージャに `QEMUChildProcess` を閉じ込め、今の swtpm / qemu と同一（オブジェクトの同一性）のときだけ処理する。前回の起動の子の通知は捨てる。
+- **`start()` の入り口**: 状態の検査と「起動中」の印付けを、1 回のロックの中で行う。起動中なら `.invalidState("start")`。印を外すのは、その `start()` 自身だけ。
+- **起動中の `stop()`**: 取り消しの印を立て、`start()` が戻るまで待つ。`start()` は、ソケットの待機ループと QMP の再試行の各回で印を見て、立っていれば後片付けをして `.invalidState("start")` を投げる（`stop()` 側から見ると、戻った時点で `.stopped`）。
+- **子の終了による停止処理の途中の `stop()`**: その処理が終わって状態が `.stopped` か `.exited` になるまで待ってから戻る。
+- **`deinit`**: ロックのファイル記述子が開いていれば閉じる（flock が外れる）。子プロセスは止めないので、呼び出し側は必ず `stop()` すること（ドキュメントに書く）。
+- **`onStateChange` の順番**: 状態の書き換えと通知を、同じ通知用のロックの中で行う。通知の順番が状態の順番と一致するようにする。
+- PID の再利用の競合（`isRunning` の確認と `kill` の間）は、許容するリスクとして残す（macOS では窓がごく小さい）。
 
 ### スレッド
 
