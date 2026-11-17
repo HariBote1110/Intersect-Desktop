@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4d-xhci.md](v4d-xhci.md) — V4d 設計: xHCI（1.0、USB 2、割り込み器 1）+ HID キーボード・タブレット + BOT CD-ROM（GLM の下書きを Claude が修正）
 - [v4a-acpi-boot.md](v4a-acpi-boot.md) — V4a 結果: fw_cfg + ACPI + SMBIOS + MSI 領域で、ACPI でも DT でも Linux が起動（原因は fw_cfg の DMA の ERROR と AML の長さ）
 - [v4-research-xhci-pmu.md](v4-research-xhci-pmu.md) — 調査: 最小の xHCI（HID・BOT の CD-ROM）と PMU（EL2 無効 + PMUVer=0 + RAZ/WI を採る）
 - [v4-flash-direct-map.md](v4-flash-direct-map.md) — 設計: vars フラッシュを read-array の間だけ読み取り専用でマップし、データアボートを減らす
