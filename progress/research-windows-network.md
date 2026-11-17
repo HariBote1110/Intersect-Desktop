@@ -9,6 +9,7 @@
   1. 第 1 段（Windows 標準のドライバだけで OOBE から使う）: **xHCI（V4d）の上の USB CDC-NCM デバイス** + ホスト側は **libslirp**（BSD-3、プロセス内のユーザー空間 NAT）。Linux の `cdc_ncm` で先に検証できる
   2. 第 2 段（性能）: 既存の virtio-pci + MSI-X の上に **virtio-net**。netkvm は Setup 後にセットアップ補助が入れる
   - **着手の前提**: Windows 11 ARM64 のイメージ（install.wim と boot.wim）に `UsbNcm.sys` / `usbncm.inf` があること。無ければ第 1 段は「インストールメディアに netkvm を入れる」に変わる
+  - **確認済み（2026-11-17、ユーザー提供の Windows 11 ARM64 ja-jp ビルド 26300 の ISO を 7-Zip で一覧）**: install.wim には `usbncm.inf` と `usbncmum.inf` が DriverStore に入っている（10.0.26100.9444）。boot.wim（WinPE とセットアップ）には無い。つまりセットアップ中は NCM でネットワークに出られないが、インストール後の OOBE からは使える。boot.wim には USBXHCI・USBSTOR・cdrom・stornvme・hidusb・kbdhid・mouhid がある（V4d の USB CD-ROM と HID、V4c の NVMe でセットアップが動く前提を満たす）
 - 見送り: e1000e（ARM64 の標準ドライバにほぼ確実に無い）、RNDIS（廃止に向かっている）、CDC-ECM（Windows に標準ドライバが無い）、netvsc（VMBus が要る）
 
 ## ホスト側の選択肢（macOS）
