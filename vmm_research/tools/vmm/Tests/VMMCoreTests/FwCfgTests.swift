@@ -754,4 +754,131 @@ struct FwCfgTests {
         #expect(control == 0)
         #expect(harness.bytes(at: Harness.buffer, count: 4) == Array("QEMU".utf8))
     }
+
+    // MARK: - Warm reset (V4e)
+
+    @Test("Reset selects the signature and rewinds the data register")
+    func resetSelectsSignature() throws {
+        let harness = Harness()
+        let contents = sampleBytes(16, seed: 0x20)
+        harness.addFile("etc/table-loader", contents)
+        let selector = try #require(harness.findFile("etc/table-loader")).selector
+
+        // Leave the data register part way through the file.
+        harness.select(selector)
+        _ = harness.readData(size: 4)
+        _ = harness.readData(size: 4)
+
+        harness.fwcfg.reset()
+
+        // The signature is selected from the beginning again.
+        #expect(harness.readData(size: 4) == 0x554D_4551)
+        #expect(harness.fwcfg.read(offset: Reg.data, size: 1) == 0)
+    }
+
+    @Test("Reset discards a stale upper half of the DMA address")
+    func resetClearsDMAAddressUpper() {
+        let harness = Harness()
+        harness.put([UInt8](repeating: 0xA5, count: 4), at: Harness.buffer)
+
+        let gpa = harness.stageDMA(
+            control: DMAControl.select | DMAControl.read | DMAControl.selector(Item.signature),
+            length: 4,
+            address: Harness.buffer
+        )
+        // Only the upper half arrives, so nothing runs and it is kept.
+        harness.fwcfg.write(
+            offset: Reg.dmaAddressUpper,
+            size: 4,
+            value: UInt64(UInt32(0x0000_0001).byteSwapped)
+        )
+
+        harness.fwcfg.reset()
+
+        // Now the lower half alone must run the transfer, which only works when
+        // the stale upper half is gone: a 32 bit address outside RAM would fail.
+        harness.fwcfg.write(
+            offset: Reg.dmaAddressLower,
+            size: 4,
+            value: UInt64(UInt32(truncatingIfNeeded: gpa).byteSwapped)
+        )
+
+        #expect(harness.memory.read32(gpa)?.byteSwapped == 0)
+        #expect(harness.bytes(at: Harness.buffer, count: 4) == Array("QEMU".utf8))
+    }
+
+    @Test("Reset keeps the registered files and their contents")
+    func resetKeepsFiles() throws {
+        let harness = Harness()
+        let rsdp = sampleBytes(36, seed: 0x01)
+        let ramfb = sampleBytes(28, seed: 0x60)
+        harness.addFile("etc/acpi/rsdp", rsdp)
+        harness.addWritableFile("etc/ramfb", ramfb)
+
+        harness.fwcfg.reset()
+
+        #expect(harness.fwcfg.fileContents("etc/acpi/rsdp") == rsdp)
+        #expect(harness.fwcfg.fileContents("etc/ramfb") == ramfb)
+        #expect(
+            harness.readDirectory().map(\.name) == ["etc/acpi/rsdp", "etc/ramfb"]
+        )
+        let selector = try #require(harness.findFile("etc/acpi/rsdp")).selector
+        #expect(harness.readItem(selector: selector, length: rsdp.count) == rsdp)
+    }
+
+    @Test("Reset is idempotent")
+    func resetIsIdempotent() {
+        let harness = Harness()
+        harness.addFile("etc/acpi/rsdp", sampleBytes(4))
+
+        harness.fwcfg.reset()
+        harness.fwcfg.reset()
+
+        #expect(harness.readData(size: 4) == 0x554D_4551)
+    }
+
+    // MARK: - Clearing a writable file
+
+    @Test("Clearing a writable file zeroes its contents without changing its length")
+    func clearWritableFile() {
+        let harness = Harness()
+        harness.addWritableFile("etc/ramfb", sampleBytes(28, seed: 0x60))
+
+        #expect(harness.fwcfg.clearFile("etc/ramfb"))
+
+        #expect(harness.fwcfg.fileContents("etc/ramfb") == [UInt8](repeating: 0, count: 28))
+        #expect(harness.findFile("etc/ramfb")?.size == 28)
+        // Clearing is not a DMA write, so the file's `onWrite` is not called.
+        #expect(harness.writes.count == 0)
+    }
+
+    @Test("Clearing a read only or unknown file reports no change")
+    func clearFileRejectsReadOnlyAndUnknown() {
+        let harness = Harness()
+        let original = sampleBytes(36, seed: 0x01)
+        harness.addFile("etc/acpi/rsdp", original)
+
+        #expect(!harness.fwcfg.clearFile("etc/acpi/rsdp"))
+        #expect(!harness.fwcfg.clearFile("etc/does-not-exist"))
+        #expect(harness.fwcfg.fileContents("etc/acpi/rsdp") == original)
+    }
+
+    @Test("A cleared file can be written again from the start")
+    func clearedFileCanBeRewritten() throws {
+        let harness = Harness()
+        harness.addWritableFile("etc/ramfb", sampleBytes(28, seed: 0x60))
+        #expect(harness.fwcfg.clearFile("etc/ramfb"))
+
+        let payload = sampleBytes(28, seed: 0x90)
+        harness.put(payload, at: Harness.buffer)
+        let selector = try #require(harness.findFile("etc/ramfb")).selector
+        let control = harness.runDMA(
+            control: DMAControl.select | DMAControl.write | DMAControl.selector(selector),
+            length: 28,
+            address: Harness.buffer
+        )
+
+        #expect(control == 0)
+        #expect(harness.fwcfg.fileContents("etc/ramfb") == payload)
+    }
 }

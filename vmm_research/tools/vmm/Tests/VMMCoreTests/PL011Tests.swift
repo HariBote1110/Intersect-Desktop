@@ -347,4 +347,90 @@ struct PL011Tests {
         harness.uart.write(offset: Reg.imsc, size: 4, value: 0)
         #expect(harness.recorder.interruptStates == [true, false])
     }
+
+    // MARK: - Warm reset (V4e)
+
+    @Test("Reset empties the receive FIFO")
+    func resetDrainsReceiveFIFO() {
+        let harness = Harness()
+        harness.uart.receive(0x41)
+        harness.uart.receive(0x42)
+        #expect(harness.uart.read(offset: Reg.fr, size: 4) & Flag.receiveFIFOEmpty == 0)
+
+        harness.uart.reset()
+
+        #expect(harness.uart.read(offset: Reg.fr, size: 4) & Flag.receiveFIFOEmpty != 0)
+        // The drained bytes are gone: the next read of DR reports nothing.
+        #expect(harness.uart.read(offset: Reg.dr, size: 4) == 0)
+    }
+
+    @Test("Reset returns every programmed register to its power-on value")
+    func resetZeroesProgrammedRegisters() {
+        let harness = Harness()
+        harness.uart.write(offset: Reg.ilpr, size: 4, value: 0x12)
+        harness.uart.write(offset: Reg.ibrd, size: 4, value: 0x1B4)
+        harness.uart.write(offset: Reg.fbrd, size: 4, value: 0x06)
+        harness.uart.write(offset: Reg.lcrH, size: 4, value: 0x70)
+        harness.uart.write(offset: Reg.cr, size: 4, value: 0x301)
+        harness.uart.write(offset: Reg.ifls, size: 4, value: 0x12)
+        harness.uart.write(offset: Reg.dmacr, size: 4, value: 0x03)
+        harness.uart.write(offset: Reg.imsc, size: 4, value: Interrupt.transmit)
+
+        harness.uart.reset()
+
+        #expect(harness.uart.read(offset: Reg.ilpr, size: 4) == 0)
+        #expect(harness.uart.read(offset: Reg.ibrd, size: 4) == 0)
+        #expect(harness.uart.read(offset: Reg.fbrd, size: 4) == 0)
+        #expect(harness.uart.read(offset: Reg.lcrH, size: 4) == 0)
+        #expect(harness.uart.read(offset: Reg.cr, size: 4) == 0)
+        #expect(harness.uart.read(offset: Reg.ifls, size: 4) == 0)
+        #expect(harness.uart.read(offset: Reg.dmacr, size: 4) == 0)
+        // IMSC = 0 is part of the design note's unit test list.
+        #expect(harness.uart.read(offset: Reg.imsc, size: 4) == 0)
+        #expect(harness.uart.read(offset: Reg.mis, size: 4) == 0)
+    }
+
+    @Test("Reset relatches the transmit interrupt so RIS reports the idle TXIS again")
+    func resetRelatchesTransmitInterrupt() {
+        let harness = Harness()
+        harness.uart.write(offset: Reg.icr, size: 4, value: Interrupt.transmit)
+        #expect(harness.uart.read(offset: Reg.ris, size: 4) == 0)
+
+        harness.uart.reset()
+
+        #expect(harness.uart.read(offset: Reg.ris, size: 4) == Interrupt.transmit)
+    }
+
+    @Test("Reset deasserts a raised interrupt line through the existing callback")
+    func resetDeassertsInterrupt() {
+        let harness = Harness()
+        harness.uart.write(offset: Reg.imsc, size: 4, value: Interrupt.transmit)
+        #expect(harness.recorder.interruptStates == [true])
+
+        harness.uart.reset()
+
+        #expect(harness.recorder.interruptStates == [true, false])
+        #expect(harness.uart.read(offset: Reg.mis, size: 4) == 0)
+    }
+
+    @Test("Reset leaves a line that was already low alone")
+    func resetWithLowLineReportsNothing() {
+        let harness = Harness()
+        harness.uart.receive(0x41)
+
+        harness.uart.reset()
+
+        #expect(harness.recorder.interruptStates.isEmpty)
+        #expect(harness.recorder.transmitted.isEmpty)
+    }
+
+    @Test("After reset the UART transmits again")
+    func resetKeepsTransmissionWorking() {
+        let harness = Harness()
+        harness.uart.write(offset: Reg.cr, size: 4, value: 0x301)
+        harness.uart.reset()
+
+        harness.uart.write(offset: Reg.dr, size: 4, value: 0x48)
+        #expect(harness.recorder.transmitted == [0x48])
+    }
 }

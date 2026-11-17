@@ -1962,8 +1962,7 @@ struct NVMeDataPathTests {
     }
 
     @Test("Shutdown runs only when SHN changes from zero to a non-zero value")
-    func shutdownOnlyOnTransition() throws {
-        // NVMe 1.4 §3.1.4: CC.SHN requests a shutdown. Once the controller has
+    func shutdownOnlyOnTransition() throws {        // NVMe 1.4 §3.1.4: CC.SHN requests a shutdown. Once the controller has
         // reported SHST = 10b the host clears SHN, so a write that leaves SHN
         // at a non-zero value is not a new request. The controller therefore
         // processes a shutdown only on the 0b00 → non-zero transition.
@@ -2052,6 +2051,160 @@ struct NVMeDataPathTests {
         // the completed state is left as it is.
         harness.write(NVMeHarness.Register.configuration, UInt64(1 | (2 << 14) | (6 << 16) | (4 << 20)))
         #expect((harness.readStatus() >> 2) & 0x3 == 2)
+        #expect(harness.isReady)
+    }
+
+    // MARK: - Warm reset (V4e)
+
+    @Test("The public reset clears the queues, CSTS and the controller configuration")
+    func resetClearsControllerState() throws {
+        let (harness, _) = try ready(content: makePattern(count: blockSize * 2))
+
+        harness.controller.reset()
+
+        #expect(harness.readStatus() == 0)
+        #expect(harness.read(NVMeHarness.Register.configuration) == 0)
+        // AQA, ASQ and ACQ are writable again only while the controller is
+        // disabled, and all three read back as zero.
+        #expect(harness.read(NVMeHarness.Register.adminQueueAttributes) == 0)
+        #expect(harness.read(NVMeHarness.Register.adminSubmission) == 0)
+        #expect(harness.read(NVMeHarness.Register.adminCompletion) == 0)
+        #expect(harness.read(NVMeHarness.Register.interruptMaskSet) == 0)
+    }
+
+    @Test("The public reset deletes every queue so an old doorbell is ignored")
+    func resetDeletesQueues() throws {
+        let (harness, base) = try ready(content: makePattern(count: blockSize * 2))
+        var queue = base
+        let before = harness.ram.readBytes(at: NVMeHarness.Layout.ioCompletion, count: 32)
+
+        harness.controller.reset()
+
+        _ = harness.submitIO(
+            harness.readBlocks(
+                commandID: 1, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.ioCompletion, count: 32) == before)
+
+        // The admin queue is gone too: a submission before the next bring-up
+        // produces no completion.
+        let adminBefore = harness.ram.readBytes(at: NVMeHarness.Layout.adminCompletion, count: 16)
+        harness.submitAdmin([0x06 | (1 << 16), 1, 0, 0, 0, 0,
+                             UInt32(harness.ram.address(NVMeHarness.Layout.identify)),
+                             UInt32(harness.ram.address(NVMeHarness.Layout.identify) >> 32),
+                             0, 0, 1])
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.adminCompletion, count: 16) == adminBefore)
+    }
+
+    @Test("The public reset deasserts INTx")
+    func resetDeassertsINTx() throws {
+        let (harness, base) = try ready(content: makePattern(count: blockSize * 2))
+        var queue = base
+        harness.lines.reset()
+
+        let completion = harness.submitIO(
+            harness.readBlocks(
+                commandID: 1, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(completion.succeeded)
+        #expect(harness.lines.recorded == [true])
+
+        harness.controller.reset()
+
+        #expect(harness.lines.recorded == [true, false])
+    }
+
+    @Test("The public reset clears the MSI-X table, the PBA and the message control")
+    func resetClearsMSIX() throws {
+        let (harness, _) = try ready(content: makePattern(count: blockSize * 2))
+        harness.setMSIXEntry(vector: 0, address: 0x0802_0000, data: 81, masked: true)
+        harness.setMSIXEntry(vector: 1, address: 0x0802_1000, data: 82, masked: true)
+        harness.writeMessageControl(0xC000)
+
+        harness.controller.reset()
+
+        for offset in [0x2000, 0x2010] {
+            for index in 0..<16 {
+                #expect(harness.read(offset + index, size: 1) == 0)
+            }
+        }
+        #expect(harness.pendingBits() == 0)
+        // Table size minus one, with the Enable and Function Mask bits clear.
+        #expect(harness.readMessageControl() == 0x000F)
+    }
+
+    @Test("The public reset clears the features the host had set")
+    func resetClearsFeatures() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.bringUp()
+        let granted = harness.adminCommand([
+            0x09 | (1 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 4 | (4 << 16),
+        ])
+        #expect(granted.result == 4 | (4 << 16))
+
+        harness.controller.reset()
+        harness.bringUp()
+
+        let readBack = harness.adminCommand([
+            0x0A | (1 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07,
+        ])
+        #expect(readBack.succeeded)
+        #expect(readBack.result == 0)
+    }
+
+    @Test("The public reset leaves the disk contents alone and the controller usable")
+    func resetKeepsDiskContents() throws {
+        let content = makePattern(count: blockSize * 4)
+        let (harness, base) = try ready(content: content)
+        var queue = base
+
+        // Overwrite block 0 with a recognisable pattern.
+        let replacement = (0..<blockSize).map { UInt8(truncatingIfNeeded: $0 ^ 0x5A) }
+        harness.ram.writeBytes(replacement, at: NVMeHarness.Layout.pageA)
+        let write = harness.submitIO(
+            harness.writeBlocks(
+                commandID: 1, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageA)
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(write.succeeded)
+
+        harness.controller.reset()
+        harness.bringUp()
+        let fresh = harness.createIOQueues()
+        #expect(fresh.completion.succeeded && fresh.submissionCompletion.succeeded)
+        var recreated = fresh.submission
+
+        // The block written before the reset is still on the disk.
+        let read = harness.submitIO(
+            harness.readBlocks(
+                commandID: 2, block: 0, count: 1,
+                prp1: harness.ram.address(NVMeHarness.Layout.pageB)
+            ),
+            queue: &recreated, completionIndex: 0
+        )
+        #expect(read.succeeded)
+        #expect(harness.ram.readBytes(at: NVMeHarness.Layout.pageB, count: blockSize) == replacement)
+    }
+
+    @Test("Reset on a freshly created controller changes nothing")
+    func resetIsIdempotent() throws {
+        let harness = try NVMeHarness(content: makePattern(count: blockSize))
+        harness.controller.reset()
+        harness.controller.reset()
+
+        #expect(harness.readStatus() == 0)
+        #expect(harness.read(NVMeHarness.Register.configuration) == 0)
+        #expect(harness.lines.recorded.isEmpty)
+
+        harness.bringUp()
         #expect(harness.isReady)
     }
 }

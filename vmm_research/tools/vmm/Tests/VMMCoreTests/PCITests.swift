@@ -548,4 +548,127 @@ struct PCITests {
         #expect(harness.recorder.recorded.map(\.spi) == [4, 6])
         #expect(harness.recorder.recorded.map(\.level) == [true, true])
     }
+
+    // MARK: - Warm reset (V4e)
+
+    /// Assigns BAR 0 of slot 1 and enables memory space, leaving the slot in the
+    /// state a driver would have produced.
+    private func programSlotOne(_ harness: Harness) {
+        let device = FakePCIDevice()
+        device.bars[0] = PCIBar(size: 0x4000)
+        harness.bridge.attach(device, slot: 1)
+
+        _ = harness.write(device: 1, register: Register.bar0, value: 0xFFFF_FFFF)
+        _ = harness.write(device: 1, register: Register.bar0, value: 0x1000_0000)
+        _ = harness.write(device: 1, register: Register.command, size: 2,
+                          value: Self.memorySpaceEnable)
+        _ = harness.write(device: 1, register: Register.interruptLine, size: 1, value: 35)
+    }
+
+    @Test("Reset clears the BAR address, the probe state and the Command register")
+    func resetClearsBARsAndCommand() {
+        let harness = Harness()
+        programSlotOne(harness)
+        #expect(harness.read(device: 1, register: Register.bar0) == 0x1000_0000)
+
+        harness.bridge.reset()
+
+        #expect(harness.read(device: 1, register: Register.bar0) == 0)
+        #expect(harness.read(device: 1, register: Register.command, size: 2) == 0)
+        // A BAR without an assigned address no longer decodes.
+        #expect(harness.bridge.mmioRead(address: 0x1000_0040, size: 4) == nil)
+    }
+
+    @Test("Reset clears an unfinished BAR probe")
+    func resetClearsBARProbe() {
+        let harness = Harness()
+        let device = FakePCIDevice()
+        device.bars[0] = PCIBar(size: 0x4000)
+        harness.bridge.attach(device, slot: 1)
+        _ = harness.write(device: 1, register: Register.bar0, value: 0xFFFF_FFFF)
+        #expect(harness.read(device: 1, register: Register.bar0) == 0xFFFF_C000)
+
+        harness.bridge.reset()
+
+        // Probing is over: the BAR reads as zero rather than reporting its mask.
+        #expect(harness.read(device: 1, register: Register.bar0) == 0)
+    }
+
+    @Test("Reset clears the interrupt line register")
+    func resetClearsInterruptLine() {
+        let harness = Harness()
+        programSlotOne(harness)
+        #expect(harness.read(device: 1, register: Register.interruptLine, size: 1) == 35)
+
+        harness.bridge.reset()
+
+        #expect(harness.read(device: 1, register: Register.interruptLine, size: 1) == 0)
+        // The interrupt pin is static configuration and stays as it was.
+        #expect(harness.read(device: 1, register: Register.interruptPin, size: 1) == 1)
+    }
+
+    @Test("Reset deasserts an asserted interrupt line")
+    func resetDeassertsInterrupt() {
+        let harness = Harness()
+        let device = FakePCIDevice()
+        harness.bridge.attach(device, slot: 1)
+        device.assertInterrupt(true)
+        #expect(harness.recorder.recorded.map(\.level) == [true])
+
+        harness.bridge.reset()
+
+        #expect(harness.recorder.recorded.map(\.level) == [true, false])
+        #expect(harness.recorder.recorded.last?.spi == 4)
+    }
+
+    @Test("Reset leaves a line that was already low alone")
+    func resetWithLowLineReportsNothing() {
+        let harness = Harness()
+        let device = FakePCIDevice()
+        harness.bridge.attach(device, slot: 1)
+
+        harness.bridge.reset()
+
+        #expect(harness.recorder.recorded.isEmpty)
+    }
+
+    @Test("Reset keeps the static configuration of every function")
+    func resetKeepsStaticConfiguration() {
+        let harness = Harness()
+        let device = FakePCIDevice()
+        device.vendorID = 0x1AF4
+        device.deviceID = 0x1042
+        device.bars[0] = PCIBar(size: 0x4000)
+        device.capabilities = [PCICapability(id: 0x09, body: [0x01, 0x00, 0x10, 0x00])]
+        harness.bridge.attach(device, slot: 1)
+
+        harness.bridge.reset()
+
+        #expect(harness.read(device: 0, register: Register.vendorID) == 0x1100_1AF4)
+        #expect(harness.read(device: 1, register: 0x00, size: 4) == 0x1042_1AF4)
+        #expect(harness.read(device: 1, register: 0x2C, size: 2) == 0x1AF4)
+        #expect(harness.bits(device: 1, register: Register.status, size: 2)
+                & Self.capabilityListBit != 0)
+        #expect(harness.read(device: 1, register: Register.interruptPin, size: 1) == 1)
+        // The BAR's size is still known, so a fresh probe reports its mask.
+        _ = harness.write(device: 1, register: Register.bar0, value: 0xFFFF_FFFF)
+        #expect(harness.read(device: 1, register: Register.bar0) == 0xFFFF_C000)
+    }
+
+    @Test("After reset the guest can probe and assign a BAR again")
+    func reprobeAfterReset() {
+        let harness = Harness()
+        programSlotOne(harness)
+        harness.bridge.reset()
+
+        _ = harness.write(device: 1, register: Register.bar0, value: 0xFFFF_FFFF)
+        #expect(harness.read(device: 1, register: Register.bar0) == 0xFFFF_C000)
+        _ = harness.write(device: 1, register: Register.bar0, value: 0x1000_0000)
+        _ = harness.write(device: 1, register: Register.command, size: 2,
+                          value: Self.memorySpaceEnable)
+
+        #expect(harness.read(device: 1, register: Register.bar0) == 0x1000_0000)
+        #expect(harness.bridge.mmioWrite(address: 0x1000_0040, size: 4, value: 0x1234))
+        #expect(harness.bridge.mmioRead(address: 0x1000_0040, size: 4) == 0x1234)
+    }
 }

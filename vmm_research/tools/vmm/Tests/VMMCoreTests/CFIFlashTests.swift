@@ -23,6 +23,24 @@ private final class WarningRecorder: @unchecked Sendable {
     }
 }
 
+/// Records the read-array mode transitions the flash reports.
+private final class ModeRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [Bool] = []
+
+    var changes: [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func record(_ mode: Bool) {
+        lock.lock()
+        stored.append(mode)
+        lock.unlock()
+    }
+}
+
 /// Command words of the Intel/P30 command set. Every command arrives as a
 /// 32 bit duplicated value (`command << 16 | command`).
 private enum Command {
@@ -327,5 +345,131 @@ struct CFIFlashTests {
         #expect(harness.command(Command.confirm, at: 0) == nil)
         #expect(harness.warnings.count == 1)
         #expect(harness.flash.read(offset: 0, size: 4) == 0)
+    }
+
+    // MARK: - Warm reset (V4e)
+
+    @Test("Reset from read mode keeps the contents and reports no mode change")
+    func resetInReadMode() {
+        let harness = Harness(contents: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77])
+        let modes = ModeRecorder()
+        harness.flash.onReadArrayModeChange = { modes.record($0) }
+
+        harness.flash.reset()
+
+        #expect(harness.flash.isInReadArrayMode)
+        #expect(harness.flash.contents == [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77])
+        #expect(modes.changes.isEmpty)
+    }
+
+    @Test("Reset abandons a pending single word programme without changing the contents")
+    func resetDuringProgram() {
+        let original: [UInt8] = [UInt8](repeating: 0xFF, count: 16)
+        let harness = Harness(contents: original)
+        let modes = ModeRecorder()
+
+        harness.command(Command.program, at: 4)
+        // Only the transition caused by the reset is of interest here.
+        harness.flash.onReadArrayModeChange = { modes.record($0) }
+        harness.flash.reset()
+
+        #expect(harness.flash.isInReadArrayMode)
+        // The data word that followed the abandoned command is not programme data.
+        #expect(harness.flash.write(offset: 4, size: 4, value: 0x0000_0000) == nil)
+        #expect(harness.flash.contents == original)
+        #expect(harness.warnings.count == 0)
+        #expect(modes.changes == [true])
+    }
+
+    @Test("Reset abandons a buffered programme before its confirm")
+    func resetDuringBufferedProgram() {
+        let original: [UInt8] = [UInt8](repeating: 0xFF, count: 0x100)
+        let harness = Harness(contents: original, windowSize: 0x400)
+        let modes = ModeRecorder()
+
+        harness.command(Command.bufferedProgram, at: 0x10)
+        harness.command(0x0003_0003, at: 0x10)
+        _ = harness.flash.write(offset: 0x10, size: 4, value: 0xFFFF_FFFE)
+        harness.flash.onReadArrayModeChange = { modes.record($0) }
+        harness.flash.reset()
+
+        #expect(harness.flash.isInReadArrayMode)
+        // The confirm is meaningless now: nothing was programmed.
+        #expect(harness.command(Command.confirm, at: 0x10) == nil)
+        #expect(harness.flash.contents == original)
+        #expect(harness.warnings.count == 0)
+        #expect(modes.changes == [true])
+    }
+
+    @Test("Reset abandons a pending erase without erasing the block")
+    func resetDuringErase() {
+        let original: [UInt8] = [UInt8](repeating: 0x00, count: 0x1000)
+        let harness = Harness(contents: original, windowSize: 0x1_0000)
+        let modes = ModeRecorder()
+
+        harness.command(Command.erase, at: 0)
+        harness.flash.onReadArrayModeChange = { modes.record($0) }
+        harness.flash.reset()
+
+        #expect(harness.flash.isInReadArrayMode)
+        #expect(harness.command(Command.confirm, at: 0) == nil)
+        #expect(harness.flash.contents == original)
+        #expect(harness.warnings.count == 0)
+        #expect(modes.changes == [true])
+    }
+
+    @Test("Reset abandons a pending status read and reports the mode change once")
+    func resetDuringStatusRead() {
+        let harness = Harness(contents: [UInt8](repeating: 0xAA, count: 16))
+        let modes = ModeRecorder()
+
+        harness.command(Command.readStatus, at: 0)
+        #expect(!harness.flash.isInReadArrayMode)
+        harness.flash.onReadArrayModeChange = { modes.record($0) }
+
+        harness.flash.reset()
+
+        #expect(harness.flash.isInReadArrayMode)
+        // The first read now returns the array word, not the ready status.
+        #expect(harness.flash.read(offset: 0, size: 4) == 0xAAAA_AAAA)
+        #expect(modes.changes == [true])
+    }
+
+    @Test("Reset reports the read-array transition before the lock is released")
+    func resetNotifiesOutsideTheLock() {
+        let harness = Harness(contents: [UInt8](repeating: 0x5A, count: 16))
+        let modes = ModeRecorder()
+
+        // Leave read-array mode first, then observe only the transition that
+        // the reset itself reports.
+        harness.command(Command.readStatus, at: 0)
+        #expect(!harness.flash.isInReadArrayMode)
+
+        // A callback that re-enters the model would deadlock if the reset held
+        // the lock, so reading the mode from inside it proves the ordering.
+        var modeSeenFromCallback: Bool?
+        harness.flash.onReadArrayModeChange = { mode in
+            modes.record(mode)
+            modeSeenFromCallback = harness.flash.isInReadArrayMode
+        }
+
+        harness.flash.reset()
+
+        #expect(modeSeenFromCallback == true)
+        #expect(modes.changes == [true])
+    }
+
+    @Test("Reset twice reports the mode change only on the first transition")
+    func resetIsIdempotent() {
+        let harness = Harness(contents: [UInt8](repeating: 0x5A, count: 16))
+        let modes = ModeRecorder()
+
+        harness.command(Command.readID, at: 0)
+        harness.flash.onReadArrayModeChange = { modes.record($0) }
+        harness.flash.reset()
+        harness.flash.reset()
+
+        #expect(modes.changes == [true])
+        #expect(harness.flash.contents == [UInt8](repeating: 0x5A, count: 16))
     }
 }

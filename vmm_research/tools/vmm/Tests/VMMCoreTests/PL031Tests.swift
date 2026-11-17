@@ -291,4 +291,51 @@ struct PL031Tests {
         #expect(harness.rtc.read(offset: 0x020, size: 4) == 0)
         #expect(harness.rtc.read(offset: Reg.dr, size: 4) == 1000)
     }
+
+    // MARK: - Warm reset (V4e)
+
+    @Test("Reset returns the match, control and mask registers to their initial values")
+    func resetRestoresRegisters() {
+        let harness = Harness(startingAt: 1_700_000_000)
+        harness.rtc.write(offset: Reg.mr, size: 4, value: 0xDEAD_BEEF)
+        harness.rtc.write(offset: Reg.cr, size: 4, value: 0)
+        harness.rtc.write(offset: Reg.imsc, size: 4, value: 1)
+
+        harness.rtc.reset()
+
+        #expect(harness.rtc.read(offset: Reg.mr, size: 4) == 0)
+        // CR reads one out of reset, as it does at power on.
+        #expect(harness.rtc.read(offset: Reg.cr, size: 4) == 1)
+        #expect(harness.rtc.read(offset: Reg.imsc, size: 4) == 0)
+        #expect(harness.rtc.read(offset: Reg.ris, size: 4) == 0)
+        #expect(harness.rtc.read(offset: Reg.mis, size: 4) == 0)
+    }
+
+    @Test("Reset discards a loaded time so DR reports the clock again")
+    func resetDiscardsLoadedTime() {
+        let harness = Harness(startingAt: 1000)
+        harness.rtc.write(offset: Reg.lr, size: 4, value: 500)
+        #expect(harness.rtc.read(offset: Reg.dr, size: 4) == 500)
+
+        harness.rtc.reset()
+
+        // The time source keeps running: DR reports the wall clock, not zero.
+        #expect(harness.rtc.read(offset: Reg.dr, size: 4) == 1000)
+        #expect(harness.rtc.read(offset: Reg.lr, size: 4) == 0)
+
+        harness.clock.advance(by: 5)
+        #expect(harness.rtc.read(offset: Reg.dr, size: 4) == 1005)
+    }
+
+    @Test("After reset the clock can be loaded again")
+    func resetKeepsLoadWorking() {
+        let harness = Harness(startingAt: 1_000_000)
+        harness.rtc.write(offset: Reg.lr, size: 4, value: 1)
+        harness.rtc.reset()
+
+        harness.rtc.write(offset: Reg.lr, size: 4, value: 42)
+        #expect(harness.rtc.read(offset: Reg.dr, size: 4) == 42)
+        harness.clock.advance(by: 2)
+        #expect(harness.rtc.read(offset: Reg.dr, size: 4) == 44)
+    }
 }

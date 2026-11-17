@@ -635,6 +635,75 @@ struct VirtioPCITests {
         #expect(harness.backend.processedQueues.isEmpty)
     }
 
+    // MARK: Public reset (V4e)
+
+    @Test("The public reset does what writing device_status 0 does")
+    func publicResetClearsState() {
+        let harness = Harness()
+        let device = harness.device
+
+        harness.acceptFeatures()
+        harness.writeStatus(0x0B)
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+
+        device.reset()
+
+        #expect(device.barRead(bar: 0, offset: Harness.Common.deviceStatus, size: 1) == 0)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueEnable, size: 2) == 0)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueSize, size: 2) == 256)
+        #expect(harness.backend.resetCount == 1)
+    }
+
+    @Test("The public reset deasserts a raised interrupt line")
+    func publicResetDeassertsInterrupt() {
+        let harness = Harness()
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+        harness.device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+        #expect(harness.recorder.states == [true])
+
+        harness.device.reset()
+
+        #expect(harness.recorder.states == [true, false])
+        #expect(harness.device.barRead(bar: 0, offset: Harness.Register.isr, size: 1) == 0)
+    }
+
+    @Test("The public reset on a quiet transport reports no line change")
+    func publicResetWithLowLine() {
+        let harness = Harness()
+
+        harness.device.reset()
+
+        #expect(harness.recorder.states.isEmpty)
+        #expect(harness.backend.resetCount == 1)
+    }
+
+    @Test("A driver can negotiate from scratch after the public reset")
+    func negotiateAfterPublicReset() {
+        let harness = Harness()
+        harness.acceptFeatures()
+        harness.writeStatus(0x0B)
+        harness.device.reset()
+
+        harness.acceptFeatures()
+        harness.writeStatus(0x01 | 0x02 | 0x08)  // ACKNOWLEDGE | DRIVER | DRIVER_OK
+        #expect(harness.device.barRead(bar: 0, offset: Harness.Common.deviceStatus, size: 1)
+                == 0x0B)
+
+        // The accepted features survived the renegotiation.
+        harness.device.barWrite(bar: 0, offset: Harness.Common.driverFeatureSelect, size: 4, value: 0)
+        let accepted = harness.device.barRead(
+            bar: 0, offset: Harness.Common.driverFeature, size: 4
+        )
+        #expect(accepted != 0)
+
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+        harness.device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+        #expect(harness.backend.processedQueues == [0])
+    }
+
     // MARK: Barriers
 
     @Test("Accesses outside BAR 0 are ignored")

@@ -435,4 +435,50 @@ struct RamFBTests {
 
         #expect(throws: (any Error).self) { try harness.ramfb.writePNG(to: url) }
     }
+
+    // MARK: - Warm reset (V4e)
+
+    @Test("Reset drops the stored configuration so no frame is reported")
+    func resetDropsConfig() {
+        let harness = Harness()
+        harness.configure(width: 2, height: 2, stride: 8)
+        #expect(harness.ramfb.config != nil)
+        #expect(harness.ramfb.snapshotRGBA() != nil)
+
+        harness.ramfb.reset()
+
+        #expect(harness.ramfb.config == nil)
+        #expect(harness.ramfb.snapshotRGBA() == nil)
+    }
+
+    @Test("Reset on an unconfigured device changes nothing")
+    func resetWithoutConfig() {
+        let harness = Harness()
+        harness.ramfb.reset()
+        #expect(harness.ramfb.config == nil)
+    }
+
+    @Test("Configuring again after a reset is idempotent")
+    func reconfigureAfterReset() {
+        let harness = Harness()
+        let rows = [[GuestPixel(blue: 0x01, green: 0x02, red: 0x03, pad: 0)]]
+        harness.putFrame(rows, at: Harness.frameBase, stride: 4)
+        harness.configure(width: 1, height: 1, stride: 4)
+        harness.ramfb.reset()
+
+        harness.configure(width: 1, height: 1, stride: 4)
+        harness.configure(width: 1, height: 1, stride: 4)
+
+        #expect(harness.ramfb.snapshotRGBA()?.pixels == [0x03, 0x02, 0x01, 255])
+    }
+
+    @Test("A reset record of zeroes is ignored like any other unusable record")
+    func zeroedRecordIsRejected() {
+        // The matching fw_cfg side zeroes `etc/ramfb` on a reset; the model must
+        // not mistake that all-zero record for a valid frame.
+        let harness = Harness()
+        harness.ramfb.configure([UInt8](repeating: 0, count: RamFBConfig.byteCount))
+
+        #expect(harness.ramfb.config == nil)
+    }
 }
