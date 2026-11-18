@@ -46,7 +46,11 @@ public struct VMSessionFactory: Sendable {
 extension VMBackend {
     /// The name shown on screen.
     public var displayName: String {
-        fatalError("IntersectAppModel: not implemented yet (U2)")
+        switch self {
+        case .qemu: return "QEMU"
+        case .vz: return "Apple Virtualization"
+        case .intersect: return "Secant Engine"
+        }
     }
 }
 
