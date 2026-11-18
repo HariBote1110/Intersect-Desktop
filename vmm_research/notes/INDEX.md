@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-udf.md](v4f-udf.md) — V4f 診断: D: が CDFS で mount され sources が見えないのは READ TOC 形式 1（マルチセッション情報）に 05/24/00 を返していたため。形式 1 に答えると UDF で mount され D:\sources が見える（実験で確認）
 - [v4f-bulked.md](v4f-bulked.md) — V4f 結果: 一括 TD の Event Data を直すと USBSTOR のコード 10 が消え、Windows から CD-ROM が D: として開始する。ただし dir D:\sources は「ファイルが見つかりません」で、Setup は同じダイアログのまま
 - [v4f-usbstor.md](v4f-usbstor.md) — V4f 診断: USBSTOR のコード 10 は、CSW の一括 IN（Normal + Event Data）が Short Packet のとき、Event Data を Success・EDTLA 0 で返していたため（TD の累計を先に消していた）。Windows は CSW を受け取れず Reset Device を繰り返して切り離す
 - [v4f-xhciwin.md](v4f-xhciwin.md) — V4f 追補: PORTSC.PP=1 と制御 TD の Event Data TRB で Windows の usbxhci・usbhub3 が開始し、BOT で INQUIRY/READ(10) が通る。Setup は同じダイアログのまま、USBSTOR がコード 10（0xC0000001）で開始しないのが次の壁
