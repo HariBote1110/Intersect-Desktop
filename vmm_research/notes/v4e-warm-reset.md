@@ -196,3 +196,114 @@ enum MachineReset {
 5. **SYSTEM_RESET2（0xC400_0012）を足すか**。現在の PSCI_FEATURES 応答（main.swift:2753-2765）は SYSTEM_RESET2 を NOT_SUPPORTED として案内しており、edk2 ArmPsciResetSystemLib は SYSTEM_RESET（0x8400_0009）を使う。Windows/edk2 は SYSTEM_RESET で十分なため V4e では追加しない。PSCI 1.1 を要求するゲストが現れたときに再検討。
 6. **リセットの連発**。ファームウェアのバグ等で SYSTEM_RESET が連続した場合、VMM 側は状態を積まない設計なのでリークの余地はない。HVF 側（`hv_gic_reset` の内部状態）はカーネルの保証に委ねる。「N 回連続で stop に落とす」ガードは入れない。テスト 3（連続 3 回）が壊れなければ十分。
 7. **screenshot のスキップ判定**。SIGUSR1 フラグが立ったままリセット区間に入った場合の扱い。→ 方針: リセット区間では単に破棄（手順 6）。
+
+## 実装と確認（2026-11-18）
+
+`Sources/vmm/main.swift`（組み立て）と、純粋な部分を置く新規 `Sources/VMMCore/WarmReset.swift`、そのテスト `Tests/VMMCoreTests/WarmResetTests.swift` で実装した。各デバイスの `reset()` は既にコミット済みのものをそのまま呼び、デバイスモデルには手を入れていない。
+
+### 設計から変えた点
+
+1. **`RunOutcome.reset` の名前**。設計の `resetRequested` ではなく `reset` にした（列挙子なので短く。`Control.resetRequested` はフラグ名として残した）。
+
+2. **`MachineReset` という 3 つの static 関数は作らなかった**。`main.swift` の `Control` に warm reset 用の状態（要求フラグ・バリア・epoch）を持たせ、オーケストレーションループが直接呼ぶ形にした。設計の `MachineReset.request()` / `perform()` / `awaitRestart()` は、それぞれ `Control.requestReset()` / `performWarmReset(...)` / `Control.awaitResetBarrier(_:)` に相当する。理由は 2 つ:
+
+   - `perform()` が受け取る `Devices` は `main.swift` の private 型で、`MachineReset` を別ファイルに置くと `Devices` ごと公開する必要がある。設計の「純粋な部分だけ VMMCore に出す」に従い、**判断だけ**を `WarmReset`（順序）と `WarmResetLoopGuard`（安全装置）として VMMCore に置き、HVF 呼び出しを含む手続きは `main.swift` に残した。
+   - 設計の `awaitRestart(index:) -> Bool` は「バリアで待つ」と「再開指示」を 1 つの関数に詰めているが、vCPU 側は「バリア → 自分の vCPU を初期化 → 再突入」という 3 段で、`Bool` 1 つでは表現できない（誰がレジスタを書くかが呼び出し側に残る）。`Control.awaitResetBarrier(_:) -> Bool` を待機だけにし、レジスタ初期化は `runVirtualCPU` が持つ既存のローカル関数 `reset(to:x0:)` をそのまま vCPU スレッド上で呼ぶ形にした（設計の手順 4 の意図どおり）。
+
+3. **バリアを epoch 制にした**。設計どおりの「到着カウンタ＋再開指示」だけだと、ある vCPU が前のバリアを出た直後に次の SYSTEM_RESET が来た場合に、その vCPU が新しいバリアへ二重に数えられ得る。`resetEpoch` を `requestReset()` ごとに進め、vCPU は「自分がまだ入っていない epoch のときだけ到着を数える」ようにした。副次的に、GPU のないファームウェアが連続リセットを要求しても取りこぼさない。
+
+4. **バリア待ちを条件変数ではなくポーリングにした**。`waitForResetArrivals()`（条件変数）だと、SIGINT を受けた vCPU がバリアに到着せず、オーケストレータが永久に待つ。`resetBarrierSatisfied` を 1 ms 間隔で見る形にし、待っている間に `shouldExit` / `signalReceived` を確認できるようにした。
+
+5. **`--kernel` モードでは DTB だけでなくカーネルと initrd も再コピーする**（設計の「DTB だけ」からの変更。実測で必要と判明）。最初の実装は設計どおり DTB のみ再コピーしたところ、Linux の `reboot -f` でリセット後に `PC=0x200`（VBAR=0 のベクタ）で命令アボートした。原因は、Linux が起動中に Image の init セクションを解放して再利用するため、リセットベクタ（`0x4020_0000`）の中身が前のブートの残骸になっていること。QEMU の `-kernel` も毎回ローダーがイメージを書き直すので、同じ挙動に合わせて `BootImages`（DTB・カーネル・initrd）を `main()` で保持し、リセット時に書き戻す。firmware モードはコードフラッシュが RX マップされたホストメモリなので再コピー不要（設計どおり）。
+
+6. **リセット回数の安全装置**は設計の未確定事項 #6 が「ガードは入れない」だったが、依頼の指示（10 秒以内に 5 回で終了）を優先した。`WarmResetLoopGuard`（既定 window 10 秒・limit 4、つまり 5 回目を拒否）とし、拒否したときは `[v4e] warm reset refused: ...` を出して終了コード 1 で止める。CI 用の `--no-reboot` は従来どおり終了コード 0。
+
+7. **`ParkOutcome` を新設**。`waitForStart` の戻り値を `(entry, context)?` から `ParkOutcome`（`.start` / `.reset` / `.exit`）に変え、park 中の vCPU もリセットのバリアへ行けるようにした。
+
+### 手順（実装の順序）
+
+`WarmReset.steps` がそのまま実行順:
+
+`gic` → `deviceTree`（＋kernel/initrd）→ `pl011` → `rtc` → `fwCfg`（`reset()` と `clearFile("etc/ramfb")`）→ `ramFB` → `pciHost` → `virtioBlock` → `nvme` → `xhci`（USB 各デバイスも）→ `varsFlash` → `varsMapping`（`install()`）→ `statistics`（`MMIOStatistics.clear()`）。
+
+オーケストレータは `dataAbortLock` の下でこれを行い、`control.resetPhases()`（二次 vCPU を全員 OFF へ）→ `control.finishReset()`（バリア解放）の順で再開させる。vCPU 0 は `reset(to: entryPC, x0:)` でリセットベクタ／カーネルエントリから、二次 vCPU は `waitForStart` に戻る。
+
+### 単体テスト
+
+`Tests/VMMCoreTests/WarmResetTests.swift`（7 件）:
+
+- 順序: `gic` が先頭、`statistics` が末尾、全ステップがちょうど 1 回、GIC が全デバイスより前、全デバイスがフラッシュより前、フラッシュ → マップ → 統計の順、DTB が GIC の後・フラッシュの前
+- 安全装置: 窓内 4 回は許可・5 回目で拒否、窓より広い間隔なら通る、左端（ちょうど 1 窓後）は窓外、独自 window/limit、既定値が「10 秒・5 回目で停止」
+
+`swift test` の最終行: `✔ Test run with 792 tests in 48 suites passed after 2.012 seconds.`
+
+### 実機での確認
+
+すべて `./run-firmware.sh` / `./run.sh` 経由。`pgrep -f` / `pkill -f` は使っていない。
+
+**(a) edk2 からの SYSTEM_RESET（firmware モード、`--cpus 2`）**
+
+UEFI シェルが AAVMF に無いため、`/tmp/v4e-reset/reset.c` にテスト専用の UEFI アプリを書いた（リポジトリ外）。`GetVariable`/`SetVariable` で自前の変数 `V4eBoots` を読み書きし、`RT->ResetSystem(EfiResetWarm)` を呼ぶ。ESP を `BOOTAA64.EFI` としてディスクに入れ、`--disk-readonly` で起動:
+
+```
+v4e: no variable yet
+boot=1
+v4e: variable written, resetting
+[v2] vCPU 0: PSCI SYSTEM_RESET at pc=0xbfcb0804 (resetting)
+[v4e] warm reset #1
+[v4e] vCPU 0: restarted at PC=0x0 (reset vector)
+UEFI firmware (version ... )
+BdsDxe: starting Boot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x1,0x0)
+v4e: variable read back
+boot=2
+```
+
+同じログで `warm reset #5` の後まで `boot=6` まで連続し、`boot=N` が単調に増える＝**vars フラッシュの内容がリセットを跨いで保持されている**。`--cpus 2` でも成立（`vCPU 1: MPIDR=0x80000001 waiting for PSCI CPU_ON` のまま、毎回 vCPU 0 だけが再開）。
+
+**(b) Linux の `reboot`（firmware モード、Alpine、`--cpus 2`）**
+
+`/tmp/v4e-reset/linux-run.sh` が FIFO 経由で `busybox reboot -f` を 2 回打つ:
+
+```
+[   10.376552] reboot: Restarting system
+[v2] vCPU 0: PSCI SYSTEM_RESET at pc=0xbfcb0804 (resetting)
+[v4e] warm reset #1
+[v4e] vCPU 0: restarted at PC=0x0 (reset vector)
+UEFI firmware ...
+[    0.000000] Linux version 6.18.60-0-virt ...
+...
+[   28.523919] reboot: Restarting system
+[v4e] warm reset #2
+[    0.000000] Linux version 6.18.60-0-virt ...
+```
+
+3 回の Linux 起動（初回＋2 回のリブート）がすべて `Linux version` から始まり、各回 `CPU1: Booted secondary processor` と `smp: Brought up 1 node, 2 CPUs` が出る＝二次 vCPU が PSCI OFF に戻って CPU_ON で起き直せている。スクリプトの記録: `final: boots=3 resets=2`。
+
+**(c) kernel モード（`./run.sh`、`--cpus 2`）**
+
+同じ 2 回の `busybox reboot -f` で `boots=3 resets=2`。ログは `[v4e] vCPU 0: restarted at PC=0x40200000 (kernel entry)`。DTB は x0 で渡り直す。
+
+**(d) ループの安全装置**
+
+確認のため一時的に `WarmResetLoopGuard(window: 60 s, limit: 2)` にして同じ edk2 アプリを回し、`[v4e] warm reset refused: 3 resets within 60 s, treating this as a reset loop and stopping the VMM` の後に終了コード 1 で止まることを見た。その後、既定値に戻してビルドし直している（現在のツリーは既定値）。
+
+**(e) `--no-reboot`**
+
+同じ edk2 アプリで `[v2] vCPU 0: PSCI SYSTEM_RESET at pc=0x7fcb0804 (reset requested; stopping)` の 1 行だけで終了、終了コード 0（V3 と同じ）。NVMe・xHCI・USB CD-ROM・USB 入力・virtio-blk を全部付けた構成でも同じ。
+
+**(f) `--screenshot` とリセット**
+
+リセットを跨いで SIGUSR1 を 2 回送ると `screenshot 1` / `screenshot 2` が書け、リセット区間中の要求は破棄される。終了時に `screenshot: 3 frame(s) written`。
+
+**(g) MMIO 統計**
+
+`--trace-mmio-stats` で、リセットを 5 回跨いだ実行の終了時サマリが `388 accesses to 76 distinct addresses`（リセット前の累積 6431 / 901 ではなく、最後のブート区間ぶん）になっていることを確認（`--no-reboot` の 1 ブート実行は `6431 accesses to 901 distinct addresses`）。`clear()` が境界で効いている。
+
+**プロセス残骸**: すべての実行後に `pgrep -x vmm` が空（終了コード 1）。
+
+### 未確認の点
+
+- **Windows 11 ARM64 セットアップの実ワークロード**（設計のテスト 4）。ISO と 64 GiB の NVMe イメージは `/tmp` にあるが、インストール中の再起動まで通すのは今回の時間内では行っていない。edk2 → Linux の 2 回連続リブートが通ったこと、`etc/ramfb` と NVMe/xHCI の `reset()` を呼ぶ経路が動いていることまでの確認。
+- **`hv_gic_reset()` 後の MSI**。NVMe/xHCI の MSI-X はリセットで `reset()` により無効化され、次のブートでドライバが再設定する。edk2 のブートでは MSI を実際に発火させる場面が無かったため、「リセット直後に古い MSI が飛んでくる」ケースは観測していない（設計の危険 3 は `hv_gic_reset()` が内部状態を消すことに依拠）。
+- **`etc/ramfb` の再設定**。edk2 の QemuRamfbDxe がリセット後に `etc/ramfb` を書き直すことは `--screenshot` のフレーム数で確認したが、実際に絵が出ているか（画素の中身）は目視していない。
+- **SMBIOS UUID の不変性**（設計の未確定事項 #1）。1 回だけ生成して保持する実装のまま。Windows 側の挙動は未確認。
