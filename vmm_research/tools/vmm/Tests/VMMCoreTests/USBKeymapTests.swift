@@ -227,6 +227,53 @@ struct USBKeymapTests {
         #expect(decoder.feed(UInt8(ascii: "A")) == USBKeymap.Key(usage: 0x04, shift: true))
     }
 
+    // MARK: - Press sequences
+
+    /// Ctrl+Alt+Delete: the modifiers go down in HID bitmap order and come up in
+    /// the reverse order, so the guest never sees the key without them.
+    @Test func ctrlAltDeletePressSequence() {
+        let key = USBKeymap.Key(usage: 0x4C, control: true, alt: true)
+        #expect(USBKeymap.pressSequence(for: key) == [
+            USBKeymap.Stroke(usage: USBKeymap.leftControl, down: true),
+            USBKeymap.Stroke(usage: USBKeymap.leftAlt, down: true),
+            USBKeymap.Stroke(usage: 0x4C, down: true),
+            USBKeymap.Stroke(usage: 0x4C, down: false),
+            USBKeymap.Stroke(usage: USBKeymap.leftAlt, down: false),
+            USBKeymap.Stroke(usage: USBKeymap.leftControl, down: false)
+        ])
+    }
+
+    /// Shift+F10, the chord Windows Setup opens a command prompt with.
+    @Test func shiftF10PressSequence() {
+        let key = USBKeymap.Key(usage: 0x43, shift: true)
+        #expect(USBKeymap.pressSequence(for: key) == [
+            USBKeymap.Stroke(usage: USBKeymap.leftShift, down: true),
+            USBKeymap.Stroke(usage: 0x43, down: true),
+            USBKeymap.Stroke(usage: 0x43, down: false),
+            USBKeymap.Stroke(usage: USBKeymap.leftShift, down: false)
+        ])
+    }
+
+    /// Meta+R: the GUI key is pressed last of the modifiers and released first.
+    @Test func metaRPressSequence() {
+        let key = USBKeymap.Key(usage: 0x15, meta: true)
+        #expect(USBKeymap.pressSequence(for: key) == [
+            USBKeymap.Stroke(usage: USBKeymap.leftGUI, down: true),
+            USBKeymap.Stroke(usage: 0x15, down: true),
+            USBKeymap.Stroke(usage: 0x15, down: false),
+            USBKeymap.Stroke(usage: USBKeymap.leftGUI, down: false)
+        ])
+    }
+
+    /// A plain 'a' is one press and one release, with no modifier around it.
+    @Test func plainAPressSequence() {
+        let key = USBKeymap.Key(usage: 0x04)
+        #expect(USBKeymap.pressSequence(for: key) == [
+            USBKeymap.Stroke(usage: 0x04, down: true),
+            USBKeymap.Stroke(usage: 0x04, down: false)
+        ])
+    }
+
     /// Typed text around a sequence keeps its order and does not leak the
     /// sequence bytes.
     @Test func textMixedWithSequences() {

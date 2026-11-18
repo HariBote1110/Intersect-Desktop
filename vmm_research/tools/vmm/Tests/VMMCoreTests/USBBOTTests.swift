@@ -1081,6 +1081,88 @@ struct USBBOTRecoveryTests {
         #expect(recorder.waitForCount(1, timeout: 0.3) == false)
     }
 
+    /// Collects the announcements a substituted `notificationExecutor` was
+    /// handed, so a test decides when the controller would be polled.
+    private final class DeferredExecutor: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bodies: [@Sendable () -> Void] = []
+
+        var pending: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return bodies.count
+        }
+
+        func enqueue(_ body: @escaping @Sendable () -> Void) {
+            lock.lock()
+            bodies.append(body)
+            lock.unlock()
+        }
+
+        /// Runs every body queued so far, in the order it was queued.
+        func runAll() {
+            lock.lock()
+            let queued = bodies
+            bodies.removeAll()
+            lock.unlock()
+            for body in queued { body() }
+        }
+    }
+
+    @Test("The installed executor decides when the controller is polled")
+    func executorDefersThePoll() {
+        let device = USBMassStorageBOT(media: FakeMedia())
+        let executor = DeferredExecutor()
+        let recorder = DataReadyRecorder()
+        device.notificationExecutor = { body in executor.enqueue(body) }
+        device.setDataReady { sender in recorder.record(sender) }
+        defer { device.setDataReady(nil) }
+
+        let cbw = commandBlockWrapper(tag: 0x6200, transferLength: 0, directionIn: false,
+                                      command: testUnitReady)
+        #expect(device.endpointOut(address: bulkOut, data: cbw) == .accepted)
+
+        // The CSW is waiting, but the substituted executor has not been run, so
+        // the poll (the data-ready callback) has not happened yet.
+        #expect(executor.pending == 1)
+        #expect(recorder.count == 0)
+
+        executor.runAll()
+        #expect(recorder.count == 1)
+        #expect(recorder.senders.first === device)
+        #expect(executor.pending == 0)
+    }
+
+    @Test("An announcement queued before a reset never reaches the controller")
+    func announcementAcrossResetIsDropped() {
+        let device = USBMassStorageBOT(media: FakeMedia())
+        let executor = DeferredExecutor()
+        let recorder = DataReadyRecorder()
+        device.notificationExecutor = { body in executor.enqueue(body) }
+        device.setDataReady { sender in recorder.record(sender) }
+        defer { device.setDataReady(nil) }
+
+        let cbw = commandBlockWrapper(tag: 0x6300, transferLength: 0, directionIn: false,
+                                      command: testUnitReady)
+        #expect(device.endpointOut(address: bulkOut, data: cbw) == .accepted)
+        #expect(executor.pending == 1)
+
+        // The port is reset while the announcement is still queued: the CSW it
+        // was announcing is gone, so the poll it would cause is stale.
+        device.reset()
+
+        executor.runAll()
+        #expect(recorder.count == 0)
+        #expect(device.endpointIn(address: bulkIn) == .noData)
+
+        // A new announcement after the reset is delivered again.
+        let fresh = commandBlockWrapper(tag: 0x6301, transferLength: 0, directionIn: false,
+                                        command: testUnitReady)
+        #expect(device.endpointOut(address: bulkOut, data: fresh) == .accepted)
+        executor.runAll()
+        #expect(recorder.count == 1)
+    }
+
     @Test("A fresh CBW is accepted right after the CSW is read")
     func nextCBWAfterCSW() throws {
         let media = FakeMedia([.dataIn([0x01, 0x02]), .dataIn([0x03, 0x04])])
