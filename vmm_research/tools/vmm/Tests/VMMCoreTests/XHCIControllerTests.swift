@@ -666,8 +666,9 @@ struct XHCIControllerRegisterTests {
         #expect(portsc & (1 << 17) != 0)                  // CSC
         #expect((portsc >> 10) & 0xF == 3)                // high speed
 
-        // An unwritten port stays empty and unconnected.
-        #expect(fixture.read32(0x0440 + 0x10) == 0x0000_00A0)
+        // An unwritten port stays empty and unconnected; PP reads one because
+        // HCCPARAMS1 advertises PPC = 0 (xHCI 1.2 §5.4.8).
+        #expect(fixture.read32(0x0440 + 0x10) == 0x0000_02A0)
 
         // A halted controller queues no event for the fresh connect change; the
         // next RUN flushes it, exactly as it does after attaching before start.
@@ -697,15 +698,37 @@ struct XHCIControllerRegisterTests {
 
 @Suite("xHCI controller ports")
 struct XHCIControllerPortTests {
-    @Test("An empty port reads 0x00A0, with no port speed")
+    @Test("An empty port reads 0x02A0: PP set, PLS = RxDetect, no port speed")
     func emptyPort() {
         let fixture = Fixture()
         for port in 0..<4 {
             let portsc = fixture.read32(0x0440 + UInt64(port) * 0x10)
-            // PLS = RxDetect with no device and therefore no port speed.
-            #expect(portsc == 0x0000_00A0)
+            // PLS = RxDetect with no device and therefore no port speed; PP is
+            // one because PPC = 0 means "no power switch, always powered"
+            // (xHCI 1.2 §5.4.8).
+            #expect(portsc == 0x0000_02A0)
             #expect((portsc >> 10) & 0xF == 0)
         }
+    }
+
+    @Test("PP reads one on empty and connected ports and ignores writes")
+    func portPowerAlwaysOn() {
+        let fixture = Fixture()
+        let emptyPortSC = fixture.read32(0x0440)
+        #expect(emptyPortSC & (1 << 9) != 0)
+
+        fixture.attach(FakeDevice(), port: 1)
+        let connected = fixture.read32(0x0440)
+        #expect(connected & (1 << 9) != 0)
+        #expect(connected & 0x1 == 1)                  // CCS
+
+        // A guest that writes PP = 0 must not be able to power the port down.
+        fixture.write32(0x0440, 1 << 9)
+        #expect(fixture.read32(0x0440) & (1 << 9) != 0)
+        fixture.write32(0x0440, 0)
+        #expect(fixture.read32(0x0440) & (1 << 9) != 0)
+        // The empty port keeps it too.
+        #expect(fixture.read32(0x0440 + 0x10) & (1 << 9) != 0)
     }
 
     @Test("Port Speed follows the attached device's speed")
@@ -1171,6 +1194,66 @@ private extension Fixture {
         ringEndpointDoorbell(slot: slot, dci: 1)
     }
 
+    /// Publishes a control Transfer Descriptor in the order Windows uses:
+    /// Setup | Data (CH = 1) | Event Data | Status | Event Data (xHCI 1.2
+    /// §4.11.1). Returns the TRB addresses in the order they were queued.
+    @discardableResult
+    func controlTransferWithEventData(
+        slot: Int,
+        setup: USBSetup,
+        dataBuffer: UInt64,
+        dataLength: Int,
+        firstEventData: UInt64,
+        secondEventData: UInt64,
+        startIndex: Int = 0,
+        setupInterrupt: Bool = false,
+        dataInterrupt: Bool = false,
+        firstEventDataInterrupt: Bool = true,
+        statusInterrupt: Bool = false,
+        secondEventDataInterrupt: Bool = true
+    ) -> [UInt64] {
+        let base = Fixture.ep0Ring
+        var index = startIndex
+        var addresses: [UInt64] = []
+
+        var setupTRB = XHCITRB.setupStage(setup: setup)
+        setupTRB.interruptOnCompletion = setupInterrupt
+        ram.writeTRB(setupTRB, at: base + index * 16)
+        addresses.append(ram.address(base + index * 16))
+        index += 1
+
+        var dataTRB = XHCITRB.dataStage(
+            buffer: dataBuffer, length: dataLength, directionIn: setup.isDeviceToHost
+        )
+        dataTRB.chain = true
+        dataTRB.interruptOnCompletion = dataInterrupt
+        ram.writeTRB(dataTRB, at: base + index * 16)
+        addresses.append(ram.address(base + index * 16))
+        index += 1
+
+        ram.writeTRB(
+            XHCITRB.eventData(value: firstEventData, interruptOnCompletion: firstEventDataInterrupt),
+            at: base + index * 16
+        )
+        addresses.append(ram.address(base + index * 16))
+        index += 1
+
+        var statusTRB = XHCITRB.statusStage(directionIn: !setup.isDeviceToHost)
+        statusTRB.interruptOnCompletion = statusInterrupt
+        ram.writeTRB(statusTRB, at: base + index * 16)
+        addresses.append(ram.address(base + index * 16))
+        index += 1
+
+        ram.writeTRB(
+            XHCITRB.eventData(value: secondEventData, interruptOnCompletion: secondEventDataInterrupt),
+            at: base + index * 16
+        )
+        addresses.append(ram.address(base + index * 16))
+
+        ringEndpointDoorbell(slot: slot, dci: 1)
+        return addresses
+    }
+
     /// Publishes one Normal TRB on a data endpoint and rings its doorbell.
     func dataTransfer(slot: Int, dci: UInt8, trb: XHCITRB, index: Int = 0) {
         ram.writeTRB(trb, at: Fixture.epRing + index * 16)
@@ -1328,6 +1411,250 @@ struct XHCIControlTransferTests {
     }
 }
 
+/// Windows' usbxhci builds a control Transfer Descriptor with Event Data TRBs
+/// on both sides of the Status Stage: Setup | Data (CH = 1) | Event Data | Status
+/// | Event Data (xHCI 1.2 §4.11.1). The trailing Event Data TRB is what tells
+/// the driver the TD finished, so the controller has to walk past it, report
+/// each Event Data TRB with its own parameter, ED = 1 and the EDTLA, and leave
+/// the dequeue pointer on the next TD's first TRB.
+@Suite("xHCI control transfers with Event Data TRBs")
+struct XHCIControlEventDataTests {
+    private static let deviceDescriptorRequest = USBSetup(
+        requestType: 0x80, request: 0x06, value: 0x0100, index: 0, length: 18
+    )
+
+    private static let firstValue: UInt64 = 0xFFFF_B304_1D40_7CA0
+    private static let secondValue: UInt64 = 0xFFFF_B304_1D40_7CA4
+
+    @Test("The Windows TRB layout reports one Event Data event per Event Data TRB")
+    func windowsTransferDescriptor() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        let addresses = fixture.controlTransferWithEventData(
+            slot: slot,
+            setup: Self.deviceDescriptorRequest,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 18,
+            firstEventData: Self.firstValue,
+            secondEventData: Self.secondValue
+        )
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+
+        // In TRB order: the Event Data TRB before the Status Stage, then the
+        // one after it. Both carry their own 64 bit parameter, ED = 1, and the
+        // bytes the TD had moved (the whole 18 byte descriptor, which is the
+        // requested length, so Success).
+        #expect(events[0].parameter == Self.firstValue)
+        #expect(events[1].parameter == Self.secondValue)
+        #expect(events.allSatisfy { $0.isEventData })
+        #expect(events.map(\.transferLength) == [18, 18])
+        #expect(events.allSatisfy { $0.completionCode == XHCICompletionCode.success })
+        #expect(events.allSatisfy { $0.eventSlotID == UInt8(slot) })
+        #expect(events.allSatisfy { $0.eventEndpointID == 1 })
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 18) == device.deviceDescriptor)
+        // The Event Data TRB addresses are not what the events name: the
+        // parameter is the guest's own tag.
+        #expect(events[0].parameter == Self.firstValue)
+        #expect(events[1].parameter == Self.secondValue)
+    }
+
+    @Test("After the trailing Event Data TRB the next TD is walked from its own Setup TRB")
+    func transferDescriptorAdvances() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        fixture.controlTransferWithEventData(
+            slot: slot,
+            setup: Self.deviceDescriptorRequest,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 18,
+            firstEventData: Self.firstValue,
+            secondEventData: Self.secondValue
+        )
+        let first = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(first.count == 2)
+
+        // A second descriptor directly behind the first, with its own tags.
+        let secondSetup = USBSetup(
+            requestType: 0x80, request: 0x06, value: 0x0200, index: 0, length: 9
+        )
+        let secondFirst: UInt64 = 0xAAAA_0000_0000_0001
+        let secondSecond: UInt64 = 0xAAAA_0000_0000_0002
+        fixture.controlTransferWithEventData(
+            slot: slot,
+            setup: secondSetup,
+            dataBuffer: fixture.ram.address(Fixture.buffer + 0x100),
+            dataLength: 9,
+            firstEventData: secondFirst,
+            secondEventData: secondSecond,
+            startIndex: 5
+        )
+
+        let second = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(second.count == 2)
+        guard second.count == 2 else { return }
+        #expect(second.map(\.parameter) == [secondFirst, secondSecond])
+        #expect(device.setups.contains(secondSetup))
+        #expect(second.map(\.transferLength) == [9, 9])
+    }
+
+    @Test("A short Data Stage reports its real length as the EDTLA and Short Packet")
+    func shortDataStage() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        // The descriptor is 18 bytes but the TD offers 64: the device answers
+        // with 18, so the EDTLA is 18 and the completion is Short Packet.
+        var setup = Self.deviceDescriptorRequest
+        setup.length = 64
+        let addresses = fixture.controlTransferWithEventData(
+            slot: slot,
+            setup: setup,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 64,
+            firstEventData: Self.firstValue,
+            secondEventData: Self.secondValue
+        )
+        #expect(addresses.count == 5)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        #expect(events.map(\.parameter) == [Self.firstValue, Self.secondValue])
+        #expect(events.allSatisfy { $0.isEventData })
+        #expect(events.map(\.transferLength) == [18, 18])
+        #expect(events.allSatisfy { $0.completionCode == XHCICompletionCode.shortPacket })
+    }
+
+    @Test("IOC clear on an Event Data TRB keeps it silent but still completes the TD")
+    func eventDataWithoutInterrupt() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        fixture.controlTransferWithEventData(
+            slot: slot,
+            setup: Self.deviceDescriptorRequest,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 18,
+            firstEventData: Self.firstValue,
+            secondEventData: Self.secondValue,
+            firstEventDataInterrupt: false,
+            secondEventDataInterrupt: false
+        )
+
+        // Neither Event Data TRB asks for an event, and no other TRB sets IOC:
+        // the TD still completes once, at its Status Stage, with the residual.
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(!events[0].isEventData)
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(events[0].transferLength == 0)
+    }
+
+    @Test("edk2's layout without Event Data TRBs keeps reporting as before")
+    func edk2LayoutUnchanged() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        let addresses = fixture.controlTransferInterrupts(
+            slot: slot,
+            setup: Self.deviceDescriptorRequest,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 64,
+            setupInterrupt: true,
+            dataInterrupt: true,
+            statusInterrupt: true
+        )
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 3)
+        guard events.count == 3 else { return }
+        #expect(events.map(\.parameter) == addresses)
+        #expect(events.map(\.completionCode) == [
+            XHCICompletionCode.success,
+            XHCICompletionCode.shortPacket,
+            XHCICompletionCode.shortPacket,
+        ])
+        #expect(events.allSatisfy { !$0.isEventData })
+        // Per xHCI 1.2 §4.10.1.1 the Status stage event reports the TD's remaining
+        // length; Linux xhci-hcd takes the control transfer length from the Data
+        // stage event, and edk2 uses only the Data stage, so 46 on the Status
+        // event does not change their behaviour.
+        #expect(events.map(\.transferLength) == [0, 46, 46])
+    }
+
+    @Test("A Link TRB inside a control TD is stepped over, not read as its end")
+    func linkTRBInsideTransferDescriptor() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        // Windows places the descriptor so that it wraps the ring: the Setup
+        // TRB is the last one of the segment, a Link TRB follows, and the Data,
+        // Event Data, Status and Event Data TRBs continue at the ring base.
+        // xHCI 1.2 §4.11.1 allows a Transfer Descriptor to span a Link TRB, so
+        // the walk must follow it and keep the descriptor together.
+        let segment = 8
+        let base = Fixture.ep0Ring
+        let wrapTrb = base + (segment - 1) * 16
+
+        var setupTRB = XHCITRB.setupStage(setup: Self.deviceDescriptorRequest)
+        setupTRB.cycle = true
+        fixture.ram.writeTRB(setupTRB, at: wrapTrb)
+        fixture.ram.writeTRB(
+            XHCITRB.link(to: fixture.ram.address(base), toggleCycle: false),
+            at: base + segment * 16
+        )
+
+        var dataTRB = XHCITRB.dataStage(
+            buffer: fixture.ram.address(Fixture.buffer), length: 18, directionIn: true
+        )
+        dataTRB.chain = true
+        fixture.ram.writeTRB(dataTRB, at: base)
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: Self.firstValue, interruptOnCompletion: true),
+            at: base + 16
+        )
+        fixture.ram.writeTRB(XHCITRB.statusStage(directionIn: false), at: base + 32)
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: Self.secondValue, interruptOnCompletion: true),
+            at: base + 48
+        )
+
+        // Point EP0 at the Setup TRB (the last slot of the segment) and ring.
+        fixture.writeInputContext(
+            port: 1, dequeuePointer: fixture.ram.address(wrapTrb) | 1
+        )
+        _ = fixture.addressDevice(slot: slot)
+        fixture.ringEndpointDoorbell(slot: slot, dci: 1)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        #expect(events.map(\.parameter) == [Self.firstValue, Self.secondValue])
+        #expect(events.allSatisfy { $0.isEventData })
+        #expect(events.map(\.transferLength) == [18, 18])
+        #expect(events.allSatisfy { $0.completionCode == XHCICompletionCode.success })
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 18) == device.deviceDescriptor)
+    }
+}
+
 /// xHCI 1.2 §4.9.1 / §4.10.1.1 / §6.4.2.1: the controller generates one
 /// Transfer Event for every TRB whose IOC bit is set, and one for a short
 /// packet on a TRB whose ISP bit is set. These tests are written from those
@@ -1381,13 +1708,15 @@ struct XHCITransferEventTests {
         #expect(events.map(\.parameter) == addresses)
         // Setup reports Success with nothing outstanding; the 18 byte
         // descriptor leaves 46 of the 64 byte Data Stage unwritten; the Status
-        // Stage carries the Transfer Descriptor's completion (a short packet).
+        // Stage carries the Transfer Descriptor's completion (a short packet)
+        // with that same 46 bytes as its residual, because the guest is asked
+        // for 64 and only 18 moved (§4.10.1.1, "Residual Transfer Length").
         #expect(events.map(\.completionCode) == [
             XHCICompletionCode.success,
             XHCICompletionCode.shortPacket,
             XHCICompletionCode.shortPacket,
         ])
-        #expect(events.map(\.transferLength) == [0, 46, 0])
+        #expect(events.map(\.transferLength) == [0, 46, 46])
         #expect(events.allSatisfy { $0.eventSlotID == UInt8(slot) })
         #expect(events.allSatisfy { $0.eventEndpointID == 1 })
         #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 18) == device.deviceDescriptor)
