@@ -122,12 +122,15 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     private let callbackLock = NSLock()
     private var dataReady: (@Sendable (USBDevice) -> Void)?
 
-    /// Where an announcement is run. The default leaves the caller's thread, as
-    /// `endpointOut` runs under the controller's lock and an inline poll would
-    /// re-enter it. The VMM substitutes an executor that takes the MMIO lock
-    /// first, so a poll can never touch the controller while a warm reset is
-    /// putting it back. It is a plain `var`: set it before the device is
-    /// attached, when no transfer can be announcing anything yet.
+    /// Where an announcement is run.
+    ///
+    /// The contract: the executor must run `body` asynchronously, never
+    /// synchronously on the caller's thread. `endpointOut` runs under the
+    /// controller's lock, so an inline call would re-enter that lock and
+    /// deadlock. The VMM's executor takes `dataAbortLock` before running it,
+    /// so a poll can never touch the controller while a warm reset is putting
+    /// it back. It is a plain `var`: set it before the device is attached,
+    /// when no transfer can be announcing anything yet.
     public var notificationExecutor: @Sendable (@escaping @Sendable () -> Void) -> Void = { body in
         DispatchQueue.global().async(execute: body)
     }

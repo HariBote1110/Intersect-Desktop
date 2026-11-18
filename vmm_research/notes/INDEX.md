@@ -1,10 +1,17 @@
 # vmm_research ノート索引
 
+- [v4f-pmu.md](v4f-pmu.md) — V4f 結果: PMUVer=1 と最小の `VirtualPMU` で Windows の cdboot が通り抜け、WinPE が起動して Setup の GUI（ドライバー選択ダイアログ）まで到達。PMU レジスタのトラップは実測 0 件で、次の壁は Setup がインストールメディアを列挙できないこと
+- [v4f-windows-hang.md](v4f-windows-hang.md) — V4f 診断: cdboot のハングは `mrs PMCR_EL0` が PMUVer=0 のため undefined instruction になり、同期例外ベクタの `b .` で永久ループしていた状態。PMUVer を 1 にするとハングが消え `Press any key to boot from CD or DVD` が出た
+- [v4f-windows-boot.md](v4f-windows-boot.md) — V4f 観測: Windows 11 ARM64 の ISO を USB CD-ROM から edk2 で起動し、El Torito のブートアプリ（`BOOTAA64.EFI`）を 968 KiB 読み切った直後に、xHCI のレジスタ読み書きとドアベルだけを繰り返すポーリングへ落ちる（VMM 側は未完了転送なし）
+- [v4f-windows-setup-plan.md](v4f-windows-setup-plan.md) — V4f 計画: Windows Setup 到達の作業計画。本質的に残る VMM 側の新規コードは LabConfig 用の Shift+F10 合成（low-code）が唯一の有力候補で、解像度固定（HII で 1024×768）が前提
+- [v4e-warm-reset.md](v4e-warm-reset.md) — V4e 実装: PSCI SYSTEM_RESET をプロセスを起動し直さずに完結させるウォームリセット（`WarmReset` の順序と epoch 制バリア・10 秒 5 回の安全装置）を実装し、edk2・Linux（2 回連続リブート）・kernel モードの全経路で動作を確認
+- [v4-research-windows-platform.md](v4-research-windows-platform.md) — 調査: Windows 11 ARM64 26300 の Setup がプラットフォームに要求する機能を洗い出し、TPM 2.0・ウォームリセット・4 GiB RAM・1024×768 表示を BLOCKER、IORT・PPTT・PMU を LIKELY とする優先度付きの対応一覧にまとめた
+- [v4d-edk2-usb.md](v4d-edk2-usb.md) — V4d 調査: edk2 の USB 列挙が止まる原因はモデルが IOC を無視して Status Stage の 1 イベントにまとめ、Setup Stage の Transfer Event が返らないこと。Setup のイベントを返すだけで列挙が完走し BDS が CD-ROM を認識した
 - [v4-flash-map-results.md](v4-flash-map-results.md) — V4 結果: vars フラッシュの直接マップでデータアボートが 302,602 → 6,360（−98 %）、2 回目 68,781 → 2,969（−96 %）。書き込みは ISV=1 で届く。PMU は M4 では元から PMUVer=0
 - [v4d-integration.md](v4d-integration.md) — V4d 統合結果: `--usb-cdrom` / `--usb-input` を `main.swift` に組み込み、xHCI はスロット 3 + MSI-X（INTID 80/81）で Linux に認識。列挙が止まる原因は VMMCore 側の必須 6 点（USBSTS のビット、DCBAAP/CONFIG、PED、DCI 2、Drop/Add 順、DCI→端点番号）と特定
 - [v4d-xhci.md](v4d-xhci.md) — V4d 設計: xHCI（1.0、USB 2、割り込み器 1）+ HID キーボード・タブレット + BOT CD-ROM（GLM の下書きを Claude が修正）
 - [v4a-acpi-boot.md](v4a-acpi-boot.md) — V4a 結果: fw_cfg + ACPI + SMBIOS + MSI 領域で、ACPI でも DT でも Linux が起動（原因は fw_cfg の DMA の ERROR と AML の長さ）。PCI0 の `_CCA` は 1（`_CCA=0` は不要だった）
-- [v4-research-xhci-pmu.md](v4-research-xhci-pmu.md) — 調査: 最小の xHCI（HID・BOT の CD-ROM）と PMU（EL2 無効 + PMUVer=0 + RAZ/WI を採る）
+- [v4-research-xhci-pmu.md](v4-research-xhci-pmu.md) — 調査: 最小の xHCI（HID・BOT の CD-ROM）と PMU（EL2 無効 + PMUVer=0 + RAZ/WI を採る）（PMU の部分は v4f-pmu.md で PMUVer=1 に変更）
 - [v4-flash-direct-map.md](v4-flash-direct-map.md) — 設計: vars フラッシュを read-array の間だけ読み取り専用でマップし、データアボートを減らす
 - [v4-design.md](v4-design.md) — V4 設計: Windows Setup までの段階（V4a fw_cfg+ACPI+SMBIOS+MSI 〜 V4f）
 - [v4-interfaces.md](v4-interfaces.md) — V4a 部品間インターフェース（固定）
