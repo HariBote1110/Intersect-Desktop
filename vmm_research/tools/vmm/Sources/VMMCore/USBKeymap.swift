@@ -12,17 +12,35 @@ import Foundation
 /// A shifted character is returned as the unshifted usage plus `shift = true`,
 /// because the report carries the modifier bitmap and the usage separately.
 public enum USBKeymap {
+    /// The modifier usages, in the order the HID report's bitmap names them
+    /// (0xE0...0xE3).
+    public static let leftControl: UInt8 = 0xE0
     /// Left shift, the modifier `buttonPressed` style hosts usually send.
     public static let leftShift: UInt8 = 0xE1
+    public static let leftAlt: UInt8 = 0xE2
+    /// Left GUI, which a guest with a PC keyboard layout sees as the Windows
+    /// key.
+    public static let leftGUI: UInt8 = 0xE3
 
-    /// One key press: the usage to report and whether shift must be held.
+    /// One key press: the usage to report and which modifiers must be held
+    /// around it.
     public struct Key: Equatable, Sendable {
         public var usage: UInt8
         public var shift: Bool
+        public var control: Bool
+        public var alt: Bool
+        public var meta: Bool
 
-        public init(usage: UInt8, shift: Bool) {
+        public init(usage: UInt8,
+                    shift: Bool = false,
+                    control: Bool = false,
+                    alt: Bool = false,
+                    meta: Bool = false) {
             self.usage = usage
             self.shift = shift
+            self.control = control
+            self.alt = alt
+            self.meta = meta
         }
     }
 
@@ -200,50 +218,135 @@ public struct TerminalKeyDecoder: Sendable {
         return pendingEscape ? USBKeymap.Key(usage: 0x29, shift: false) : nil
     }
 
-    /// `ESC [ ... <final>`: arrows, Home/End in their letter form, and the
-    /// numbered editing and function keys.
+    /// `ESC [ ... <final>`: arrows, Home/End in their letter form, the numbered
+    /// editing and function keys, and the xterm modifier forms that name a
+    /// chord (`ESC [ 21 ; 2 ~` is Shift-F10, `ESC [ 1 ; 2 A` is Shift-Up).
+    ///
+    /// In the modifier forms the second parameter is `m`, where `m - 1` is a
+    /// bitmap of the held modifiers: 1 Shift, 2 Alt, 4 Ctrl, 8 Meta (which a
+    /// guest sees as the GUI/Windows key). Everything else, including a chord
+    /// bit the model cannot express, is dropped whole.
     private static func key(forControlSequence final: UInt8,
                             parameters: [UInt8]) -> USBKeymap.Key? {
-        func key(_ usage: UInt8) -> USBKeymap.Key {
-            USBKeymap.Key(usage: usage, shift: false)
+        // `ESC [ Z` is Shift-Tab: the one chord with no parameter of its own.
+        if final == UInt8(ascii: "Z") {
+            return parameters.isEmpty ? USBKeymap.Key(usage: 0x2B, shift: true) : nil
         }
 
-        // Parameters with modifiers (ESC [ 1 ; 5 A) name a chord the keyboard
-        // model cannot express, so they are dropped whole. Only bare digits
-        // reach the table.
-        guard parameters.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) else {
-            return nil
-        }
+        guard let fields = numericFields(parameters) else { return nil }
 
-        switch final {
-        case UInt8(ascii: "A") where parameters.isEmpty: return key(Usage.up)
-        case UInt8(ascii: "B") where parameters.isEmpty: return key(Usage.down)
-        case UInt8(ascii: "C") where parameters.isEmpty: return key(Usage.right)
-        case UInt8(ascii: "D") where parameters.isEmpty: return key(Usage.left)
-        case UInt8(ascii: "H") where parameters.isEmpty: return key(Usage.home)
-        case UInt8(ascii: "F") where parameters.isEmpty: return key(Usage.end)
-        case UInt8(ascii: "~"):
-            let digits = String(decoding: parameters, as: UTF8.self)
-            guard let number = UInt8(digits), String(number) == digits else { return nil }
-            switch number {
-            case 1: return key(Usage.home)
-            case 2: return key(Usage.insert)
-            case 3: return key(Usage.delete)
-            case 4: return key(Usage.end)
-            case 5: return key(Usage.pageUp)
-            case 6: return key(Usage.pageDown)
-            case 15: return key(Usage.f1 + 4)    // F5
-            case 17: return key(Usage.f1 + 5)    // F6
-            case 18: return key(Usage.f1 + 6)    // F7
-            case 19: return key(Usage.f1 + 7)    // F8
-            case 20: return key(Usage.f1 + 8)    // F9
-            case 21: return key(Usage.f1 + 9)    // F10
-            case 23: return key(Usage.f1 + 10)   // F11
-            case 24: return key(Usage.f1 + 11)   // F12
+        // Bare `ESC [ <final>`: the unmodified sequences, unchanged.
+        if fields.isEmpty {
+            switch final {
+            case UInt8(ascii: "A"): return USBKeymap.Key(usage: Usage.up)
+            case UInt8(ascii: "B"): return USBKeymap.Key(usage: Usage.down)
+            case UInt8(ascii: "C"): return USBKeymap.Key(usage: Usage.right)
+            case UInt8(ascii: "D"): return USBKeymap.Key(usage: Usage.left)
+            case UInt8(ascii: "H"): return USBKeymap.Key(usage: Usage.home)
+            case UInt8(ascii: "F"): return USBKeymap.Key(usage: Usage.end)
             default: return nil
             }
-        default:
+        }
+
+        // A single bare number: only the `~` form has one.
+        if fields.count == 1 {
+            guard final == UInt8(ascii: "~"),
+                  let number = UInt8(fields[0]), String(number) == fields[0],
+                  let usage = numberedUsage(number) else {
+                return nil
+            }
+            return USBKeymap.Key(usage: usage)
+        }
+
+        guard fields.count == 2,
+              let number = UInt8(fields[0]), String(number) == fields[0],
+              let modifier = UInt8(fields[1]), String(modifier) == fields[1],
+              let held = modifiers(from: modifier) else {
             return nil
+        }
+
+        let usage: UInt8
+        if final == UInt8(ascii: "~") {
+            guard let numbered = numberedUsage(number) else { return nil }
+            usage = numbered
+        } else {
+            // The cursor and function key form always starts with 1.
+            guard number == 1, let letter = letterUsage(final) else { return nil }
+            usage = letter
+        }
+        return USBKeymap.Key(usage: usage, shift: held.shift, control: held.control,
+                             alt: held.alt, meta: held.meta)
+    }
+
+    /// Splits the parameter bytes on `;`, rejecting anything that is not a run
+    /// of digits.
+    private static func numericFields(_ parameters: [UInt8]) -> [String]? {
+        if parameters.isEmpty { return [] }
+        var fields: [String] = []
+        var field: [UInt8] = []
+        for byte in parameters {
+            if byte == UInt8(ascii: ";") {
+                guard !field.isEmpty else { return nil }
+                fields.append(String(decoding: field, as: UTF8.self))
+                field = []
+            } else if byte >= UInt8(ascii: "0"), byte <= UInt8(ascii: "9") {
+                field.append(byte)
+            } else {
+                return nil
+            }
+        }
+        guard !field.isEmpty else { return nil }
+        fields.append(String(decoding: field, as: UTF8.self))
+        return fields
+    }
+
+    /// The modifiers `m` names, or nil when `m - 1` has a bit outside the four
+    /// the HID report keyboard can hold.
+    private static func modifiers(from value: UInt8)
+        -> (shift: Bool, control: Bool, alt: Bool, meta: Bool)? {
+        // m = 1 means no modifier at all, which is how xterm repeats a plain
+        // key in the parameterised form.
+        guard value >= 1, value <= 16 else { return nil }
+        let bits = value - 1
+        return (shift: bits & 1 != 0, control: bits & 4 != 0,
+                alt: bits & 2 != 0, meta: bits & 8 != 0)
+    }
+
+    /// The usage `ESC [ <n> ~` names.
+    private static func numberedUsage(_ number: UInt8) -> UInt8? {
+        switch number {
+        case 1: return Usage.home
+        case 2: return Usage.insert
+        case 3: return Usage.delete
+        case 4: return Usage.end
+        case 5: return Usage.pageUp
+        case 6: return Usage.pageDown
+        case 15: return Usage.f1 + 4    // F5
+        case 17: return Usage.f1 + 5    // F6
+        case 18: return Usage.f1 + 6    // F7
+        case 19: return Usage.f1 + 7    // F8
+        case 20: return Usage.f1 + 8    // F9
+        case 21: return Usage.f1 + 9    // F10
+        case 23: return Usage.f1 + 10   // F11
+        case 24: return Usage.f1 + 11   // F12
+        default: return nil
+        }
+    }
+
+    /// The usage the final byte of `ESC [ 1 ; <m> <final>` names.
+    private static func letterUsage(_ final: UInt8) -> UInt8? {
+        switch final {
+        case UInt8(ascii: "A"): return Usage.up
+        case UInt8(ascii: "B"): return Usage.down
+        case UInt8(ascii: "C"): return Usage.right
+        case UInt8(ascii: "D"): return Usage.left
+        case UInt8(ascii: "H"): return Usage.home
+        case UInt8(ascii: "F"): return Usage.end
+        case UInt8(ascii: "P"): return Usage.f1
+        case UInt8(ascii: "Q"): return Usage.f1 + 1
+        case UInt8(ascii: "R"): return Usage.f1 + 2
+        case UInt8(ascii: "S"): return Usage.f1 + 3
+        default: return nil
         }
     }
 
