@@ -1,2 +1,925 @@
+import Foundation
 import Testing
+import IntersectCore
+import IntersectRuntime
 @testable import IntersectAppModel
+
+// MARK: - Helpers
+
+private func makeTemporaryRoot() throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("IntersectAppModelTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func makeDefinition(
+    name: String,
+    guest: GuestOS = .windowsARM,
+    backend: VMBackend? = nil,
+    cpuCount: Int = 4,
+    memoryMiB: Int = 4096,
+    diskGiB: Int = 8
+) -> VMDefinition {
+    VMDefinition(
+        name: name,
+        guest: guest,
+        backend: backend,
+        cpuCount: cpuCount,
+        memoryMiB: memoryMiB,
+        disks: [DiskDefinition(path: "disk.img", sizeGiB: diskGiB)]
+    )
+}
+
+/// A session whose state the test advances by hand.
+final class FakeSession: VMSession, @unchecked Sendable {
+    let name: String
+
+    private let lock = NSLock()
+    private var currentState: VMSessionState = .stopped
+    private var handler: (@Sendable (VMSessionState) -> Void)?
+    private var startedOffMainThread = false
+    private var startCalls = 0
+    private var powerOffCalls = 0
+    private var stopCalls = 0
+
+    init(name: String) {
+        self.name = name
+    }
+
+    var state: VMSessionState {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentState
+    }
+
+    var startCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return startCalls
+    }
+
+    var powerOffCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return powerOffCalls
+    }
+
+    var stopCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopCalls
+    }
+
+    var wasStartedOffMainThread: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return startedOffMainThread
+    }
+
+    func start(onStateChange: @escaping @Sendable (VMSessionState) -> Void) throws {
+        lock.lock()
+        handler = onStateChange
+        startCalls += 1
+        startedOffMainThread = !Thread.isMainThread
+        // A state set before the handler was attached is delivered now.
+        let next: VMSessionState = currentState == .stopped ? .starting : currentState
+        currentState = next
+        lock.unlock()
+        handler?(next)
+    }
+
+    func requestPowerOff() throws {
+        lock.lock()
+        powerOffCalls += 1
+        lock.unlock()
+        advance(to: .stopping)
+    }
+
+    func stop() {
+        lock.lock()
+        stopCalls += 1
+        lock.unlock()
+        advance(to: .stopped)
+    }
+
+    /// Moves the session to `state` and notifies the current handler.
+    func advance(to state: VMSessionState) {
+        lock.lock()
+        currentState = state
+        let notify = handler
+        lock.unlock()
+        notify?(state)
+    }
+}
+
+/// Shared state handed to the fake factory's `@Sendable` closure.
+final class SessionRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [FakeSession] = []
+    private var requestStorage: [VMLaunchRequest] = []
+    private var warningStorage: [String] = []
+
+    func record(_ session: FakeSession, request: VMLaunchRequest) {
+        lock.lock()
+        storage.append(session)
+        requestStorage.append(request)
+        lock.unlock()
+    }
+
+    var warnings: [String] {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return warningStorage
+        }
+        set {
+            lock.lock()
+            warningStorage = newValue
+            lock.unlock()
+        }
+    }
+
+    var sessions: [FakeSession] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    var requests: [VMLaunchRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requestStorage
+    }
+
+    var latest: FakeSession? {
+        sessions.last
+    }
+}
+
+private func makeFactory(_ recorder: SessionRecorder) -> VMSessionFactory {
+    VMSessionFactory { request, _ in
+        let session = FakeSession(name: request.name)
+        recorder.record(session, request: request)
+        return (session, recorder.warnings)
+    }
+}
+
+private let defaultLimits = VMDraftLimits(
+    cpu: 1...8,
+    memoryMiB: 1024...16384,
+    diskGiB: 16...2048
+)
+
+/// Polls `condition` while letting detached work and main-actor hops run.
+@MainActor
+private func waitUntil(_ condition: @MainActor () -> Bool) async -> Bool {
+    for _ in 0..<500 {
+        if condition() { return true }
+        try? await Task.sleep(nanoseconds: 2_000_000)
+    }
+    return condition()
+}
+
+// MARK: - LibraryModel refresh
+
+@Suite("LibraryModel refresh")
+@MainActor
+struct LibraryRefreshTests {
+
+    @Test("refresh lists the store's VMs by name and reports broken bundles")
+    func refreshListsByName() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "zulu", diskGiB: 8))
+        _ = try store.create(makeDefinition(name: "alpha", diskGiB: 8))
+        _ = try store.create(makeDefinition(name: "mike", guest: .linuxARM, backend: .vz))
+
+        // A bundle directory without vm.json.
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("broken.intersectvm", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        #expect(model.items.map(\.name) == ["alpha", "mike", "zulu"])
+        #expect(model.items.map(\.state) == [.stopped, .stopped, .stopped])
+        #expect(model.items.map(\.canStart) == [true, false, true])
+        #expect(model.items.map(\.diskSizeGiB) == [8, 8, 8])
+        #expect(model.brokenBundles.map(\.lastPathComponent) == ["broken.intersectvm"])
+        #expect(model.presentedError == nil)
+    }
+
+    @Test("refresh keeps the selection when the VM is still there")
+    func refreshKeepsSelection() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "keep"))
+        _ = try store.create(makeDefinition(name: "other"))
+
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+        model.selection = "keep"
+        model.refresh()
+
+        #expect(model.selection == "keep")
+    }
+
+    @Test("refresh on an empty store leaves both lists empty")
+    func refreshOnMissingRoot() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root.appendingPathComponent("nothing", isDirectory: true))
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        #expect(model.items.isEmpty)
+        #expect(model.brokenBundles.isEmpty)
+    }
+}
+
+// MARK: - LibraryModel create and delete
+
+@Suite("LibraryModel create and delete")
+@MainActor
+struct LibraryCreateDeleteTests {
+
+    @Test("create adds the VM to the items and selects it")
+    func createSelectsTheNewVM() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        let draft = VMDraft.defaults(for: .windowsARM, limits: defaultLimits, existingNames: [])
+        let id = try model.create(draft)
+
+        #expect(id == "Windows 11")
+        #expect(model.selection == "Windows 11")
+        #expect(model.items.map(\.name) == ["Windows 11"])
+        #expect(model.items.first?.cpuCount == 4)
+        #expect(model.items.first?.memoryMiB == 4096)
+        #expect(model.items.first?.diskSizeGiB == 64)
+        #expect(model.items.first?.canStart == true)
+        #expect(try store.load(named: "Windows 11").definition.guest == .windowsARM)
+    }
+
+    @Test("create reports duplicate names from the store")
+    func createRejectsDuplicates() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        let draft = VMDraft.defaults(for: .windowsARM, limits: defaultLimits, existingNames: [])
+        _ = try model.create(draft)
+
+        #expect(throws: VMStoreError.alreadyExists("Windows 11")) {
+            _ = try model.create(draft)
+        }
+    }
+
+    @Test("delete removes a stopped VM and refreshes the list")
+    func deleteRemovesStoppedVM() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "gone"))
+        _ = try store.create(makeDefinition(name: "kept"))
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        model.delete("gone", permanently: true)
+
+        #expect(model.items.map(\.name) == ["kept"])
+        #expect(model.presentedError == nil)
+    }
+
+    @Test("delete leaves a running VM alone and presents an error")
+    func deleteRefusesRunningVM() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "busy"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("busy")
+        #expect(await waitUntil { recorder.latest != nil })
+        recorder.latest?.advance(to: .running)
+        #expect(await waitUntil { model.items.first?.state == .running })
+
+        model.delete("busy", permanently: true)
+
+        #expect(model.items.map(\.name) == ["busy"])
+        #expect(model.presentedError == "'busy' is already running.")
+        #expect(try store.load(named: "busy").definition.name == "busy")
+    }
+
+    @Test("delete can remove a broken bundle by its name")
+    func deleteRemovesBrokenBundle() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        let broken = root.appendingPathComponent("broken.intersectvm", isDirectory: true)
+        try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: true)
+
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+        #expect(model.brokenBundles.map(\.lastPathComponent) == ["broken.intersectvm"])
+
+        model.delete("broken", permanently: true)
+
+        #expect(model.brokenBundles.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: broken.path))
+    }
+}
+
+// MARK: - LibraryModel start and stop
+
+@Suite("LibraryModel start and stop")
+@MainActor
+struct LibraryStartStopTests {
+
+    @Test("a non-QEMU backend cannot start and says so")
+    func nonQEMUBackendCannotStart() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "linux", guest: .linuxARM, backend: .vz))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("linux")
+
+        #expect(model.items.first?.canStart == false)
+        #expect(model.presentedError == "Apple Virtualization is not available yet.")
+        #expect(recorder.sessions.isEmpty)
+    }
+
+    @Test("start runs the session off the main thread and reflects its state")
+    func startReflectsState() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "win"))
+        let recorder = SessionRecorder()
+        recorder.warnings = ["firmware is missing"]
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("win")
+        #expect(await waitUntil { model.lastWarnings == ["firmware is missing"] })
+        #expect(await waitUntil { model.hasRunningVMs })
+        #expect(await waitUntil { recorder.latest != nil })
+
+        let session = try #require(recorder.latest)
+        #expect(await waitUntil { session.startCount == 1 })
+        #expect(session.wasStartedOffMainThread)
+        #expect(await waitUntil { model.items.first?.state == .starting })
+        #expect(model.items.first?.canStart == false)
+
+        session.advance(to: .running)
+        #expect(await waitUntil { model.items.first?.state == .running })
+        #expect(model.items.first?.canStart == false)
+
+        session.advance(to: .stopping)
+        #expect(await waitUntil { model.items.first?.state == .stopping })
+        #expect(model.hasRunningVMs)
+    }
+
+    @Test("starting a running VM does nothing and presents an error")
+    func startRefusesRunningVM() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "twice"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("twice")
+        #expect(await waitUntil { recorder.sessions.count == 1 })
+        recorder.latest?.advance(to: .running)
+        #expect(await waitUntil { model.items.first?.state == .running })
+
+        model.start("twice")
+        #expect(model.presentedError == "'twice' is already running.")
+        #expect(await waitUntil { recorder.sessions.count == 1 })
+    }
+
+    @Test("a failed start is presented as an error and lets the VM be started again")
+    func failedStartReleasesSession() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "broken"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("broken")
+        #expect(await waitUntil { recorder.latest != nil })
+        recorder.latest?.advance(to: .failed("qemu: could not start"))
+
+        #expect(await waitUntil { model.presentedError == "qemu: could not start" })
+        #expect(model.items.first?.state == .failed("qemu: could not start"))
+        #expect(model.items.first?.canStart == true)
+        #expect(model.hasRunningVMs == false)
+    }
+
+    @Test("an exited VM releases its session and can start again")
+    func exitedSessionCanStartAgain() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "again"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("again")
+        #expect(await waitUntil { recorder.latest != nil })
+        recorder.latest?.advance(to: .running)
+        #expect(await waitUntil { model.items.first?.state == .running })
+
+        recorder.latest?.advance(to: .exited(0))
+        #expect(await waitUntil { model.items.first?.state == .exited(0) })
+        #expect(model.items.first?.canStart == true)
+        #expect(model.hasRunningVMs == false)
+
+        model.start("again")
+        #expect(await waitUntil { recorder.sessions.count == 2 })
+        #expect(model.items.first?.state == .starting)
+    }
+
+    @Test("start passes the install media in the launch request")
+    func startPassesInstallMedia() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "iso"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        let media = URL(fileURLWithPath: "/tmp/installer.iso")
+        model.start("iso", installMedia: [media])
+
+        #expect(await waitUntil { !recorder.requests.isEmpty })
+        #expect(recorder.requests.first?.name == "iso")
+        #expect(recorder.requests.first?.installMedia == [media])
+    }
+
+    @Test("requestPowerOff and forceStop reach the session")
+    func powerOffAndForceStop() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "ctl"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("ctl")
+        #expect(await waitUntil { recorder.latest != nil })
+        let session = try #require(recorder.latest)
+        session.advance(to: .running)
+
+        model.requestPowerOff("ctl")
+        #expect(session.powerOffCount == 1)
+        #expect(await waitUntil { model.items.first?.state == .stopping })
+
+        model.forceStop("ctl")
+        #expect(session.stopCount == 1)
+        #expect(await waitUntil { model.items.first?.state == .stopped })
+        #expect(model.hasRunningVMs == false)
+    }
+
+    @Test("requestPowerOffAll asks every session to shut down")
+    func powerOffAll() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "one"))
+        _ = try store.create(makeDefinition(name: "two"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("one")
+        model.start("two")
+        #expect(await waitUntil { recorder.sessions.count == 2 })
+        for session in recorder.sessions { session.advance(to: .running) }
+        #expect(await waitUntil { model.items.allSatisfy { $0.state == .running } })
+
+        model.requestPowerOffAll()
+
+        #expect(recorder.sessions.map(\.powerOffCount) == [1, 1])
+    }
+
+    @Test("a stopped session is released")
+    func stoppedSessionIsReleased() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "hold"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("hold")
+        #expect(await waitUntil { recorder.latest != nil })
+        recorder.latest?.advance(to: .running)
+        #expect(await waitUntil { model.items.first?.state == .running })
+
+        model.forceStop("hold")
+
+        #expect(await waitUntil { model.items.first?.state == .stopped })
+        #expect(!model.hasRunningVMs)
+        #expect(model.items.first?.state == .stopped)
+        #expect(model.items.first?.canStart == true)
+    }
+}
+
+// MARK: - VMBackend display names
+
+@Suite("VMBackend displayName")
+struct BackendDisplayNameTests {
+
+    @Test("each backend has its screen name")
+    func displayNames() {
+        #expect(VMBackend.qemu.displayName == "QEMU")
+        #expect(VMBackend.vz.displayName == "Apple Virtualization")
+        #expect(VMBackend.intersect.displayName == "Secant Engine")
+    }
+}
+
+// MARK: - VMDraftLimits
+
+@Suite("VMDraftLimits host")
+struct DraftLimitsTests {
+
+    @Test("host limits follow the processor count, physical memory and disk range")
+    func hostLimits() {
+        let limits = VMDraftLimits.host()
+        let physicalMiB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
+        let expectedMemory = max(1024, physicalMiB * 3 / 4 / 1024 * 1024)
+
+        #expect(limits.cpu.lowerBound == 1)
+        #expect(limits.cpu.upperBound == ProcessInfo.processInfo.processorCount)
+        #expect(limits.memoryMiB.lowerBound == 1024)
+        #expect(limits.memoryMiB.upperBound == expectedMemory)
+        #expect(limits.diskGiB == 16...2048)
+    }
+}
+
+// MARK: - VMDraft defaults
+
+@Suite("VMDraft defaults")
+struct DraftDefaultsTests {
+
+    @Test("Windows defaults to QEMU with 4 CPUs, 4 GiB and 64 GiB")
+    func windowsDefaults() {
+        let draft = VMDraft.defaults(for: .windowsARM, limits: defaultLimits, existingNames: [])
+
+        #expect(draft.name == "Windows 11")
+        #expect(draft.guest == .windowsARM)
+        #expect(draft.backend == .qemu)
+        #expect(draft.cpuCount == 4)
+        #expect(draft.memoryMiB == 4096)
+        #expect(draft.diskSizeGiB == 64)
+        #expect(draft.limits == defaultLimits)
+    }
+
+    @Test("Linux defaults to VZ with 2 CPUs, 2 GiB and 32 GiB")
+    func linuxDefaults() {
+        let draft = VMDraft.defaults(for: .linuxARM, limits: defaultLimits, existingNames: [])
+
+        #expect(draft.name == "Linux")
+        #expect(draft.guest == .linuxARM)
+        #expect(draft.backend == .vz)
+        #expect(draft.cpuCount == 2)
+        #expect(draft.memoryMiB == 2048)
+        #expect(draft.diskSizeGiB == 32)
+    }
+
+    @Test("defaults stop at the limits' upper bounds")
+    func defaultsRespectLimits() {
+        let limits = VMDraftLimits(cpu: 1...2, memoryMiB: 1024...2048, diskGiB: 16...2048)
+        let windows = VMDraft.defaults(for: .windowsARM, limits: limits, existingNames: [])
+        let linux = VMDraft.defaults(for: .linuxARM, limits: limits, existingNames: [])
+
+        #expect(windows.cpuCount == 2)
+        #expect(windows.memoryMiB == 2048)
+        #expect(linux.cpuCount == 2)
+        #expect(linux.memoryMiB == 2048)
+    }
+
+    @Test("a taken name is numbered from 2 upwards")
+    func numbering() {
+        let second = VMDraft.defaults(
+            for: .windowsARM,
+            limits: defaultLimits,
+            existingNames: ["Windows 11"]
+        )
+        #expect(second.name == "Windows 11 2")
+
+        let third = VMDraft.defaults(
+            for: .windowsARM,
+            limits: defaultLimits,
+            existingNames: ["Windows 11", "Windows 11 2"]
+        )
+        #expect(third.name == "Windows 11 3")
+
+        let linuxSecond = VMDraft.defaults(
+            for: .linuxARM,
+            limits: defaultLimits,
+            existingNames: ["Linux"]
+        )
+        #expect(linuxSecond.name == "Linux 2")
+    }
+
+    @Test("with every number up to 99 taken the base name stays and duplicates")
+    func exhaustedNumbering() {
+        var taken: Set<String> = ["Windows 11"]
+        for number in 2...99 { taken.insert("Windows 11 \(number)") }
+
+        let draft = VMDraft.defaults(for: .windowsARM, limits: defaultLimits, existingNames: taken)
+
+        #expect(draft.name == "Windows 11")
+        #expect(draft.issues(existingNames: taken).contains(.duplicateName))
+    }
+}
+
+// MARK: - VMDraft issues
+
+@Suite("VMDraft issues")
+struct DraftIssuesTests {
+
+    private func makeDraft(
+        name: String = "Test",
+        guest: GuestOS = .windowsARM,
+        backend: VMBackend = .qemu,
+        cpuCount: Int = 2,
+        memoryMiB: Int = 2048,
+        diskSizeGiB: Int = 32,
+        limits: VMDraftLimits = defaultLimits
+    ) -> VMDraft {
+        VMDraft(
+            name: name,
+            guest: guest,
+            backend: backend,
+            cpuCount: cpuCount,
+            memoryMiB: memoryMiB,
+            diskSizeGiB: diskSizeGiB,
+            limits: limits
+        )
+    }
+
+    @Test("a valid draft has no issues")
+    func validDraft() {
+        #expect(makeDraft().issues(existingNames: []).isEmpty)
+    }
+
+    @Test("an empty or blank name is reported")
+    func emptyName() {
+        #expect(makeDraft(name: "").issues(existingNames: []) == [.emptyName])
+        #expect(makeDraft(name: "   ").issues(existingNames: []) == [.emptyName])
+        #expect(makeDraft(name: "\n\t").issues(existingNames: []) == [.emptyName])
+    }
+
+    @Test("names the store would reject are reported as invalid")
+    func invalidName() {
+        for name in ["a/b", "a:b", ".hidden", " padded", "trailing "] {
+            #expect(makeDraft(name: name).issues(existingNames: []) == [.invalidName(name)], "\(name)")
+        }
+    }
+
+    @Test("an existing name is reported as a duplicate")
+    func duplicateName() {
+        #expect(makeDraft(name: "Taken").issues(existingNames: ["Taken"]) == [.duplicateName])
+    }
+
+    @Test("out-of-range values carry the limit ranges")
+    func outOfRange() {
+        #expect(makeDraft(cpuCount: 0).issues(existingNames: []) == [.cpuOutOfRange(defaultLimits.cpu)])
+        #expect(makeDraft(cpuCount: 9).issues(existingNames: []) == [.cpuOutOfRange(defaultLimits.cpu)])
+        #expect(makeDraft(memoryMiB: 512).issues(existingNames: []) == [.memoryOutOfRange(defaultLimits.memoryMiB)])
+        #expect(makeDraft(memoryMiB: 32768).issues(existingNames: []) == [.memoryOutOfRange(defaultLimits.memoryMiB)])
+        #expect(makeDraft(diskSizeGiB: 8).issues(existingNames: []) == [.diskOutOfRange(defaultLimits.diskGiB)])
+        #expect(makeDraft(diskSizeGiB: 4096).issues(existingNames: []) == [.diskOutOfRange(defaultLimits.diskGiB)])
+    }
+
+    @Test("a backend the guest does not support is reported")
+    func backendNotAllowed() {
+        #expect(
+            makeDraft(guest: .linuxARM, backend: .qemu).issues(existingNames: [])
+                == [.backendNotAllowed(.qemu, .linuxARM)]
+        )
+        #expect(
+            makeDraft(guest: .windowsARM, backend: .vz).issues(existingNames: [])
+                == [.backendNotAllowed(.vz, .windowsARM)]
+        )
+        #expect(makeDraft(guest: .linuxARM, backend: .intersect).issues(existingNames: []).isEmpty)
+    }
+
+    @Test("several problems are reported together")
+    func severalIssues() {
+        let issues = makeDraft(name: "", cpuCount: 0, diskSizeGiB: 1).issues(existingNames: [])
+        #expect(issues == [
+            .emptyName,
+            .cpuOutOfRange(defaultLimits.cpu),
+            .diskOutOfRange(defaultLimits.diskGiB)
+        ])
+    }
+}
+
+// MARK: - VMDraft makeDefinition
+
+@Suite("VMDraft makeDefinition")
+struct DraftDefinitionTests {
+
+    @Test("makeDefinition builds the VM definition from the draft")
+    func makeDefinition() throws {
+        let draft = VMDraft.defaults(for: .windowsARM, limits: defaultLimits, existingNames: [])
+        let definition = try draft.makeDefinition()
+
+        #expect(definition.name == "Windows 11")
+        #expect(definition.guest == .windowsARM)
+        #expect(definition.backend == .qemu)
+        #expect(definition.cpuCount == 4)
+        #expect(definition.memoryMiB == 4096)
+        #expect(definition.disks == [DiskDefinition(path: "disk.img", sizeGiB: 64)])
+        #expect(definition.schemaVersion == 2)
+    }
+
+    @Test("makeDefinition passes the definition validation through")
+    func makeDefinitionValidates() {
+        let draft = VMDraft.defaults(for: .windowsARM, limits: defaultLimits, existingNames: [])
+        var empty = draft
+        empty.name = "  "
+        #expect(throws: VMDefinitionError.emptyName) { _ = try empty.makeDefinition() }
+
+        var wrongBackend = draft
+        wrongBackend.backend = .vz
+        #expect(throws: VMDefinitionError.unsupportedBackend(guest: .windowsARM, backend: .vz)) {
+            _ = try wrongBackend.makeDefinition()
+        }
+
+        var smallMemory = draft
+        smallMemory.memoryMiB = 512
+        #expect(throws: VMDefinitionError.insufficientMemory(512)) { _ = try smallMemory.makeDefinition() }
+    }
+}
+
+// MARK: - SnapshotListModel
+
+@Suite("SnapshotListModel")
+@MainActor
+struct SnapshotListModelTests {
+
+    private func makeBundle(in root: URL) throws -> VMBundle {
+        let store = VMStore(rootDirectory: root)
+        return try store.create(makeDefinition(name: "snaps", diskGiB: 1))
+    }
+
+    @Test("refresh lists the snapshots newest first and clears isBusy")
+    func refreshListsNewestFirst() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bundle = try makeBundle(in: root)
+        let manager = VMSnapshotManager(bundle: bundle)
+        let first = try manager.create(name: "first", date: Date(timeIntervalSince1970: 1_000))
+        let second = try manager.create(name: "second", date: Date(timeIntervalSince1970: 2_000))
+
+        let model = SnapshotListModel(bundle: bundle)
+        await model.refresh()
+
+        #expect(model.snapshots.map(\.id) == [second.id, first.id])
+        #expect(!model.isBusy)
+    }
+
+    @Test("create adds a snapshot and keeps the newest first")
+    func createSnapshot() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bundle = try makeBundle(in: root)
+        let model = SnapshotListModel(bundle: bundle)
+
+        try await model.create(name: "before install")
+
+        #expect(model.snapshots.map(\.name) == ["before install"])
+        #expect(!model.isBusy)
+        #expect(try VMSnapshotManager(bundle: bundle).list().map(\.name) == ["before install"])
+    }
+
+    @Test("create reports an invalid name and leaves isBusy false")
+    func createRejectsInvalidName() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bundle = try makeBundle(in: root)
+        let model = SnapshotListModel(bundle: bundle)
+
+        await #expect(throws: VMSnapshotError.invalidSnapshotName(" ")) {
+            try await model.create(name: " ")
+        }
+        #expect(model.snapshots.isEmpty)
+        #expect(!model.isBusy)
+    }
+
+    @Test("restore puts the snapped disk bytes back")
+    func restoreSnapshot() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bundle = try makeBundle(in: root)
+        let diskURL = bundle.url.appendingPathComponent("disk.img")
+        let original = Data([0x41, 0x42, 0x43, 0x44])
+        try writeHeader(original, to: diskURL)
+
+        let model = SnapshotListModel(bundle: bundle)
+        try await model.create(name: "before")
+        let id = try #require(model.snapshots.first?.id)
+
+        try writeHeader(Data([0x5A, 0x5A, 0x5A, 0x5A]), to: diskURL)
+
+        try await model.restore(id: id)
+
+        #expect(try readHeader(from: diskURL) == original)
+        #expect(model.snapshots.map(\.id) == [id])
+        #expect(!model.isBusy)
+    }
+
+    @Test("delete removes the snapshot from the bundle and the list")
+    func deleteSnapshot() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bundle = try makeBundle(in: root)
+        let manager = VMSnapshotManager(bundle: bundle)
+        let kept = try manager.create(name: "kept", date: Date(timeIntervalSince1970: 1_000))
+        let removed = try manager.create(name: "removed", date: Date(timeIntervalSince1970: 2_000))
+
+        let model = SnapshotListModel(bundle: bundle)
+        try await model.delete(id: removed.id)
+
+        #expect(model.snapshots.map(\.id) == [kept.id])
+        #expect(try manager.list().map(\.id) == [kept.id])
+        #expect(!model.isBusy)
+    }
+
+    @Test("deleting an unknown id throws and keeps the list")
+    func deleteUnknownID() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bundle = try makeBundle(in: root)
+        let model = SnapshotListModel(bundle: bundle)
+
+        await #expect(throws: VMSnapshotError.snapshotNotFound("missing")) {
+            try await model.delete(id: "missing")
+        }
+        #expect(model.snapshots.isEmpty)
+        #expect(!model.isBusy)
+    }
+
+    private func writeHeader(_ data: Data, to url: URL) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: data)
+    }
+
+    private func readHeader(from url: URL, count: Int = 4) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        return try handle.read(upToCount: count) ?? Data()
+    }
+}
