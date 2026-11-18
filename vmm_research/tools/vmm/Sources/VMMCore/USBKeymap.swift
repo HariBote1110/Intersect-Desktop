@@ -44,6 +44,40 @@ public enum USBKeymap {
         }
     }
 
+    /// One state change of a key press: a usage and whether it goes down or up.
+    public struct Stroke: Equatable, Sendable {
+        public var usage: UInt8
+        public var down: Bool
+
+        public init(usage: UInt8, down: Bool) {
+            self.usage = usage
+            self.down = down
+        }
+    }
+
+    /// The state changes that deliver `key` to the guest, in the order they
+    /// must be reported.
+    ///
+    /// The modifiers go down first — control, shift, alt, meta, the order the
+    /// report's modifier bitmap names them — then the key itself, and the
+    /// release undoes that in the reverse order. A HID report only names a
+    /// chord while every part of it is held, so the key must never travel
+    /// without its modifiers, and the modifiers must stay down until the key is
+    /// released.
+    public static func pressSequence(for key: Key) -> [Stroke] {
+        var modifiers: [UInt8] = []
+        if key.control { modifiers.append(leftControl) }
+        if key.shift { modifiers.append(leftShift) }
+        if key.alt { modifiers.append(leftAlt) }
+        if key.meta { modifiers.append(leftGUI) }
+
+        var strokes = modifiers.map { Stroke(usage: $0, down: true) }
+        strokes.append(Stroke(usage: key.usage, down: true))
+        strokes.append(Stroke(usage: key.usage, down: false))
+        strokes.append(contentsOf: modifiers.reversed().map { Stroke(usage: $0, down: false) })
+        return strokes
+    }
+
     /// The key for `byte`, or nil for a byte that has no keyboard usage (a
     /// function key sequence, an unprintable control code, a truncated UTF-8
     /// byte).

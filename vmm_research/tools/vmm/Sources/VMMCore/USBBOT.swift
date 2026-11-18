@@ -110,11 +110,27 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     /// soon as the CSW has been handed to the host (BOT 1.0 §6.7).
     private var haltBothAfterStatus = false
 
+    /// Bumped by every `reset()`. An announcement remembers the generation it
+    /// was made in; one that reaches its executor after a reset names data the
+    /// reset has already discarded, so it is dropped instead of polling the
+    /// controller for it.
+    private var generation: UInt64 = 0
+
     /// Re-arm hook installed by the controller. It is written from the
     /// controller's thread and read from the transfer thread, so it has its own
     /// lock; the state machine above needs none.
     private let callbackLock = NSLock()
     private var dataReady: (@Sendable (USBDevice) -> Void)?
+
+    /// Where an announcement is run. The default leaves the caller's thread, as
+    /// `endpointOut` runs under the controller's lock and an inline poll would
+    /// re-enter it. The VMM substitutes an executor that takes the MMIO lock
+    /// first, so a poll can never touch the controller while a warm reset is
+    /// putting it back. It is a plain `var`: set it before the device is
+    /// attached, when no transfer can be announcing anything yet.
+    public var notificationExecutor: @Sendable (@escaping @Sendable () -> Void) -> Void = { body in
+        DispatchQueue.global().async(execute: body)
+    }
 
     public init(media: BOTMedia) {
         self.media = media
@@ -568,6 +584,9 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
         haltBothAfterStatus = false
         inHalted = false
         outHalted = false
+        callbackLock.lock()
+        generation &+= 1
+        callbackLock.unlock()
     }
 
     public func setDataReady(_ callback: (@Sendable (USBDevice) -> Void)?) {
@@ -581,14 +600,26 @@ public final class USBMassStorageBOT: USBDevice, @unchecked Sendable {
     /// **without** the controller's lock: `endpointOut` runs with that lock
     /// held, so an inline call would re-enter `pollDevice` and deadlock. The
     /// announcement therefore always leaves the caller's thread.
+    ///
+    /// The generation is captured when the announcement is made and checked
+    /// again when it runs, so an announcement that a reset overtook is dropped.
     private func announceDataReady() {
         callbackLock.lock()
         let callback = dataReady
+        let announced = generation
         callbackLock.unlock()
         guard let callback else { return }
-        DispatchQueue.global().async {
+        notificationExecutor { [weak self] in
+            guard let self, self.currentGeneration == announced else { return }
             callback(self)
         }
+    }
+
+    /// The generation read from the thread that runs an announcement.
+    private var currentGeneration: UInt64 {
+        callbackLock.lock()
+        defer { callbackLock.unlock() }
+        return generation
     }
 
     // MARK: - Helpers

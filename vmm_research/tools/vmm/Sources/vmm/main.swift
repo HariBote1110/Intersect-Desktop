@@ -344,9 +344,9 @@ private final class Control: @unchecked Sendable {
     /// by `finishReset()` once the machine has been put back.
     private var resetRequested = false
     /// Which vCPUs have reached the barrier of the reset in progress, and which
-    /// have stopped for good. The decisions live in `ResetBarrier`, so that the
-    /// case a reset can never complete is a tested one rather than a loop that
-    /// happens not to hang.
+    /// have stopped for good. The decisions live in `ResetBarrier`, so the
+    /// barrier's outcome (waiting, satisfied, or failed because a vCPU is gone)
+    /// is a tested value rather than a loop that happens not to hang.
     private var resetBarrier = ResetBarrier(vcpuCount: 1)
     /// Bumped by every `requestReset()`. A barrier belongs to one epoch, so a
     /// reset asked for while a vCPU is still leaving the previous barrier gets
@@ -2276,6 +2276,17 @@ private func main() {
             do {
                 let media = try SCSICDROM(fileDescriptor: descriptor)
                 let bot = USBMassStorageBOT(media: media)
+                // The device announces host-bound data from whatever thread
+                // queued it. Running the resulting poll under `dataAbortLock`
+                // keeps it out of a warm reset, which holds the same lock while
+                // it puts the controller back; the announcement is already
+                // asynchronous, so a vCPU that holds the lock can still make
+                // one without deadlocking on itself.
+                bot.notificationExecutor = { body in
+                    DispatchQueue.global().async {
+                        dataAbortLock.withLock { body() }
+                    }
+                }
                 controller.attach(bot, port: port)
                 usbCDROMDescriptor = descriptor
                 print("[v2] usb-cdrom: \(isoPath) \(status.st_size / 1024) KiB"
@@ -2368,14 +2379,28 @@ private func main() {
     // data abort at that point: it keeps the reset single-caller against the
     // data-abort path, as the device models require.
     //
-    // It does *not* serialise the stdin thread: `pl011.receive` takes only the
-    // PL011's own lock, so a keystroke can land in the middle of the reset. What
-    // makes that harmless is the order, not the lock. The GIC is reset first and
-    // every step after it only settles state inside one device model, so the
-    // line a late `receive` asserts is tracked by the PL011 itself and reaches a
-    // GIC that is already fresh; the byte is either kept as input for the new
-    // boot or dropped by `PL011.reset()` when that step comes after it. Neither
-    // case can leave a device or RAM in a half-reset state.
+    // Two input paths run on their own threads and are *not* serialised by that
+    // lock, so each is safe through its own device locks instead:
+    //
+    // - The stdin thread calls `pl011.receive`, which takes only the PL011's
+    //   own lock, so a keystroke can land in the middle of the reset. What makes
+    //   that harmless is the order, not the lock. The GIC is reset first and
+    //   every step after it only settles state inside one device model, so the
+    //   line a late `receive` asserts is tracked by the PL011 itself and reaches
+    //   a GIC that is already fresh; the byte is either kept as input for the
+    //   new boot or dropped by `PL011.reset()` when that step comes after it.
+    //
+    // - The same thread can also call `pressOnKeyboard`, which queues reports on
+    //   `USBKeyboard` and lets the controller poll them. `USBKeyboard` guards
+    //   its queue with its own lock, and the poll (`XHCIController.pollDevice`)
+    //   runs under the controller's lock, so a report is either queued before
+    //   the xHCI reset and dropped by `USBKeyboard.reset()`/`XHCIController.reset()`,
+    //   or queued after it as input for the new boot. The device announces the
+    //   data from its own thread, but the VMM installs an executor that takes
+    //   `dataAbortLock` before polling, and an announcement overtaken by a reset
+    //   is dropped by the device's generation counter.
+    //
+    // Neither case can leave a device or RAM in a half-reset state.
     let started = monotonicNanos()
     var resetGuard = WarmResetLoopGuard()
     var resetCount = 0
@@ -2400,17 +2425,19 @@ private func main() {
             // it would spin here for ever, so that case ends the run as a
             // failure — the same rule as any other vCPU failure: one vCPU
             // stopping takes the whole machine down.
-            while true {
-                let outcome = control.resetBarrierOutcome
-                if outcome == .failed {
+            barrier: while true {
+                switch control.resetBarrierOutcome {
+                case .failed:
                     print("[v4e] warm reset abandoned: a vCPU stopped for good before the"
                           + " barrier, so the machine cannot be put back")
                     control.setExitCode(1)
                     break orchestrate
-                }
-                if outcome == .satisfied { break }
-                if control.shouldExit || signalReceived != 0 {
-                    break orchestrate
+                case .satisfied:
+                    break barrier
+                case .waiting:
+                    if control.shouldExit || signalReceived != 0 {
+                        break orchestrate
+                    }
                 }
                 usleep(1000)
             }
@@ -2607,19 +2634,31 @@ private func readStandardInput(pl011: PL011, keyboard: USBKeyboard?) {
 }
 
 /// Types one key on the USB keyboard as a press followed by a release, with
-/// shift held around characters that need it.
+/// every modifier the key names held around it.
 ///
 /// The keyboard queue holds state *changes*, so pressing without releasing
 /// would leave the key down and the same character could not be typed twice.
-/// The interrupt interval is cosmetic in this model (the guest's TD is
-/// completed by the data-ready callback), so the pause is only there to let the
-/// guest collect both reports before the next key.
+/// `USBKeymap.pressSequence` decides the order: modifiers down (control, shift,
+/// alt, meta), the key down and up, then the modifiers up in reverse. The
+/// interrupt interval is cosmetic in this model (the guest's TD is completed by
+/// the data-ready callback), so the pause is only there to let the guest collect
+/// both reports before the next key.
 private func pressOnKeyboard(_ key: USBKeymap.Key, keyboard: USBKeyboard) {
-    if key.shift { keyboard.keyDown(usage: USBKeymap.leftShift) }
-    keyboard.keyDown(usage: key.usage)
-    usleep(20_000)
-    keyboard.keyUp(usage: key.usage)
-    if key.shift { keyboard.keyUp(usage: USBKeymap.leftShift) }
+    var releasing = false
+    for stroke in USBKeymap.pressSequence(for: key) {
+        // Hold the whole chord for one interval before the first release, so
+        // the guest has collected every part of it, then pause after the last
+        // release before the next key.
+        if !stroke.down && !releasing {
+            releasing = true
+            usleep(20_000)
+        }
+        if stroke.down {
+            keyboard.keyDown(usage: stroke.usage)
+        } else {
+            keyboard.keyUp(usage: stroke.usage)
+        }
+    }
     usleep(20_000)
 }
 

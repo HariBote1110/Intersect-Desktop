@@ -75,11 +75,16 @@ public enum ResetBarrierOutcome: Sendable, Equatable {
     case failed
 }
 
-/// The count of vCPUs that have reached the barrier of a warm reset.
+/// The state of the warm-reset barrier: how many vCPUs have arrived, and which
+/// ones have stopped for good.
 ///
 /// `main.swift` owns the threads and the lock around the state; this is only
-/// the arithmetic, so the case the review found — a vCPU that died before a
-/// reset leaves the barrier waiting for ever — can be held still in a test.
+/// the arithmetic, so the barrier's outcome — waiting, satisfied, or failed
+/// because a vCPU is gone — can be held still in a test.
+///
+/// Arrivals and failures are both tracked, and the outcome is derived from
+/// them: a single failed vCPU makes the barrier `.failed` for ever, because a
+/// thread that has stopped can never arrive.
 ///
 /// One reset period runs from `beginReset()` to the next `beginReset()`; a vCPU
 /// counts once per period, so a thread that arrives twice (once on the way out
