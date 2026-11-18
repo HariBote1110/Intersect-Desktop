@@ -79,17 +79,20 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         /// Change bits a guest clears by writing ones.
         static let changeMask: UInt32 = connectChange | enableChange | resetChange
             | (1 << 19) | (1 << 20) | (1 << 22) | (1 << 23)
-        /// Read value of an empty port: PLS = RxDetect (5) and no port speed,
-        /// because nothing is attached. HCCPARAMS1 advertises PPC=0, so the
-        /// port has no power switch and is treated as permanently powered
-        /// (research note §2.3) — a guest must not wait for PP. Bit 9 is
-        /// therefore not driven and reads zero in this value.
-        static let empty: UInt32 = 0x0000_00A0
-        /// Read value of a connected port before a reset: CCS set, PLS =
-        /// RxDetect and no PP bit (PPC = 0). The port speed bits (13:10) are
-        /// added from the attached device, so a full speed device reads as
-        /// full speed.
-        static let connected: UInt32 = 0x0000_00A1
+        /// Port Power. HCCPARAMS1 advertises PPC = 0, which means the port has
+        /// no power switch and the controller cannot remove VBUS: xHCI 1.2
+        /// §5.4.8 requires PP to read one for every port in that case, whether
+        /// or not anything is attached. Windows' usbxhci writes PP = 1 and gives
+        /// up on the whole controller when it reads zero back, so this bit is
+        /// always driven and a write to it is ignored.
+        static let portPower: UInt32 = 1 << 9
+        /// Read value of an empty port: PP set, PLS = RxDetect (5) and no port
+        /// speed, because nothing is attached.
+        static let empty: UInt32 = portPower | 0x0000_00A0
+        /// Read value of a connected port before a reset: CCS set, PP set, PLS =
+        /// RxDetect. The port speed bits (13:10) are added from the attached
+        /// device, so a full speed device reads as full speed.
+        static let connected: UInt32 = portPower | 0x0000_00A1
 
         /// PORTSC Port Speed encoding (xHCI 1.2 table 5-27).
         static func speedBits(_ speed: USBSpeed) -> UInt32 {
@@ -1433,21 +1436,51 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         // Consume the Setup TRB.
         _ = endpoint.walker.step(memory: memory)
 
-        // Collect the data stage entries.
-        var dataEntries: [(address: UInt64, trb: XHCITRB)] = []
-        while let trb = endpoint.walker.peek(memory: memory),
-              trb.type == XHCITRBType.dataStage {
-            dataEntries.append((endpoint.walker.address, trb))
+        // A helper that steps over Link TRBs until it finds `type`, so a
+        // descriptor that wraps the ring at any stage stays one descriptor.
+        func collect(_ type: UInt8) -> [(address: UInt64, trb: XHCITRB)] {
+            var entries: [(address: UInt64, trb: XHCITRB)] = []
+            while let trb = endpoint.walker.peek(memory: memory) {
+                if trb.type == type {
+                    entries.append((endpoint.walker.address, trb))
+                } else if trb.type != XHCITRBType.link {
+                    break
+                }
+                _ = endpoint.walker.step(memory: memory)
+            }
+            return entries
+        }
+
+        // Collect the data stage entries. A Transfer Descriptor may also carry
+        // Event Data TRBs between the stages: Windows builds
+        // Setup | Data (CH = 1) | Event Data | Status | Event Data and only
+        // considers the descriptor finished once the trailing Event Data TRB
+        // has been consumed (xHCI 1.2 §4.11.1). Stopping at the first Event
+        // Data TRB leaves the TD incomplete and makes the guest retry it
+        // forever, so they are collected here and reported after the transfer.
+        // A Link TRB between any two of them is ring plumbing, not the end of
+        // the descriptor (§4.11.1 lets a TD span a Link TRB).
+        let dataEntries = collect(XHCITRBType.dataStage)
+        let preStatusEventData = collect(XHCITRBType.eventData)
+
+        // A single Status Stage, stepped over Link TRBs the same way.
+        var statusAddress = endpoint.walker.address
+        var statusTRB: XHCITRB?
+        while let trb = endpoint.walker.peek(memory: memory) {
+            if trb.type == XHCITRBType.statusStage {
+                statusTRB = trb
+                statusAddress = endpoint.walker.address
+                _ = endpoint.walker.step(memory: memory)
+                break
+            }
+            guard trb.type == XHCITRBType.link else { break }
             _ = endpoint.walker.step(memory: memory)
         }
 
-        var statusAddress = endpoint.walker.address
-        var statusTRB: XHCITRB?
-        if let trb = endpoint.walker.peek(memory: memory), trb.type == XHCITRBType.statusStage {
-            statusTRB = trb
-            statusAddress = endpoint.walker.address
-            _ = endpoint.walker.step(memory: memory)
-        }
+        // The Event Data TRB that closes the descriptor sits after the Status
+        // Stage. Consume it too, or the next doorbell restarts at the TRB the
+        // guest has already handed over.
+        let postStatusEventData = collect(XHCITRBType.eventData)
 
         let dataIn = setup.isDeviceToHost
         var collectedOut: [UInt8] = []
@@ -1474,10 +1507,21 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
 
         /// Collects one report per TRB, in stage order. A guest that sets IOC
         /// on every stage (edk2) gets one event per stage; a guest that sets it
-        /// only on the Status TRB (Linux) gets exactly one.
-        var reports: [(address: UInt64, code: UInt8, residual: UInt32)] = []
+        /// only on the Status TRB (Linux) gets exactly one. An Event Data TRB
+        /// reports with its own value and the EDTLA as its length, which
+        /// `reportEventDataLocked` derives from the accumulators below.
+        enum Report {
+            case trb(address: UInt64, code: UInt8, residual: UInt32)
+            case eventData(value: UInt64)
+        }
+        var reports: [Report] = []
         func report(_ address: UInt64, _ code: UInt8, _ residual: UInt32) {
-            reports.append((address, code, residual))
+            reports.append(.trb(address: address, code: code, residual: residual))
+        }
+        func reportEventData(_ entries: [(address: UInt64, trb: XHCITRB)]) {
+            for entry in entries where entry.trb.interruptOnCompletion {
+                reports.append(.eventData(value: entry.trb.parameter))
+            }
         }
 
         // Setup Stage: xHCI 1.2 §4.10.1.1 reports it once its eight bytes have
@@ -1491,6 +1535,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         // is set even without IOC (§4.10.1.1, "Short Packet").
         var dataErrorAddress: UInt64?
         var transferCode: UInt8 = XHCICompletionCode.success
+        var moved = 0
 
         switch response {
         case .stall:
@@ -1499,20 +1544,24 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             transferCode = XHCICompletionCode.stallError
 
         case .none, .dataAccepted:
+            // Host to device: every Data Stage byte has been handed over, so
+            // the descriptor moved its whole data stage. A device-to-host
+            // request that answers without data moved nothing.
+            if !dataIn { moved = totalDataCapacity }
             for entry in dataEntries where entry.trb.interruptOnCompletion {
                 report(entry.address, XHCICompletionCode.success, 0)
             }
 
         case .dataIn(let payload):
             var remaining = min(payload.count, Int(setup.length))
-            var written = 0
+            let requested = totalDataCapacity
             for entry in dataEntries {
                 let capacity = Int(entry.trb.transferLength)
                 guard remaining > 0, capacity > 0 else { continue }
                 let count = min(capacity, remaining)
-                let slice = Array(payload[written..<(written + count)])
+                let slice = Array(payload[moved..<(moved + count)])
                 if writeGuestBytes(address: entry.trb.parameter, bytes: slice) {
-                    written += count
+                    moved += count
                     remaining -= count
                 } else {
                     dataErrorAddress = entry.address
@@ -1521,17 +1570,16 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 }
             }
 
-            let requested = totalDataCapacity
-            if dataErrorAddress == nil && written < requested {
+            if dataErrorAddress == nil && moved < requested {
                 transferCode = XHCICompletionCode.shortPacket
             }
 
             var consumed = 0
             for entry in dataEntries {
                 let capacity = Int(entry.trb.transferLength)
-                let moved = min(max(written - consumed, 0), capacity)
-                consumed += moved
-                let short = moved < capacity
+                let count = min(max(moved - consumed, 0), capacity)
+                consumed += count
+                let short = count < capacity
                 if let failure = dataErrorAddress, failure == entry.address {
                     report(entry.address, XHCICompletionCode.dataBufferError, UInt32(capacity))
                     break
@@ -1541,34 +1589,66 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 report(
                     entry.address,
                     short ? XHCICompletionCode.shortPacket : XHCICompletionCode.success,
-                    UInt32(capacity - moved)
+                    UInt32(capacity - count)
                 )
             }
         }
 
+        // The Event Data TRB between the Data and Status stages reports the
+        // bytes the descriptor has moved so far (xHCI 1.2 §4.11.1).
+        reportEventData(preStatusEventData)
+
         // Status Stage: it carries the outcome of the whole Transfer Descriptor.
+        // The residual is what the Data Stage asked for and did not move, so a
+        // guest that trusts the residual sees the same length as one that
+        // counts the bytes it received.
         if statusTRB?.interruptOnCompletion ?? false {
-            report(lastAddress, transferCode, 0)
+            report(lastAddress, transferCode, UInt32(max(totalDataCapacity - moved, 0)))
         }
+
+        // The Event Data TRB that closes a Windows Transfer Descriptor reports
+        // the total the descriptor moved.
+        reportEventData(postStatusEventData)
 
         // A guest that asked for no event at all still learns the result: the
         // Transfer Descriptor completes at its last TRB.
         if reports.isEmpty {
-            report(lastAddress, transferCode, 0)
+            report(lastAddress, transferCode, UInt32(max(totalDataCapacity - moved, 0)))
         }
 
+        // Publish the accumulators so `reportEventDataLocked` can compute each
+        // EDTLA and completion code exactly as it does on a data endpoint.
+        endpoint.inDescriptor = true
+        endpoint.descriptorLength = totalDataCapacity
+        endpoint.descriptorTransferred = moved
+        endpoint.descriptorBufferError = dataErrorAddress != nil
+        endpoint.eventDataTransferred = 0
+        endpoint.reportedInDescriptor = false
+
         for entry in reports {
-            enqueueEventLocked(
-                XHCITRB.transferEvent(
-                    slot: UInt8(slotID),
-                    endpoint: 1,
-                    trbAddress: entry.address,
-                    code: entry.code,
-                    residual: entry.residual
-                ),
-                effects: &effects
-            )
+            switch entry {
+            case .trb(let address, let code, let residual):
+                enqueueEventLocked(
+                    XHCITRB.transferEvent(
+                        slot: UInt8(slotID),
+                        endpoint: 1,
+                        trbAddress: address,
+                        code: code,
+                        residual: residual
+                    ),
+                    effects: &effects
+                )
+            case .eventData(let value):
+                // A control TD's EDTLA is the total the TD has moved so far,
+                // so both Event Data TRBs of one Windows TD report the same
+                // running total (xHCI 1.2 §4.11.2.1).
+                reportEventDataLocked(
+                    slotID: slotID, endpoint: endpoint, effects: &effects,
+                    value: value, cumulative: true
+                )
+            }
         }
+        endpoint.resetDescriptor()
     }
 
     // MARK: - Bulk and interrupt transfers
@@ -1894,15 +1974,21 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     /// §6.4.2.1): its parameter becomes the event's parameter, the ED flag is
     /// set, and the status field carries the EDTLA — the bytes the descriptor
     /// moved since the previous Event Data TRB, or since its start.
+    ///
+    /// A control Transfer Descriptor reports the running total instead: the
+    /// EDTLA of a TD is the number of bytes transferred for the whole TD so
+    /// far, and Windows puts an Event Data TRB both before and after the Status
+    /// Stage of the same TD. `cumulative` therefore measures from the start of
+    /// the descriptor rather than from the previous report.
     private func reportEventDataLocked(
         slotID: Int,
         endpoint: EndpointState,
         effects: inout Effects,
-        value: UInt64
+        value: UInt64,
+        cumulative: Bool = false
     ) {
-        let edtla = UInt32(max(
-            endpoint.descriptorTransferred - endpoint.eventDataTransferred, 0
-        ))
+        let base = cumulative ? 0 : endpoint.eventDataTransferred
+        let edtla = UInt32(max(endpoint.descriptorTransferred - base, 0))
         let code: UInt8
         if endpoint.descriptorBufferError {
             code = XHCICompletionCode.dataBufferError
