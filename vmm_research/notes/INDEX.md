@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-toc1.md](v4f-toc1.md) — V4f 結果: READ TOC 形式 1 で D: が UDF になり sources（186 ファイル）と install.wim が見える。Setup は同じダイアログのまま。12 KB のコピーは通るが 143 KB 以上の読み出しで BSOD 0xA、dism は「データが無効です」。次の壁は大きな一括 IN 転送でデータが壊れること
 - [v4f-udf.md](v4f-udf.md) — V4f 診断: D: が CDFS で mount され sources が見えないのは READ TOC 形式 1（マルチセッション情報）に 05/24/00 を返していたため。形式 1 に答えると UDF で mount され D:\sources が見える（実験で確認）
 - [v4f-bulked.md](v4f-bulked.md) — V4f 結果: 一括 TD の Event Data を直すと USBSTOR のコード 10 が消え、Windows から CD-ROM が D: として開始する。ただし dir D:\sources は「ファイルが見つかりません」で、Setup は同じダイアログのまま
 - [v4f-usbstor.md](v4f-usbstor.md) — V4f 診断: USBSTOR のコード 10 は、CSW の一括 IN（Normal + Event Data）が Short Packet のとき、Event Data を Success・EDTLA 0 で返していたため（TD の累計を先に消していた）。Windows は CSW を受け取れず Reset Device を繰り返して切り離す
