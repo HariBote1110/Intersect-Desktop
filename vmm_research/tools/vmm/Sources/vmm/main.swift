@@ -580,14 +580,18 @@ private final class Control: @unchecked Sendable {
 
     /// Records one trapped PMU register. Returns the line to print when this
     /// is the first access to that register, nil otherwise.
-    func notePerformanceMonitorRegister(op0: UInt64, op1: UInt64, crn: UInt64,
-                                        crm: UInt64, op2: UInt64) -> String? {
-        let key = String(format: "S%llu_%llu_C%llu_C%llu_%llu", op0, op1, crn, crm, op2)
+    ///
+    /// `handled` says whether the vCPU's `VirtualPMU` implemented the access;
+    /// a register the model leaves out is still counted, so the summary can
+    /// point at the next piece of the PMU a guest expects.
+    func notePerformanceMonitorRegister(_ register: VirtualPMURegister,
+                                        handled: Bool) -> String? {
+        let key = register.description
         return mutex.withLock {
             performanceMonitorRegisters[key, default: 0] += 1
             guard performanceMonitorRegisters[key] == 1 else { return nil }
             return "[v2] trapped performance monitor register \(key)"
-                + " (PMUVer is advertised as 0; reads return 0, writes are ignored)"
+                + (handled ? " (handled by VirtualPMU)" : " (not modelled; reads return 0)")
         }
     }
 
@@ -2703,6 +2707,10 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     defer { hv_vcpu_destroy(vcpu) }
     control.setVCpu(index, id: vcpu)
 
+    // One performance monitor per vCPU. Its registers only ever arrive here as
+    // system register traps on this thread, so the model needs no sharing.
+    let pmu = VirtualPMU()
+
     // Affinity: vCPU i is 0.0.i, i.e. 0x8000_0000 | i. The GIC routes
     // redistributors by MPIDR affinity and the value must be final before the
     // vCPU runs, so it is set here and never changed afterwards.
@@ -2710,21 +2718,25 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     check("hv_vcpu_set_sys_reg(MPIDR_EL1)",
           hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, mpidr))
 
-    // V4e decision (c): EL2 stays disabled and the PMU is not advertised.
-    // ID_AA64DFR0_EL1.PMUVer (bits 11:8) is cleared before the first run, so
-    // guests see "no PMU" and every PMU register access still traps to the
-    // VMM, where the generic path answers 0 and ignores writes.
+    // V4f: the PMU is advertised as PMUv3 (PMUVer 1).
+    //
+    // Windows' cdboot reads `PMCR_EL0` before it asks whether a PMU exists, so
+    // advertising PMUVer 0 turned that read into an undefined instruction and
+    // the boot application ended up in edk2's `b .` stub. Hypervisor.framework
+    // accepts PMUVer 1 with EL2 disabled, and every PMU register access then
+    // arrives as a system register trap, where the vCPU's `VirtualPMU` answers
+    // it (a cycle counter and nothing else).
     let dfr0 = readSystemRegister(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1)
-    let pmuVerZero = dfr0 & ~UInt64(0xF << 8)
-    if pmuVerZero != dfr0 {
-        check("hv_vcpu_set_sys_reg(ID_AA64DFR0_EL1.PMUVer=0)",
-              hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1, pmuVerZero))
+    let pmuVerOne = (dfr0 & ~UInt64(0xF << 8)) | UInt64(1 << 8)
+    if pmuVerOne != dfr0 {
+        check("hv_vcpu_set_sys_reg(ID_AA64DFR0_EL1.PMUVer=1)",
+              hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1, pmuVerOne))
         if index == 0 {
-            print("[v2] vCPU 0: ID_AA64DFR0_EL1 \(hex(dfr0)) -> \(hex(pmuVerZero))"
-                  + " (PMUVer 0; EL2 stays disabled and PMU accesses trap)")
+            print("[v2] vCPU 0: ID_AA64DFR0_EL1 \(hex(dfr0)) -> \(hex(pmuVerOne))"
+                  + " (PMUVer 1; EL2 stays disabled and PMU accesses trap to VirtualPMU)")
         }
     } else if index == 0 {
-        print("[v2] vCPU 0: ID_AA64DFR0_EL1 already reports PMUVer 0 (\(hex(dfr0)))")
+        print("[v2] vCPU 0: ID_AA64DFR0_EL1 already reports PMUVer 1 (\(hex(dfr0)))")
     }
 
     // hv_vcpu.h: while the VTimer mask is set the vCPU does not exit when the
@@ -2761,6 +2773,9 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         // An exit reason of VTIMER_ACTIVATED sets the mask; a fresh or restarted
         // CPU must see its own timer expiry, so clear it again.
         check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
+        // A warm reset puts the PMU back to its reset values as well; the
+        // registers live in the VMM, not in the vCPU, so HVF will not do it.
+        pmu.reset()
     }
 
     if index == 0 {
@@ -2795,7 +2810,7 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
 
     return runVirtualCPUBoots(index: index, entryPC: entryPC, dtbAddress: dtbAddress,
                               vcpu: vcpu, exitInfo: exitInfo, devices: devices,
-                              placeRegisters: reset)
+                              pmu: pmu, placeRegisters: reset)
 }
 
 /// One boot of a vCPU: run until the machine stops or asks for a warm reset,
@@ -2810,6 +2825,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                                 vcpu: hv_vcpu_t,
                                 exitInfo: UnsafeMutablePointer<hv_vcpu_exit_t>,
                                 devices: Devices,
+                                pmu: VirtualPMU,
                                 placeRegisters: (UInt64, UInt64) -> Void) -> Int32 {
     var lastReason = "none"
     var lastPC = entryPC
@@ -2849,7 +2865,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 consecutiveVTimerExits = 0
                 let outcome = handleException(index, vcpu, syndrome: lastESR,
                                               virtualAddress: lastFAR, physicalAddress: lastIPA,
-                                              devices: devices)
+                                              devices: devices, pmu: pmu)
                 lastPC = readRegister(vcpu, HV_REG_PC)
                 switch outcome {
                 case .stop:
@@ -3000,7 +3016,7 @@ private func vCpuIndex(forMPIDR mpidr: UInt64) -> Int? {
 
 private func handleException(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
                              virtualAddress: UInt64, physicalAddress: UInt64,
-                             devices: Devices) -> RunOutcome {
+                             devices: Devices, pmu: VirtualPMU) -> RunOutcome {
     let exceptionClass = (syndrome >> 26) & 0x3f
 
     switch exceptionClass {
@@ -3010,7 +3026,7 @@ private func handleException(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     case 0x16:
         return handleHVC(index, vcpu, firmwareMode: devices.firmwareMode)
     case 0x18:
-        return handleSystemRegisterTrap(index, vcpu, syndrome: syndrome)
+        return handleSystemRegisterTrap(index, vcpu, syndrome: syndrome, pmu: pmu)
     case 0x01:
         return handleWaitForInterrupt(index, vcpu)
     default:
@@ -3344,9 +3360,14 @@ private func stopEveryVCpu() {
     control.kickAllVCpus()
 }
 
-/// EC 0x18: trapped system register access. V2 answers reads with 0 and
-/// ignores writes, which is enough for the registers a guest probes.
-private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64) -> RunOutcome {
+/// EC 0x18: trapped system register access.
+///
+/// The PMU registers go to this vCPU's `VirtualPMU`, which answers the ones it
+/// implements and says so when a register is not its own. Anything else — and
+/// any PMU register the model leaves out — keeps the V2 behaviour: reads return
+/// 0 and writes are ignored.
+private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
+                                     pmu: VirtualPMU) -> RunOutcome {
     control.countSystemRegisterTrap(index)
 
     // ISS: Op0[21:20] Op2[19:17] Op1[16:14] CRn[13:10] Rt[9:5] CRm[4:1] Direction[0]
@@ -3358,43 +3379,40 @@ private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
     let crm = (syndrome >> 1) & 0xf
     let isWrite = syndrome & 0x1
 
-    // The PMU registers are reported once per register (V4e decision: PMUVer
-    // is advertised as 0 and the registers themselves are RAZ/WI, but every
-    // access is logged the first time so that the next surprise is visible).
-    if isPerformanceMonitorRegister(op0: op0, op1: op1, crn: crn, crm: crm, op2: op2) {
-        if let line = control.notePerformanceMonitorRegister(op0: op0, op1: op1, crn: crn,
-                                                             crm: crm, op2: op2) {
+    let register = VirtualPMURegister(op0: op0, op1: op1, crn: crn, crm: crm, op2: op2)
+
+    if isWrite == 1 {
+        let value = rt == 31 ? UInt64(0) : readRegister(vcpu, generalRegister(rt))
+        if pmu.write(register, value: value) {
+            if let line = control.notePerformanceMonitorRegister(register, handled: true) {
+                print(line)
+            }
+        } else if control.firstSystemRegisterTrap() {
+            print(String(format: "[v2] trapped system register %@ (x%d, write %@);"
+                         + " the write is ignored",
+                         register.description, rt, hex(value)))
+        }
+    } else if let value = pmu.read(register) {
+        if rt != 31 {
+            writeRegister(vcpu, generalRegister(rt), value)
+        }
+        if let line = control.notePerformanceMonitorRegister(register, handled: true) {
             print(line)
         }
-    } else if control.firstSystemRegisterTrap() {
-        print(String(format: "[v2] trapped system register S%d_%d_C%d_C%d_%d (x%d, %@);"
-                     + " reads return 0 and writes are ignored",
-                     op0, op1, crn, crm, op2, rt, isWrite == 1 ? "write" : "read"))
-    }
-
-    if isWrite == 0, rt != 31 {
-        writeRegister(vcpu, generalRegister(rt), 0)
+    } else {
+        // Not the PMU's: the V2 answer, a read of zero.
+        if rt != 31 {
+            writeRegister(vcpu, generalRegister(rt), 0)
+        }
+        if control.firstSystemRegisterTrap() {
+            print(String(format: "[v2] trapped system register %@ (x%d, read); reads return 0",
+                         register.description, rt))
+        }
     }
 
     let pc = readRegister(vcpu, HV_REG_PC)
     writeRegister(vcpu, HV_REG_PC, pc &+ 4)
     return .keepRunning
-}
-
-/// Whether an ISS-encoded system register belongs to the performance monitor
-/// (PMU) family. With EL2 disabled every one of these traps to the VMM, so they
-/// must be recognised here rather than left to the generic path.
-private func isPerformanceMonitorRegister(op0: UInt64, op1: UInt64, crn: UInt64,
-                                          crm: UInt64, op2: UInt64) -> Bool {
-    // The PMU registers live at S3_0_C9_C12...C14 (PMCR, PMCNTEN, PMOVS,
-    // PMSELR, PMCEID, PMCCNTR), S3_0_C9_C7 (PMUSERENR) and the extended
-    // counter and selection registers at S3_0_C14_CRm 8...15. The generic
-    // timers share CRn 14 at CRm 0...3, but the framework virtualises them,
-    // so a trap there would mean something else is wrong.
-    guard op0 == 3, op1 == 0 else { return false }
-    if crn == 9 { return crm == 7 || crm >= 12 }
-    if crn == 14 { return crm >= 8 }
-    return false
 }
 
 /// EC 0x01: WFI or WFE. Sleep until the virtual timer expires (at most 10 ms)
