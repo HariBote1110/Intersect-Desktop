@@ -15,6 +15,7 @@ struct LibraryView: View {
     @State private var snapshotCreateTarget: VMItem?
     @State private var restoreTarget: (snapshotID: String, name: String)?
     @State private var snapshotDeleteTarget: (snapshotID: String, name: String)?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationSplitView {
@@ -37,6 +38,24 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $createSheetPresented) {
             CreateSheetContainer(model: model, isPresented: $createSheetPresented)
+        }
+        .task {
+            model.refresh()
+        }
+        .onChange(of: model.items) { _, newItems in
+            if model.selection == nil, let first = newItems.first {
+                model.selection = first.id
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                model.refresh()
+            }
+        }
+        .onChange(of: createSheetPresented) { _, isPresented in
+            if !isPresented {
+                model.refresh()
+            }
         }
         .alert("Error", isPresented: errorPresentation) {
             Button("OK", role: .cancel) { model.presentedError = nil }
