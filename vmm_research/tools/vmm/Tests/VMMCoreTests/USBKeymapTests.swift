@@ -111,14 +111,86 @@ struct USBKeymapTests {
         }
     }
 
+    // MARK: - Modified keys
+
+    /// `ESC [ 21 ; 2 ~` is Shift-F10, the chord Windows Setup opens a command
+    /// prompt with. `m - 1` is a bitmap of the held modifiers.
+    @Test func shiftF10() {
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "2"), UInt8(ascii: "1"),
+                      UInt8(ascii: ";"), UInt8(ascii: "2"), UInt8(ascii: "~")])
+                == [USBKeymap.Key(usage: 0x43, shift: true)])
+    }
+
+    /// `m = 7` is Shift and Alt and Ctrl set together, minus Shift: Alt+Ctrl.
+    @Test func ctrlAltDelete() {
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "3"), UInt8(ascii: ";"),
+                      UInt8(ascii: "7"), UInt8(ascii: "~")])
+                == [USBKeymap.Key(usage: 0x4C, control: true, alt: true)])
+    }
+
+    /// The `ESC [ 1 ; <m> <final>` form carries the modifiers of a cursor or
+    /// function key.
+    @Test func shiftUpAndShiftF1() {
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "1"), UInt8(ascii: ";"),
+                      UInt8(ascii: "2"), UInt8(ascii: "A")])
+                == [USBKeymap.Key(usage: 0x52, shift: true)])
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "1"), UInt8(ascii: ";"),
+                      UInt8(ascii: "2"), UInt8(ascii: "P")])
+                == [USBKeymap.Key(usage: 0x3A, shift: true)])
+    }
+
+    /// `ESC [ Z` is the one sequence that names a chord without a modifier
+    /// parameter.
+    @Test func shiftTab() {
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "Z")])
+                == [USBKeymap.Key(usage: 0x2B, shift: true)])
+    }
+
+    /// Bit 8 of `m - 1` is Meta, which a guest sees as the GUI (Windows) key.
+    @Test func metaIsTheWindowsKey() {
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "1"), UInt8(ascii: ";"),
+                      UInt8(ascii: "9"), UInt8(ascii: "A")])
+                == [USBKeymap.Key(usage: 0x52, meta: true)])
+    }
+
+    /// A modifier parameter on a cursor key is the same bitmap, so `m = 5` is
+    /// Ctrl-Up.
+    @Test func ctrlUp() {
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "1"), UInt8(ascii: ";"),
+                      UInt8(ascii: "5"), UInt8(ascii: "A")])
+                == [USBKeymap.Key(usage: 0x52, control: true)])
+    }
+
+    /// A modified sequence may be split across read chunks like any other.
+    @Test func modifiedSequenceMaySpanReadChunks() {
+        var decoder = TerminalKeyDecoder()
+
+        for byte in [Self.escape, Self.csi] + Array("21;2".utf8) {
+            #expect(decoder.feed(byte) == nil)
+        }
+        #expect(decoder.feed(UInt8(ascii: "~")) == USBKeymap.Key(usage: 0x43, shift: true))
+        #expect(decoder.flush() == nil)
+    }
+
+    /// Only the four low bits of `m - 1` have a meaning, so `m` has to fall in
+    /// 1...16; anything else is a sequence the decoder does not know.
+    @Test func outOfRangeModifiersAreDropped() {
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "1"), UInt8(ascii: ";"),
+                      UInt8(ascii: "0"), UInt8(ascii: "A")]) == [])
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "1"), UInt8(ascii: ";"),
+                      UInt8(ascii: "1"), UInt8(ascii: "7"), UInt8(ascii: "A")]) == [])
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "2"), UInt8(ascii: "1"),
+                      UInt8(ascii: ";"), UInt8(ascii: "0"), UInt8(ascii: "~")]) == [])
+        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "2"), UInt8(ascii: "1"),
+                      UInt8(ascii: ";"), UInt8(ascii: "1"), UInt8(ascii: "7"),
+                      UInt8(ascii: "~")]) == [])
+    }
+
     // MARK: - Unknown sequences
 
     /// A sequence the model does not know must vanish, not fall through as
     /// `Escape`, `[` and a shifted letter.
     @Test func unknownSequencesAreDropped() {
-        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "Z")]) == [])            // Shift-Tab
-        #expect(keys([Self.escape, Self.csi, UInt8(ascii: "1"), UInt8(ascii: ";"),
-                      UInt8(ascii: "5"), UInt8(ascii: "A")]) == [])                // Ctrl-Up
         #expect(keys([Self.escape, Self.csi, UInt8(ascii: "9"), UInt8(ascii: "~")]) == [])
         #expect(keys([Self.escape, Self.ss3, UInt8(ascii: "X")]) == [])
     }
