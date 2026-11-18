@@ -139,6 +139,14 @@ public struct XHCITRB: Equatable, Sendable {
         set { Self.setBit(&control, 2, newValue) }
     }
 
+    /// Event Data flag of a Transfer Event (xHCI 1.2 table 6-91), control bit 2.
+    /// It shares its position with the ISP bit of a transfer TRB; a TRB is
+    /// either a report or an event, never both.
+    public var isEventData: Bool {
+        get { Self.bit(control, 2) }
+        set { Self.setBit(&control, 2, newValue) }
+    }
+
     /// No Snoop.
     public var noSnoop: Bool {
         get { Self.bit(control, 3) }
@@ -300,12 +308,18 @@ public struct XHCITRB: Equatable, Sendable {
 
     /// A Transfer Event. Slot ID sits in control bits 31:24, endpoint ID in
     /// bits 20:16 and the residual length in status bits 23:0.
+    ///
+    /// With `eventData` set (xHCI 1.2 §6.4.2.1), `parameter` is the value the
+    /// guest put in the Event Data TRB and `status` carries the EDTLA — the
+    /// bytes the Transfer Descriptor moved since its previous Event Data TRB,
+    /// or since the descriptor started — instead of a residual length.
     public static func transferEvent(
         slot: UInt8,
         endpoint: UInt8,
         trbAddress: UInt64,
         code: UInt8,
-        residual: UInt32 = 0
+        residual: UInt32 = 0,
+        eventData: Bool = false
     ) -> XHCITRB {
         var trb = XHCITRB(parameter: trbAddress, status: 0, control: 0)
         trb.transferLength = residual
@@ -313,6 +327,18 @@ public struct XHCITRB: Equatable, Sendable {
         trb.type = XHCITRBType.transferEvent
         trb.eventSlotID = slot
         trb.eventEndpointID = endpoint
+        trb.isEventData = eventData
+        return trb
+    }
+
+    /// An Event Data TRB (xHCI 1.2 §6.4.4.4). Its parameter is the value the
+    /// Transfer Event must carry, so the guest can tag a descriptor's last
+    /// report with a pointer of its own.
+    public static func eventData(value: UInt64, interruptOnCompletion: Bool = false) -> XHCITRB {
+        var trb = XHCITRB(parameter: value, status: 0, control: 0)
+        trb.type = XHCITRBType.eventData
+        trb.interruptOnCompletion = interruptOnCompletion
+        trb.cycle = true
         return trb
     }
 

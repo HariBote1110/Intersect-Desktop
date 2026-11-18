@@ -150,13 +150,21 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         }
 
         // Accumulators for the Transfer Descriptor being walked. A descriptor is
-        // one Normal TRB, or a run of them joined by the Chain bit; it produces
-        // exactly one Transfer Event, at the last TRB.
+        // one Normal TRB, or a run of them joined by the Chain bit, and it
+        // reports at every TRB whose IOC bit is set (xHCI 1.2 §4.10.1.1).
         var inDescriptor = false
         var descriptorLength = 0
         var descriptorTransferred = 0
         var descriptorShort = false
         var descriptorBufferError = false
+        /// Bytes the descriptor has moved as of the last Event Data TRB. An
+        /// Event Data report carries the bytes since that point as its EDTLA
+        /// (xHCI 1.2 §6.4.2.1), and the position advances to the new total.
+        var eventDataTransferred = 0
+        /// Whether the current descriptor has already produced an event. The
+        /// last TRB of a descriptor reports even without IOC when it has not,
+        /// so every Transfer Descriptor completes exactly once at the latest.
+        var reportedInDescriptor = false
 
         /// Forgets the partially walked descriptor.
         func resetDescriptor() {
@@ -165,6 +173,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             descriptorTransferred = 0
             descriptorShort = false
             descriptorBufferError = false
+            eventDataTransferred = 0
+            reportedInDescriptor = false
         }
 
         init(
@@ -1394,6 +1404,12 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
 
     // MARK: - Control transfers
 
+    /// Walks one Setup/Data/Status control transfer and reports it the way
+    /// xHCI 1.2 §4.10.1.1 requires: one Transfer Event per TRB that has IOC
+    /// set, at that TRB's own address. edk2's `XhcCheckUrbResult` waits for
+    /// both the Setup (TrbStart) and the Status (TrbEnd) event, so a single
+    /// event at the Status TRB leaves its URB unfinished; QEMU's
+    /// `xhci_xfer_report()` reports each TRB for the same reason.
     private func processControlLocked(slot: Slot, slotID: Int, effects: inout Effects) {
         guard let endpoint = slot.endpoints[1], let device = slot.device else { return }
         if endpoint.halted {
@@ -1450,31 +1466,42 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             dataInCapacity: dataIn ? min(Int(setup.length), totalDataCapacity) : 0
         )
 
-        let reportTRB = statusTRB ?? dataEntries.last?.trb ?? setupTRB
-        let reportAddress = statusTRB != nil ? statusAddress
+        // The TRB that closes the Transfer Descriptor: the Status Stage, or the
+        // last Data Stage TRB of a transfer that has no Status Stage.
+        let lastAddress = statusTRB != nil
+            ? statusAddress
             : (dataEntries.last?.address ?? setupAddress)
+
+        /// Collects one report per TRB, in stage order. A guest that sets IOC
+        /// on every stage (edk2) gets one event per stage; a guest that sets it
+        /// only on the Status TRB (Linux) gets exactly one.
+        var reports: [(address: UInt64, code: UInt8, residual: UInt32)] = []
+        func report(_ address: UInt64, _ code: UInt8, _ residual: UInt32) {
+            reports.append((address, code, residual))
+        }
+
+        // Setup Stage: xHCI 1.2 §4.10.1.1 reports it once its eight bytes have
+        // been handed to the device, so nothing is outstanding.
+        if setupTRB.interruptOnCompletion {
+            report(setupAddress, XHCICompletionCode.success, 0)
+        }
+
+        // Data Stage reports: one per TRB that asks for it, with the bytes that
+        // TRB moved. A TRB short of its capacity reports Short Packet when ISP
+        // is set even without IOC (§4.10.1.1, "Short Packet").
+        var dataErrorAddress: UInt64?
+        var transferCode: UInt8 = XHCICompletionCode.success
 
         switch response {
         case .stall:
             endpoint.halted = true
             writeDeviceContextLocked(slot: slot, slotID: slotID)
-            enqueueEventLocked(
-                XHCITRB.transferEvent(
-                    slot: UInt8(slotID), endpoint: 1, trbAddress: reportAddress,
-                    code: XHCICompletionCode.stallError
-                ),
-                effects: &effects
-            )
-            _ = reportTRB
+            transferCode = XHCICompletionCode.stallError
 
         case .none, .dataAccepted:
-            enqueueEventLocked(
-                XHCITRB.transferEvent(
-                    slot: UInt8(slotID), endpoint: 1, trbAddress: reportAddress,
-                    code: XHCICompletionCode.success
-                ),
-                effects: &effects
-            )
+            for entry in dataEntries where entry.trb.interruptOnCompletion {
+                report(entry.address, XHCICompletionCode.success, 0)
+            }
 
         case .dataIn(let payload):
             var remaining = min(payload.count, Int(setup.length))
@@ -1488,22 +1515,56 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     written += count
                     remaining -= count
                 } else {
-                    enqueueEventLocked(
-                        XHCITRB.transferEvent(
-                            slot: UInt8(slotID), endpoint: 1, trbAddress: entry.address,
-                            code: XHCICompletionCode.dataBufferError
-                        ),
-                        effects: &effects
-                    )
-                    return
+                    dataErrorAddress = entry.address
+                    transferCode = XHCICompletionCode.dataBufferError
+                    break
                 }
             }
+
             let requested = totalDataCapacity
-            let code: UInt8 = written < requested
-                ? XHCICompletionCode.shortPacket : XHCICompletionCode.success
+            if dataErrorAddress == nil && written < requested {
+                transferCode = XHCICompletionCode.shortPacket
+            }
+
+            var consumed = 0
+            for entry in dataEntries {
+                let capacity = Int(entry.trb.transferLength)
+                let moved = min(max(written - consumed, 0), capacity)
+                consumed += moved
+                let short = moved < capacity
+                if let failure = dataErrorAddress, failure == entry.address {
+                    report(entry.address, XHCICompletionCode.dataBufferError, UInt32(capacity))
+                    break
+                }
+                guard entry.trb.interruptOnCompletion
+                    || (short && entry.trb.interruptOnShortPacket) else { continue }
+                report(
+                    entry.address,
+                    short ? XHCICompletionCode.shortPacket : XHCICompletionCode.success,
+                    UInt32(capacity - moved)
+                )
+            }
+        }
+
+        // Status Stage: it carries the outcome of the whole Transfer Descriptor.
+        if statusTRB?.interruptOnCompletion ?? false {
+            report(lastAddress, transferCode, 0)
+        }
+
+        // A guest that asked for no event at all still learns the result: the
+        // Transfer Descriptor completes at its last TRB.
+        if reports.isEmpty {
+            report(lastAddress, transferCode, 0)
+        }
+
+        for entry in reports {
             enqueueEventLocked(
                 XHCITRB.transferEvent(
-                    slot: UInt8(slotID), endpoint: 1, trbAddress: reportAddress, code: code
+                    slot: UInt8(slotID),
+                    endpoint: 1,
+                    trbAddress: entry.address,
+                    code: entry.code,
+                    residual: entry.residual
                 ),
                 effects: &effects
             )
@@ -1534,14 +1595,37 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             case XHCITRBType.noOpTransfer:
                 let address = endpoint.walker.address
                 _ = endpoint.walker.step(memory: memory)
-                enqueueEventLocked(
-                    XHCITRB.transferEvent(
-                        slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
-                        trbAddress: address, code: XHCICompletionCode.success
-                    ),
+                // §6.4.4.6: a No-op Transfer TRB reports when IOC is set.
+                if trb.interruptOnCompletion {
+                    enqueueEventLocked(
+                        XHCITRB.transferEvent(
+                            slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
+                            trbAddress: address, code: XHCICompletionCode.success
+                        ),
+                        effects: &effects
+                    )
+                }
+                return
+
+            case XHCITRBType.eventData:
+                // §6.4.4.4: the Event Data TRB is the last TRB of its Transfer
+                // Descriptor and carries no payload of its own. With IOC it
+                // produces a Transfer Event whose parameter is the TRB's own
+                // value and whose status is the EDTLA.
+                let address = endpoint.walker.address
+                _ = endpoint.walker.step(memory: memory)
+                endpoint.inDescriptor = true
+                if trb.interruptOnCompletion {
+                    reportEventDataLocked(
+                        slotID: slotID, endpoint: endpoint,
+                        effects: &effects, value: trb.parameter
+                    )
+                }
+                finishDescriptorLocked(
+                    slotID: slotID, endpoint: endpoint, trbAddress: address,
                     effects: &effects
                 )
-                return
+                continue
 
             case XHCITRBType.normal:
                 let address = endpoint.walker.address
@@ -1609,6 +1693,31 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                         endpoint.descriptorShort = true
                     }
 
+                    // A TRB reports when IOC is set, and a short packet reports
+                    // on a TRB whose ISP is set (§4.10.1.1). The last TRB of a
+                    // descriptor reports even without either, so the descriptor
+                    // completes exactly once.
+                    let shortHere = count < length
+                    let wantsReport = trb.interruptOnCompletion
+                        || (shortHere && trb.interruptOnShortPacket)
+                    if wantsReport {
+                        let code: UInt8
+                        var residual: UInt32 = 0
+                        if endpoint.descriptorBufferError {
+                            code = XHCICompletionCode.dataBufferError
+                            residual = UInt32(length)
+                        } else if shortHere {
+                            code = XHCICompletionCode.shortPacket
+                            residual = UInt32(length - count)
+                        } else {
+                            code = XHCICompletionCode.success
+                        }
+                        reportDescriptorTRBLocked(
+                            slotID: slotID, endpoint: endpoint, trbAddress: address,
+                            code: code, residual: residual, effects: &effects
+                        )
+                    }
+
                     if trb.chain && !endpoint.descriptorShort {
                         continue
                     }
@@ -1648,6 +1757,13 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                         endpoint.inDescriptor = true
                         endpoint.descriptorLength += length
                         endpoint.descriptorTransferred += length
+                        if trb.interruptOnCompletion {
+                            reportDescriptorTRBLocked(
+                                slotID: slotID, endpoint: endpoint, trbAddress: address,
+                                code: XHCICompletionCode.success, residual: 0,
+                                effects: &effects
+                            )
+                        }
                         if trb.chain {
                             continue
                         }
@@ -1707,14 +1823,23 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         }
     }
 
-    /// Emits the single Transfer Event for the descriptor that just finished and
-    /// clears the accumulators.
+    /// Emits the Transfer Event that closes the current Transfer Descriptor and
+    /// clears the accumulators. A descriptor that already reported at an earlier
+    /// TRB has nothing more owed, so this only resets the bookkeeping.
     private func finishDescriptorLocked(
         slotID: Int,
         endpoint: EndpointState,
         trbAddress: UInt64,
         effects: inout Effects
     ) {
+        if endpoint.reportedInDescriptor {
+            // The descriptor already reported at an earlier TRB; nothing more
+            // is owed to the guest.
+            endpoint.resetDescriptor()
+            endpoint.trimPending()
+            return
+        }
+
         let code: UInt8
         var residual: UInt32 = 0
         if endpoint.descriptorBufferError {
@@ -1737,6 +1862,65 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 trbAddress: trbAddress,
                 code: code,
                 residual: residual
+            ),
+            effects: &effects
+        )
+    }
+
+    /// Emits the Transfer Event of one Normal TRB that carried IOC (or a short
+    /// packet with ISP) without finishing the descriptor.
+    private func reportDescriptorTRBLocked(
+        slotID: Int,
+        endpoint: EndpointState,
+        trbAddress: UInt64,
+        code: UInt8,
+        residual: UInt32,
+        effects: inout Effects
+    ) {
+        endpoint.reportedInDescriptor = true
+        enqueueEventLocked(
+            XHCITRB.transferEvent(
+                slot: UInt8(slotID),
+                endpoint: UInt8(endpoint.dci),
+                trbAddress: trbAddress,
+                code: code,
+                residual: residual
+            ),
+            effects: &effects
+        )
+    }
+
+    /// Emits the Transfer Event of an Event Data TRB (xHCI 1.2 §6.4.4.4 and
+    /// §6.4.2.1): its parameter becomes the event's parameter, the ED flag is
+    /// set, and the status field carries the EDTLA — the bytes the descriptor
+    /// moved since the previous Event Data TRB, or since its start.
+    private func reportEventDataLocked(
+        slotID: Int,
+        endpoint: EndpointState,
+        effects: inout Effects,
+        value: UInt64
+    ) {
+        let edtla = UInt32(max(
+            endpoint.descriptorTransferred - endpoint.eventDataTransferred, 0
+        ))
+        let code: UInt8
+        if endpoint.descriptorBufferError {
+            code = XHCICompletionCode.dataBufferError
+        } else if endpoint.descriptorTransferred < endpoint.descriptorLength {
+            code = XHCICompletionCode.shortPacket
+        } else {
+            code = XHCICompletionCode.success
+        }
+        endpoint.eventDataTransferred = endpoint.descriptorTransferred
+        endpoint.reportedInDescriptor = true
+        enqueueEventLocked(
+            XHCITRB.transferEvent(
+                slot: UInt8(slotID),
+                endpoint: UInt8(endpoint.dci),
+                trbAddress: value,
+                code: code,
+                residual: edtla,
+                eventData: true
             ),
             effects: &effects
         )
