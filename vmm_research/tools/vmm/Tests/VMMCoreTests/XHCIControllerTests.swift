@@ -1881,6 +1881,264 @@ struct XHCITransferEventTests {
         #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 512) == payload)
     }
 
+    /// A bulk IN Normal TRB with the Chain bit set that asks for an event when
+    /// the device answers short (ISP), which is how Windows builds the CSW read
+    /// of a BOT transfer.
+    private func chainedShortPacketTRB(
+        buffer: UInt64, length: Int, interruptOnCompletion: Bool = false
+    ) -> XHCITRB {
+        var trb = XHCITRB.normal(
+            buffer: buffer, length: length, chain: true,
+            interruptOnCompletion: interruptOnCompletion
+        )
+        trb.interruptOnShortPacket = true
+        return trb
+    }
+
+    @Test("A short packet before an Event Data TRB still closes the TD with its totals")
+    func eventDataAfterShortPacketKeepsTotals() {
+        let payload = [UInt8](repeating: 0x5A, count: 13)
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+        let eventDataValue: UInt64 = 0x1111_2222_3333_4444
+
+        fixture.ram.writeTRB(
+            chainedShortPacketTRB(
+                buffer: fixture.ram.address(Fixture.buffer), length: 512
+            ),
+            at: Fixture.epRing
+        )
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: eventDataValue, interruptOnCompletion: true),
+            at: Fixture.epRing + 16
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        // The short TRB reports itself because ISP is set (§4.10.1.1).
+        #expect(events[0].parameter == fixture.ram.address(Fixture.epRing))
+        #expect(!events[0].isEventData)
+        #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[0].transferLength == 499)
+        // The Event Data TRB closes the same TD with its running total, not
+        // with a fresh zero: the accumulators survive the short packet
+        // (§4.11.5.2).
+        #expect(events[1].parameter == eventDataValue)
+        #expect(events[1].isEventData)
+        #expect(events[1].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[1].transferLength == 13)
+        #expect(!events.contains {
+            $0.isEventData && $0.completionCode == XHCICompletionCode.success
+        })
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 13) == payload)
+    }
+
+    @Test("A full Event Data TD reports Success with the whole transfer as its EDTLA")
+    func eventDataAfterFullTransferKeepsTotals() {
+        let payload = (0..<512).map { UInt8(truncatingIfNeeded: $0) }
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+        let eventDataValue: UInt64 = 0xAAAA_BBBB_CCCC_DDDD
+
+        // No IOC and no short packet on the Normal TRB, so it stays silent.
+        fixture.ram.writeTRB(
+            XHCITRB.normal(
+                buffer: fixture.ram.address(Fixture.buffer), length: 512, chain: true
+            ),
+            at: Fixture.epRing
+        )
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: eventDataValue, interruptOnCompletion: true),
+            at: Fixture.epRing + 16
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].parameter == eventDataValue)
+        #expect(events[0].isEventData)
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(events[0].transferLength == 512)
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 512) == payload)
+    }
+
+    @Test("A short packet skips the chained tail and reports at the Event Data TRB")
+    func shortPacketSkipsChainedTailBeforeEventData() {
+        let payload = [UInt8](repeating: 0x3C, count: 1)
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+        let eventDataValue: UInt64 = 0x9999_8888_7777_6666
+
+        fixture.ram.writeTRB(
+            chainedShortPacketTRB(
+                buffer: fixture.ram.address(Fixture.buffer), length: 512
+            ),
+            at: Fixture.epRing
+        )
+        fixture.ram.writeTRB(
+            chainedShortPacketTRB(
+                buffer: fixture.ram.address(Fixture.buffer + 512), length: 512,
+                interruptOnCompletion: true
+            ),
+            at: Fixture.epRing + 16
+        )
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: eventDataValue, interruptOnCompletion: true),
+            at: Fixture.epRing + 32
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        #expect(events[0].parameter == fixture.ram.address(Fixture.epRing))
+        #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[0].transferLength == 511)
+        // The second chained Normal TRB is skipped even though it carried IOC.
+        #expect(events[1].parameter == eventDataValue)
+        #expect(events[1].isEventData)
+        #expect(events[1].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[1].transferLength == 1)
+    }
+
+    @Test("A bulk TD without an Event Data TRB completes at its last TRB as before")
+    func bulkWithoutEventDataKeepsReporting() {
+        let (fixture, device, slot) = bulkInSetup(payload: [UInt8](repeating: 0x11, count: 13))
+        device.queueIn([.data((0..<512).map { UInt8(truncatingIfNeeded: $0) })])
+
+        fixture.ram.writeTRB(
+            XHCITRB.normal(
+                buffer: fixture.ram.address(Fixture.buffer), length: 512,
+                interruptOnCompletion: true
+            ),
+            at: Fixture.epRing
+        )
+        fixture.ram.writeTRB(
+            XHCITRB.normal(
+                buffer: fixture.ram.address(Fixture.buffer + 512), length: 512,
+                interruptOnCompletion: true
+            ),
+            at: Fixture.epRing + 16
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        #expect(events.map(\.parameter) == [
+            fixture.ram.address(Fixture.epRing),
+            fixture.ram.address(Fixture.epRing + 16),
+        ])
+        #expect(events.map(\.completionCode) == [
+            XHCICompletionCode.shortPacket, XHCICompletionCode.success,
+        ])
+        #expect(events.map(\.transferLength) == [499, 0])
+        #expect(events.allSatisfy { !$0.isEventData })
+    }
+
+    @Test("After the Event Data TRB of a short TD the next TD starts at the next TRB")
+    func nextTDAfterEventDataShortPacket() {
+        let firstPayload = [UInt8](repeating: 0x42, count: 13)
+        let secondPayload = [UInt8](repeating: 0x24, count: 4)
+        let (fixture, device, slot) = bulkInSetup(payload: firstPayload)
+        device.queueIn([.data(secondPayload)])
+        let eventDataValue: UInt64 = 0x0123_4567_89AB_CDEF
+
+        fixture.ram.writeTRB(
+            chainedShortPacketTRB(
+                buffer: fixture.ram.address(Fixture.buffer), length: 512
+            ),
+            at: Fixture.epRing
+        )
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: eventDataValue, interruptOnCompletion: true),
+            at: Fixture.epRing + 16
+        )
+        fixture.ram.writeTRB(
+            XHCITRB.normal(
+                buffer: fixture.ram.address(Fixture.buffer + 0x100), length: 4,
+                interruptOnCompletion: true
+            ),
+            at: Fixture.epRing + 32
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 3)
+        guard events.count == 3 else { return }
+        #expect(events[1].parameter == eventDataValue)
+        #expect(events[1].transferLength == 13)
+        #expect(events[2].parameter == fixture.ram.address(Fixture.epRing + 32))
+        #expect(events[2].completionCode == XHCICompletionCode.success)
+        #expect(events[2].transferLength == 0)
+        #expect(
+            fixture.ram.readBytes(at: Fixture.buffer + 0x100, count: 4) == secondPayload
+        )
+    }
+
+    @Test("A short TD may span a Link TRB and still report at its Event Data TRB")
+    func shortPacketSpanningLinkBeforeEventData() {
+        let firstPayload = [UInt8](repeating: 0x6D, count: 13)
+        let secondPayload = [UInt8](repeating: 0x7E, count: 4)
+        let (fixture, device, slot) = bulkInSetup(payload: firstPayload)
+        device.queueIn([.data(secondPayload)])
+        let eventDataValue: UInt64 = 0x5555_6666_7777_8888
+        // The TD starts at the last TRB of the first segment, jumps to the
+        // second segment through a Link TRB with Toggle Cycle, and closes on the
+        // Event Data TRB at the head of that segment (xHCI 1.2 §4.11.1: a TD may
+        // cross a Link TRB).
+        let secondSegment = Fixture.epRing + 0x400
+
+        fixture.ram.writeTRB(
+            chainedShortPacketTRB(
+                buffer: fixture.ram.address(Fixture.buffer), length: 512
+            ),
+            at: Fixture.epRing
+        )
+        fixture.ram.writeTRB(
+            XHCITRB.link(to: fixture.ram.address(secondSegment), toggleCycle: true),
+            at: Fixture.epRing + 16
+        )
+
+        var eventDataTRB = XHCITRB.eventData(
+            value: eventDataValue, interruptOnCompletion: true
+        )
+        eventDataTRB.cycle = false
+        fixture.ram.writeTRB(eventDataTRB, at: secondSegment)
+
+        // The next TD begins after the Event Data TRB and inherits the flipped
+        // cycle state.
+        var nextTRB = XHCITRB.normal(
+            buffer: fixture.ram.address(Fixture.buffer + 0x100), length: 4,
+            interruptOnCompletion: true
+        )
+        nextTRB.cycle = false
+        fixture.ram.writeTRB(nextTRB, at: secondSegment + 16)
+
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 3)
+        guard events.count == 3 else { return }
+        // The Normal TRB reports its own short packet because ISP is set.
+        #expect(events[0].parameter == fixture.ram.address(Fixture.epRing))
+        #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[0].transferLength == 499)
+        // The Event Data TRB behind the Link TRB still closes that TD with its
+        // running total instead of starting a new one.
+        #expect(events[1].parameter == eventDataValue)
+        #expect(events[1].isEventData)
+        #expect(events[1].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[1].transferLength == 13)
+        // The next TD starts at the TRB after the Event Data TRB, in the second
+        // segment and with the flipped cycle bit.
+        #expect(events[2].parameter == fixture.ram.address(secondSegment + 16))
+        #expect(events[2].completionCode == XHCICompletionCode.success)
+        #expect(
+            fixture.ram.readBytes(at: Fixture.buffer + 0x100, count: 4) == secondPayload
+        )
+    }
+
     @Test("A bulk OUT chain reports at each IOC TRB and hands every byte over")
     func bulkOutChainIntermediateInterrupt() {
         let fixture = Fixture()
