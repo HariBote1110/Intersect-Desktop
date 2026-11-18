@@ -390,8 +390,12 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         let track = byte(command, 6)
         let allocationLength = Int(Self.bigEndianUInt16(command, at: 7))
 
-        guard format == 0 else {
+        guard format == 0 || format == 1 else {
             return failure(Sense.invalidField)
+        }
+
+        if format == 1 {
+            return success(Self.truncate(multiSessionTable(msf: msf), to: allocationLength))
         }
 
         let capacity = sectorCount
@@ -417,6 +421,23 @@ public final class SCSICDROM: BOTMedia, @unchecked Sendable {
         data[1] = UInt8(dataLength & 0xFF)
 
         return success(Self.truncate(data, to: allocationLength))
+    }
+
+    /// The format 1 response: the multi-session table of a disc with exactly one
+    /// complete session (MMC-6 §6.3.3). The four-byte header carries the data
+    /// length of everything after those first two bytes, the reserved byte and
+    /// the first session number; the single session descriptor is reserved,
+    /// ADR 1 with the control nibble 4 (data track), the first track in the
+    /// session, a reserved byte, then the session's start address (LBA 0).
+    private func multiSessionTable(msf: Bool) -> [UInt8] {
+        var data: [UInt8] = [0, 0, 0x01, 0x01]
+        data.append(contentsOf: [0x00, 0x14, 0x01, 0x00])
+        data.append(contentsOf: Self.address(0, msf: msf))
+        // Every byte after the two-byte data length counts: one descriptor.
+        let dataLength = UInt16(data.count - 2)
+        data[0] = UInt8(dataLength >> 8)
+        data[1] = UInt8(dataLength & 0xFF)
+        return data
     }
 
     /// One READ TOC descriptor: reserved, ADR 1 with the control nibble 4
