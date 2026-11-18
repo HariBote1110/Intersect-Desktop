@@ -734,10 +734,57 @@ struct SCSICDROMTests {
         ])
     }
 
+    /// Format 1 (multi-session information, MMC-6 §6.3.3): a four-byte header
+    /// (data length, reserved, first session) and one eight-byte session
+    /// descriptor. This medium is one complete session starting at LBA 0.
+    @Test func readTOCFormatOneDescribesTheSingleSession() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        let result = rom.execute(command: readTOC(format: 1, track: 0, allocationLength: 0xFFFF), outData: [])
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("READ TOC format 1 must return data, got \(result)")
+            return
+        }
+        #expect(bytes == [
+            0x00, 0x0A, 0x01, 0x01,
+            0x00, 0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        #expect(rom.pendingSense == noSense)
+    }
+
+    /// The session start address follows the MSF bit: LBA 0 is 00:02:00.
+    @Test func readTOCFormatOneCanUseMSFAddresses() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        let result = rom.execute(
+            command: readTOC(format: 1, track: 0, allocationLength: 0xFFFF, msf: true),
+            outData: []
+        )
+        guard case .dataIn(let bytes) = result, bytes.count == 12 else {
+            Issue.record("READ TOC format 1 with MSF must return 12 bytes, got \(result)")
+            return
+        }
+        #expect(Array(bytes[8..<12]) == [0x00, 0x00, 0x02, 0x00])
+    }
+
+    /// A short allocation length truncates the payload but not the length
+    /// field, which still reports the whole 0x000A response.
+    @Test func readTOCFormatOneHonoursTheAllocationLength() throws {
+        let (rom, _) = try makeROM(sectors: 100)
+        let result = rom.execute(command: readTOC(format: 1, track: 0, allocationLength: 8), outData: [])
+        guard case .dataIn(let bytes) = result else {
+            Issue.record("READ TOC format 1 must return data, got \(result)")
+            return
+        }
+        #expect(bytes.count == 8)
+        #expect(Array(bytes[0..<2]) == [0x00, 0x0A])
+        #expect(Array(bytes[2..<4]) == [0x01, 0x01])
+        #expect(Array(bytes[4..<8]) == [0x00, 0x14, 0x01, 0x00])
+    }
+
     @Test func readTOCWithAnUnsupportedFormatIsRefused() throws {
         let (rom, _) = try makeROM()
-        #expect(rom.execute(command: readTOC(format: 1, track: 1, allocationLength: 0xFFFF), outData: []) == .status(phase: invalidFieldInCDB))
         #expect(rom.execute(command: readTOC(format: 2, track: 1, allocationLength: 0xFFFF), outData: []) == .status(phase: invalidFieldInCDB))
+        #expect(rom.execute(command: readTOC(format: 3, track: 1, allocationLength: 0xFFFF), outData: []) == .status(phase: invalidFieldInCDB))
+        #expect(rom.pendingSense == invalidFieldInCDB)
     }
 
     /// A track number that does not exist is an invalid field of the CDB.
@@ -877,6 +924,7 @@ struct SCSICDROMTests {
             ("MODE SENSE(10)", modeSense10(page: 0x2A, allocationLength: 0)),
             ("GET CONFIGURATION", getConfiguration(allocationLength: 0)),
             ("READ TOC", readTOC(format: 0, track: 1, allocationLength: 0)),
+            ("READ TOC format 1", readTOC(format: 1, track: 0, allocationLength: 0)),
             ("GET EVENT STATUS NOTIFICATION", getEventStatus(polled: true, classes: 0x10, allocationLength: 0)),
             ("READ DISC INFORMATION", readDiscInformation(allocationLength: 0)),
             ("READ TRACK INFORMATION", readTrackInformation(addressType: 1, address: 1, allocationLength: 0)),
