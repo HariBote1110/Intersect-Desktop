@@ -1703,7 +1703,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 }
                 finishDescriptorLocked(
                     slotID: slotID, endpoint: endpoint, trbAddress: address,
-                    effects: &effects
+                    closingEventData: true, effects: &effects
                 )
                 continue
 
@@ -1897,21 +1897,53 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         var guardCount = 0
         while guardCount < Self.maximumRingWalk {
             guardCount += 1
-            guard let trb = endpoint.walker.peek(memory: memory),
-                  trb.type == XHCITRBType.normal, trb.chain else { return }
+            guard let trb = endpoint.walker.peek(memory: memory) else { return }
+            // A Transfer Descriptor may cross a Link TRB (xHCI 1.2 §4.11.1), so
+            // the jump (including Toggle Cycle) is walked like any other ring
+            // position and the chained TRBs behind it belong to this TD too.
+            // Stopping here would leave the closing Event Data TRB to be taken
+            // as the head of a new TD, reporting Success / EDTLA 0.
+            if trb.type == XHCITRBType.link {
+                _ = endpoint.walker.step(memory: memory)
+                continue
+            }
+            guard trb.type == XHCITRBType.normal, trb.chain else { return }
             _ = endpoint.walker.step(memory: memory)
         }
+    }
+
+    /// Whether the next TRB the walker will consume is an Event Data TRB, i.e.
+    /// the TRB that closes the current Transfer Descriptor. Its event, if IOC is
+    /// set, always reports the descriptor's totals.
+    private func nextTRBIsEventDataLocked(endpoint: EndpointState) -> Bool {
+        endpoint.walker.peek(memory: memory)?.type == XHCITRBType.eventData
     }
 
     /// Emits the Transfer Event that closes the current Transfer Descriptor and
     /// clears the accumulators. A descriptor that already reported at an earlier
     /// TRB has nothing more owed, so this only resets the bookkeeping.
+    ///
+    /// The accumulators of a descriptor that ended in a short packet survive
+    /// until the closing Event Data TRB behind it has reported: xHCI 1.2
+    /// §4.10.1.1 skips the rest of the TD and completes at that Event Data TRB,
+    /// which carries the whole TD's transfer count as its EDTLA and Short
+    /// Packet as its code (§4.11.5.2). Clearing here would make that report say
+    /// Success / EDTLA 0 and contradict the short packet the guest has just been
+    /// told about. `closingEventData` marks the call made at the Event Data TRB
+    /// itself, which does finish the descriptor.
     private func finishDescriptorLocked(
         slotID: Int,
         endpoint: EndpointState,
         trbAddress: UInt64,
+        closingEventData: Bool = false,
         effects: inout Effects
     ) {
+        if !closingEventData, endpoint.descriptorShort,
+           nextTRBIsEventDataLocked(endpoint: endpoint) {
+            // The Event Data TRB ahead owns this descriptor's final report.
+            endpoint.trimPending()
+            return
+        }
         if endpoint.reportedInDescriptor {
             // The descriptor already reported at an earlier TRB; nothing more
             // is owed to the guest.
