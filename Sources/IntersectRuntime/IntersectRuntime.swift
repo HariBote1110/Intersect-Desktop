@@ -1,5 +1,5 @@
 // IntersectRuntime: start preparation shared by the CLI and the app.
-// The public surface below is fixed by progress/gui-app.md. Bodies are placeholders until U1 implements them.
+// The public surface is fixed by progress/gui-app.md.
 import Foundation
 import IntersectCore
 import IntersectQEMU
@@ -43,20 +43,98 @@ public struct VMLaunchEnvironment: Sendable {
         self.userID = userID
     }
 
+    /// The process's own environment, file system and user.
     public static var live: VMLaunchEnvironment {
-        fatalError("IntersectRuntime: not implemented yet (U1)")
+        VMLaunchEnvironment(
+            environment: ProcessInfo.processInfo.environment,
+            fileExists: { FileManager.default.fileExists(atPath: $0) },
+            userID: getuid()
+        )
     }
 }
 
 /// Where VMs live when `--root` is not given.
 public func defaultStoreRootURL(environment: [String: String]) -> URL {
-    fatalError("IntersectRuntime: not implemented yet (U1)")
+    if let value = environment["INTERSECT_ROOT"], !value.isEmpty {
+        return URL(fileURLWithPath: value, isDirectory: true)
+    }
+    let home: String
+    if let value = environment["HOME"], !value.isEmpty {
+        home = value
+    } else {
+        home = NSHomeDirectory()
+    }
+    return URL(fileURLWithPath: home, isDirectory: true)
+        .appendingPathComponent("Library/Application Support/Intersect/VMs", isDirectory: true)
 }
 
 /// Failure descriptions, worded exactly as `intersect start` words them.
 public enum VMLaunchMessages {
+
+    /// The description for an error whose text needs only the VM's name. Errors that
+    /// name the bundle's log files are rendered by `describe(_:name:bundle:)`.
     public static func describe(_ error: Error, name: String) -> String {
-        fatalError("IntersectRuntime: not implemented yet (U1)")
+        describe(error, name: name, logPath: nil, childLogPath: { _ in nil })
+    }
+
+    /// The description with the bundle's log files filled in, as `intersect start`
+    /// words it when it has the bundle at hand.
+    public static func describe(_ error: Error, name: String, bundle: VMBundle) -> String {
+        let logPath = bundle.url.appendingPathComponent("qemu/qemu.log").path
+        return describe(error, name: name, logPath: logPath, childLogPath: { child in
+            bundle.url.appendingPathComponent("qemu/\(child).log").path
+        })
+    }
+
+    private static func describe(
+        _ error: Error,
+        name: String,
+        logPath: String?,
+        childLogPath: (String) -> String?
+    ) -> String {
+        if let error = error as? QEMUBackendError {
+            switch error {
+            case .notPrepared(let path):
+                return "the bundle is missing \(path)"
+            case .corruptUUID:
+                return "the bundle's qemu/uuid is corrupt"
+            case .invalidBundleItem(let path):
+                return "the bundle item \(path) has the wrong type"
+            case .socketPathTooLong(let path), .unsupportedPathCharacter(let path):
+                return "cannot use the socket path \(path)"
+            case .unsupportedGuest(let guest):
+                return "the QEMU backend cannot run a \(guest) guest"
+            }
+        }
+
+        if let error = error as? QEMUControllerError {
+            switch error {
+            case .invalidState(let operation):
+                return "cannot \(operation) the VM in its current state"
+            case .socketPathOccupied(let path):
+                return "something other than a socket is at \(path)"
+            case .launchFailed(let path):
+                return "QEMU could not be started from \(path)"
+            case .alreadyRunning:
+                return "'\(name)' is already running"
+            case .socketTimeout(let path):
+                guard let logPath else { return "QEMU did not open \(path) in time" }
+                return "QEMU did not open \(path) in time; see \(logPath)"
+            case .childExited(let child, let status):
+                let text = "\(child) exited with status \(status) during start-up"
+                guard let childLogPath = childLogPath(child) else { return text }
+                return text + "; see \(childLogPath)"
+            }
+        }
+
+        if let error = error as? VMLaunchError {
+            switch error {
+            case .unavailable(let message), .failed(let message):
+                return message
+            }
+        }
+
+        return error.localizedDescription
     }
 }
 
@@ -69,8 +147,128 @@ public enum VMLaunchError: Error, Equatable, Sendable {
 
 public enum VMLauncher {
     /// Steps 1-6 of StartCommand plus warning collection. Writes nothing to stdout or stderr.
-    public static func prepare(_ request: VMLaunchRequest, store: VMStore, environment: VMLaunchEnvironment) throws -> VMLaunchPreparation {
-        fatalError("IntersectRuntime: not implemented yet (U1)")
+    public static func prepare(
+        _ request: VMLaunchRequest,
+        store: VMStore,
+        environment: VMLaunchEnvironment
+    ) throws -> VMLaunchPreparation {
+        // 1. The VM. A missing or broken bundle throws and the caller reports it.
+        let bundle = try store.load(named: request.name)
+        let definition = bundle.definition
+
+        // 2. Which backend. The schema document decides this by `backend`, not `guest`.
+        switch definition.backend {
+        case .qemu:
+            break
+        case .vz:
+            throw VMLaunchError.unavailable("starting Linux guests is not implemented yet")
+        case .intersect:
+            throw VMLaunchError.unavailable("the Intersect VMM backend is not available yet")
+        }
+
+        // 3. The host tools and the firmware.
+        let tools = try toolPaths(environment: environment)
+
+        // 4. The files QEMU needs inside the bundle.
+        try QEMUBundlePreparer.prepare(bundle: bundle, tools: tools)
+
+        // 5. A private socket directory named after the VM's UUID.
+        let socketDirectory = try makeSocketDirectory(bundle: bundle, userID: environment.userID)
+
+        // 6. The command lines, with the options from the request.
+        let launchOptions = QEMULaunchOptions(
+            socketDirectory: socketDirectory,
+            installMedia: request.installMedia,
+            graphics: request.graphics,
+            clipboard: request.clipboard,
+            startPaused: false
+        )
+        let plan = try QEMULaunchPlanner.makePlan(
+            bundle: bundle,
+            tools: tools,
+            options: launchOptions
+        )
+        return VMLaunchPreparation(bundle: bundle, plan: plan, warnings: plan.warnings)
+    }
+
+    // MARK: - Tools
+
+    /// `INTERSECT_QEMU_PREFIX` when set, otherwise the Homebrew locations.
+    ///
+    /// - Throws: `VMLaunchError.unavailable` naming the first missing path.
+    static func toolPaths(environment: VMLaunchEnvironment) throws -> QEMUToolPaths {
+        let tools: QEMUToolPaths
+        if let prefix = environment.environment["INTERSECT_QEMU_PREFIX"], !prefix.isEmpty {
+            let root = URL(fileURLWithPath: prefix, isDirectory: true)
+            tools = QEMUToolPaths(
+                qemuSystem: root.appendingPathComponent("bin/qemu-system-aarch64"),
+                swtpm: root.appendingPathComponent("bin/swtpm"),
+                firmwareCode: root.appendingPathComponent("share/qemu/edk2-aarch64-code.fd"),
+                firmwareVarsTemplate: root.appendingPathComponent("share/qemu/edk2-arm-vars.fd")
+            )
+        } else {
+            tools = .homebrew
+        }
+
+        let required = [
+            tools.qemuSystem,
+            tools.swtpm,
+            tools.firmwareCode,
+            tools.firmwareVarsTemplate
+        ]
+        if let missing = required.first(where: { !environment.fileExists($0.path) }) {
+            throw VMLaunchError.unavailable(
+                "QEMU is not installed (missing \(missing.path)); "
+                    + "install it with: brew install qemu swtpm"
+            )
+        }
+        return tools
+    }
+
+    // MARK: - Socket directory
+
+    /// `/tmp/intersect-<uid>/<first 8 characters of the bundle's UUID>`, both private.
+    ///
+    /// - Throws: `VMLaunchError.failed` when the path is occupied by something else,
+    ///   or by another user's directory.
+    static func makeSocketDirectory(bundle: VMBundle, userID: UInt32) throws -> URL {
+        let fileManager = FileManager.default
+        let uuidURL = bundle.url.appendingPathComponent("qemu/uuid")
+        let stored = (try? String(contentsOf: uuidURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        let shortUUID = String(stored.prefix(8))
+
+        let parent = URL(fileURLWithPath: "/tmp/intersect-\(userID)", isDirectory: true)
+        let directory = parent.appendingPathComponent(shortUUID, isDirectory: true)
+
+        for path in [parent, directory] {
+            try makePrivateDirectory(at: path, fileManager: fileManager)
+        }
+        return directory
+    }
+
+    /// Creates `url` when absent, otherwise checks that it is a directory owned by this
+    /// process, and forces its permissions to 0700 either way.
+    private static func makePrivateDirectory(at url: URL, fileManager: FileManager) throws {
+        let permissions: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+
+        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path) else {
+            try fileManager.createDirectory(
+                at: url,
+                withIntermediateDirectories: true,
+                attributes: permissions
+            )
+            return
+        }
+
+        // "Owned by me" means owned by the user running this process; the injected
+        // `userID` only names the directory, so tests can use a scratch path.
+        guard (attributes[.type] as? FileAttributeType) == .typeDirectory,
+              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
+            throw VMLaunchError.failed("cannot use the socket directory \(url.path)")
+        }
+        try fileManager.setAttributes(permissions, ofItemAtPath: url.path)
     }
 }
 
@@ -90,17 +288,138 @@ public protocol VMSession: AnyObject, Sendable {
     func stop()
 }
 
-/// The real session, wrapping QEMUProcessController. Internal state is guarded by a lock.
-public final class QEMUVMSession: VMSession, @unchecked Sendable {
-    public init(preparation: VMLaunchPreparation) {
-        fatalError("IntersectRuntime: not implemented yet (U1)")
+/// What `QEMUVMSession` needs from a controller, so tests can supply a fake.
+protocol QEMUControllable: AnyObject, Sendable {
+    var state: QEMURunState { get }
+    var onStateChange: (@Sendable (QEMURunState) -> Void)? { get set }
+    func start() throws
+    func requestPowerOff() throws
+    func stop()
+}
+
+/// The real controller, adapted to `QEMUControllable`: `stop(timeout:)` is called
+/// with the controller's own default.
+final class QEMUControllerAdapter: QEMUControllable, @unchecked Sendable {
+    private let controller: QEMUProcessController
+
+    init(_ controller: QEMUProcessController) {
+        self.controller = controller
     }
 
-    public var name: String { fatalError("IntersectRuntime: not implemented yet (U1)") }
-    public var state: VMSessionState { fatalError("IntersectRuntime: not implemented yet (U1)") }
-    public func start(onStateChange: @escaping @Sendable (VMSessionState) -> Void) throws {
-        fatalError("IntersectRuntime: not implemented yet (U1)")
+    var state: QEMURunState { controller.state }
+
+    var onStateChange: (@Sendable (QEMURunState) -> Void)? {
+        get { controller.onStateChange }
+        set { controller.onStateChange = newValue }
     }
-    public func requestPowerOff() throws { fatalError("IntersectRuntime: not implemented yet (U1)") }
-    public func stop() { fatalError("IntersectRuntime: not implemented yet (U1)") }
+
+    func start() throws { try controller.start() }
+    func requestPowerOff() throws { try controller.requestPowerOff() }
+    func stop() { controller.stop() }
+}
+
+/// The real session, wrapping QEMUProcessController. Internal state is guarded by a lock.
+public final class QEMUVMSession: VMSession, @unchecked Sendable {
+
+    private let bundle: VMBundle
+    private let controller: any QEMUControllable
+
+    /// Guards `currentState`, `stateChangeHandler` and `hasStarted`.
+    private let lock = NSLock()
+    /// Keeps the notifications in the order of the state writes.
+    private let notificationLock = NSRecursiveLock()
+
+    private var currentState: VMSessionState = .stopped
+    private var stateChangeHandler: (@Sendable (VMSessionState) -> Void)?
+    private var hasStarted = false
+
+    public convenience init(preparation: VMLaunchPreparation) {
+        self.init(
+            preparation: preparation,
+            controller: QEMUControllerAdapter(
+                QEMUProcessController(bundle: preparation.bundle, plan: preparation.plan)
+            )
+        )
+    }
+
+    init(preparation: VMLaunchPreparation, controller: any QEMUControllable) {
+        self.bundle = preparation.bundle
+        self.controller = controller
+    }
+
+    public var name: String { bundle.definition.name }
+
+    public var state: VMSessionState {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentState
+    }
+
+    /// QEMU's state as the session's state. `stop()` is reported by the session itself,
+    /// because a controller that has already exited stays `.exited` until `stop()`.
+    static func sessionState(for state: QEMURunState) -> VMSessionState {
+        switch state {
+        case .stopped: return .stopped
+        case .paused: return .paused
+        case .running: return .running
+        case .exited(let status): return .exited(status)
+        }
+    }
+
+    public func start(onStateChange: @escaping @Sendable (VMSessionState) -> Void) throws {
+        lock.lock()
+        guard !hasStarted else {
+            lock.unlock()
+            return
+        }
+        hasStarted = true
+        stateChangeHandler = onStateChange
+        lock.unlock()
+
+        setState(.starting)
+
+        controller.onStateChange = { [weak self] state in
+            self?.controllerStateChanged(state)
+        }
+
+        do {
+            try controller.start()
+        } catch {
+            let message = VMLaunchMessages.describe(error, name: bundle.definition.name, bundle: bundle)
+            setState(.failed(message))
+            throw error
+        }
+    }
+
+    public func requestPowerOff() throws {
+        try controller.requestPowerOff()
+        setState(.stopping)
+    }
+
+    public func stop() {
+        controller.stop()
+        setState(.stopped)
+    }
+
+    // MARK: - State
+
+    private func controllerStateChanged(_ state: QEMURunState) {
+        setState(Self.sessionState(for: state))
+    }
+
+    /// Replaces the state and notifies, in that order, under one lock, so the
+    /// notifications arrive in the order of the state writes.
+    private func setState(_ newState: VMSessionState) {
+        notificationLock.lock()
+        defer { notificationLock.unlock() }
+
+        lock.lock()
+        let changed = currentState != newState
+        currentState = newState
+        let handler = stateChangeHandler
+        lock.unlock()
+
+        guard changed, let handler else { return }
+        handler(newState)
+    }
 }

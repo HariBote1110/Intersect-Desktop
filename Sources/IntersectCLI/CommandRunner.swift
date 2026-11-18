@@ -3,6 +3,7 @@
 import Foundation
 import IntersectCore
 import IntersectQEMU
+import IntersectRuntime
 
 /// Interprets a command line and returns the process exit code.
 public struct CommandRunner {
@@ -127,7 +128,7 @@ public struct CommandRunner {
         let commandOperands = Array(operands.dropFirst())
 
         // Resolve the root before the command text so a bad `--root` is reported either way.
-        let store = VMStore(rootDirectory: try rootURL(flag: rootFromFlag, environment: environment))
+        let store = VMStore(rootDirectory: rootURL(flag: rootFromFlag, environment: environment))
 
         switch command.text {
         case "help", "--help", "-h":
@@ -285,22 +286,12 @@ public struct CommandRunner {
         throw UsageFailure(message: "'\(command)' takes no arguments")
     }
 
-    /// Root precedence: `--root`, then `INTERSECT_ROOT`, then the user's home directory.
-    private static func rootURL(flag: String?, environment: [String: String]) throws -> URL {
+    /// Root precedence: `--root`, then the environment's default.
+    private static func rootURL(flag: String?, environment: [String: String]) -> URL {
         if let flag {
             return URL(fileURLWithPath: flag, isDirectory: true)
         }
-        if let value = environment["INTERSECT_ROOT"], !value.isEmpty {
-            return URL(fileURLWithPath: value, isDirectory: true)
-        }
-        let home: String
-        if let value = environment["HOME"], !value.isEmpty {
-            home = value
-        } else {
-            home = NSHomeDirectory()
-        }
-        return URL(fileURLWithPath: home, isDirectory: true)
-            .appendingPathComponent("Library/Application Support/Intersect/VMs", isDirectory: true)
+        return defaultStoreRootURL(environment: environment)
     }
 
     // MARK: - Error text
@@ -326,8 +317,8 @@ public struct CommandRunner {
         }
 
         // Errors the QEMU backend defines, shared with `intersect start`.
-        if let description = StartCommand.errorDescription(for: error) {
-            return description
+        if error is QEMUBackendError {
+            return VMLaunchMessages.describe(error, name: "")
         }
 
         if let error = error as? QEMUControllerError {
