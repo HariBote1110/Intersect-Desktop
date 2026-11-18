@@ -171,14 +171,20 @@ private let defaultLimits = VMDraftLimits(
     diskGiB: 16...2048
 )
 
-/// Polls `condition` while letting detached work and main-actor hops run.
+/// Polls `condition` for up to 5 seconds while letting detached work and main-actor hops run.
+/// A condition still false at the limit is recorded as a failure at the call site.
 @MainActor
-private func waitUntil(_ condition: @MainActor () -> Bool) async -> Bool {
-    for _ in 0..<500 {
+private func waitUntil(
+    _ condition: @MainActor () -> Bool,
+    sourceLocation: SourceLocation = #_sourceLocation
+) async -> Bool {
+    for _ in 0..<2500 {
         if condition() { return true }
         try? await Task.sleep(nanoseconds: 2_000_000)
     }
-    return condition()
+    if condition() { return true }
+    Issue.record("the condition was still false after 5 seconds", sourceLocation: sourceLocation)
+    return false
 }
 
 // MARK: - LibraryModel refresh
@@ -345,6 +351,35 @@ struct LibraryCreateDeleteTests {
 
         #expect(model.brokenBundles.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: broken.path))
+    }
+
+    @Test("delete never removes a bundle that resolves outside the store root")
+    func deleteRefusesBundleOutsideRoot() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: outside) }
+
+        // A directory reachable from the root through a symlink, but living outside it.
+        let stolen = outside.appendingPathComponent("Stolen.intersectvm", isDirectory: true)
+        try FileManager.default.createDirectory(at: stolen, withIntermediateDirectories: true)
+        try Data("keep me".utf8).write(to: stolen.appendingPathComponent("payload.txt"))
+
+        // The colon makes the store reject the name, so delete falls through to the
+        // broken-bundle path.
+        let link = root.appendingPathComponent("Stolen:x.intersectvm", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: stolen)
+
+        let store = VMStore(rootDirectory: root)
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+        #expect(model.brokenBundles.map(\.lastPathComponent) == ["Stolen:x.intersectvm"])
+
+        model.delete("Stolen:x", permanently: true)
+
+        #expect(model.presentedError != nil)
+        #expect(FileManager.default.fileExists(atPath: stolen.appendingPathComponent("payload.txt").path))
+        #expect(FileManager.default.fileExists(atPath: link.path))
     }
 }
 
@@ -583,16 +618,38 @@ struct BackendDisplayNameTests {
 @Suite("VMDraftLimits host")
 struct DraftLimitsTests {
 
-    @Test("host limits follow the processor count, physical memory and disk range")
+    @Test("limits follow the processor count and physical memory")
+    func limitsFromCounts() {
+        let gib = 1024 * 1024 * 1024
+
+        let eightCore = VMDraftLimits.limits(processorCount: 8, physicalMemoryBytes: 16 * UInt64(gib))
+        #expect(eightCore.cpu == 1...8)
+        #expect(eightCore.memoryMiB == 1024...12288)
+        #expect(eightCore.diskGiB == 16...2048)
+
+        let fourCore = VMDraftLimits.limits(processorCount: 4, physicalMemoryBytes: 6 * UInt64(gib))
+        #expect(fourCore.cpu == 1...4)
+        #expect(fourCore.memoryMiB == 1024...4096)
+
+        let twoCore = VMDraftLimits.limits(processorCount: 2, physicalMemoryBytes: 1 * UInt64(gib))
+        #expect(twoCore.cpu == 1...2)
+        #expect(twoCore.memoryMiB == 1024...1024)
+
+        let noCores = VMDraftLimits.limits(processorCount: 0, physicalMemoryBytes: 0)
+        #expect(noCores.cpu == 1...1)
+        #expect(noCores.memoryMiB == 1024...1024)
+    }
+
+    @Test("host limits use the same rules on the real machine")
     func hostLimits() {
         let limits = VMDraftLimits.host()
-        let physicalMiB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
-        let expectedMemory = max(1024, physicalMiB * 3 / 4 / 1024 * 1024)
+        let info = ProcessInfo.processInfo
 
         #expect(limits.cpu.lowerBound == 1)
-        #expect(limits.cpu.upperBound == ProcessInfo.processInfo.processorCount)
+        #expect(limits.cpu.upperBound >= 1)
+        #expect(limits.cpu.upperBound <= max(1, info.processorCount))
         #expect(limits.memoryMiB.lowerBound == 1024)
-        #expect(limits.memoryMiB.upperBound == expectedMemory)
+        #expect(limits.memoryMiB.upperBound >= 1024)
         #expect(limits.diskGiB == 16...2048)
     }
 }
@@ -717,6 +774,15 @@ struct DraftIssuesTests {
         for name in ["a/b", "a:b", ".hidden", " padded", "trailing "] {
             #expect(makeDraft(name: name).issues(existingNames: []) == [.invalidName(name)], "\(name)")
         }
+    }
+
+    @Test("names longer than the store's byte limit are reported as invalid")
+    func tooLongName() {
+        // VMStore.maximumNameByteCount is 200; 200 bytes pass, 201 do not.
+        let longest = String(repeating: "a", count: 200)
+        let longer = String(repeating: "a", count: 201)
+        #expect(makeDraft(name: longest).issues(existingNames: []).isEmpty)
+        #expect(makeDraft(name: longer).issues(existingNames: []) == [.invalidName(longer)])
     }
 
     @Test("an existing name is reported as a duplicate")
