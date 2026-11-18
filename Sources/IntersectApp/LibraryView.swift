@@ -1,0 +1,347 @@
+// IntersectApp: library container wiring LibraryModel and SnapshotListModel to the views.
+
+import SwiftUI
+import IntersectAppModel
+import IntersectCore
+import IntersectRuntime
+import AppKit
+
+@MainActor
+struct LibraryView: View {
+    @State private var model = LibraryModel(store: previewStore, sessions: previewSessions)
+    @State private var createSheetPresented = false
+    @State private var deleteTarget: VMItem?
+    @State private var deletePermanently = false
+    @State private var snapshotCreateTarget: VMItem?
+    @State private var restoreTarget: (snapshotID: String, name: String)?
+    @State private var snapshotDeleteTarget: (snapshotID: String, name: String)?
+
+    var body: some View {
+        NavigationSplitView {
+            SidebarContent(
+                items: model.items,
+                brokenBundles: model.brokenBundles,
+                selection: $model.selection,
+                onCreate: { createSheetPresented = true },
+                onDeleteBroken: { url in
+                    deleteBrokenBundle(url)
+                }
+            )
+            .frame(minWidth: 200)
+        } detail: {
+            if let selectedID = model.selection, let item = model.items.first(where: { $0.id == selectedID }) {
+                detail(for: item)
+            } else {
+                EmptyLibraryContent(onCreate: { createSheetPresented = true })
+            }
+        }
+        .sheet(isPresented: $createSheetPresented) {
+            CreateSheetContainer(model: model, isPresented: $createSheetPresented)
+        }
+        .alert("Error", isPresented: errorPresentation) {
+            Button("OK", role: .cancel) { model.presentedError = nil }
+        } message: {
+            Text(model.presentedError ?? "")
+        }
+        .alert("Delete \"\(deleteTarget?.name ?? "")\"?", isPresented: deleteAlertPresentation) {
+            Button("Cancel", role: .cancel) { deleteTarget = nil }
+            Button("Move to Trash", role: .destructive) {
+                if let item = deleteTarget {
+                    model.delete(item.id, permanently: deletePermanently)
+                }
+                deleteTarget = nil
+                deletePermanently = false
+            }
+            Toggle("Delete permanently", isOn: $deletePermanently)
+        } message: {
+            Text(
+                deletePermanently
+                    ? "This virtual machine will be permanently deleted."
+                    : "This virtual machine will be moved to the Bin."
+            )
+        }
+    }
+
+    private var errorPresentation: Binding<Bool> {
+        Binding(
+            get: { model.presentedError != nil },
+            set: { if !$0 { model.presentedError = nil } }
+        )
+    }
+
+    private var deleteAlertPresentation: Binding<Bool> {
+        Binding(
+            get: { deleteTarget != nil },
+            set: { if !$0 { deleteTarget = nil; deletePermanently = false } }
+        )
+    }
+
+    private func detail(for item: VMItem) -> some View {
+        DetailContainer(
+            model: model,
+            item: item,
+            snapshotModel: snapshotModel(for: item),
+            snapshotCreateTarget: $snapshotCreateTarget,
+            restoreTarget: $restoreTarget,
+            snapshotDeleteTarget: $snapshotDeleteTarget,
+            onStart: { model.start(item.id) },
+            onStartWithISO: { selectISO(for: item.id) },
+            onRequestPowerOff: { model.requestPowerOff(item.id) },
+            onForceStop: { model.forceStop(item.id) }
+        )
+    }
+
+    private func snapshotModel(for item: VMItem) -> SnapshotListModel {
+        // TODO: replace with a model lookup once LibraryModel exposes the selected bundle.
+        let bundleURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(item.name).intersectvm", isDirectory: true)
+        return SnapshotListModel(bundle: VMBundle(url: bundleURL, definition: placeholderDefinition(for: item)))
+    }
+
+    private func placeholderDefinition(for item: VMItem) -> VMDefinition {
+        VMDefinition(
+            name: item.name,
+            guest: item.guest,
+            backend: item.backend,
+            cpuCount: item.cpuCount,
+            memoryMiB: item.memoryMiB,
+            disks: [DiskDefinition(path: "disk.img", sizeGiB: item.diskSizeGiB)]
+        )
+    }
+
+    private func selectISO(for id: VMItem.ID) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "iso")!, .init(filenameExtension: "img")!]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            model.start(id, installMedia: [url])
+        }
+    }
+
+    private func deleteBrokenBundle(_ url: URL) {
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        } catch {
+            model.presentedError = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Create sheet container
+
+@MainActor
+private struct CreateSheetContainer: View {
+    let model: LibraryModel
+    @Binding var isPresented: Bool
+    @State private var draft = VMDraft.defaults(
+        for: .windowsARM,
+        limits: VMDraftLimits.host(),
+        existingNames: []
+    )
+
+    var body: some View {
+        CreateSheetContent(
+            draft: $draft,
+            issues: draft.issues(existingNames: Set(model.items.map(\.name))),
+            onCreate: {
+                do {
+                    _ = try model.create(draft)
+                    isPresented = false
+                } catch {
+                    model.presentedError = error.localizedDescription
+                }
+            },
+            onCancel: { isPresented = false }
+        )
+    }
+}
+
+// MARK: - Detail container
+
+@MainActor
+private struct DetailContainer: View {
+    @State private var snapshotModel: SnapshotListModel
+    let model: LibraryModel
+    let item: VMItem
+    @Binding var snapshotCreateTarget: VMItem?
+    @Binding var restoreTarget: (snapshotID: String, name: String)?
+    @Binding var snapshotDeleteTarget: (snapshotID: String, name: String)?
+    let onStart: () -> Void
+    let onStartWithISO: () -> Void
+    let onRequestPowerOff: () -> Void
+    let onForceStop: () -> Void
+
+    init(
+        model: LibraryModel,
+        item: VMItem,
+        snapshotModel: SnapshotListModel,
+        snapshotCreateTarget: Binding<VMItem?>,
+        restoreTarget: Binding<(snapshotID: String, name: String)?>,
+        snapshotDeleteTarget: Binding<(snapshotID: String, name: String)?>,
+        onStart: @escaping () -> Void,
+        onStartWithISO: @escaping () -> Void,
+        onRequestPowerOff: @escaping () -> Void,
+        onForceStop: @escaping () -> Void
+    ) {
+        self.model = model
+        self.item = item
+        self._snapshotModel = State(wrappedValue: snapshotModel)
+        self._snapshotCreateTarget = snapshotCreateTarget
+        self._restoreTarget = restoreTarget
+        self._snapshotDeleteTarget = snapshotDeleteTarget
+        self.onStart = onStart
+        self.onStartWithISO = onStartWithISO
+        self.onRequestPowerOff = onRequestPowerOff
+        self.onForceStop = onForceStop
+    }
+
+    var body: some View {
+        DetailContent(
+            item: item,
+            snapshots: snapshotModel.snapshots,
+            snapshotBusy: snapshotModel.isBusy,
+            onStart: onStart,
+            onStartWithISO: onStartWithISO,
+            onRequestPowerOff: onRequestPowerOff,
+            onForceStop: onForceStop,
+            onCreateSnapshot: { snapshotCreateTarget = item },
+            onRestoreSnapshot: { id in
+                restoreTarget = (snapshotID: id, name: snapshotName(for: id) ?? id)
+            },
+            onDeleteSnapshot: { id in
+                snapshotDeleteTarget = (snapshotID: id, name: snapshotName(for: id) ?? id)
+            }
+        )
+        .alert("Create Snapshot", isPresented: createSnapshotPresentation) {
+            TextField("Name", text: Binding(
+                get: { snapshotCreateName },
+                set: { snapshotCreateName = $0 }
+            ))
+            Button("Cancel", role: .cancel) {
+                snapshotCreateTarget = nil
+                snapshotCreateName = ""
+            }
+            Button("Create") {
+                let name = snapshotCreateName
+                snapshotCreateTarget = nil
+                snapshotCreateName = ""
+                createSnapshot(name: name)
+            }
+            .disabled(snapshotCreateName.isEmpty)
+        } message: {
+            Text("Enter a name for the snapshot.")
+        }
+        .alert("Restore Snapshot", isPresented: restorePresentation) {
+            Button("Cancel", role: .cancel) { restoreTarget = nil }
+            Button("Restore", role: .destructive) {
+                if let target = restoreTarget {
+                    restoreSnapshot(id: target.snapshotID)
+                }
+                restoreTarget = nil
+            }
+        } message: {
+            if let target = restoreTarget {
+                Text("Are you sure you want to restore \"\(target.name)\"?")
+            }
+        }
+        .alert("Delete Snapshot", isPresented: deleteSnapshotPresentation) {
+            Button("Cancel", role: .cancel) { snapshotDeleteTarget = nil }
+            Button("Delete", role: .destructive) {
+                if let target = snapshotDeleteTarget {
+                    deleteSnapshot(id: target.snapshotID)
+                }
+                snapshotDeleteTarget = nil
+            }
+        } message: {
+            if let target = snapshotDeleteTarget {
+                Text("Are you sure you want to delete \"\(target.name)\"?")
+            }
+        }
+        .task {
+            await snapshotModel.refresh()
+        }
+        .onChange(of: item.name) { _, _ in
+            Task { await snapshotModel.refresh() }
+        }
+    }
+
+    @State private var snapshotCreateName: String = ""
+
+    private var createSnapshotPresentation: Binding<Bool> {
+        Binding(
+            get: { snapshotCreateTarget != nil },
+            set: { if !$0 { snapshotCreateTarget = nil; snapshotCreateName = "" } }
+        )
+    }
+
+    private var restorePresentation: Binding<Bool> {
+        Binding(
+            get: { restoreTarget != nil },
+            set: { if !$0 { restoreTarget = nil } }
+        )
+    }
+
+    private var deleteSnapshotPresentation: Binding<Bool> {
+        Binding(
+            get: { snapshotDeleteTarget != nil },
+            set: { if !$0 { snapshotDeleteTarget = nil } }
+        )
+    }
+
+    private func snapshotName(for id: String) -> String? {
+        snapshotModel.snapshots.first(where: { $0.id == id })?.name
+    }
+
+    private func createSnapshot(name: String) {
+        Task {
+            do {
+                try await snapshotModel.create(name: name)
+            } catch {
+                model.presentedError = error.localizedDescription
+            }
+        }
+    }
+
+    private func restoreSnapshot(id: String) {
+        Task {
+            do {
+                try await snapshotModel.restore(id: id)
+            } catch {
+                model.presentedError = error.localizedDescription
+            }
+        }
+    }
+
+    private func deleteSnapshot(id: String) {
+        Task {
+            do {
+                try await snapshotModel.delete(id: id)
+            } catch {
+                model.presentedError = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Live environment wiring
+
+extension LibraryView {
+    init(model: LibraryModel) {
+        _model = State(wrappedValue: model)
+    }
+
+    init(store: VMStore, sessions: VMSessionFactory) {
+        _model = State(wrappedValue: LibraryModel(store: store, sessions: sessions))
+    }
+}
+
+// MARK: - Fakes for previews
+
+@MainActor
+private let previewStore: VMStore = VMStore(rootDirectory: FileManager.default.temporaryDirectory)
+@MainActor
+private let previewSessions: VMSessionFactory = VMSessionFactory { _, _ in
+    fatalError("Preview session factory is not usable")
+}
