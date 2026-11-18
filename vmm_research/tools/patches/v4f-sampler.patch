@@ -1,0 +1,655 @@
+diff --git a/vmm_research/tools/vmm/Sources/vmm/main.swift b/vmm_research/tools/vmm/Sources/vmm/main.swift
+index 6f6a443..5266f5c 100644
+--- a/vmm_research/tools/vmm/Sources/vmm/main.swift
++++ b/vmm_research/tools/vmm/Sources/vmm/main.swift
+@@ -293,6 +293,34 @@ private final class MMIOStatistics: @unchecked Sendable {
+     }
+ }
+ 
++/// V4f research only: one register sample of one vCPU, taken on that vCPU's own
++/// thread right after the sampler asked it out of `hv_vcpu_run`. Nothing in the
++/// machine reads these; they exist so that the observation run can say where
++/// each vCPU actually was, which an MMIO-driven histogram cannot.
++private struct VCpuSample {
++    var index = 0
++    var round: UInt64 = 0
++    var pc: UInt64 = 0
++    var lr: UInt64 = 0
++    var sp: UInt64 = 0
++    var cpsr: UInt64 = 0
++    var elr = 0 as UInt64
++    var esr = 0 as UInt64
++    var spsr = 0 as UInt64
++    var vbar = 0 as UInt64
++    var cntvCtl = 0 as UInt64
++    var cntvCval = 0 as UInt64
++    var counter = 0 as UInt64
++    var gicrPending: UInt64 = 0
++    var gicrActive: UInt64 = 0
++    var gicrEnabled: UInt64 = 0
++    var gicrPriority: UInt64 = 0
++    var iccPmr: UInt64 = 0
++    var x0 = 0 as UInt64
++    var x1 = 0 as UInt64
++    var spEl0 = 0 as UInt64
++}
++
+ /// Where a vCPU is in the PSCI state machine: parked until CPU_ON, asked to
+ /// start but not yet running, or running.
+ private enum VCpuPhase {
+@@ -355,6 +383,130 @@ private final class Control: @unchecked Sendable {
+     private var loggedSystemRegister = false
+     private var loggedCodeWrite = false
+ 
++    // MARK: Sampling (V4f research only)
++
++    /// Set by the sampler thread for the brief window in which it wants every
++    /// vCPU to leave `hv_vcpu_run`, and read by the vCPU threads on their
++    /// CANCELED exit. Guarded by `mutex`.
++    private var sampleRequested = false
++    /// Bumped once per sampler tick, before the cancellation. A vCPU records at
++    /// most one sample per round, so a slow vCPU cannot fill the table.
++    private var sampleRound: UInt64 = 0
++    /// Samples collected so far, one per vCPU per round.
++    private var samples: [VCpuSample] = []
++    /// Set once the sampler has stopped asking, so the vCPU threads know that a
++    /// CANCELED exit is a stray kick rather than a sample request.
++    private var samplingFinished = false
++
++    /// Called by the sampler thread: opens a round and asks every vCPU out.
++    /// Returns the round number, so the caller can wait for it to complete.
++    func beginSampleRound() -> UInt64 {
++        mutex.withLock {
++            sampleRound += 1
++            sampleRequested = true
++            return sampleRound
++        }
++    }
++
++    /// Called by the sampler thread once the round is over.
++    func endSampleRound() {
++        mutex.withLock { sampleRequested = false }
++    }
++
++    /// Called by a vCPU thread on its own CANCELED exit, on the thread that owns
++    /// `vcpu`, because HVF only lets the owning thread read its registers.
++    /// Returns true when this exit was a sample request, i.e. the caller must
++    /// resume the guest without treating the cancellation as a stray kick.
++    func recordSample(index: Int, round: UInt64, vcpu: hv_vcpu_t) -> Bool {
++        let wanted = mutex.withLock { () -> Bool in
++            sampleRequested && samples.count < 4096
++        }
++        guard wanted else { return false }
++
++        var sample = VCpuSample()
++        sample.index = index
++        sample.round = round
++        sample.pc = readRegister(vcpu, HV_REG_PC)
++        sample.lr = readRegister(vcpu, HV_REG_LR)
++        sample.cpsr = readRegister(vcpu, HV_REG_CPSR)
++        let spEl0 = readSystemRegister(vcpu, HV_SYS_REG_SP_EL0)
++        let spEl1 = readSystemRegister(vcpu, HV_SYS_REG_SP_EL1)
++        // EDK2 runs in EL1h (SPSel=1), so SP_EL1 is the live stack; SP_EL0 is
++        // kept as well because the mode can change under a nested exception.
++        sample.sp = (sample.cpsr & 0x1) != 0 ? spEl1 : spEl0
++        sample.spEl0 = spEl0
++        sample.x0 = readRegister(vcpu, HV_REG_X0)
++        sample.x1 = readRegister(vcpu, HV_REG_X1)
++        sample.elr = readSystemRegister(vcpu, HV_SYS_REG_ELR_EL1)
++        sample.esr = readSystemRegister(vcpu, HV_SYS_REG_ESR_EL1)
++        sample.spsr = readSystemRegister(vcpu, HV_SYS_REG_SPSR_EL1)
++        sample.vbar = readSystemRegister(vcpu, HV_SYS_REG_VBAR_EL1)
++        sample.cntvCtl = readSystemRegister(vcpu, HV_SYS_REG_CNTV_CTL_EL0)
++        sample.cntvCval = readSystemRegister(vcpu, HV_SYS_REG_CNTV_CVAL_EL0)
++        // The guest's own counter, i.e. what CNTVCT_EL0 would read: the host
++        // timebase shifts into guest time by the vCPU's timer offset.
++        var vtimerOffset: UInt64 = 0
++        if hv_vcpu_get_vtimer_offset(vcpu, &vtimerOffset) == 0 {
++            sample.counter = mach_absolute_time() &- vtimerOffset
++        } else {
++            sample.counter = mach_absolute_time()
++        }
++
++        var value: UInt64 = 0
++        if hv_gic_get_redistributor_reg(vcpu, HV_GIC_REDISTRIBUTOR_REG_GICR_ISPENDR0,
++                                        &value) == 0 {
++            sample.gicrPending = value
++        }
++        value = 0
++        if hv_gic_get_redistributor_reg(vcpu, HV_GIC_REDISTRIBUTOR_REG_GICR_ISACTIVER0,
++                                        &value) == 0 {
++            sample.gicrActive = value
++        }
++        value = 0
++        if hv_gic_get_redistributor_reg(vcpu, HV_GIC_REDISTRIBUTOR_REG_GICR_ISENABLER0,
++                                        &value) == 0 {
++            sample.gicrEnabled = value
++        }
++        value = 0
++        if hv_gic_get_redistributor_reg(vcpu, HV_GIC_REDISTRIBUTOR_REG_GICR_IPRIORITYR0,
++                                        &value) == 0 {
++            sample.gicrPriority = value
++        }
++        value = 0
++        if hv_gic_get_icc_reg(vcpu, HV_GIC_ICC_REG_PMR_EL1, &value) == 0 {
++            sample.iccPmr = value
++        }
++
++        mutex.withLock { samples.append(sample) }
++        return true
++    }
++
++    /// How many samples the given round has collected.
++    func sampleCount(round: UInt64) -> Int {
++        mutex.withLock { samples.filter { $0.round == round }.count }
++    }
++
++    func markSamplingFinished() {
++        mutex.withLock {
++            samplingFinished = true
++            sampleRequested = false
++        }
++    }
++
++    /// The round the sampler is currently collecting, or 0 when no round is open.
++    func currentSampleRound() -> UInt64 {
++        mutex.withLock { sampleRequested ? sampleRound : 0 }
++    }
++
++    func allSamples() -> [VCpuSample] {
++        mutex.withLock { samples }
++    }
++
++    /// How many vCPUs are on, i.e. expected to record a sample in a round.
++    func runningCount() -> Int {
++        mutex.withLock { slots.filter { $0.phase == .on }.count }
++    }
++
+     var cpuCount: Int {
+         mutex.withLock { slots.count }
+     }
+@@ -2333,6 +2485,24 @@ private func main() {
+         readStandardInput(pl011: pl011, keyboard: devices.usbKeyboard)
+     }
+ 
++    // V4f research only: a sampler that asks every vCPU out of hv_vcpu_run on a
++    // fixed schedule, so that where the guest actually spins can be observed
++    // rather than inferred from whichever access happened to leave through MMIO.
++    let sampleSeconds = ProcessInfo.processInfo.environment["VMM_SAMPLE_SECONDS"]
++        .flatMap { Double($0) }
++    let sampleStart = ProcessInfo.processInfo.environment["VMM_SAMPLE_START"]
++        .flatMap { Double($0) } ?? 0
++    var samplerThread: pthread_t?
++    if let sampleSeconds {
++        print("[sample] sampling every 100 ms for \(sampleSeconds) s"
++              + " starting \(sampleStart) s after launch")
++        samplerThread = startThread {
++            runSampler(startSeconds: sampleStart, seconds: sampleSeconds) {
++                control.runningCount()
++            }
++        }
++    }
++
+     // -- 9. Orchestrate ----------------------------------------------------
+     //
+     // Two waiting states. Normally the loop only watches for the exit request
+@@ -2410,6 +2580,9 @@ private func main() {
+     for thread in vcpuThreads {
+         pthread_join(thread, nil)
+     }
++    if let samplerThread {
++        pthread_join(samplerThread, nil)
++    }
+     pthread_join(stdinThreadID, nil)
+ 
+     // The last frame is written once the vCPUs have stopped, while guest RAM
+@@ -2419,6 +2592,31 @@ private func main() {
+         // The line is printed below, with the rest of the summary.
+     }
+ 
++    // V4f research only: the sample report reads guest RAM and the PE headers
++    // in it, so it also has to run before the mapping goes away.
++    let samples = control.allSamples()
++    if !samples.isEmpty {
++        reportSamples(samples, memory: memory)
++        // Dump the code at the hot PC and at the ELR the guest saved with it.
++        // The PC alone says where the CPU is; the ELR says what faulted.
++        var dumped: Set<UInt64> = []
++        for address in [samples[0].pc, samples[0].elr]
++        where dumped.count < 4 && address != 0 && dumped.insert(address).inserted {
++            dumpCode(memory, around: address)
++        }
++        // The previous run's MMIO exit PC, for comparison across runs.
++        let images = scanImages(memory)
++        for probe in [0x13f2f37c8] as [UInt64] {
++            if let image = image(for: probe, in: images) {
++                print("[sample] \(hex(probe)) -> base=\(hex(image.base))"
++                      + " size=\(hex(image.sizeOfImage)) dll=\(image.isDLL)"
++                      + " subsystem=\(image.subsystem) pdb=\(image.pdbPath ?? "?")")
++            } else {
++                print("[sample] \(hex(probe)) is not inside a PE image")
++            }
++        }
++    }
++
+     if nvmeDescriptor >= 0 {
+         close(nvmeDescriptor)
+     }
+@@ -2632,7 +2830,20 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
+     // VMM, where the generic path answers 0 and ignores writes.
+     let dfr0 = readSystemRegister(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1)
+     let pmuVerZero = dfr0 & ~UInt64(0xF << 8)
+-    if pmuVerZero != dfr0 {
++    // V4f research only: an experiment switch, so that "advertise a PMU" can be
++    // tried without touching the default behaviour. Unset means the V4e choice
++    // (PMUVer 0) stands.
++    let forcedPMUVer = ProcessInfo.processInfo.environment["VMM_PMU_VER"]
++        .flatMap { UInt64($0) }
++    if let forcedPMUVer {
++        let wanted = (dfr0 & ~UInt64(0xF << 8)) | ((forcedPMUVer & 0xF) << 8)
++        let result = hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1, wanted)
++        if index == 0 {
++            print("[pmu-exp] forcing ID_AA64DFR0_EL1.PMUVer=\(forcedPMUVer): "
++                  + (result == 0 ? "accepted" : "refused (\(hex32(UInt32(bitPattern: result))))"))
++            print("[pmu-exp] read back \(hex(readSystemRegister(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1)))")
++        }
++    } else if pmuVerZero != dfr0 {
+         check("hv_vcpu_set_sys_reg(ID_AA64DFR0_EL1.PMUVer=0)",
+               hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1, pmuVerZero))
+         if index == 0 {
+@@ -2824,6 +3035,13 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
+                 if control.shouldExit || signalReceived != 0 {
+                     break boot
+                 }
++                // V4f research only: a sample request is a cancellation with the
++                // sampler's flag set. The registers are read here, on the thread
++                // that owns the vCPU, and the guest is resumed untouched.
++                if control.recordSample(index: index, round: control.currentSampleRound(),
++                                        vcpu: vcpu) {
++                    continue
++                }
+                 // kickAllVCpus() also cancels a vCPU that is about to start a
+                 // warm reset: it must not re-enter the guest.
+                 if control.isResetRequested {
+@@ -3350,6 +3568,381 @@ private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) -> RunOutco
+     return .keepRunning
+ }
+ 
++// MARK: - Sampling (V4f research only)
++
++/// Reads a NUL-terminated ASCII string out of guest RAM, for the PDB path in a
++/// PE debug directory. Bounded so a malformed image cannot run away.
++private func guestCString(_ memory: GuestMemory, at gpa: UInt64, limit: Int = 260) -> String {
++    var bytes: [UInt8] = []
++    for offset in 0 ..< limit {
++        guard let byte = memory.pointer(at: gpa + UInt64(offset), length: 1)?
++            .loadUnaligned(as: UInt8.self) else { break }
++        if byte == 0 { break }
++        bytes.append(byte)
++    }
++    return String(decoding: bytes, as: UTF8.self)
++}
++
++/// One PE image found in guest RAM: where it starts, how big it is, and the PDB
++/// name its CodeView debug entry asks a debugger to load.
++private struct GuestImage {
++    var base: UInt64
++    var sizeOfImage: UInt64
++    var pdbPath: String?
++    var isDLL: Bool
++    var subsystem: UInt16
++}
++
++/// Walks down from `address` a page at a time looking for an `MZ` whose `e_lfanew`
++/// really points at a PE32+ header. The boot manager and the boot application
++/// are both loaded as PE images by edk2, so the nearest one below the address is
++/// the image the address belongs to; walking up is what `VMM_SCAN_IMAGE` does.
++/// Validates a PE32+ AArch64 image header at `candidate`. The check is strict on
++/// purpose: guest RAM is full of data, and a lone `MZ` two bytes before an
++/// arbitrary `e_lfanew` must not be reported as an image.
++private func imageAt(_ memory: GuestMemory, _ candidate: UInt64) -> GuestImage? {
++    guard let signature = memory.read16(candidate), signature == 0x5A4D,
++          let lfanew = memory.read32(candidate + 0x3c),
++          lfanew >= 0x40, lfanew < 0x1000 else { return nil }
++    let pe = candidate + UInt64(lfanew)
++    guard let magic = memory.read32(pe), magic == 0x0000_4550,
++          let machine = memory.read16(pe + 4), machine == 0xAA64,
++          let numberOfSections = memory.read16(pe + 6),
++          numberOfSections >= 1, numberOfSections <= 16,
++          let sizeOfOptional = memory.read16(pe + 20), sizeOfOptional >= 112,
++          let characteristics = memory.read16(pe + 22),
++          let optionalMagic = memory.read16(pe + 24), optionalMagic == 0x20B,
++          let sizeOfImage = memory.read32(pe + 24 + 56),
++          let sizeOfHeaders = memory.read32(pe + 24 + 60),
++          let subsystem = memory.read16(pe + 24 + 68),
++          sizeOfImage > 0, sizeOfImage % 4096 == 0,
++          sizeOfHeaders > 0, sizeOfHeaders <= sizeOfImage,
++          let entryPoint = memory.read32(pe + 24 + 16),
++          entryPoint < sizeOfImage else { return nil }
++    // The section table has to fit inside the headers, and every section has to
++    // lie inside the image; either check alone already rejects most coincidences.
++    let sections = pe + 24 + UInt64(sizeOfOptional)
++    for index in 0 ..< Int(numberOfSections) {
++        let section = sections + UInt64(index * 40)
++        guard let virtualSize = memory.read32(section + 8),
++              let virtualAddress = memory.read32(section + 12),
++              let sizeOfRawData = memory.read32(section + 16) else { return nil }
++        guard virtualAddress >= sizeOfHeaders,
++              virtualAddress + max(virtualSize, sizeOfRawData) <= sizeOfImage
++        else { return nil }
++    }
++    var image = GuestImage(base: candidate, sizeOfImage: UInt64(sizeOfImage),
++                           pdbPath: nil,
++                           isDLL: (characteristics & 0x2000) != 0,
++                           subsystem: subsystem)
++    image.pdbPath = codeViewPDBPath(memory, base: candidate, pe: pe)
++    return image
++}
++
++/// The PDB path from the CodeView entry of a PE image's debug directory, if it
++/// has one. RSDS (PDB 7.0) carries a path after a 24 byte header; NB10 (PDB 2.0)
++/// carries one after 16 bytes.
++///
++/// A loaded image in guest RAM is laid out by section RVA — edk2's PE loader
++/// copies each section's raw data to `base + VirtualAddress` — so every RVA in
++/// the headers is resolved against the section table, not against a file offset.
++private func codeViewPDBPath(_ memory: GuestMemory, base: UInt64, pe: UInt64) -> String? {
++    // The data directories follow the fixed part of the optional header: 112
++    // bytes for PE32+ (which is the only format an AArch64 image can use),
++    // regardless of SizeOfOptionalHeader, which also covers the directories.
++    let dataDirectoryStart = pe + 24 + 112
++    let debugEntry = dataDirectoryStart + 6 * 8
++    guard let debugRVA = memory.read32(debugEntry),
++          let debugSize = memory.read32(debugEntry + 4), debugSize > 0,
++          let debugBase = guestAddressOfRVA(memory, base: base, pe: pe, rva: debugRVA)
++    else { return nil }
++    let count = max(Int(min(debugSize, 8 * 28)) / 28, 1)
++    for index in 0 ..< count {
++        let entry = debugBase + UInt64(index * 28)
++        guard let type = memory.read32(entry + 12),
++              let sizeOfData = memory.read32(entry + 16),
++              let rawRVA = memory.read32(entry + 20) else { return nil }
++        guard type == 2, sizeOfData > 0, rawRVA != 0,
++              let payload = guestAddressOfRVA(memory, base: base, pe: pe, rva: rawRVA)
++        else { continue }
++        guard let pointer = memory.pointer(at: payload, length: 4) else { continue }
++        let signature = UInt32(littleEndian: pointer.loadUnaligned(as: UInt32.self))
++        if signature == 0x5344_5352 {          // "RSDS"
++            return guestCString(memory, at: payload + 24)
++        }
++        if signature == 0x3031_424E {          // "NB10"
++            return guestCString(memory, at: payload + 16)
++        }
++    }
++    return nil
++}
++
++/// Maps an RVA of a loaded PE image to its guest physical address, using the
++/// section table: the loader placed section `i` at `base + VirtualAddress`.
++/// `base` is the `MZ` address, which is *not* the PE header address — `e_lfanew`
++/// only says where the header lives inside the image.
++private func guestAddressOfRVA(_ memory: GuestMemory, base: UInt64, pe: UInt64,
++                               rva: UInt32) -> UInt64? {
++    guard let numberOfSections = memory.read16(pe + 6),
++          let sizeOfOptional = memory.read16(pe + 20) else { return nil }
++    let sections = pe + 24 + UInt64(sizeOfOptional)
++    for index in 0 ..< Int(numberOfSections) {
++        let section = sections + UInt64(index * 40)
++        guard let virtualSize = memory.read32(section + 8),
++              let virtualAddress = memory.read32(section + 12),
++              let sizeOfRawData = memory.read32(section + 16) else { return nil }
++        let span = max(virtualSize, sizeOfRawData)
++        if rva >= virtualAddress, rva < virtualAddress &+ span {
++            return base + UInt64(rva)
++        }
++    }
++    return nil
++}
++
++/// Takes one sample round: asks every vCPU out of `hv_vcpu_run`, waits until the
++/// running ones have recorded themselves, and closes the round.
++private func takeSample(round: UInt64, running: Int, timeoutNanos: UInt64) {
++    control.kickAllVCpus()
++    let deadline = monotonicNanos() + timeoutNanos
++    while control.sampleCount(round: round) < running, monotonicNanos() < deadline {
++        usleep(100)
++    }
++    control.endSampleRound()
++}
++
++/// The body of the sampler thread. It waits `startSeconds` first, so that the
++/// window can be put over the stage of interest — the run boots for about 50 s
++/// before the boot application starts, and sampling firmware code would only
++/// bury the interesting samples — and then takes one round every 100 ms for
++/// `seconds`.
++private func runSampler(startSeconds: Double, seconds: Double, running: @escaping () -> Int) {
++    let startDeadline = monotonicNanos() + UInt64(startSeconds * 1e9)
++    while !control.shouldExit, signalReceived == 0, monotonicNanos() < startDeadline {
++        usleep(20_000)
++    }
++    print("[sample] window open at \(String(format: "%.1f", Double(monotonicNanos()) / 1e9)) s")
++    let deadline = monotonicNanos() + UInt64(seconds * 1e9)
++    while !control.shouldExit, signalReceived == 0, monotonicNanos() < deadline {
++        let round = control.beginSampleRound()
++        takeSample(round: round, running: running(), timeoutNanos: 40_000_000)
++        usleep(100_000)
++    }
++    print("[sample] window closed with \(control.allSamples().count) sample(s)")
++    control.markSamplingFinished()
++}
++
++/// Prints the PC and LR frequency tables and the per-image summary.
++private func reportSamples(_ samples: [VCpuSample], memory: GuestMemory) {
++    guard !samples.isEmpty else {
++        print("[sample] no samples collected")
++        return
++    }
++    print("")
++    print("[sample] \(samples.count) samples over \(Set(samples.map(\.round)).count) rounds")
++
++    let images = scanImages(memory)
++    print("[sample] PE images found in guest RAM:")
++    for image in images {
++        print("[sample]   base=\(hex(image.base)) size=\(hex(image.sizeOfImage))"
++              + " dll=\(image.isDLL) subsystem=\(image.subsystem)"
++              + " pdb=\(image.pdbPath ?? "?")")
++    }
++
++    func describe(_ address: UInt64) -> String {
++        guard let found = image(for: address, in: images) else { return "  <not in an image>" }
++        let name = found.pdbPath.map { ($0 as NSString).lastPathComponent } ?? "?"
++        return "  \(name)+\(hex(address - found.base)) base=\(hex(found.base))"
++    }
++
++    func histogram(_ key: (VCpuSample) -> UInt64) -> [(UInt64, Int)] {
++        var counts: [UInt64: Int] = [:]
++        for sample in samples {
++            counts[key(sample), default: 0] += 1
++        }
++        return counts.sorted { $0.value > $1.value }
++    }
++
++    print("[sample] PC histogram (top 20):")
++    for (pc, count) in histogram(\.pc).prefix(20) {
++        print(String(format: "[sample]   %@  %6d  %5.1f%%%@",
++                     hex(pc), count, 100.0 * Double(count) / Double(samples.count),
++                     describe(pc)))
++    }
++
++    print("[sample] LR histogram (top 20):")
++    for (lr, count) in histogram(\.lr).prefix(20) {
++        print(String(format: "[sample]   %@  %6d%@", hex(lr), count, describe(lr)))
++    }
++
++    print("[sample] per-vCPU:")
++    for index in Set(samples.map(\.index)).sorted() {
++        let mine = samples.filter { $0.index == index }
++        guard let first = mine.first else { continue }
++        let pcs = Set(mine.map(\.pc))
++        print("[sample]   vCPU \(index): \(mine.count) samples, \(pcs.count) distinct PC,"
++              + " cpsr=\(hex(first.cpsr)) sp=\(hex(first.sp))"
++              + " elr=\(hex(first.elr)) spsr=\(hex(first.spsr)) vbar=\(hex(first.vbar))"
++              + " esr=\(hex(first.esr))")
++    }
++
++    // The timer fields are the ones that decide hypothesis (a): ISTATUS set with
++    // IMASK clear and PPI 27 still pending means the interrupt was never taken.
++    print("[sample] timer and GIC state (first 3, then every 50th):")
++    for (position, sample) in samples.enumerated() where position < 3 || position % 50 == 0 {
++        let remaining = Int64(bitPattern: sample.cntvCval &- sample.counter)
++        print("[sample]   r\(sample.round) v\(sample.index) pc=\(hex(sample.pc))"
++              + " elr=\(hex(sample.elr))"
++              + " ctl=\(hex(sample.cntvCtl))"
++              + " (en=\((sample.cntvCtl >> 0) & 1) imask=\((sample.cntvCtl >> 1) & 1)"
++              + " istatus=\((sample.cntvCtl >> 2) & 1))"
++              + " cval=\(hex(sample.cntvCval)) now=\(hex(sample.counter))"
++              + " delta=\(remaining)"
++              + " gicr_pend=\(hex(sample.gicrPending))"
++              + " ppi27_pend=\((sample.gicrPending >> 27) & 1)"
++              + " act=\(hex(sample.gicrActive)) en=\(hex(sample.gicrEnabled))"
++              + " prio=\(hex(sample.gicrPriority)) pmr=\(hex(sample.iccPmr))"
++              + " esr=\(hex(sample.esr)) spsr=\(hex(sample.spsr))")
++    }
++
++    print("[sample] per-image summary:")
++    var byImage: [UInt64: Int] = [:]
++    for sample in samples {
++        // PCs outside every image are counted separately under base 0.
++        byImage[image(for: sample.pc, in: images)?.base ?? 0, default: 0] += 1
++    }
++    for (base, count) in byImage.sorted(by: { $0.value > $1.value }) {
++        guard base != 0, let found = images.first(where: { $0.base == base }) else {
++            print("[sample]   <no image>  \(count) sample(s)")
++            continue
++        }
++        print("[sample]   base=\(hex(base)) size=\(hex(found.sizeOfImage))"
++              + " dll=\(found.isDLL) subsystem=\(found.subsystem)"
++              + " pdb=\(found.pdbPath ?? "?")  \(count) sample(s)")
++    }
++}
++
++/// Dumps the words around a PC and hands them to llvm-objdump when it is on PATH,
++/// so that the loop the guest is in can be read as instructions rather than as
++/// hex. The words are always printed, because the parent run must not depend on
++/// a tool being installed.
++private func dumpCode(_ memory: GuestMemory, around pc: UInt64, before: Int = 64,
++                      after: Int = 128) {
++    let start = pc &- UInt64(before)
++    guard let pointer = memory.pointer(at: start, length: before + after) else {
++        print("[sample] \(hex(pc)) is outside guest RAM")
++        return
++    }
++    var words: [UInt32] = []
++    for offset in stride(from: 0, to: before + after, by: 4) {
++        words.append(pointer.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
++    }
++    var hexLine = ""
++    for (index, word) in words.enumerated() {
++        if index % 4 == 0, index > 0 { hexLine += "\n[sample]   " }
++        hexLine += String(format: "%08x ", word)
++    }
++    print("[sample] words around \(hex(pc)) (\(hex(start))..\(hex(start + UInt64(words.count * 4)))):")
++    print("[sample]   " + hexLine)
++
++    // A tiny ELF wrapper around the words, so llvm-objdump can disassemble them
++    // without a symbol table or a real section layout.
++    let data = words.withUnsafeBufferPointer { Data(buffer: $0) }
++    var elf = Data()
++    func append16(_ value: UInt16) { withUnsafeBytes(of: value) { elf.append(contentsOf: $0) } }
++    func append32(_ value: UInt32) { withUnsafeBytes(of: value) { elf.append(contentsOf: $0) } }
++    func append64(_ value: UInt64) { withUnsafeBytes(of: value) { elf.append(contentsOf: $0) } }
++    elf.append(contentsOf: [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0])
++    for _ in 0 ..< 8 { elf.append(0) }
++    append16(1)                      // ET_REL
++    append16(183)                    // EM_AARCH64
++    append32(1)
++    append64(start)                  // e_entry: the dump's start address
++    append64(0)
++    append64(0)                      // e_shoff, patched below
++    append32(0)
++    append16(64)
++    append16(0)
++    append16(0)
++    append16(64)
++    append16(3)
++    append16(2)
++    let textOffset = UInt64(elf.count)
++    elf.append(data)
++    let shstr = Data([0, 0x2e, 0x74, 0x65, 0x78, 0x74, 0, 0x2e, 0x73, 0x68, 0x73, 0x74, 0x72,
++                      0x74, 0x61, 0x62, 0])
++    let shstrOffset = UInt64(elf.count)
++    elf.append(shstr)
++    let shOffset = UInt64(elf.count)
++    // Null section.
++    for _ in 0 ..< 64 { elf.append(0) }
++    // .text
++    append32(1); append32(1); append64(6); append64(start)
++    append64(textOffset); append64(UInt64(data.count))
++    append32(0); append32(0); append64(4); append64(0)
++    // .shstrtab
++    append32(7); append32(3); append64(0); append64(0)
++    append64(shstrOffset); append64(UInt64(shstr.count))
++    append32(0); append32(0); append64(1); append64(0)
++    // Patch e_shoff and e_shnum.
++    elf.withUnsafeMutableBytes { raw in
++        raw.storeBytes(of: shOffset, toByteOffset: 40, as: UInt64.self)
++    }
++    let path = "/tmp/v4f-sample-\(hex(pc)).elf"
++    do {
++        try elf.write(to: URL(fileURLWithPath: path))
++    } catch {
++        print("[sample] could not write \(path): \(error)")
++        return
++    }
++    let process = Process()
++    process.executableURL = URL(fileURLWithPath:
++        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain"
++        + "/usr/bin/llvm-objdump")
++    process.arguments = ["-d", "--triple=aarch64", path]
++    let pipe = Pipe()
++    process.standardOutput = pipe
++    process.standardError = FileHandle.nullDevice
++    do {
++        try process.run()
++        let output = pipe.fileHandleForReading.readDataToEndOfFile()
++        process.waitUntilExit()
++        if let text = String(data: output, encoding: .utf8) {
++            for line in text.split(separator: "\n") where line.contains("0:") || line.contains(":") {
++                print("[disasm] \(line)")
++            }
++        }
++    } catch {
++        print("[sample] llvm-objdump failed: \(error)")
++    }
++}
++
++/// Every PE32+ AArch64 image in guest RAM, found by walking the region page by
++/// page. Sorted by base. A table printed once is easier to check than an
++/// attribution per histogram row, and it shows whether the hot PC landed in the
++/// image that was expected.
++private func scanImages(_ memory: GuestMemory) -> [GuestImage] {
++    var images: [GuestImage] = []
++    let page: UInt64 = 4096
++    var candidate = memory.base
++    let end = memory.base + UInt64(memory.size)
++    while candidate + page <= end {
++        if let image = imageAt(memory, candidate) {
++            images.append(image)
++            // Skip the image body: two images never share a page, and the body
++            // is full of data that would otherwise be rescanned.
++            candidate += max(image.sizeOfImage, page)
++            continue
++        }
++        candidate += page
++    }
++    return images
++}
++
++/// The image whose range holds `address`, from a pre-scanned table.
++private func image(for address: UInt64, in images: [GuestImage]) -> GuestImage? {
++    images.first { address >= $0.base && address < $0.base + $0.sizeOfImage }
++}
++
+ // MARK: - Entry point
+ 
+ main()
