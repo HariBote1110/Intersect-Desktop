@@ -65,6 +65,71 @@ struct WarmResetTests {
         #expect(tree < flash)
     }
 
+    // MARK: - The barrier every vCPU has to reach
+
+    @Test("The barrier is met once every vCPU has arrived")
+    func barrierNeedsEveryVCpu() {
+        var barrier = ResetBarrier(vcpuCount: 2)
+        #expect(barrier.outcome == .waiting)
+        barrier.join(0)
+        #expect(barrier.outcome == .waiting)
+        barrier.join(1)
+        #expect(barrier.outcome == .satisfied)
+    }
+
+    @Test("A vCPU counts once per reset, however often it arrives")
+    func barrierCountsEachVCpuOnce() {
+        var barrier = ResetBarrier(vcpuCount: 2)
+        barrier.join(0)
+        barrier.join(0)
+        #expect(barrier.outcome == .waiting)
+        barrier.join(1)
+        barrier.join(1)
+        #expect(barrier.outcome == .satisfied)
+    }
+
+    @Test("Every reset asks for every vCPU again")
+    func barrierStartsEachResetEmpty() {
+        var barrier = ResetBarrier(vcpuCount: 2)
+        barrier.join(0)
+        barrier.join(1)
+        #expect(barrier.outcome == .satisfied)
+        barrier.beginReset()
+        #expect(barrier.outcome == .waiting)
+        barrier.join(1)
+        #expect(barrier.outcome == .waiting)
+        barrier.join(0)
+        #expect(barrier.outcome == .satisfied)
+    }
+
+    @Test("A vCPU that stopped for good breaks the barrier instead of leaving it waiting")
+    func failedVCpuBreaksTheBarrier() {
+        var barrier = ResetBarrier(vcpuCount: 2)
+        barrier.join(0)
+        barrier.fail(1)
+        // Waiting for a vCPU that will never arrive would leave the
+        // orchestrator polling for ever; the machine stops as a failure.
+        #expect(barrier.outcome == .failed)
+        barrier.join(1)
+        #expect(barrier.outcome == .failed)
+    }
+
+    @Test("A failure outlives the reset it happened in")
+    func failureOutlivesTheReset() {
+        var barrier = ResetBarrier(vcpuCount: 2)
+        barrier.fail(1)
+        barrier.beginReset()
+        #expect(barrier.outcome == .failed)
+    }
+
+    @Test("A one vCPU machine is satisfied by its only vCPU")
+    func singleVCpuBarrier() {
+        var barrier = ResetBarrier(vcpuCount: 1)
+        #expect(barrier.outcome == .waiting)
+        barrier.join(0)
+        #expect(barrier.outcome == .satisfied)
+    }
+
     // MARK: - The reset loop guard
 
     private let second: UInt64 = 1_000_000_000
