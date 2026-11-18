@@ -64,6 +64,68 @@ public enum WarmReset {
     ]
 }
 
+/// How far the barrier of a warm reset has got.
+public enum ResetBarrierOutcome: Sendable, Equatable {
+    /// At least one vCPU has not arrived yet.
+    case waiting
+    /// Every vCPU has arrived; the machine may be put back.
+    case satisfied
+    /// A vCPU stopped for good, so the rest can never arrive. The machine stops
+    /// as a failure rather than waiting for a thread that is gone.
+    case failed
+}
+
+/// The count of vCPUs that have reached the barrier of a warm reset.
+///
+/// `main.swift` owns the threads and the lock around the state; this is only
+/// the arithmetic, so the case the review found — a vCPU that died before a
+/// reset leaves the barrier waiting for ever — can be held still in a test.
+///
+/// One reset period runs from `beginReset()` to the next `beginReset()`; a vCPU
+/// counts once per period, so a thread that arrives twice (once on the way out
+/// of `hv_vcpu_run` and once from `CPU_OFF`) cannot fake a second arrival.
+public struct ResetBarrier: Sendable {
+    /// How many vCPUs the machine has.
+    public let vcpuCount: Int
+    /// The vCPUs that have arrived in the current period.
+    private var arrivals: Set<Int>
+    /// The vCPUs that stopped for good. Kept across resets: once a machine has
+    /// lost a vCPU it cannot be brought back by a reset.
+    private var failed: Set<Int>
+
+    public init(vcpuCount: Int) {
+        precondition(vcpuCount >= 1, "a barrier needs at least one vCPU")
+        self.vcpuCount = vcpuCount
+        self.arrivals = []
+        self.failed = []
+    }
+
+    /// Whether the reset in progress can go ahead.
+    public var outcome: ResetBarrierOutcome {
+        if !failed.isEmpty { return .failed }
+        return arrivals.count >= vcpuCount ? .satisfied : .waiting
+    }
+
+    /// Starts a new reset period. The failures stay: a lost vCPU is not
+    /// recovered by a reset.
+    public mutating func beginReset() {
+        arrivals.removeAll(keepingCapacity: true)
+    }
+
+    /// Records that vCPU `index` reached the barrier.
+    public mutating func join(_ index: Int) {
+        precondition(index >= 0 && index < vcpuCount, "vCPU \(index) is not part of this machine")
+        arrivals.insert(index)
+    }
+
+    /// Records that vCPU `index` stopped for good. The barrier never becomes
+    /// satisfied again, so the orchestrator stops instead of polling.
+    public mutating func fail(_ index: Int) {
+        precondition(index >= 0 && index < vcpuCount, "vCPU \(index) is not part of this machine")
+        failed.insert(index)
+    }
+}
+
 /// Stops a reset loop: a firmware that asks for SYSTEM_RESET again and again
 /// without ever getting anywhere would otherwise restart the machine for ever.
 ///

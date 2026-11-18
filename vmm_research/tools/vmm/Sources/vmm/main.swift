@@ -343,8 +343,11 @@ private final class Control: @unchecked Sendable {
     /// V4e: a warm reset is being coordinated. Set by `requestReset()`, cleared
     /// by `finishReset()` once the machine has been put back.
     private var resetRequested = false
-    /// How many vCPUs have reached the barrier of the reset in progress.
-    private var resetArrivals = 0
+    /// Which vCPUs have reached the barrier of the reset in progress, and which
+    /// have stopped for good. The decisions live in `ResetBarrier`, so that the
+    /// case a reset can never complete is a tested one rather than a loop that
+    /// happens not to hang.
+    private var resetBarrier = ResetBarrier(vcpuCount: 1)
     /// Bumped by every `requestReset()`. A barrier belongs to one epoch, so a
     /// reset asked for while a vCPU is still leaving the previous barrier gets
     /// its own count of arrivals instead of reusing the old one.
@@ -364,6 +367,7 @@ private final class Control: @unchecked Sendable {
         mutex.withLock {
             precondition(cpuCount >= 1)
             slots = (0 ..< cpuCount).map { _ in Slot() }
+            resetBarrier = ResetBarrier(vcpuCount: cpuCount)
         }
     }
 
@@ -440,7 +444,7 @@ private final class Control: @unchecked Sendable {
             guard !exitRequested, !resetRequested else { return false }
             resetRequested = true
             resetEpoch += 1
-            resetArrivals = 0
+            resetBarrier.beginReset()
             condition.broadcast()
             return true
         }
@@ -449,11 +453,21 @@ private final class Control: @unchecked Sendable {
         return true
     }
 
-    /// Whether every vCPU has reached the barrier of the reset in progress.
-    /// The orchestrator polls this, so that a signal can still end the run while
-    /// it waits: a vCPU that sees the signal leaves without joining the barrier.
-    var resetBarrierSatisfied: Bool {
-        mutex.withLock { resetArrivals >= slots.count }
+    /// Whether the barrier of the reset in progress has been met. The
+    /// orchestrator polls this, so that a signal can still end the run while it
+    /// waits: a vCPU that sees the signal leaves without joining the barrier.
+    var resetBarrierOutcome: ResetBarrierOutcome {
+        mutex.withLock { resetBarrier.outcome }
+    }
+
+    /// Records that vCPU `index` stopped for good. A reset barrier that was
+    /// waiting for it can never be met, so the orchestrator stops the machine
+    /// as a failure instead of polling for a thread that is gone.
+    func noteVCpuFailure(_ index: Int) {
+        mutex.withLock {
+            resetBarrier.fail(index)
+            condition.broadcast()
+        }
     }
 
     /// Called by a vCPU thread: joins the barrier of the reset in progress and
@@ -467,7 +481,7 @@ private final class Control: @unchecked Sendable {
             let epoch = resetEpoch
             if slots[index].joinedResetEpoch != epoch {
                 slots[index].joinedResetEpoch = epoch
-                resetArrivals += 1
+                resetBarrier.join(index)
                 condition.broadcast()
             }
             while !exitRequested, resetRequested, slots[index].joinedResetEpoch == resetEpoch {
@@ -495,7 +509,7 @@ private final class Control: @unchecked Sendable {
     func finishReset() {
         mutex.withLock {
             resetRequested = false
-            resetArrivals = 0
+            resetBarrier.beginReset()
             condition.broadcast()
         }
     }
@@ -700,7 +714,9 @@ private struct Options {
     var kernelPath: String?
     var initrdPath: String?
     var append: String = "console=ttyAMA0 earlycon=pl011,0x9000000"
-    var memoryMiB: UInt64 = 1024
+    /// Guest RAM in MiB. 4 GiB is the smallest machine Windows 11 will install
+    /// on; Linux and edk2 boot fine with less, so `--memory-mib` still lowers it.
+    var memoryMiB: UInt64 = 4096
     var diskPath: String?
     var diskReadOnly = false
     var traceMMIOStats = false
@@ -743,7 +759,8 @@ private func printUsage() {
       --firmware <code.fd> boot an edk2 build (QEMU virt) from a read/execute mapping at 0
       --vars <file>        UEFI variable store for --firmware; created as 768 KiB of 0xFF
                            when it does not exist (required with --firmware)
-      --memory-mib <n>     guest RAM in MiB (default: 1024)
+      --memory-mib <n>     guest RAM in MiB (default: 4096, the Windows 11 minimum;
+                           Linux and edk2 also boot with less)
       --disk <file>        raw disk image exposed as a virtio-blk device (/dev/vda)
       --disk-readonly      open the disk image read only (sets VIRTIO_BLK_F_RO)
       --cpus <n>           number of vCPUs, 1...8 (default: 1); CPU_ON brings up the rest
@@ -2323,8 +2340,15 @@ private func main() {
             let code = runVirtualCPU(index: index, entryPC: entryPC,
                                      dtbAddress: dtbEntryAddress, devices: devices)
             control.recordExit(index: index, code: code)
-            // A vCPU that stops on its own (SYSTEM_OFF, a fatal fault) takes the
+            // A vCPU that stopped on its own (SYSTEM_OFF, a fatal fault) takes the
             // whole machine down; the others leave hv_vcpu_run through the kick.
+            //
+            // A failure is also recorded against the reset barrier: a reset that
+            // another vCPU asks for before the exit request is seen must not wait
+            // for a thread that is gone.
+            if code != 0 {
+                control.noteVCpuFailure(index)
+            }
             control.requestExit()
         }
         vcpuThreads.append(thread)
@@ -2340,10 +2364,18 @@ private func main() {
     // every vCPU leaves hv_vcpu_run; the loop then waits for the last arrival,
     // puts the machine back on this thread and releases the barrier.
     //
-    // The reset still runs under `dataAbortLock`: no vCPU is in a data abort at
-    // that point, but the stdin thread keeps calling into the PL011, and taking
-    // the same lock keeps the "one caller at a time" rule of the device models
-    // intact whichever callback gains a thread of its own later.
+    // The reset still runs under `dataAbortLock`, even though no vCPU is in a
+    // data abort at that point: it keeps the reset single-caller against the
+    // data-abort path, as the device models require.
+    //
+    // It does *not* serialise the stdin thread: `pl011.receive` takes only the
+    // PL011's own lock, so a keystroke can land in the middle of the reset. What
+    // makes that harmless is the order, not the lock. The GIC is reset first and
+    // every step after it only settles state inside one device model, so the
+    // line a late `receive` asserts is tracked by the PL011 itself and reaches a
+    // GIC that is already fresh; the byte is either kept as input for the new
+    // boot or dropped by `PL011.reset()` when that step comes after it. Neither
+    // case can leave a device or RAM in a half-reset state.
     let started = monotonicNanos()
     var resetGuard = WarmResetLoopGuard()
     var resetCount = 0
@@ -2363,7 +2395,20 @@ private func main() {
             // the devices or the GIC while they are being put back. The wait is
             // polled rather than a condition wait: a vCPU that stops for the
             // signal never arrives, and the run has to be able to end.
-            while !control.resetBarrierSatisfied {
+            //
+            // A vCPU that stopped for good can never arrive either. Waiting for
+            // it would spin here for ever, so that case ends the run as a
+            // failure — the same rule as any other vCPU failure: one vCPU
+            // stopping takes the whole machine down.
+            while true {
+                let outcome = control.resetBarrierOutcome
+                if outcome == .failed {
+                    print("[v4e] warm reset abandoned: a vCPU stopped for good before the"
+                          + " barrier, so the machine cannot be put back")
+                    control.setExitCode(1)
+                    break orchestrate
+                }
+                if outcome == .satisfied { break }
                 if control.shouldExit || signalReceived != 0 {
                     break orchestrate
                 }
