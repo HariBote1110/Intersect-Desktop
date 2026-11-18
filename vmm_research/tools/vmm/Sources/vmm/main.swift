@@ -285,6 +285,12 @@ private final class MMIOStatistics: @unchecked Sendable {
     func distinctAddresses() -> Int {
         mutex.withLock { entries.count }
     }
+
+    /// V4e: drops every counter at a warm-reset boundary, so the end-of-run
+    /// summary describes the boot that is running, not the sum of all of them.
+    func clear() {
+        mutex.withLock { entries.removeAll(keepingCapacity: true) }
+    }
 }
 
 /// Where a vCPU is in the PSCI state machine: parked until CPU_ON, asked to
@@ -293,6 +299,14 @@ private enum VCpuPhase {
     case off
     case onPending
     case on
+}
+
+/// Why an OFF vCPU stopped waiting: the machine starts it, stops, or begins a
+/// warm reset and needs it at the barrier.
+private enum ParkOutcome {
+    case start(entry: UInt64, context: UInt64)
+    case reset
+    case exit
 }
 
 /// State shared between the orchestrator, the stdin thread and the vCPU threads.
@@ -317,12 +331,24 @@ private final class Control: @unchecked Sendable {
         var lastFAR: UInt64 = 0
         var lastIPA: UInt64 = 0
         var exitCode: Int32 = 0
+        /// The warm-reset barrier this vCPU has already joined, so that a vCPU
+        /// which is still leaving one barrier cannot be counted twice for it.
+        var joinedResetEpoch = 0
     }
 
     private var slots = [Slot()]
     private var exitRequested = false
     private var inputPending = false
     private var exitCode: Int32 = 0
+    /// V4e: a warm reset is being coordinated. Set by `requestReset()`, cleared
+    /// by `finishReset()` once the machine has been put back.
+    private var resetRequested = false
+    /// How many vCPUs have reached the barrier of the reset in progress.
+    private var resetArrivals = 0
+    /// Bumped by every `requestReset()`. A barrier belongs to one epoch, so a
+    /// reset asked for while a vCPU is still leaving the previous barrier gets
+    /// its own count of arrivals instead of reusing the old one.
+    private var resetEpoch = 0
 
     private var loggedVTimer = false
     private var loggedUnknownMMIO = false
@@ -381,16 +407,96 @@ private final class Control: @unchecked Sendable {
         }
     }
 
-    /// Parks the calling thread until CPU_ON names vCPU `index`. Returns the
-    /// start PC and context, or nil when the VMM is stopping. The phase moves
-    /// to ON_PENDING on entry and to ON once the vCPU has its registers.
-    func waitForStart(_ index: Int) -> (entry: UInt64, context: UInt64)? {
+    /// Parks the calling thread until CPU_ON names vCPU `index`. The phase
+    /// moves to ON_PENDING on entry and to ON once the vCPU has its registers.
+    func waitForStart(_ index: Int) -> ParkOutcome {
         mutex.withLock {
-            while slots[index].phase == .off, !exitRequested {
+            while slots[index].phase == .off, !exitRequested, !resetRequested {
                 condition.wait(mutex)
             }
-            guard !exitRequested, slots[index].phase == .onPending else { return nil }
-            return (slots[index].startPC, slots[index].context)
+            if exitRequested { return .exit }
+            if resetRequested { return .reset }
+            guard slots[index].phase == .onPending else { return .exit }
+            return .start(entry: slots[index].startPC, context: slots[index].context)
+        }
+    }
+
+    // MARK: Warm reset (V4e)
+
+    /// True while a warm reset is being coordinated. A vCPU that sees it must
+    /// leave `hv_vcpu_run` and go to the barrier instead of re-entering the
+    /// guest, so that no vCPU is running while the machine is put back.
+    var isResetRequested: Bool {
+        mutex.withLock { resetRequested }
+    }
+
+    /// Called by the vCPU that took PSCI SYSTEM_RESET. Every thread is woken so
+    /// that the parked ones return to the barrier as well. Returns false when a
+    /// reset is already in progress or the machine is stopping, in which case
+    /// the caller has nothing left to do but leave.
+    @discardableResult
+    func requestReset() -> Bool {
+        let accepted = mutex.withLock { () -> Bool in
+            guard !exitRequested, !resetRequested else { return false }
+            resetRequested = true
+            resetEpoch += 1
+            resetArrivals = 0
+            condition.broadcast()
+            return true
+        }
+        guard accepted else { return false }
+        kickAllVCpus()
+        return true
+    }
+
+    /// Whether every vCPU has reached the barrier of the reset in progress.
+    /// The orchestrator polls this, so that a signal can still end the run while
+    /// it waits: a vCPU that sees the signal leaves without joining the barrier.
+    var resetBarrierSatisfied: Bool {
+        mutex.withLock { resetArrivals >= slots.count }
+    }
+
+    /// Called by a vCPU thread: joins the barrier of the reset in progress and
+    /// waits there until the orchestrator has put the machine back. Returns
+    /// false when the thread should end instead of restarting.
+    ///
+    /// A vCPU counts once per epoch, and returns as soon as a *new* reset takes
+    /// over (the caller then simply joins that barrier too).
+    func awaitResetBarrier(_ index: Int) -> Bool {
+        mutex.withLock {
+            let epoch = resetEpoch
+            if slots[index].joinedResetEpoch != epoch {
+                slots[index].joinedResetEpoch = epoch
+                resetArrivals += 1
+                condition.broadcast()
+            }
+            while !exitRequested, resetRequested, slots[index].joinedResetEpoch == resetEpoch {
+                condition.wait(mutex)
+            }
+            return !exitRequested
+        }
+    }
+
+    /// Warm reset: every vCPU goes back to OFF, so the guest brings the
+    /// secondaries up with PSCI CPU_ON, exactly as it does on a cold boot. The
+    /// boot vCPU marks itself running again.
+    func resetPhases() {
+        mutex.withLock {
+            for index in slots.indices {
+                slots[index].phase = .off
+                slots[index].startPC = 0
+                slots[index].context = 0
+            }
+        }
+    }
+
+    /// Releases the barrier: the vCPUs re-initialise their registers and run
+    /// again, or end when the machine is stopping.
+    func finishReset() {
+        mutex.withLock {
+            resetRequested = false
+            resetArrivals = 0
+            condition.broadcast()
         }
     }
 
@@ -604,6 +710,9 @@ private struct Options {
     var cpuCount = 1
     /// `--no-acpi`: firmware mode without fw_cfg, ACPI or the MSI frame (V3).
     var noACPI = false
+    /// `--no-reboot`: a PSCI SYSTEM_RESET stops the VMM instead of rebooting
+    /// the machine in place (V4e).
+    var noReboot = false
     /// `--trace-fw-cfg`: log every fw_cfg select, data access and DMA request.
     var traceFwCfg = false
     /// `--screenshot <path.png>`: write the ramfb frame here at exit and on SIGUSR1.
@@ -622,10 +731,11 @@ private func printUsage() {
     let text = """
     usage: v2 --kernel <Image> [--initrd <file>] [--append <bootargs>] [--memory-mib <n>]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--cpus <n>]
+              [--no-reboot]
            v2 --firmware <code.fd> --vars <file> [--memory-mib <n>] [--no-acpi]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
-              [--usb-cdrom <iso>] [--usb-input]
+              [--usb-cdrom <iso>] [--usb-input] [--no-reboot]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -639,6 +749,8 @@ private func printUsage() {
       --cpus <n>           number of vCPUs, 1...8 (default: 1); CPU_ON brings up the rest
       --no-acpi            firmware mode without fw_cfg, ACPI tables or the MSI frame,
                            i.e. the V3 device-tree only boot
+      --no-reboot          stop the VMM when the guest asks for PSCI SYSTEM_RESET,
+                           instead of resetting the machine and booting again
       --screenshot <path>  write the ramfb frame as a PNG to this path when the VMM
                            stops and whenever SIGUSR1 arrives (firmware mode)
       --nvme <file>        raw image exposed as an NVMe namespace (/dev/nvme0n1) in
@@ -704,6 +816,8 @@ private func parseOptions() -> Options {
             options.diskReadOnly = true
         case "--no-acpi":
             options.noACPI = true
+        case "--no-reboot":
+            options.noReboot = true
         case "--screenshot":
             options.screenshotPath = value()
         case "--nvme":
@@ -796,6 +910,11 @@ nonisolated(unsafe) private var firmwareBootMode = false
 nonisolated(unsafe) private var fwCfgBootMode = false
 /// Size of the GIC MSI region as HVF reports it, for the data-abort diagnostics.
 nonisolated(unsafe) private var msiRegionSizeValue: UInt64 = 0
+
+/// V4e: whether a PSCI SYSTEM_RESET reboots the machine in place. `--no-reboot`
+/// turns that off and keeps the V3 behaviour, where the reset ends the VMM (CI
+/// relies on it to tell "the guest asked for a reset" from "the guest crashed").
+nonisolated(unsafe) private var rebootOnReset = true
 
 /// `--trace-fw-cfg`: log every fw_cfg select, data access, DMA request and the
 /// completion word the device wrote back. Off by default; it is the only way to
@@ -1179,6 +1298,11 @@ private struct Devices: @unchecked Sendable {
     let usbController: XHCIController?
     let usbKeyboard: USBKeyboard?
     let usbTablet: USBTablet?
+    /// V4e. The models that only a warm reset has to reach: the handlers do not
+    /// look at them, but the reset walks every device the guest can see.
+    let ramFB: RamFB?
+    let virtioPCI: VirtioPCIDevice?
+    let nvme: NVMeController?
 }
 
 // MARK: - Register helpers
@@ -1254,6 +1378,9 @@ private enum RunOutcome {
     case keepRunning
     /// PSCI CPU_OFF: the vCPU stops and waits for the next CPU_ON.
     case park
+    /// PSCI SYSTEM_RESET: the vCPU leaves the run loop and waits at the reset
+    /// barrier (V4e).
+    case reset
     /// The machine stops for good.
     case stop
 }
@@ -1307,6 +1434,130 @@ private func printMMIOStatistics() {
     }
 }
 
+// MARK: - Warm reset (V4e)
+
+/// The images a boot loader places in RAM, kept for the next boot. The device
+/// tree is always present; the kernel and the initrd only in `--kernel` mode.
+private struct BootImages {
+    let deviceTree: [UInt8]
+    let dtbAddress: UInt64
+    let kernel: Data?
+    let kernelAddress: UInt64?
+    let initrd: Data?
+    let initrdAddress: UInt64?
+}
+
+/// Puts the machine back for a warm reboot. Called by the orchestrator while
+/// every vCPU waits at the reset barrier, so no device is in use.
+///
+/// The reset is not a reconstruction of the machine: the RAM, the code flash,
+/// the disk and the variable store keep their contents, and the vCPUs keep
+/// their HVF identity. What goes back to its power-on state is everything the
+/// guest can observe *apart* from those: the GIC, each device model's
+/// registers, the frame buffer configuration and the counters.
+///
+/// The order is `WarmReset.steps` (VMMCore), which `swift test` holds still:
+/// the GIC first so that a line a device lowers late meets a fresh controller,
+/// the boot images next while nothing can touch RAM, the flash before its
+/// direct map, and the counters last.
+///
+/// The RAM itself is deliberately not cleared: a guest that has booted before
+/// leaves whatever it likes behind, and the firmware and the kernel both
+/// initialise what they need. The pieces a boot loader puts in RAM are another
+/// matter — they have to be put back exactly as a boot loader would.
+private func performWarmReset(devices: Devices, images: BootImages) {
+    for step in WarmReset.steps {
+        switch step {
+        case .gic:
+            check("hv_gic_reset", hv_gic_reset())
+
+        case .deviceTree:
+            // The firmware looks for the device tree at the start of RAM, and
+            // the previous boot may well have written over it.
+            //
+            // A directly booted Linux gets its DTB in x0, so no copy is needed
+            // for it — but its Image and initrd are in RAM too, and the boot
+            // that just ended freed the Image's init sections and reused the
+            // memory. A boot loader would write them out again, so this does
+            // the same; otherwise the reset vector holds the previous boot's
+            // leftovers and the first fetch faults.
+            _ = images.deviceTree.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress, bytes.count > 0,
+                      let destination = devices.memory.pointer(at: images.dtbAddress,
+                                                             length: bytes.count) else { return }
+                memcpy(destination, base, bytes.count)
+            }
+            if let kernel = images.kernel, let address = images.kernelAddress {
+                _ = kernel.withUnsafeBytes { bytes in
+                    guard let base = bytes.baseAddress, bytes.count > 0,
+                          let destination = devices.memory.pointer(at: address,
+                                                                  length: bytes.count) else { return }
+                    memcpy(destination, base, bytes.count)
+                }
+                if let destination = devices.memory.pointer(at: address, length: kernel.count) {
+                    sys_icache_invalidate(destination, kernel.count)
+                }
+            }
+            if let initrd = images.initrd, let address = images.initrdAddress {
+                _ = initrd.withUnsafeBytes { bytes in
+                    guard let base = bytes.baseAddress, bytes.count > 0,
+                          let destination = devices.memory.pointer(at: address,
+                                                                  length: bytes.count) else { return }
+                    memcpy(destination, base, bytes.count)
+                }
+            }
+
+        case .pl011:
+            devices.pl011.reset()
+
+        case .rtc:
+            devices.rtc?.reset()
+
+        case .fwCfg:
+            devices.fwCfg?.reset()
+            // The frame buffer record goes back to "not configured", and the
+            // item the firmware filled in is zeroed so that the next boot's
+            // QemuRamfbDxe sets it up again from scratch.
+            devices.fwCfg?.clearFile("etc/ramfb")
+
+        case .ramFB:
+            devices.ramFB?.reset()
+
+        case .pciHost:
+            devices.pci.reset()
+
+        case .virtioBlock:
+            devices.virtioPCI?.reset()
+
+        case .nvme:
+            devices.nvme?.reset()
+
+        case .xhci:
+            // One pass through HCRST: the controller's runtime registers stay
+            // as the specification requires, and every attached USB device is
+            // reset with it.
+            devices.usbController?.reset()
+            // The devices are reachable outside the controller too; resetting
+            // them again is harmless and covers a controller that is absent
+            // from a future configuration.
+            devices.usbKeyboard?.reset()
+            devices.usbTablet?.reset()
+
+        case .varsFlash:
+            devices.flash?.reset()
+
+        case .varsMapping:
+            // CFIFlash.reset() has forced read-array mode, so the bank can be
+            // mapped read-only again; the mapping re-reads the mode itself and
+            // does not trust the notification.
+            varsFlashMapping?.install()
+
+        case .statistics:
+            mmioStatistics.clear()
+        }
+    }
+}
+
 // MARK: - Main
 
 private func main() {
@@ -1346,6 +1597,7 @@ private func main() {
         }
     }
     firmwareBootMode = firmwareMode
+    rebootOnReset = !options.noReboot
     // fw_cfg, the ACPI/SMBIOS tables and the MSI frame all arrive together: with
     // `--no-acpi` the machine is the V3 one, which the guest boots from the DT.
     let acpiEnabled = firmwareMode && !options.noACPI
@@ -1826,6 +2078,9 @@ private func main() {
 
     // -- 6c. fw_cfg (V4a): ACPI and SMBIOS tables -------------------------
     var fwCfg: FwCfg?
+    /// V4e. Kept outside the fw_cfg scope so that a warm reset can release the
+    /// frame buffer even though the exception handlers never look at it.
+    var ramFB: RamFB?
     if acpiEnabled {
         let device = FwCfg(memory: memory)
 
@@ -1880,11 +2135,14 @@ private func main() {
         print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
         screenshot.configure(ramfb: ramfb, path: options.screenshotPath)
 
+        ramFB = ramfb
         fwCfg = device
     }
 
     // -- 6d. NVMe (V4c): a second disk on MSI-X ---------------------------
     var nvmeDescriptor: Int32 = -1
+    /// V4e: kept so that a warm reset can reach the controller's queues.
+    var nvmeController: NVMeController?
     if let nvmePath = options.nvmePath {
         let flags = options.nvmeReadOnly ? O_RDONLY : O_RDWR
         let descriptor = open(nvmePath, flags)
@@ -1929,6 +2187,7 @@ private func main() {
                 }
             }
             pciBridge.attach(controller, slot: 2)
+            nvmeController = controller
             print("[v2] nvme: \(nvmePath) \(status.st_size / 1024 / 1024) MiB"
                   + " (\(status.st_size / 512) blocks, serial \(serial),"
                   + " \(options.nvmeReadOnly ? "read-only" : "read-write")), slot 2, MSI-X")
@@ -1939,6 +2198,8 @@ private func main() {
     }
 
     var blockBackend: VirtioBlockBackend?
+    /// V4e: the transport, so that a warm reset can return it to deviceStatus 0.
+    var virtioPCIDevice: VirtioPCIDevice?
     var usbController: XHCIController?
     var usbKeyboard: USBKeyboard?
     var usbTablet: USBTablet?
@@ -2029,6 +2290,7 @@ private func main() {
             let device = VirtioPCIDevice(backend: backend, memory: memory)
             pciBridge.attach(device, slot: 1)
             blockBackend = backend
+            virtioPCIDevice = device
             print("[v2] virtio-blk: slot 1, INTx pin A -> SPI"
                   + " \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 1, pin: 1))"
                   + " (INTID \(32 + pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 1, pin: 1)))")
@@ -2042,7 +2304,8 @@ private func main() {
                           variableStore: variableStore, rtc: rtc, fwCfg: fwCfg, memory: memory,
                           firmwareMode: firmwareMode,
                           usbController: usbController, usbKeyboard: usbKeyboard,
-                          usbTablet: usbTablet)
+                          usbTablet: usbTablet,
+                          ramFB: ramFB, virtioPCI: virtioPCIDevice, nvme: nvmeController)
 
     // -- 8. Threads -------------------------------------------------------
     makeTerminalRaw()
@@ -2071,8 +2334,64 @@ private func main() {
     }
 
     // -- 9. Orchestrate ----------------------------------------------------
+    //
+    // Two waiting states. Normally the loop only watches for the exit request
+    // (and SIGUSR1). A PSCI SYSTEM_RESET, however, sets the reset request and
+    // every vCPU leaves hv_vcpu_run; the loop then waits for the last arrival,
+    // puts the machine back on this thread and releases the barrier.
+    //
+    // The reset still runs under `dataAbortLock`: no vCPU is in a data abort at
+    // that point, but the stdin thread keeps calling into the PL011, and taking
+    // the same lock keeps the "one caller at a time" rule of the device models
+    // intact whichever callback gains a thread of its own later.
     let started = monotonicNanos()
-    while !control.shouldExit && signalReceived == 0 {
+    var resetGuard = WarmResetLoopGuard()
+    var resetCount = 0
+    // Everything a boot loader writes into RAM, so that a warm reset can put
+    // it back: the device tree always, the kernel and initrd in --kernel mode.
+    let bootImages = BootImages(deviceTree: deviceTree, dtbAddress: dtbAddress,
+                                kernel: kernelData, kernelAddress: kernelData == nil ? nil : kernelEntryAddress,
+                                initrd: initrdData, initrdAddress: initrdAddress)
+    orchestrate: while !control.shouldExit && signalReceived == 0 {
+        if control.isResetRequested {
+            // Drop a screenshot that was asked for during the reset: the frame
+            // buffer is about to be released, so a frame written now would be
+            // the previous boot's, or nothing at all.
+            _ = screenshot.consume()
+
+            // No vCPU runs from here until finishReset(), so nothing can touch
+            // the devices or the GIC while they are being put back. The wait is
+            // polled rather than a condition wait: a vCPU that stops for the
+            // signal never arrives, and the run has to be able to end.
+            while !control.resetBarrierSatisfied {
+                if control.shouldExit || signalReceived != 0 {
+                    break orchestrate
+                }
+                usleep(1000)
+            }
+
+            // The guard is consulted before anything is put back, so a firmware
+            // that resets in a loop ends the run instead of restarting for ever.
+            let mayReboot = resetGuard.allowReset(at: monotonicNanos())
+            guard mayReboot else {
+                print("[v4e] warm reset refused: \(resetGuard.resetsInWindow) resets"
+                      + " within \(resetGuard.window / 1_000_000_000) s, treating this as a"
+                      + " reset loop and stopping the VMM")
+                control.setExitCode(1)
+                break orchestrate
+            }
+
+            resetCount += 1
+            print("[v4e] warm reset #\(resetCount)")
+
+            dataAbortLock.withLock {
+                performWarmReset(devices: devices, images: bootImages)
+            }
+            control.resetPhases()
+            control.finishReset()
+            continue orchestrate
+        }
+
         usleep(10_000)
         // SIGUSR1 only sets a flag; the frame is written here, off the signal
         // handler, so that ImageIO never runs inside it.
@@ -2372,12 +2691,42 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         control.markRunning(0)
     } else {
         print("[v2] vCPU \(index): MPIDR=\(hex(mpidr)) waiting for PSCI CPU_ON")
-        guard let start = control.waitForStart(index) else { return 0 }
-        reset(to: start.entry, x0: start.context)
-        print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(start.entry)) context=\(hex(start.context))")
-        control.markRunning(index)
+        // A reset can arrive before this vCPU was ever started, in which case it
+        // joins that barrier and comes back to wait for CPU_ON of the new boot.
+        waiting: while true {
+            switch control.waitForStart(index) {
+            case .start(let entry, let context):
+                reset(to: entry, x0: context)
+                print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
+                control.markRunning(index)
+                break waiting
+            case .reset:
+                guard control.awaitResetBarrier(index) else { return 0 }
+                continue waiting
+            case .exit:
+                return 0
+            }
+        }
     }
 
+    return runVirtualCPUBoots(index: index, entryPC: entryPC, dtbAddress: dtbAddress,
+                              vcpu: vcpu, exitInfo: exitInfo, devices: devices,
+                              placeRegisters: reset)
+}
+
+/// One boot of a vCPU: run until the machine stops or asks for a warm reset,
+/// then wait at the reset barrier and, once the machine has been put back,
+/// initialise this vCPU's registers on its own thread and run again.
+///
+/// The registers are written here rather than by the orchestrator because HVF
+/// only lets the owning thread touch its vCPU. vCPU 0 restarts at the reset
+/// vector; the others go back to OFF, so the guest brings them up with PSCI
+/// CPU_ON exactly as it does on a cold boot.
+private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
+                                vcpu: hv_vcpu_t,
+                                exitInfo: UnsafeMutablePointer<hv_vcpu_exit_t>,
+                                devices: Devices,
+                                placeRegisters: (UInt64, UInt64) -> Void) -> Int32 {
     var lastReason = "none"
     var lastPC = entryPC
     var lastESR: UInt64 = 0
@@ -2386,89 +2735,158 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     var exitCode: Int32 = 0
     var consecutiveVTimerExits = 0
 
-    runLoop: while true {
-        if control.shouldExit || signalReceived != 0 {
-            break
-        }
-        let result = hv_vcpu_run(vcpu)
-        guard result == 0 else {
-            if control.shouldExit || signalReceived != 0 {
-                break
-            }
-            fail("hv_vcpu_run failed with \(hex32(UInt32(bitPattern: result)))"
-                 + " on vCPU \(index) at PC=\(hex(readRegister(vcpu, HV_REG_PC)))")
-        }
+    boot: while true {
+        var resetReady = false
 
-        let exit = exitInfo.pointee
-        lastReason = exitReasonName(exit.reason)
-        lastESR = exit.exception.syndrome
-        lastFAR = exit.exception.virtual_address
-        lastIPA = exit.exception.physical_address
-        switch exit.reason {
-        case HV_EXIT_REASON_EXCEPTION:
-            consecutiveVTimerExits = 0
-            let outcome = handleException(index, vcpu, syndrome: lastESR,
-                                          virtualAddress: lastFAR, physicalAddress: lastIPA,
-                                          devices: devices)
-            lastPC = readRegister(vcpu, HV_REG_PC)
-            switch outcome {
-            case .stop:
+        runLoop: while true {
+            if control.shouldExit || signalReceived != 0 {
+                break boot
+            }
+            if control.isResetRequested {
+                resetReady = true
                 break runLoop
-            case .park:
-                // PSCI CPU_OFF: this vCPU becomes OFF and waits for the next
-                // CPU_ON. CPU 0 may be offlined the same way.
-                control.markOff(index)
-                guard let start = control.waitForStart(index) else {
+            }
+            let result = hv_vcpu_run(vcpu)
+            guard result == 0 else {
+                if control.shouldExit || signalReceived != 0 {
+                    break boot
+                }
+                fail("hv_vcpu_run failed with \(hex32(UInt32(bitPattern: result)))"
+                     + " on vCPU \(index) at PC=\(hex(readRegister(vcpu, HV_REG_PC)))")
+            }
+
+            let exit = exitInfo.pointee
+            lastReason = exitReasonName(exit.reason)
+            lastESR = exit.exception.syndrome
+            lastFAR = exit.exception.virtual_address
+            lastIPA = exit.exception.physical_address
+            switch exit.reason {
+            case HV_EXIT_REASON_EXCEPTION:
+                consecutiveVTimerExits = 0
+                let outcome = handleException(index, vcpu, syndrome: lastESR,
+                                              virtualAddress: lastFAR, physicalAddress: lastIPA,
+                                              devices: devices)
+                lastPC = readRegister(vcpu, HV_REG_PC)
+                switch outcome {
+                case .stop:
+                    break runLoop
+                case .reset:
+                    // PSCI SYSTEM_RESET: the machine is put back by the
+                    // orchestrator while every vCPU waits at the barrier.
+                    resetReady = true
+                    break runLoop
+                case .park:
+                    // PSCI CPU_OFF: this vCPU becomes OFF and waits for the next
+                    // CPU_ON. CPU 0 may be offlined the same way.
+                    control.markOff(index)
+                    switch control.waitForStart(index) {
+                    case .start(let entry, let context):
+                        placeRegisters(entry, context)
+                        print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry))"
+                              + " context=\(hex(context))")
+                        control.markRunning(index)
+                        lastReason = "none"
+                        lastPC = entry
+                        consecutiveVTimerExits = 0
+                    case .reset:
+                        resetReady = true
+                        break runLoop
+                    case .exit:
+                        break boot
+                    }
+                case .keepRunning:
+                    break
+                }
+
+            case HV_EXIT_REASON_VTIMER_ACTIVATED:
+                control.countVTimer(index)
+                consecutiveVTimerExits += 1
+                if index == 0, control.firstVTimerExit() {
+                    print("[v2] virtual timer activated; the HVF GIC device delivers the"
+                          + " EL1 virtual timer interrupt, so the timer mask is cleared immediately")
+                }
+                if consecutiveVTimerExits > 1000 {
+                    print("[v2] virtual timer kept activating for 1000 consecutive exits;"
+                          + " the guest never reprogrammed CNTV_CVAL_EL0, giving up")
+                    lastPC = readRegister(vcpu, HV_REG_PC)
+                    exitCode = 1
                     break runLoop
                 }
-                reset(to: start.entry, x0: start.context)
-                print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(start.entry))"
-                      + " context=\(hex(start.context))")
+                // hv_vcpu.h: the exit masks the timer automatically and the caller
+                // is expected to make the guest interrupt pending; with the GIC
+                // device the interrupt is delivered by the GIC itself, so the mask is
+                // cleared again right away and the guest reprograms CNTV_CVAL_EL0
+                // when it services the interrupt.
+                check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
+                lastPC = readRegister(vcpu, HV_REG_PC)
+
+            case HV_EXIT_REASON_CANCELED:
+                if control.shouldExit || signalReceived != 0 {
+                    break boot
+                }
+                // kickAllVCpus() also cancels a vCPU that is about to start a
+                // warm reset: it must not re-enter the guest.
+                if control.isResetRequested {
+                    resetReady = true
+                    break runLoop
+                }
+                // A stray cancellation: resume the guest.
+                continue
+
+            default:
+                lastPC = readRegister(vcpu, HV_REG_PC)
+                print("[v2] unexpected exit on vCPU \(index): reason=\(lastReason)"
+                      + " esr=\(hex(lastESR)) far=\(hex(lastFAR)) ipa=\(hex(lastIPA))"
+                      + " pc=\(hex(lastPC))")
+                exitCode = 1
+                break boot
+            }
+        }
+
+        guard resetReady else { break boot }
+        // No vCPU enters hv_vcpu_run from here until the orchestrator has reset
+        // the GIC and the devices and released the barrier.
+        guard control.awaitResetBarrier(index) else { break boot }
+
+        if index == 0 {
+            placeRegisters(entryPC, devices.firmwareMode ? 0 : dtbAddress)
+            print("[v4e] vCPU 0: restarted at PC=\(hex(entryPC))"
+                  + (devices.firmwareMode ? " (reset vector)" : " (kernel entry)"))
+            control.markRunning(0)
+            lastReason = "none"
+            lastPC = entryPC
+            lastESR = 0
+            lastFAR = 0
+            lastIPA = 0
+            consecutiveVTimerExits = 0
+            continue boot
+        }
+
+        // Secondary: back to OFF, waiting for the guest's CPU_ON.
+        awaitingStart: while true {
+            switch control.waitForStart(index) {
+            case .start(let entry, let context):
+                placeRegisters(entry, context)
+                print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
                 control.markRunning(index)
                 lastReason = "none"
-                lastPC = start.entry
+                lastPC = entry
+                lastESR = 0
+                lastFAR = 0
+                lastIPA = 0
                 consecutiveVTimerExits = 0
-            case .keepRunning:
-                break
+                break awaitingStart
+            case .reset:
+                // Another reset arrived before this CPU was started again: join
+                // that barrier too, then keep waiting to be switched on.
+                guard control.awaitResetBarrier(index) else { break boot }
+                lastReason = "none"
+                continue awaitingStart
+            case .exit:
+                break boot
             }
-
-        case HV_EXIT_REASON_VTIMER_ACTIVATED:
-            control.countVTimer(index)
-            consecutiveVTimerExits += 1
-            if index == 0, control.firstVTimerExit() {
-                print("[v2] virtual timer activated; the HVF GIC device delivers the"
-                      + " EL1 virtual timer interrupt, so the timer mask is cleared immediately")
-            }
-            if consecutiveVTimerExits > 1000 {
-                print("[v2] virtual timer kept activating for 1000 consecutive exits;"
-                      + " the guest never reprogrammed CNTV_CVAL_EL0, giving up")
-                lastPC = readRegister(vcpu, HV_REG_PC)
-                exitCode = 1
-                break runLoop
-            }
-            // hv_vcpu.h: the exit masks the timer automatically and the caller
-            // is expected to make the guest interrupt pending; with the GIC
-            // device the interrupt is delivered by the GIC itself, so the mask is
-            // cleared again right away and the guest reprograms CNTV_CVAL_EL0
-            // when it services the interrupt.
-            check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
-            lastPC = readRegister(vcpu, HV_REG_PC)
-
-        case HV_EXIT_REASON_CANCELED:
-            if control.shouldExit || signalReceived != 0 {
-                break runLoop
-            }
-            // A stray cancellation: resume the guest.
-            continue
-
-        default:
-            lastPC = readRegister(vcpu, HV_REG_PC)
-            print("[v2] unexpected exit on vCPU \(index): reason=\(lastReason)"
-                  + " esr=\(hex(lastESR)) far=\(hex(lastFAR)) ipa=\(hex(lastIPA))"
-                  + " pc=\(hex(lastPC))")
-            exitCode = 1
-            break runLoop
         }
+        continue boot
     }
 
     print("")
@@ -2763,14 +3181,28 @@ private func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) -> R
         stopEveryVCpu()
         return .stop
     case psciSystemReset:
-        if firmwareMode {
-            print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset requested; stopping)")
-            control.setExitCode(0)
-        } else {
-            print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
+        if !rebootOnReset {
+            // V3 behaviour, kept for `--no-reboot` and for CI: the guest asked
+            // for a reset and the VMM says so by exiting with status 0.
+            if firmwareMode {
+                print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset requested; stopping)")
+                control.setExitCode(0)
+            } else {
+                print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
+            }
+            stopEveryVCpu()
+            return .stop
         }
-        stopEveryVCpu()
-        return .stop
+        // Warm reset: no exit code, and every vCPU is asked out of hv_vcpu_run
+        // so that the orchestrator can put the machine back.
+        print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (resetting)")
+        if control.requestReset() {
+            return .reset
+        }
+        // Either the machine is stopping, or another vCPU already asked for a
+        // reset: in both cases this vCPU belongs with the others, so it joins
+        // the barrier rather than ending the run on its own.
+        return control.shouldExit ? .stop : .reset
     case psciFeatures:
         if firmwareMode {
             // Only the functions the machine really implements are reported, so
