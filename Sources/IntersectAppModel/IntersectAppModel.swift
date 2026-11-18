@@ -109,17 +109,29 @@ public final class LibraryModel {
         do {
             try store.delete(named: id, mode: mode)
         } catch {
-            // A broken bundle is not loadable by name, so it is removed by its URL.
-            guard let broken = brokenBundles.first(where: { $0.deletingPathExtension().lastPathComponent == id }) else {
+            // A broken bundle is not loadable by name, so it is removed by its URL. Only a
+            // bundle whose resolved parent is the store root itself is touched; a bundle that
+            // resolves elsewhere (e.g. through a symlink) is left alone.
+            guard let broken = brokenBundles.first(where: {
+                $0.deletingPathExtension().lastPathComponent == id
+            }) else {
                 presentedError = VMLaunchMessages.describe(error, name: id)
+                return
+            }
+            let target = broken.standardizedFileURL.resolvingSymlinksInPath()
+            let root = store.rootDirectory.standardizedFileURL.resolvingSymlinksInPath()
+            guard target.deletingLastPathComponent() == root else {
+                presentedError = String(
+                    localized: "'\(id)' is not inside the VM store and was not deleted."
+                )
                 return
             }
             do {
                 switch mode {
                 case .moveToTrash:
-                    try FileManager.default.trashItem(at: broken, resultingItemURL: nil)
+                    try FileManager.default.trashItem(at: target, resultingItemURL: nil)
                 case .permanent:
-                    try FileManager.default.removeItem(at: broken)
+                    try FileManager.default.removeItem(at: target)
                 }
             } catch {
                 presentedError = VMLaunchMessages.describe(error, name: id)
@@ -278,10 +290,15 @@ public struct VMDraftLimits: Equatable, Sendable {
 
     public static func host() -> VMDraftLimits {
         let info = ProcessInfo.processInfo
-        let cpuCount = max(1, info.processorCount)
+        return limits(processorCount: info.processorCount, physicalMemoryBytes: info.physicalMemory)
+    }
+
+    /// The ranges for a machine with `processorCount` cores and `physicalMemoryBytes` of RAM.
+    static func limits(processorCount: Int, physicalMemoryBytes: UInt64) -> VMDraftLimits {
+        let cpuCount = max(1, processorCount)
 
         // Three quarters of physical memory, in MiB, rounded down to whole GiB.
-        let physicalMiB = Int(info.physicalMemory / (1024 * 1024))
+        let physicalMiB = Int(physicalMemoryBytes / (1024 * 1024))
         let memoryCeiling = max(1024, physicalMiB * 3 / 4 / 1024 * 1024)
 
         return VMDraftLimits(
@@ -405,6 +422,8 @@ public struct VMDraft: Equatable, Sendable {
         guard name == name.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         guard !name.contains("/"), !name.contains(":") else { return false }
         guard !name.hasPrefix(".") else { return false }
+        // 200 is `VMStore.maximumNameByteCount`, which is private; the store applies the
+        // same limit in `isValidBundleName`.
         guard name.utf8.count <= 200 else { return false }
         return !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
     }
