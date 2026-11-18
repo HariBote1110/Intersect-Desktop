@@ -673,6 +673,43 @@ private final class Driver {
         return events.first { $0.type == 32 && $0.eventEndpointID == 1 }
     }
 
+    /// Publishes a control transfer the way edk2's `XhcCreateTransferTrb` does —
+    /// IOC set on the Setup, Data and Status Stage TRBs alike — and returns the
+    /// TRB addresses it used together with every event it produced, in order.
+    func controlTransferReportingEachStage(
+        slot: Int, setup: USBSetup, dataLength: Int
+    ) -> (addresses: [UInt64], events: [XHCITRB]) {
+        var addresses: [UInt64] = []
+
+        var setupTRB = XHCITRB.setupStage(setup: setup)
+        setupTRB.interruptOnCompletion = true
+        addresses.append(publishAddress(slot: slot, dci: 1))
+        publish(setupTRB, slot: slot, dci: 1)
+        if dataLength > 0 {
+            var dataTRB = XHCITRB.dataStage(
+                buffer: ram.address(Driver.buffer), length: dataLength,
+                directionIn: setup.isDeviceToHost
+            )
+            dataTRB.interruptOnCompletion = true
+            addresses.append(publishAddress(slot: slot, dci: 1))
+            publish(dataTRB, slot: slot, dci: 1)
+        }
+        var statusTRB = XHCITRB.statusStage(directionIn: !setup.isDeviceToHost)
+        statusTRB.interruptOnCompletion = true
+        addresses.append(publishAddress(slot: slot, dci: 1))
+        publish(statusTRB, slot: slot, dci: 1)
+        write32(0x2000 + UInt64(slot) * 4, 1)
+        let events = drainEvents().filter { $0.type == 32 && $0.eventEndpointID == 1 }
+        return (addresses, events)
+    }
+
+    /// The guest address the next TRB published on a ring will occupy.
+    private func publishAddress(slot: Int, dci: Int) -> UInt64 {
+        let key = RingKey(slot: slot, dci: dci)
+        guard let base = ringBase(slot: slot, dci: dci) else { return 0 }
+        return ram.address(base + ringIndex[key, default: 0] * 16)
+    }
+
     /// Queues one Normal TRB on a data endpoint and returns the Transfer Event,
     /// or nil when the controller kept it pending.
     func transfer(
@@ -1274,5 +1311,53 @@ struct XHCIEndToEndTests {
         let events = driver.drainEvents()
         #expect(events.contains { $0.type == 34 && $0.portID == 1 })
         #expect(driver.enableSlot() == 1)
+    }
+
+    @Test("edk2's StartDone/EndDone check sees an event for the Setup and the Status TRB")
+    func edk2StyleControlTransfer() {
+        let driver = Driver()
+        let keyboard = FakeKeyboard()
+        driver.start()
+
+        // The first request a UEFI driver makes, right after Address Device:
+        // GET_DESCRIPTOR(Device) with IOC on all three stage TRBs, so the EP0
+        // ring is still empty and the transfer fits between two Link TRBs.
+        driver.controller.attach(keyboard, port: 1)
+        guard let slot = driver.enableSlot(),
+              driver.addressDevice(slot: slot, port: 1, ring: driver.ep0Ring(for: slot)) == 1
+        else {
+            Issue.record("addressing failed")
+            return
+        }
+        driver.drainEvents()
+
+        // XhcCheckUrbResult only finishes an URB when it has seen both its
+        // TrbStart (Setup) and TrbEnd (Status) in the event stream, so edk2
+        // sets IOC on every control stage TRB.
+        let getDevice = USBSetup(
+            requestType: 0x80, request: 0x06, value: 0x0100, index: 0, length: 18
+        )
+        let request = driver.controlTransferReportingEachStage(
+            slot: slot, setup: getDevice, dataLength: 64
+        )
+
+        #expect(request.events.count == 3)
+        #expect(request.events.map(\.parameter) == request.addresses)
+        #expect(request.events.first?.completionCode == XHCICompletionCode.success)
+        #expect(request.events.last?.eventSlotID == UInt8(slot))
+        #expect(
+            driver.ram.readBytes(at: Driver.buffer, count: 18) == keyboard.deviceDescriptor
+        )
+
+        // A Setup-only request (no Data Stage) still reports both of its TRBs.
+        let setConfiguration = USBSetup(
+            requestType: 0x00, request: 0x09, value: 1, index: 0, length: 0
+        )
+        let statusOnly = driver.controlTransferReportingEachStage(
+            slot: slot, setup: setConfiguration, dataLength: 0
+        )
+        #expect(statusOnly.events.count == 2)
+        #expect(statusOnly.events.map(\.parameter) == statusOnly.addresses)
+        #expect(statusOnly.events.allSatisfy { $0.completionCode == XHCICompletionCode.success })
     }
 }

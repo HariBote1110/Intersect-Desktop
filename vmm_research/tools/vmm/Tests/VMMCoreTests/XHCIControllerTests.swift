@@ -1176,6 +1176,50 @@ private extension Fixture {
         ram.writeTRB(trb, at: Fixture.epRing + index * 16)
         ringEndpointDoorbell(slot: slot, dci: dci)
     }
+
+    /// Publishes a control transfer whose TRBs carry the IOC and ISP flags the
+    /// guest chooses, and returns their addresses in the order they were queued.
+    /// A guest such as edk2 sets IOC on Setup, Data and Status alike.
+    @discardableResult
+    func controlTransferInterrupts(
+        slot: Int,
+        setup: USBSetup,
+        dataBuffer: UInt64,
+        dataLength: Int,
+        setupInterrupt: Bool = false,
+        dataInterrupt: Bool = false,
+        dataShortPacketInterrupt: Bool = false,
+        statusInterrupt: Bool = false
+    ) -> [UInt64] {
+        let base = Fixture.ep0Ring
+        var addresses: [UInt64] = []
+        var index = 0
+
+        var setupTRB = XHCITRB.setupStage(setup: setup)
+        setupTRB.interruptOnCompletion = setupInterrupt
+        ram.writeTRB(setupTRB, at: base + index * 16)
+        addresses.append(ram.address(base + index * 16))
+        index += 1
+
+        if dataLength > 0 {
+            var dataTRB = XHCITRB.dataStage(
+                buffer: dataBuffer, length: dataLength, directionIn: setup.isDeviceToHost
+            )
+            dataTRB.interruptOnCompletion = dataInterrupt
+            dataTRB.interruptOnShortPacket = dataShortPacketInterrupt
+            ram.writeTRB(dataTRB, at: base + index * 16)
+            addresses.append(ram.address(base + index * 16))
+            index += 1
+        }
+
+        var statusTRB = XHCITRB.statusStage(directionIn: !setup.isDeviceToHost)
+        statusTRB.interruptOnCompletion = statusInterrupt
+        ram.writeTRB(statusTRB, at: base + index * 16)
+        addresses.append(ram.address(base + index * 16))
+
+        ringEndpointDoorbell(slot: slot, dci: 1)
+        return addresses
+    }
 }
 
 @Suite("xHCI control transfers")
@@ -1281,6 +1325,278 @@ struct XHCIControlTransferTests {
         let events = fixture.drainEvents().filter { $0.type == 32 }
         #expect(events.count == 1)
         #expect(events[0].completionCode == XHCICompletionCode.dataBufferError)
+    }
+}
+
+/// xHCI 1.2 §4.9.1 / §4.10.1.1 / §6.4.2.1: the controller generates one
+/// Transfer Event for every TRB whose IOC bit is set, and one for a short
+/// packet on a TRB whose ISP bit is set. These tests are written from those
+/// rules, not from the values this controller happened to produce before.
+@Suite("xHCI transfer events per TRB")
+struct XHCITransferEventTests {
+    private static let deviceDescriptorRequest = USBSetup(
+        requestType: 0x80, request: 0x06, value: 0x0100, index: 0, length: 18
+    )
+
+    /// A bulk IN device whose single IN endpoint answers with `payload`.
+    private func bulkInSetup(
+        payload: [UInt8]
+    ) -> (Fixture, FakeDevice, Int) {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x81, transferType: 2, maxPacketSize: 512, interval: 0)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: 3, kind: .bulkIn, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 3))
+        _ = fixture.drainEvents()
+        device.queueIn([.data(payload)])
+        return (fixture, device, slot)
+    }
+
+    @Test("IOC on Setup, Data and Status reports one event at each of those TRBs")
+    func controlTransferEventPerStage() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        let addresses = fixture.controlTransferInterrupts(
+            slot: slot,
+            setup: Self.deviceDescriptorRequest,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 64,
+            setupInterrupt: true,
+            dataInterrupt: true,
+            statusInterrupt: true
+        )
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 3)
+        guard events.count == 3 else { return }
+        // Setup, then Data, then Status: the order the stages are executed in.
+        #expect(events.map(\.parameter) == addresses)
+        // Setup reports Success with nothing outstanding; the 18 byte
+        // descriptor leaves 46 of the 64 byte Data Stage unwritten; the Status
+        // Stage carries the Transfer Descriptor's completion (a short packet).
+        #expect(events.map(\.completionCode) == [
+            XHCICompletionCode.success,
+            XHCICompletionCode.shortPacket,
+            XHCICompletionCode.shortPacket,
+        ])
+        #expect(events.map(\.transferLength) == [0, 46, 0])
+        #expect(events.allSatisfy { $0.eventSlotID == UInt8(slot) })
+        #expect(events.allSatisfy { $0.eventEndpointID == 1 })
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 18) == device.deviceDescriptor)
+    }
+
+    @Test("IOC only on the Status Stage still reports exactly one event")
+    func controlTransferStatusOnly() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        let addresses = fixture.controlTransferInterrupts(
+            slot: slot,
+            setup: Self.deviceDescriptorRequest,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 64,
+            statusInterrupt: true
+        )
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].parameter == addresses.last)
+        #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
+    }
+
+    @Test("A short Data Stage reports Short Packet at the Data Stage TRB when ISP is set")
+    func controlTransferShortDataStage() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        let addresses = fixture.controlTransferInterrupts(
+            slot: slot,
+            setup: Self.deviceDescriptorRequest,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 64,
+            dataInterrupt: true,
+            dataShortPacketInterrupt: true,
+            statusInterrupt: true
+        )
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        #expect(events[0].parameter == addresses[1])
+        #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[0].transferLength == 46)
+        #expect(events[1].parameter == addresses[2])
+    }
+
+    @Test("ISP alone reports Short Packet at the short Data Stage TRB")
+    func controlTransferShortDataStageISPOnly() {
+        let fixture = Fixture()
+        let device = FakeDevice()
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        _ = fixture.drainEvents()
+
+        let addresses = fixture.controlTransferInterrupts(
+            slot: slot,
+            setup: Self.deviceDescriptorRequest,
+            dataBuffer: fixture.ram.address(Fixture.buffer),
+            dataLength: 64,
+            setupInterrupt: true,
+            dataShortPacketInterrupt: true
+        )
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        #expect(events[0].parameter == addresses[0])
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(events[1].parameter == addresses[1])
+        #expect(events[1].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[1].transferLength == 46)
+    }
+
+    @Test("A chained bulk read with IOC on an intermediate TRB reports each of them")
+    func bulkChainIntermediateInterrupt() {
+        let lengths = [512, 512, 512, 512]
+        let payload = (0..<2048).map { UInt8(truncatingIfNeeded: $0) }
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+
+        for (index, length) in lengths.enumerated() {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(Fixture.buffer + index * length),
+                    length: length,
+                    chain: index < lengths.count - 1,
+                    interruptOnCompletion: index == 1 || index == lengths.count - 1
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        #expect(events.map(\.parameter) == [
+            fixture.ram.address(Fixture.epRing + 16),
+            fixture.ram.address(Fixture.epRing + 48),
+        ])
+        #expect(events.map(\.completionCode) == [
+            XHCICompletionCode.success, XHCICompletionCode.success,
+        ])
+        #expect(events.map(\.transferLength) == [0, 0])
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 2048) == payload)
+    }
+
+    @Test("A short packet ends a chained bulk read at the short TRB and skips the rest")
+    func bulkChainShortPacket() {
+        let (fixture, _, slot) = bulkInSetup(payload: [UInt8](repeating: 0x3C, count: 300))
+
+        for (index, length) in [512, 512, 512].enumerated() {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(Fixture.buffer + index * length),
+                    length: length,
+                    chain: index < 2,
+                    interruptOnCompletion: true
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].parameter == fixture.ram.address(Fixture.epRing))
+        #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
+        #expect(events[0].transferLength == 212)
+    }
+
+    @Test("An Event Data TRB carries its value and the bytes since the last report")
+    func eventDataTerminatesDescriptor() {
+        let eventDataValue: UInt64 = 0x1234_5678_9ABC_DEF0
+        let payload = [UInt8](repeating: 0x77, count: 512)
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+
+        fixture.ram.writeTRB(
+            XHCITRB.normal(
+                buffer: fixture.ram.address(Fixture.buffer), length: 512, chain: true
+            ),
+            at: Fixture.epRing
+        )
+        let eventDataTRB = XHCITRB.eventData(value: eventDataValue, interruptOnCompletion: true)
+        fixture.ram.writeTRB(eventDataTRB, at: Fixture.epRing + 16)
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].parameter == eventDataValue)
+        #expect(events[0].isEventData)
+        // EDTLA: the bytes the descriptor moved since the last report.
+        #expect(events[0].transferLength == 512)
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 512) == payload)
+    }
+
+    @Test("A bulk OUT chain reports at each IOC TRB and hands every byte over")
+    func bulkOutChainIntermediateInterrupt() {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x01, transferType: 2, maxPacketSize: 512, interval: 0)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: 2, kind: .bulkOut, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 2))
+        _ = fixture.drainEvents()
+
+        let lengths = [31, 512, 512]
+        var offset = 0
+        for (index, length) in lengths.enumerated() {
+            fixture.ram.writeBytes(
+                [UInt8](repeating: UInt8(index + 1), count: length),
+                at: Fixture.buffer + offset
+            )
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(Fixture.buffer + offset),
+                    length: length,
+                    chain: index < lengths.count - 1,
+                    interruptOnCompletion: index == 1 || index == lengths.count - 1
+                ),
+                at: Fixture.epRing + index * 16
+            )
+            offset += length
+        }
+        fixture.ringEndpointDoorbell(slot: slot, dci: 2)
+
+        // IOC on the middle TRB and on the last one: two events, each naming
+        // its own TRB.
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        #expect(events.map(\.parameter) == [
+            fixture.ram.address(Fixture.epRing + 16),
+            fixture.ram.address(Fixture.epRing + 32),
+        ])
+        #expect(events.allSatisfy { $0.completionCode == XHCICompletionCode.success })
+        #expect(device.outbound.count == 3)
+        #expect(device.outbound.map(\.count) == lengths)
     }
 }
 
