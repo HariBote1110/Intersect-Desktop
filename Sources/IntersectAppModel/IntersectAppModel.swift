@@ -1,5 +1,5 @@
 // IntersectAppModel: observable state for the app, free of SwiftUI and AppKit.
-// The public surface below is fixed by progress/gui-app.md. Bodies are placeholders until U2 implements them.
+// The public surface below is fixed by progress/gui-app.md.
 import Foundation
 import Observation
 import IntersectCore
@@ -39,7 +39,10 @@ public struct VMSessionFactory: Sendable {
     }
 
     public static func live(environment: VMLaunchEnvironment) -> VMSessionFactory {
-        fatalError("IntersectAppModel: not implemented yet (U2)")
+        VMSessionFactory { request, store in
+            let preparation = try VMLauncher.prepare(request, store: store, environment: environment)
+            return (QEMUVMSession(preparation: preparation), preparation.warnings)
+        }
     }
 }
 
@@ -57,7 +60,8 @@ extension VMBackend {
 @MainActor @Observable
 public final class LibraryModel {
     public init(store: VMStore, sessions: VMSessionFactory) {
-        fatalError("IntersectAppModel: not implemented yet (U2)")
+        self.store = store
+        self.sessions = sessions
     }
 
     public private(set) var items: [VMItem] = []
@@ -66,14 +70,198 @@ public final class LibraryModel {
     public var presentedError: String?
     public private(set) var lastWarnings: [String] = []
 
-    public func refresh() { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func create(_ draft: VMDraft) throws -> VMItem.ID { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func delete(_ id: VMItem.ID, permanently: Bool) { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func start(_ id: VMItem.ID, installMedia: [URL] = []) { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func requestPowerOff(_ id: VMItem.ID) { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func forceStop(_ id: VMItem.ID) { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public var hasRunningVMs: Bool { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func requestPowerOffAll() { fatalError("IntersectAppModel: not implemented yet (U2)") }
+    private let store: VMStore
+    private let sessions: VMSessionFactory
+
+    /// Sessions that are alive (created and not yet released), by VM name.
+    private var liveSessions: [VMItem.ID: any VMSession] = [:]
+
+    // MARK: - Listing
+
+    public func refresh() {
+        do {
+            let listing = try store.list()
+            brokenBundles = listing.brokenBundleURLs
+            items = listing.bundles
+                .map { item(for: $0) }
+                .sorted { $0.name < $1.name }
+        } catch {
+            items = []
+            brokenBundles = []
+            presentedError = VMLaunchMessages.describe(error, name: "")
+        }
+    }
+
+    public func create(_ draft: VMDraft) throws -> VMItem.ID {
+        let bundle = try store.create(draft.makeDefinition())
+        refresh()
+        selection = bundle.definition.name
+        return bundle.definition.name
+    }
+
+    public func delete(_ id: VMItem.ID, permanently: Bool) {
+        if let session = liveSessions[id], !Self.isQuiescent(session.state) {
+            presentedError = String(localized: "'\(id)' is already running.")
+            return
+        }
+
+        let mode: VMDeletionMode = permanently ? .permanent : .moveToTrash
+        do {
+            try store.delete(named: id, mode: mode)
+        } catch {
+            // A broken bundle is not loadable by name, so it is removed by its URL.
+            guard let broken = brokenBundles.first(where: { $0.deletingPathExtension().lastPathComponent == id }) else {
+                presentedError = VMLaunchMessages.describe(error, name: id)
+                return
+            }
+            do {
+                switch mode {
+                case .moveToTrash:
+                    try FileManager.default.trashItem(at: broken, resultingItemURL: nil)
+                case .permanent:
+                    try FileManager.default.removeItem(at: broken)
+                }
+            } catch {
+                presentedError = VMLaunchMessages.describe(error, name: id)
+                return
+            }
+        }
+
+        liveSessions[id] = nil
+        if selection == id { selection = nil }
+        refresh()
+    }
+
+    // MARK: - Starting and stopping
+
+    public func start(_ id: VMItem.ID, installMedia: [URL] = []) {
+        guard let item = items.first(where: { $0.name == id }) else { return }
+
+        guard item.canStart else {
+            presentedError = item.backend == .qemu
+                ? String(localized: "'\(id)' is already running.")
+                : String(localized: "\(item.backend.displayName) is not available yet.")
+            return
+        }
+
+        let request = VMLaunchRequest(name: id, installMedia: installMedia)
+        let session: any VMSession
+        do {
+            let made = try sessions.make(request, store)
+            session = made.session
+            lastWarnings = made.warnings
+        } catch {
+            presentedError = VMLaunchMessages.describe(error, name: id)
+            return
+        }
+
+        liveSessions[id] = session
+        update(id, state: .starting)
+
+        let notifier: @Sendable (VMSessionState) -> Void = { [weak self] state in
+            Task { @MainActor in
+                self?.apply(state, for: id, from: session)
+            }
+        }
+        let onFailure: @Sendable (any Error) -> Void = { [weak self] error in
+            Task { @MainActor in
+                self?.applyStartFailure(error, for: id, from: session)
+            }
+        }
+
+        Task.detached {
+            do {
+                try session.start(onStateChange: notifier)
+            } catch {
+                onFailure(error)
+            }
+        }
+    }
+
+    public func requestPowerOff(_ id: VMItem.ID) {
+        guard let session = liveSessions[id] else { return }
+        do {
+            try session.requestPowerOff()
+        } catch {
+            presentedError = VMLaunchMessages.describe(error, name: id)
+        }
+    }
+
+    public func forceStop(_ id: VMItem.ID) {
+        liveSessions[id]?.stop()
+    }
+
+    public var hasRunningVMs: Bool {
+        liveSessions.values.contains { !Self.isQuiescent($0.state) }
+    }
+
+    public func requestPowerOffAll() {
+        for session in liveSessions.values {
+            try? session.requestPowerOff()
+        }
+    }
+
+    // MARK: - Session updates
+
+    /// Applies a state that arrived on any thread. Only the current session counts.
+    private func apply(_ state: VMSessionState, for id: VMItem.ID, from session: any VMSession) {
+        guard let current = liveSessions[id], current === session else { return }
+        update(id, state: state)
+
+        guard Self.isQuiescent(state) else { return }
+        if case .failed(let message) = state {
+            presentedError = message
+        }
+        // The session is released so the next start makes a fresh one.
+        liveSessions[id] = nil
+    }
+
+    /// A throwing `start` has already reported `.failed`; make sure one is shown either way.
+    private func applyStartFailure(_ error: any Error, for id: VMItem.ID, from session: any VMSession) {
+        guard let current = liveSessions[id], current === session else { return }
+        if case .failed = session.state {
+            apply(session.state, for: id, from: session)
+        } else {
+            apply(.failed(VMLaunchMessages.describe(error, name: id)), for: id, from: session)
+        }
+    }
+
+    private func update(_ id: VMItem.ID, state: VMSessionState) {
+        guard let index = items.firstIndex(where: { $0.name == id }) else { return }
+        items[index].state = state
+        items[index].canStart = Self.canStart(backend: items[index].backend, state: state)
+    }
+
+    private func item(for bundle: VMBundle) -> VMItem {
+        let definition = bundle.definition
+        let state = liveSessions[definition.name]?.state ?? .stopped
+        return VMItem(
+            name: definition.name,
+            guest: definition.guest,
+            backend: definition.backend,
+            cpuCount: definition.cpuCount,
+            memoryMiB: definition.memoryMiB,
+            diskSizeGiB: definition.disks.reduce(0) { $0 + $1.sizeGiB },
+            state: state,
+            canStart: Self.canStart(backend: definition.backend, state: state)
+        )
+    }
+
+    private static func canStart(backend: VMBackend, state: VMSessionState) -> Bool {
+        guard backend == .qemu else { return false }
+        switch state {
+        case .stopped, .exited, .failed: return true
+        case .starting, .running, .paused, .stopping: return false
+        }
+    }
+
+    /// States in which no session is running any more.
+    private static func isQuiescent(_ state: VMSessionState) -> Bool {
+        switch state {
+        case .stopped, .exited, .failed: return true
+        case .starting, .running, .paused, .stopping: return false
+        }
+    }
 }
 
 /// Ranges decided by the host. Tests build the values directly.
@@ -88,11 +276,27 @@ public struct VMDraftLimits: Equatable, Sendable {
         self.diskGiB = diskGiB
     }
 
-    public static func host() -> VMDraftLimits { fatalError("IntersectAppModel: not implemented yet (U2)") }
+    public static func host() -> VMDraftLimits {
+        let info = ProcessInfo.processInfo
+        let cpuCount = max(1, info.processorCount)
+
+        // Three quarters of physical memory, in MiB, rounded down to whole GiB.
+        let physicalMiB = Int(info.physicalMemory / (1024 * 1024))
+        let memoryCeiling = max(1024, physicalMiB * 3 / 4 / 1024 * 1024)
+
+        return VMDraftLimits(
+            cpu: 1...cpuCount,
+            memoryMiB: 1024...memoryCeiling,
+            diskGiB: 16...2048
+        )
+    }
 }
 
 /// The input of the create sheet.
 public struct VMDraft: Equatable, Sendable {
+    /// The relative disk path a draft creates its single disk at.
+    private static let diskPath = "disk.img"
+
     public var name: String
     public var guest: GuestOS
     public var backend: VMBackend
@@ -113,10 +317,97 @@ public struct VMDraft: Equatable, Sendable {
     }
 
     public static func defaults(for guest: GuestOS, limits: VMDraftLimits, existingNames: Set<String>) -> VMDraft {
-        fatalError("IntersectAppModel: not implemented yet (U2)")
+        let baseName: String
+        let preferredCPU: Int
+        let preferredMemoryMiB: Int
+        let preferredDiskGiB: Int
+
+        switch guest {
+        case .windowsARM:
+            baseName = "Windows 11"
+            preferredCPU = 4
+            preferredMemoryMiB = 4096
+            preferredDiskGiB = 64
+        case .linuxARM:
+            baseName = "Linux"
+            preferredCPU = 2
+            preferredMemoryMiB = 2048
+            preferredDiskGiB = 32
+        }
+
+        return VMDraft(
+            name: untakenName(basedOn: baseName, existingNames: existingNames),
+            guest: guest,
+            backend: guest.defaultBackend,
+            cpuCount: limits.cpu.clamping(preferredCPU),
+            memoryMiB: limits.memoryMiB.clamping(preferredMemoryMiB),
+            diskSizeGiB: limits.diskGiB.clamping(preferredDiskGiB),
+            limits: limits
+        )
     }
-    public func issues(existingNames: Set<String>) -> [VMDraftIssue] { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func makeDefinition() throws -> VMDefinition { fatalError("IntersectAppModel: not implemented yet (U2)") }
+
+    public func issues(existingNames: Set<String>) -> [VMDraftIssue] {
+        var issues: [VMDraftIssue] = []
+
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            issues.append(.emptyName)
+        } else if !Self.isValidName(name) {
+            issues.append(.invalidName(name))
+        }
+
+        if existingNames.contains(name) {
+            issues.append(.duplicateName)
+        }
+
+        if !limits.cpu.contains(cpuCount) {
+            issues.append(.cpuOutOfRange(limits.cpu))
+        }
+        if !limits.memoryMiB.contains(memoryMiB) {
+            issues.append(.memoryOutOfRange(limits.memoryMiB))
+        }
+        if !limits.diskGiB.contains(diskSizeGiB) {
+            issues.append(.diskOutOfRange(limits.diskGiB))
+        }
+
+        if !guest.supportedBackends.contains(backend) {
+            issues.append(.backendNotAllowed(backend, guest))
+        }
+
+        return issues
+    }
+
+    public func makeDefinition() throws -> VMDefinition {
+        let definition = VMDefinition(
+            name: name,
+            guest: guest,
+            backend: backend,
+            cpuCount: cpuCount,
+            memoryMiB: memoryMiB,
+            disks: [DiskDefinition(path: Self.diskPath, sizeGiB: diskSizeGiB)]
+        )
+        try definition.validate()
+        return definition
+    }
+
+    /// `"Windows 11"`, then `"Windows 11 2"` … `"Windows 11 99"`.
+    private static func untakenName(basedOn base: String, existingNames: Set<String>) -> String {
+        guard existingNames.contains(base) else { return base }
+        for number in 2...99 {
+            let candidate = "\(base) \(number)"
+            if !existingNames.contains(candidate) { return candidate }
+        }
+        return base
+    }
+
+    /// The bundle-name rules the store applies (`VMStore.isValidBundleName`), mirrored so
+    /// the sheet can explain a name before anything is written.
+    private static func isValidName(_ name: String) -> Bool {
+        guard name == name.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        guard !name.contains("/"), !name.contains(":") else { return false }
+        guard !name.hasPrefix(".") else { return false }
+        guard name.utf8.count <= 200 else { return false }
+        return !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
+    }
 }
 
 public enum VMDraftIssue: Equatable, Sendable {
@@ -128,12 +419,74 @@ public enum VMDraftIssue: Equatable, Sendable {
 /// Snapshots (only while the VM is stopped).
 @MainActor @Observable
 public final class SnapshotListModel {
-    public init(bundle: VMBundle) { fatalError("IntersectAppModel: not implemented yet (U2)") }
+    public init(bundle: VMBundle) {
+        self.bundle = bundle
+    }
 
     public private(set) var snapshots: [VMSnapshot] = []
     public private(set) var isBusy: Bool = false
-    public func refresh() async { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func create(name: String) async throws { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func restore(id: String) async throws { fatalError("IntersectAppModel: not implemented yet (U2)") }
-    public func delete(id: String) async throws { fatalError("IntersectAppModel: not implemented yet (U2)") }
+
+    private let bundle: VMBundle
+
+    public func refresh() async {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            snapshots = Self.newestFirst(try await Self.list(in: bundle))
+        } catch {
+            // Listing a bundle that cannot be read keeps the last known list.
+        }
+    }
+
+    public func create(name: String) async throws {
+        isBusy = true
+        defer { isBusy = false }
+        let bundle = self.bundle
+        snapshots = Self.newestFirst(try await Task.detached {
+            let manager = VMSnapshotManager(bundle: bundle)
+            _ = try manager.create(name: name)
+            return try manager.list()
+        }.value)
+    }
+
+    public func restore(id: String) async throws {
+        isBusy = true
+        defer { isBusy = false }
+        let bundle = self.bundle
+        snapshots = Self.newestFirst(try await Task.detached {
+            let manager = VMSnapshotManager(bundle: bundle)
+            try manager.restore(id: id)
+            return try manager.list()
+        }.value)
+    }
+
+    public func delete(id: String) async throws {
+        isBusy = true
+        defer { isBusy = false }
+        let bundle = self.bundle
+        snapshots = Self.newestFirst(try await Task.detached {
+            let manager = VMSnapshotManager(bundle: bundle)
+            try manager.delete(id: id)
+            return try manager.list()
+        }.value)
+    }
+
+    private static func list(in bundle: VMBundle) async throws -> [VMSnapshot] {
+        try await Task.detached {
+            try VMSnapshotManager(bundle: bundle).list()
+        }.value
+    }
+
+    private static func newestFirst(_ snapshots: [VMSnapshot]) -> [VMSnapshot] {
+        snapshots.sorted { lhs, rhs in
+            lhs.createdAt == rhs.createdAt ? lhs.id > rhs.id : lhs.createdAt > rhs.createdAt
+        }
+    }
+}
+
+private extension ClosedRange where Bound == Int {
+    /// The value brought inside the range.
+    func clamping(_ value: Int) -> Int {
+        Swift.min(Swift.max(value, lowerBound), upperBound)
+    }
 }
