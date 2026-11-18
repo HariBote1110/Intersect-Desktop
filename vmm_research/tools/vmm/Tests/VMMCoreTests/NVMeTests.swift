@@ -1962,7 +1962,8 @@ struct NVMeDataPathTests {
     }
 
     @Test("Shutdown runs only when SHN changes from zero to a non-zero value")
-    func shutdownOnlyOnTransition() throws {        // NVMe 1.4 §3.1.4: CC.SHN requests a shutdown. Once the controller has
+    func shutdownOnlyOnTransition() throws {
+        // NVMe 1.4 §3.1.4: CC.SHN requests a shutdown. Once the controller has
         // reported SHST = 10b the host clears SHN, so a write that leaves SHN
         // at a non-zero value is not a new request. The controller therefore
         // processes a shutdown only on the 0b00 → non-zero transition.

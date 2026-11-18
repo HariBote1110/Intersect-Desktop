@@ -632,6 +632,33 @@ struct PCITests {
         #expect(harness.recorder.recorded.isEmpty)
     }
 
+    @Test("After a reset lowered the line, a device can lower it again without a second event")
+    func deassertAfterResetIsSilent() {
+        let harness = Harness()
+        let device = FakePCIDevice()
+        harness.bridge.attach(device, slot: 1)
+        device.assertInterrupt(true)
+        #expect(harness.recorder.recorded.map(\.level) == [true])
+
+        // The reset lowers the line on the device's behalf.
+        harness.bridge.reset()
+        #expect(harness.recorder.recorded.map(\.level) == [true, false])
+
+        // The device still believes its line is high and lowers it again. The
+        // bridge already cleared its view of the line at reset, so the release
+        // must not report a second falling edge and must not corrupt the count
+        // that tracks shared lines.
+        device.assertInterrupt(false)
+        #expect(harness.recorder.recorded.map(\.level) == [true, false])
+        #expect(harness.recorder.recorded.filter { $0.level == false }.count == 1)
+
+        // The line can be raised and lowered normally afterwards.
+        device.assertInterrupt(true)
+        #expect(harness.recorder.recorded.map(\.level) == [true, false, true])
+        device.assertInterrupt(false)
+        #expect(harness.recorder.recorded.map(\.level) == [true, false, true, false])
+    }
+
     @Test("Reset keeps the static configuration of every function")
     func resetKeepsStaticConfiguration() {
         let harness = Harness()

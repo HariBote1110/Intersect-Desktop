@@ -435,7 +435,7 @@ struct CFIFlashTests {
         #expect(modes.changes == [true])
     }
 
-    @Test("Reset reports the read-array transition before the lock is released")
+    @Test("The read-array transition is reported after the reset released the lock")
     func resetNotifiesOutsideTheLock() {
         let harness = Harness(contents: [UInt8](repeating: 0x5A, count: 16))
         let modes = ModeRecorder()
