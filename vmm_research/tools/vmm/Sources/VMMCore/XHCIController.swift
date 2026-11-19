@@ -1027,7 +1027,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             guardCount += 1
             guard let trb = commandRing.peek(memory: memory) else { break }
             let address = commandRing.address
-            guard commandRing.step(memory: memory) != nil else { break }
+            commandRing.consume(trb)
 
             // A Link TRB is ring plumbing, not a command: the walker has already
             // moved to the new segment and flipped the cycle state if asked.
@@ -1434,7 +1434,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         let setupAddress = endpoint.walker.address
 
         // Consume the Setup TRB.
-        _ = endpoint.walker.step(memory: memory)
+        endpoint.walker.consume(setupTRB)
 
         // A helper that steps over Link TRBs until it finds `type`, so a
         // descriptor that wraps the ring at any stage stays one descriptor.
@@ -1446,7 +1446,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 } else if trb.type != XHCITRBType.link {
                     break
                 }
-                _ = endpoint.walker.step(memory: memory)
+                endpoint.walker.consume(trb)
             }
             return entries
         }
@@ -1470,11 +1470,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             if trb.type == XHCITRBType.statusStage {
                 statusTRB = trb
                 statusAddress = endpoint.walker.address
-                _ = endpoint.walker.step(memory: memory)
+                endpoint.walker.consume(trb)
                 break
             }
             guard trb.type == XHCITRBType.link else { break }
-            _ = endpoint.walker.step(memory: memory)
+            endpoint.walker.consume(trb)
         }
 
         // The Event Data TRB that closes the descriptor sits after the Status
@@ -1674,7 +1674,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             switch trb.type {
             case XHCITRBType.noOpTransfer:
                 let address = endpoint.walker.address
-                _ = endpoint.walker.step(memory: memory)
+                endpoint.walker.consume(trb)
                 // §6.4.4.6: a No-op Transfer TRB reports when IOC is set.
                 if trb.interruptOnCompletion {
                     enqueueEventLocked(
@@ -1693,7 +1693,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 // produces a Transfer Event whose parameter is the TRB's own
                 // value and whose status is the EDTLA.
                 let address = endpoint.walker.address
-                _ = endpoint.walker.step(memory: memory)
+                endpoint.walker.consume(trb)
                 endpoint.inDescriptor = true
                 if trb.interruptOnCompletion {
                     reportEventDataLocked(
@@ -1724,7 +1724,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     // not add to the descriptor either, or the Event Data TRB
                     // would report a longer EDTLA than the host asked for.
                     if length == 0 {
-                        _ = endpoint.walker.step(memory: memory)
+                        endpoint.walker.consume(trb)
                         endpoint.inDescriptor = true
                         if trb.interruptOnCompletion {
                             reportDescriptorTRBLocked(
@@ -1753,7 +1753,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                             endpoint.awaitingDevice = true
                             return
                         case .stalled:
-                            _ = endpoint.walker.step(memory: memory)
+                            endpoint.walker.consume(trb)
                             endpoint.halted = true
                             endpoint.resetDescriptor()
                             endpoint.discardPending()
@@ -1783,7 +1783,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     )
                     endpoint.pendingOffset += count
 
-                    _ = endpoint.walker.step(memory: memory)
+                    endpoint.walker.consume(trb)
                     endpoint.inDescriptor = true
                     endpoint.descriptorLength += length
 
@@ -1843,7 +1843,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 } else {
                     // Bulk or interrupt OUT.
                     guard let source = memory.pointer(at: buffer, length: length) else {
-                        _ = endpoint.walker.step(memory: memory)
+                        endpoint.walker.consume(trb)
                         endpoint.resetDescriptor()
                         enqueueEventLocked(
                             XHCITRB.transferEvent(
@@ -1861,7 +1861,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     switch result {
                     case .accepted:
                         endpoint.awaitingDevice = false
-                        _ = endpoint.walker.step(memory: memory)
+                        endpoint.walker.consume(trb)
                         endpoint.inDescriptor = true
                         endpoint.descriptorLength += length
                         endpoint.descriptorTransferred += length
@@ -1888,7 +1888,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                         endpoint.awaitingDevice = true
                         return
                     case .stalled:
-                        _ = endpoint.walker.step(memory: memory)
+                        endpoint.walker.consume(trb)
                         endpoint.halted = true
                         endpoint.resetDescriptor()
                         writeDeviceContextLocked(slot: slot, slotID: slotID)
@@ -1905,12 +1905,12 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
 
             case XHCITRBType.link:
                 // The walker performs the jump and the cycle flip itself.
-                _ = endpoint.walker.step(memory: memory)
+                endpoint.walker.consume(trb)
                 continue
 
             default:
                 // Reserved or unsupported transfer type: skip it safely.
-                _ = endpoint.walker.step(memory: memory)
+                endpoint.walker.consume(trb)
                 return
             }
         }
@@ -1932,11 +1932,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             // Stopping here would leave the closing Event Data TRB to be taken
             // as the head of a new TD, reporting Success / EDTLA 0.
             if trb.type == XHCITRBType.link {
-                _ = endpoint.walker.step(memory: memory)
+                endpoint.walker.consume(trb)
                 continue
             }
             guard trb.type == XHCITRBType.normal, trb.chain else { return }
-            _ = endpoint.walker.step(memory: memory)
+            endpoint.walker.consume(trb)
         }
     }
 
@@ -2101,7 +2101,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             }
             let address = endpoint.walker.address
             let length = Int(trb.transferLength)
-            _ = endpoint.walker.step(memory: memory)
+            endpoint.walker.consume(trb)
             enqueueEventLocked(
                 XHCITRB.transferEvent(
                     slot: UInt8(index + 1),

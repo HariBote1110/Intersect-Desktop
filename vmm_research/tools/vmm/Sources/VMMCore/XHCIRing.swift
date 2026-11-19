@@ -403,6 +403,53 @@ public struct XHCITRB: Equatable, Sendable {
     }
 }
 
+/// Reads one TRB out of guest RAM as a consistent snapshot (xHCI 1.2 §4.9.1).
+///
+/// Software fills a transfer ring slot's parameter and status dwords and then
+/// writes the control dword, whose cycle bit hands the TRB to the controller.
+/// Reading the body first therefore races a producer that is refilling the same
+/// slot: the control dword can already be the new one — a Transfer Descriptor's
+/// flags repeat from use to use, so the value including the cycle bit is often
+/// identical — while the body still belongs to the previous transfer. Windows
+/// reuses one transfer ring for every SCSI command, so the loop hits this often,
+/// and a torn body shows up as a buffer pointer of 0 (Data Buffer Error, "the
+/// file or directory is corrupt") or as a plausible pointer into the middle of
+/// guest RAM (silent corruption of whatever lives there).
+///
+/// The whole 16 bytes are therefore read twice and only a pair that matches is
+/// used; a producer that is still writing makes the pair differ and the attempt
+/// repeats. Returning nil leaves the TRB queued, and the next doorbell or poll
+/// picks it up once the guest has finished publishing it.
+public struct XHCITRBSnapshot: Sendable {
+    /// Attempts before the TRB is left for the next doorbell or poll.
+    public static let attempts = 8
+
+    /// - Parameters:
+    ///   - address: 16 byte aligned guest address of the TRB.
+    ///   - expectedCycle: the cycle bit the next owned TRB must carry.
+    ///   - read: reads all 16 bytes at `address`, or nil outside guest RAM.
+    ///   - pause: called between two attempts, so a producer on another thread
+    ///     gets a chance to finish the slot it is writing.
+    public static func read(
+        address: UInt64,
+        expectedCycle: Bool,
+        read: (UInt64) -> [UInt8]?,
+        pause: () -> Void = { usleep(20) }
+    ) -> XHCITRB? {
+        for attempt in 0..<attempts {
+            guard let first = read(address), first.count == 16 else { return nil }
+            let trb = XHCITRB(bytes: first)
+            // A TRB the guest has not handed over stays with the guest. This is
+            // not a torn read: the cycle bit is the ownership token, so stop.
+            guard trb.cycle == expectedCycle else { return nil }
+            guard let second = read(address), second.count == 16 else { return nil }
+            if first == second { return trb }
+            if attempt + 1 < attempts { pause() }
+        }
+        return nil
+    }
+}
+
 /// Walks a guest produced ring (command or transfer).
 ///
 /// The walker caches the dequeue pointer and the expected cycle state; it only
@@ -427,23 +474,28 @@ public struct XHCIRingWalker: Equatable, Sendable {
     }
 
     /// Reads the TRB at `address` if the guest has handed it over. Returns nil
-    /// when the address is outside guest RAM or the cycle bit still belongs to
-    /// the guest.
+    /// when the address is outside guest RAM, the cycle bit still belongs to the
+    /// guest, or the guest is in the middle of writing the slot.
     public func peek(memory: GuestMemory) -> XHCITRB? {
         guard address & 0xF == 0, memory.contains(address, length: 16) else { return nil }
-        var bytes = [UInt8](repeating: 0, count: 16)
-        for index in 0..<16 {
-            bytes[index] = memory.readByte(address + UInt64(index))
-        }
-        let trb = XHCITRB(bytes: bytes)
-        guard trb.cycle == cycle else { return nil }
-        return trb
+        return XHCITRBSnapshot.read(
+            address: address,
+            expectedCycle: cycle,
+            read: { gpa in
+                guard let source = memory.pointer(at: gpa, length: 16) else { return nil }
+                return Array(UnsafeRawBufferPointer(start: source, count: 16))
+            }
+        )
     }
 
+
     /// Consumes one TRB and moves to the next position, honouring Link TRBs.
-    @discardableResult
-    public mutating func step(memory: GuestMemory) -> XHCITRB? {
-        guard let trb = peek(memory: memory) else { return nil }
+    ///
+    /// Pass the TRB that was actually acted upon (`consume`): re-reading the
+    /// slot here would race a guest that is refilling it, and a failed second
+    /// read would leave the walker on a TRB whose transfer has already been
+    /// performed, so the next doorbell would repeat it.
+    public mutating func consume(_ trb: XHCITRB) {
         if trb.type == XHCITRBType.link {
             address = trb.parameter & ~UInt64(0xF)
             if trb.toggleCycle {
@@ -452,6 +504,13 @@ public struct XHCIRingWalker: Equatable, Sendable {
         } else {
             address = address &+ 16
         }
+    }
+
+    /// Reads and consumes one TRB.
+    @discardableResult
+    public mutating func step(memory: GuestMemory) -> XHCITRB? {
+        guard let trb = peek(memory: memory) else { return nil }
+        consume(trb)
         return trb
     }
 }
