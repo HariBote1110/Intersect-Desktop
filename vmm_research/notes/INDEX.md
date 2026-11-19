@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-bsod.md](v4f-bsod.md) — V4f 結果: 0x109 と .cab の失敗は、pollDevice が vCPU と別のスレッドで書き換え中の TRB を読んでいたため。二重読みで直り、308 KB・71 MB のコピーと dism が通って BSOD 0 件（3 回）。制御の語を先に読む形への作り直しが宿題
 - [v4f-bigread.md](v4f-bigread.md) — V4f 結果: TRB の転送長を 24 ビットで読んでいた（正しくは 17 ビット、上は TD Size）ため 4 KiB のバッファに 64 KiB を書いて BSOD 0xA。直すと大きなコピーと dism が通り、Setup が言語選択の画面に進む。0x109 / 0x133 の BSOD と buf=0 の TRB が残る
 - [v4f-toc1.md](v4f-toc1.md) — V4f 結果: READ TOC 形式 1 で D: が UDF になり sources（186 ファイル）と install.wim が見える。Setup は同じダイアログのまま。12 KB のコピーは通るが 143 KB 以上の読み出しで BSOD 0xA、dism は「データが無効です」。次の壁は大きな一括 IN 転送でデータが壊れること
 - [v4f-udf.md](v4f-udf.md) — V4f 診断: D: が CDFS で mount され sources が見えないのは READ TOC 形式 1（マルチセッション情報）に 05/24/00 を返していたため。形式 1 に答えると UDF で mount され D:\sources が見える（実験で確認）
