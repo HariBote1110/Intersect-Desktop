@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-dpc.md](v4f-dpc.md) — V4f 結果: 0x133 の計測。割り込みの遅れ・NVMe の完了・ホストのスレッド不足は否定。長い MMIO の出口（最大 5 ms、ホストの pread に 546 ms の外れ値）は実在するが、直前には無い。追記: リセット前の 35 秒は BSOD の表示中、vCPU 1〜3 の同じ PC はバグチェックの凍結と読む。GLM は全体ロックの中の同期 I/O を指摘。次は 0x133 の引数をスタックから読む
 - [v4f-reset.md](v4f-reset.md) — V4f 結果: wpeutil reboot の短い再現で止まって見えたのは、起動スクリプトのキー供給切れ（cdboot がタイムアウト → Boot Manager の入力待ち）。2 回続けての再起動も、xcopy 中の再起動も正常。ただし 0x133 のあとのリセットでは BdsDxe が 1 行も出ず、vCPU 1〜3 のスレッドが VMM の中で止まったまま（追記: 0x133 と同じ原因のデッドロックを疑う）
 - [v4f-install2.md](v4f-install2.md) — V4f 結果: インストールは 24% まで進み、BSOD DPC_WATCHDOG_VIOLATION (0x133) で落ちる（2 回とも同じ、Kimi が画面から確認）。前回の「3% で再起動」もこの BSOD からの自動再起動。vCPU 1〜3 は同じ PC で待っている
 - [v4f-install.md](v4f-install.md) — V4f 結果: Windows 11 Pro のインストールが「インストールするファイルの準備中 3%」まで進む（要件は LabConfig で回避）。そこでゲストが PSCI SYSTEM_RESET し、再起動後のファームウェアが Start boot option で止まる（vCPU 0 がファームウェア内で data abort を繰り返す）
