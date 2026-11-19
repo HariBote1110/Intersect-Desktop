@@ -538,15 +538,23 @@ public struct XHCIEventRing: Sendable {
     /// Index of the next TRB inside the current segment.
     public private(set) var offset: Int
     public private(set) var cycle: Bool
-    /// Dequeue pointer the guest last wrote to ERDP. Writing it means "I have
-    /// consumed everything up to here", which frees the whole ring again.
-    public var dequeuePointer: UInt64 {
-        didSet { outstanding = 0 }
+    /// Dequeue pointer the guest last wrote to ERDP (xHCI 1.2 §5.5.2.3.3).
+    /// The guest may publish any TRB it has finished with, not only the one
+    /// after the last event, so this is the lower bound of what is still
+    /// unread and never a statement that the whole ring is free.
+    public var dequeuePointer: UInt64
+    /// Events written but not yet acknowledged through ERDP: the distance from
+    /// the dequeue pointer to the write position, counted around the ERST
+    /// segments as one ring. A pointer alone cannot tell "full" from "empty"
+    /// (both have the write index equal to ERDP), so one slot is always kept
+    /// free (§4.9.4): enqueue == dequeue is empty and the slot before it is
+    /// full.
+    public var outstanding: Int {
+        guard let dequeue = linearPosition(of: dequeuePointer) else { return capacity }
+        let enqueue = linearPosition(segment: segmentIndex, offset: offset)
+        guard capacity > 0 else { return 0 }
+        return (enqueue - dequeue + capacity) % capacity
     }
-    /// Events written but not yet acknowledged through ERDP. A pointer alone
-    /// cannot tell "full" from "empty" (both have the write index equal to
-    /// ERDP), so the writer counts.
-    public private(set) var outstanding = 0
 
     public init(segments: [Segment], dequeuePointer: UInt64 = 0) {
         self.segments = segments
@@ -567,10 +575,13 @@ public struct XHCIEventRing: Sendable {
         segments.reduce(0) { $0 + Int($1.size) }
     }
 
-    /// Whether one more event fits. A ring whose guest has not cleared ERDP is
-    /// full once every slot is occupied.
+    /// Whether one more event fits. The ring is full once the next slot is the
+    /// one the guest has not consumed yet, so the last free slot is the one
+    /// before it. An ERDP that names no slot of the ring (zero, or a stale
+    /// pointer after ERSTBA was reprogrammed) leaves nothing placeable: the
+    /// events wait instead of overwriting what the guest has not read.
     public var hasSpace: Bool {
-        capacity > 0 && outstanding < capacity
+        capacity > 1 && outstanding < capacity - 1
     }
 
     /// Writes one event and advances. Returns false (writing nothing) when the
@@ -587,9 +598,38 @@ public struct XHCIEventRing: Sendable {
         bytes.withUnsafeBytes { source in
             destination.copyMemory(from: source.baseAddress!, byteCount: 16)
         }
-        outstanding += 1
         advance()
         return true
+    }
+
+    /// Index of `address` along the ring's linear order (segment after
+    /// segment), or nil when no segment contains it. ERDP only carries the
+    /// TRB's address, and the low four bits and the EHB flag are not part of
+    /// it, so a slot is matched on its 16 byte boundary.
+    private func linearPosition(of address: UInt64) -> Int? {
+        let aligned = address & ~UInt64(0xF)
+        var base = 0
+        for segment in segments {
+            guard aligned >= segment.base else {
+                base += Int(segment.size)
+                continue
+            }
+            let relative = aligned - segment.base
+            guard relative < UInt64(segment.size) * 16, relative & 0xF == 0 else {
+                base += Int(segment.size)
+                continue
+            }
+            return base + Int(relative / 16)
+        }
+        return nil
+    }
+
+    private func linearPosition(segment: Int, offset: Int) -> Int {
+        var position = offset
+        for index in 0..<min(segment, segments.count) {
+            position += Int(segments[index].size)
+        }
+        return position
     }
 
     private mutating func advance() {

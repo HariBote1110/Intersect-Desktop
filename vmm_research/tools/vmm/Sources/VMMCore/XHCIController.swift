@@ -268,9 +268,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     private var erdp: UInt64 = 0
     private var eventRing: XHCIEventRing?
     private var eventQueue: [XHCITRB] = []
-    private static let maximumQueuedEvents = 64
-    /// Set when the event ring (or the internal queue) had no room, so the
-    /// guest is told with an Event Ring Full event as soon as space appears.
+    /// Set when the event ring had no room, so the guest is told with an Event
+    /// Ring Full event once space appears.
     private var eventRingFullLatched = false
     /// Safety bound for one doorbell write. The controller drains a ring until
     /// it runs dry, so this never limits ordinary work; it only stops a
@@ -2135,13 +2134,10 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         if event.type == XHCITRBType.portStatusChangeEvent {
             portChange = true
         }
-        // Nothing is discarded silently: an event the guest has not read yet
-        // stays queued. The queue itself is only a memory bound, and losing an
-        // entry there is reported to the guest as Event Ring Full.
-        if eventQueue.count >= Self.maximumQueuedEvents {
-            eventRingFullLatched = true
-            eventQueue.removeFirst()
-        }
+        // xHCI 1.2 §4.9.4: the controller never deletes an event. The queue
+        // holds everything the guest has not read yet; the event ring is what
+        // bounds the burst, and the guest is told with an Event Ring Full event
+        // once space appears (see `flushEventsLocked`).
         eventQueue.append(event)
         flushEventsLocked(effects: &effects)
     }
@@ -2157,7 +2153,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             // xHCI 1.2 §6.4.2.8: an overflow is reported with a Host
             // Controller Event TRB (type 37) carrying Event Ring Full, not as
             // a Transfer Event for a slot that does not exist. Slot and
-            // endpoint stay zero, as QEMU also writes them.
+            // endpoint stay zero, as QEMU also writes them. It takes the slot
+            // that was kept free, so exactly one report goes out per full
+            // episode.
             var overflow = XHCITRB(parameter: 0, status: 0, control: 0)
             overflow.completionCode = XHCICompletionCode.eventRingFull
             overflow.type = 37
