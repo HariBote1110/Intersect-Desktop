@@ -3482,4 +3482,42 @@ struct XHCIWindowsBulkReadTests {
         #expect(fixture.ram.readBytes(at: start - 1, count: 1) == [0x55])
         #expect(fixture.ram.readBytes(at: start + total, count: 1) == [0x55])
     }
+
+    @Test("A torn body pointing at a valid but wrong guest address is never written")
+    func tornBodyDoesNotWriteIntoGuestRAM() {
+        // This is what the trace caught (`v4f-bsod.log`, line 68698): the body
+        // of a refilled ring slot had already been cleared while the control
+        // dword still belonged to the new command, so the controller read
+        // `buf=0x100000000 len=8`. That address is *inside* guest RAM (it sits
+        // 3 GiB above its base), so the 8 byte write succeeded and silently
+        // overwrote whatever the guest kept there — the 0x109 candidate.
+        // The snapshot reader rejects the torn pair, so the slot stays queued.
+        let ram = GuestRAM()
+        let real = XHCITRB.normal(buffer: ram.address(0x2000), length: 8)
+        var stale = real
+        stale.parameter = ram.base + 0x1000   // valid RAM, wrong destination
+        ram.writeTRB(stale, at: 0x1000)
+
+        // Paint the destination the stale pointer names.
+        ram.writeBytes([UInt8](repeating: 0xA7, count: 16), at: 0x1000)
+        ram.writeBytes([UInt8](repeating: 0xA7, count: 16), at: 0x2000)
+
+        var pairs: [[UInt8]] = [stale.bytes, real.bytes]
+        var index = 0
+        let read: (UInt64) -> [UInt8]? = { _ in
+            defer { index = min(index + 1, pairs.count - 1) }
+            return pairs[index]
+        }
+
+        let snapshot = XHCITRBSnapshot.read(
+            address: 0x1000, expectedCycle: true, read: read, pause: {}
+        )
+
+        // The pair that was torn is discarded; the settled TRB is the real one.
+        #expect(snapshot?.parameter == real.parameter)
+        #expect(snapshot?.parameter != stale.parameter)
+        // And the stale destination was never touched by the reader.
+        #expect(ram.readBytes(at: 0x1000, count: 16)
+            == [UInt8](repeating: 0xA7, count: 16))
+    }
 }

@@ -426,4 +426,105 @@ struct XHCIRingTests {
         #expect(XHCICompletionCode.commandAborted == 25)
         #expect(XHCICompletionCode.stopped == 26)
     }
+
+    // MARK: - A TRB the guest is still writing
+
+    @Test("A TRB the guest is still writing is never decoded from a torn read")
+    func tornTRBIsNotConsumed() {
+        // The control dword repeats from use to use on a reused ring slot, so it
+        // already carries the new cycle bit and the new flags while the body
+        // still belongs to the previous transfer. Reading the slot straight
+        // through then yields the old buffer pointer with the new length, which
+        // is how a 0 pointer (Data Buffer Error) and a stray write into guest
+        // RAM appeared in the trace.
+        let stale = XHCITRB.normal(buffer: 0x0, length: 2048)
+        let fresh = XHCITRB.normal(buffer: 0x4000_2000, length: 512)
+
+        // Byte copies of the two states, and a reader that serves `stale` once
+        // and then `fresh` — one field update of a live producer.
+        var ram: [UInt8] = stale.bytes
+        var reads = 0
+        let read: (UInt64) -> [UInt8]? = { _ in
+            reads += 1
+            defer { ram = fresh.bytes }
+            return ram
+        }
+
+        let snapshot = XHCITRBSnapshot.read(
+            address: 0x4000_1000, expectedCycle: true, read: read, pause: {}
+        )
+
+        #expect(snapshot?.parameter == 0x4000_2000)
+        #expect(snapshot?.transferLength == 512)
+    }
+
+    @Test("A torn read leaves the TRB queued for the next poll instead of guessing")
+    func tornTRBThatNeverSettlesStaysQueued() {
+        // A slot the guest rewrites on every read never yields a consistent
+        // pair. The walker must not consume it: the next doorbell or poll
+        // retries, and the guest eventually finishes publishing.
+        var flip = false
+        var reads = 0
+        let read: (UInt64) -> [UInt8]? = { _ in
+            reads += 1
+            flip.toggle()
+            return flip
+                ? XHCITRB.normal(buffer: 0, length: 2048).bytes
+                : XHCITRB.normal(buffer: 0x4000_2000, length: 512).bytes
+        }
+
+        let snapshot = XHCITRBSnapshot.read(
+            address: 0x4000_1000, expectedCycle: true, read: read, pause: {}
+        )
+
+        #expect(snapshot == nil)
+        // Two reads per attempt, so every attempt saw a different pair.
+        #expect(reads == XHCITRBSnapshot.attempts * 2)
+    }
+
+    @Test("A TRB the guest has not handed over is not torn and costs one read")
+    func unownedTRBStopsAtTheCycleBit() {
+        // The cycle bit is the ownership token: a slot that still belongs to
+        // the guest must not be retried, or an idle ring would spin.
+        var reads = 0
+        let read: (UInt64) -> [UInt8]? = { _ in
+            reads += 1
+            var trb = XHCITRB.normal(buffer: 0x4000_2000, length: 512)
+            trb.cycle = false
+            return trb.bytes
+        }
+
+        let snapshot = XHCITRBSnapshot.read(
+            address: 0x4000_1000, expectedCycle: true, read: read, pause: {}
+        )
+
+        #expect(snapshot == nil)
+        #expect(reads == 1)
+    }
+
+    @Test("Consuming a TRB does not re-read the slot the guest may be refilling")
+    func consumeUsesTheSnapshotInHand() {
+        // `step` reads and consumes in one go, which is right when nothing was
+        // acted upon yet. Once a transfer has run, a second read that fails
+        // would leave the walker on the TRB whose data has already moved, and
+        // the next doorbell would repeat the transfer into the guest's buffer.
+        let ram = GuestRAM()
+        let first = XHCITRB.normal(buffer: ram.address(0x2000), length: 512)
+        let second = XHCITRB.normal(buffer: ram.address(0x2400), length: 512)
+        ram.writeTRB(first, at: 0x1000)
+        ram.writeTRB(second, at: 0x1010)
+
+        var walker = XHCIRingWalker(address: ram.address(0x1000), cycle: true)
+        let taken = walker.peek(memory: ram.memory)
+        #expect(taken == first)
+
+        // The guest starts refilling the slot the walker has just read.
+        ram.writeTRB(XHCITRB.normal(buffer: 0, length: 2048), at: 0x1000)
+
+        // Consuming the TRB in hand advances regardless of the slot's contents.
+        walker.consume(taken!)
+
+        #expect(walker.address == ram.address(0x1010))
+        #expect(walker.peek(memory: ram.memory) == second)
+    }
 }
