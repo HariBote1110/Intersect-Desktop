@@ -1718,6 +1718,31 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     // TRB is not already full: a device hands over one payload
                     // per IN token, and a chained descriptor needs as many
                     // tokens as it has TRBs.
+                    // A Normal TRB of length 0 moves nothing and is not an
+                    // error: Windows pads a Transfer Descriptor out with one
+                    // when the data phase ends short of the page ring. It must
+                    // not add to the descriptor either, or the Event Data TRB
+                    // would report a longer EDTLA than the host asked for.
+                    if length == 0 {
+                        _ = endpoint.walker.step(memory: memory)
+                        endpoint.inDescriptor = true
+                        if trb.interruptOnCompletion {
+                            reportDescriptorTRBLocked(
+                                slotID: slotID, endpoint: endpoint,
+                                trbAddress: address, code: XHCICompletionCode.success,
+                                residual: 0, effects: &effects
+                            )
+                        }
+                        if trb.chain {
+                            continue
+                        }
+                        finishDescriptorLocked(
+                            slotID: slotID, endpoint: endpoint, trbAddress: address,
+                            effects: &effects
+                        )
+                        continue
+                    }
+
                     if endpoint.pendingCount == 0 {
                         let result = device.endpointIn(address: endpointAddress)
                         switch result {
@@ -1762,7 +1787,10 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     endpoint.inDescriptor = true
                     endpoint.descriptorLength += length
 
-                    if slice.isEmpty || !writeGuestBytes(address: buffer, bytes: slice) {
+                    // Only a buffer the guest did not map is a Data Buffer
+                    // Error. An empty slice means the device simply ran out of
+                    // data before this TRB, which is a short packet.
+                    if !writeGuestBytes(address: buffer, bytes: slice) {
                         endpoint.descriptorBufferError = true
                     } else {
                         endpoint.descriptorTransferred += slice.count

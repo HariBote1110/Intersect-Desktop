@@ -223,9 +223,32 @@ public struct XHCITRB: Equatable, Sendable {
 
     // MARK: - Status dword
 
-    /// Transfer length in bytes (status bits 23:0) on a transfer TRB, or the
-    /// residual length on a Transfer Event.
+    /// Transfer length in bytes of a Transfer TRB: status bits 16:0 (xHCI 1.2
+    /// table 6-91). Truncated TRBs put the already-transferred count here
+    /// instead, which is why the field is only 17 bits wide.
+    ///
+    /// Do not read this from a Transfer Event: its status dword has no TD Size
+    /// field and the residual spans bits 23:0, so `eventResidual` is the
+    /// accessor there. A 24 bit mask used to be shared by both, which turned a
+    /// 4 KiB TRB carrying TD Size 31 (`0x003E1000`) into 4,067,328 bytes and
+    /// made Windows' large reads report a short transfer.
     public var transferLength: UInt32 {
+        get { status & 0x0001_FFFF }
+        set { status = (status & ~UInt32(0x0001_FFFF)) | (newValue & 0x0001_FFFF) }
+    }
+
+    /// TD Size (status bits 21:17): the number of 512-byte packets still to
+    /// come in this Transfer Descriptor after this TRB, saturating at 31. The
+    /// controller does not need it — it walks the chain itself — but it must
+    /// stay out of `transferLength`.
+    public var tdSize: UInt8 {
+        get { UInt8(truncatingIfNeeded: (status >> 17) & 0x1F) }
+        set { status = (status & ~(UInt32(0x1F) << 17)) | (UInt32(newValue & 0x1F) << 17) }
+    }
+
+    /// Residual length (or EDTLA) carried by a Transfer Event: status bits
+    /// 23:0, with no TD Size above it.
+    public var eventResidual: UInt32 {
         get { status & 0x00FF_FFFF }
         set { status = (status & 0xFF00_0000) | (newValue & 0x00FF_FFFF) }
     }
@@ -322,7 +345,7 @@ public struct XHCITRB: Equatable, Sendable {
         eventData: Bool = false
     ) -> XHCITRB {
         var trb = XHCITRB(parameter: trbAddress, status: 0, control: 0)
-        trb.transferLength = residual
+        trb.eventResidual = residual
         trb.completionCode = code
         trb.type = XHCITRBType.transferEvent
         trb.eventSlotID = slot
