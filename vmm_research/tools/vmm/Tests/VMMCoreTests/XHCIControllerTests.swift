@@ -8,13 +8,16 @@ import Testing
 /// Guest RAM for the controller tests. Everything the controller DMAs lives in
 /// this one region so the tests drive the real register interface.
 private final class GuestRAM {
-    let base: UInt64 = 0x4000_0000
+    let base: UInt64
     let size = 0x40_0000
 
     let pointer: UnsafeMutableRawPointer
     let memory: GuestMemory
 
-    init() {
+    /// `base` is a parameter so a test can place the whole fixture above 4 GiB,
+    /// which is where Windows puts buffers of a large read.
+    init(base: UInt64 = 0x4000_0000) {
+        self.base = base
         let allocated = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 4096)
         allocated.initializeMemory(as: UInt8.self, repeating: 0, count: size)
         pointer = allocated
@@ -270,7 +273,7 @@ private final class Fixture {
     static let buffer = 0x8000
     static let scratch = 0x9000
 
-    let ram = GuestRAM()
+    let ram: GuestRAM
     let lines: LineRecorder
     let msi: MSIRecorder
     let controller: XHCIController
@@ -285,9 +288,11 @@ private final class Fixture {
     /// looked at yet.
     private var parkedEvents: [XHCITRB] = []
 
-    init() {
+    init(ramBase: UInt64 = 0x4000_0000) {
+        let ram = GuestRAM(base: ramBase)
         let lines = LineRecorder()
         let msi = MSIRecorder()
+        self.ram = ram
         self.lines = lines
         self.msi = msi
         controller = XHCIController(memory: ram.memory)
@@ -1453,7 +1458,7 @@ struct XHCIControlEventDataTests {
         #expect(events[0].parameter == Self.firstValue)
         #expect(events[1].parameter == Self.secondValue)
         #expect(events.allSatisfy { $0.isEventData })
-        #expect(events.map(\.transferLength) == [18, 18])
+        #expect(events.map(\.eventResidual) == [18, 18])
         #expect(events.allSatisfy { $0.completionCode == XHCICompletionCode.success })
         #expect(events.allSatisfy { $0.eventSlotID == UInt8(slot) })
         #expect(events.allSatisfy { $0.eventEndpointID == 1 })
@@ -1503,7 +1508,7 @@ struct XHCIControlEventDataTests {
         guard second.count == 2 else { return }
         #expect(second.map(\.parameter) == [secondFirst, secondSecond])
         #expect(device.setups.contains(secondSetup))
-        #expect(second.map(\.transferLength) == [9, 9])
+        #expect(second.map(\.eventResidual) == [9, 9])
     }
 
     @Test("A short Data Stage reports its real length as the EDTLA and Short Packet")
@@ -1532,7 +1537,7 @@ struct XHCIControlEventDataTests {
         guard events.count == 2 else { return }
         #expect(events.map(\.parameter) == [Self.firstValue, Self.secondValue])
         #expect(events.allSatisfy { $0.isEventData })
-        #expect(events.map(\.transferLength) == [18, 18])
+        #expect(events.map(\.eventResidual) == [18, 18])
         #expect(events.allSatisfy { $0.completionCode == XHCICompletionCode.shortPacket })
     }
 
@@ -1561,7 +1566,7 @@ struct XHCIControlEventDataTests {
         guard events.count == 1 else { return }
         #expect(!events[0].isEventData)
         #expect(events[0].completionCode == XHCICompletionCode.success)
-        #expect(events[0].transferLength == 0)
+        #expect(events[0].eventResidual == 0)
     }
 
     @Test("edk2's layout without Event Data TRBs keeps reporting as before")
@@ -1595,7 +1600,7 @@ struct XHCIControlEventDataTests {
         // length; Linux xhci-hcd takes the control transfer length from the Data
         // stage event, and edk2 uses only the Data stage, so 46 on the Status
         // event does not change their behaviour.
-        #expect(events.map(\.transferLength) == [0, 46, 46])
+        #expect(events.map(\.eventResidual) == [0, 46, 46])
     }
 
     @Test("A Link TRB inside a control TD is stepped over, not read as its end")
@@ -1649,7 +1654,7 @@ struct XHCIControlEventDataTests {
         guard events.count == 2 else { return }
         #expect(events.map(\.parameter) == [Self.firstValue, Self.secondValue])
         #expect(events.allSatisfy { $0.isEventData })
-        #expect(events.map(\.transferLength) == [18, 18])
+        #expect(events.map(\.eventResidual) == [18, 18])
         #expect(events.allSatisfy { $0.completionCode == XHCICompletionCode.success })
         #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 18) == device.deviceDescriptor)
     }
@@ -1716,7 +1721,7 @@ struct XHCITransferEventTests {
             XHCICompletionCode.shortPacket,
             XHCICompletionCode.shortPacket,
         ])
-        #expect(events.map(\.transferLength) == [0, 46, 46])
+        #expect(events.map(\.eventResidual) == [0, 46, 46])
         #expect(events.allSatisfy { $0.eventSlotID == UInt8(slot) })
         #expect(events.allSatisfy { $0.eventEndpointID == 1 })
         #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 18) == device.deviceDescriptor)
@@ -1766,7 +1771,7 @@ struct XHCITransferEventTests {
         guard events.count == 2 else { return }
         #expect(events[0].parameter == addresses[1])
         #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[0].transferLength == 46)
+        #expect(events[0].eventResidual == 46)
         #expect(events[1].parameter == addresses[2])
     }
 
@@ -1793,7 +1798,7 @@ struct XHCITransferEventTests {
         #expect(events[0].completionCode == XHCICompletionCode.success)
         #expect(events[1].parameter == addresses[1])
         #expect(events[1].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[1].transferLength == 46)
+        #expect(events[1].eventResidual == 46)
     }
 
     @Test("A chained bulk read with IOC on an intermediate TRB reports each of them")
@@ -1825,7 +1830,7 @@ struct XHCITransferEventTests {
         #expect(events.map(\.completionCode) == [
             XHCICompletionCode.success, XHCICompletionCode.success,
         ])
-        #expect(events.map(\.transferLength) == [0, 0])
+        #expect(events.map(\.eventResidual) == [0, 0])
         #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 2048) == payload)
     }
 
@@ -1851,7 +1856,7 @@ struct XHCITransferEventTests {
         guard events.count == 1 else { return }
         #expect(events[0].parameter == fixture.ram.address(Fixture.epRing))
         #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[0].transferLength == 212)
+        #expect(events[0].eventResidual == 212)
     }
 
     @Test("An Event Data TRB carries its value and the bytes since the last report")
@@ -1876,7 +1881,7 @@ struct XHCITransferEventTests {
         #expect(events[0].parameter == eventDataValue)
         #expect(events[0].isEventData)
         // EDTLA: the bytes the descriptor moved since the last report.
-        #expect(events[0].transferLength == 512)
+        #expect(events[0].eventResidual == 512)
         #expect(events[0].completionCode == XHCICompletionCode.success)
         #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 512) == payload)
     }
@@ -1920,14 +1925,14 @@ struct XHCITransferEventTests {
         #expect(events[0].parameter == fixture.ram.address(Fixture.epRing))
         #expect(!events[0].isEventData)
         #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[0].transferLength == 499)
+        #expect(events[0].eventResidual == 499)
         // The Event Data TRB closes the same TD with its running total, not
         // with a fresh zero: the accumulators survive the short packet
         // (§4.11.5.2).
         #expect(events[1].parameter == eventDataValue)
         #expect(events[1].isEventData)
         #expect(events[1].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[1].transferLength == 13)
+        #expect(events[1].eventResidual == 13)
         #expect(!events.contains {
             $0.isEventData && $0.completionCode == XHCICompletionCode.success
         })
@@ -1959,7 +1964,7 @@ struct XHCITransferEventTests {
         #expect(events[0].parameter == eventDataValue)
         #expect(events[0].isEventData)
         #expect(events[0].completionCode == XHCICompletionCode.success)
-        #expect(events[0].transferLength == 512)
+        #expect(events[0].eventResidual == 512)
         #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 512) == payload)
     }
 
@@ -1993,12 +1998,12 @@ struct XHCITransferEventTests {
         guard events.count == 2 else { return }
         #expect(events[0].parameter == fixture.ram.address(Fixture.epRing))
         #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[0].transferLength == 511)
+        #expect(events[0].eventResidual == 511)
         // The second chained Normal TRB is skipped even though it carried IOC.
         #expect(events[1].parameter == eventDataValue)
         #expect(events[1].isEventData)
         #expect(events[1].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[1].transferLength == 1)
+        #expect(events[1].eventResidual == 1)
     }
 
     @Test("A bulk TD without an Event Data TRB completes at its last TRB as before")
@@ -2032,7 +2037,7 @@ struct XHCITransferEventTests {
         #expect(events.map(\.completionCode) == [
             XHCICompletionCode.shortPacket, XHCICompletionCode.success,
         ])
-        #expect(events.map(\.transferLength) == [499, 0])
+        #expect(events.map(\.eventResidual) == [499, 0])
         #expect(events.allSatisfy { !$0.isEventData })
     }
 
@@ -2067,10 +2072,10 @@ struct XHCITransferEventTests {
         #expect(events.count == 3)
         guard events.count == 3 else { return }
         #expect(events[1].parameter == eventDataValue)
-        #expect(events[1].transferLength == 13)
+        #expect(events[1].eventResidual == 13)
         #expect(events[2].parameter == fixture.ram.address(Fixture.epRing + 32))
         #expect(events[2].completionCode == XHCICompletionCode.success)
-        #expect(events[2].transferLength == 0)
+        #expect(events[2].eventResidual == 0)
         #expect(
             fixture.ram.readBytes(at: Fixture.buffer + 0x100, count: 4) == secondPayload
         )
@@ -2123,13 +2128,13 @@ struct XHCITransferEventTests {
         // The Normal TRB reports its own short packet because ISP is set.
         #expect(events[0].parameter == fixture.ram.address(Fixture.epRing))
         #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[0].transferLength == 499)
+        #expect(events[0].eventResidual == 499)
         // The Event Data TRB behind the Link TRB still closes that TD with its
         // running total instead of starting a new one.
         #expect(events[1].parameter == eventDataValue)
         #expect(events[1].isEventData)
         #expect(events[1].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[1].transferLength == 13)
+        #expect(events[1].eventResidual == 13)
         // The next TD starts at the TRB after the Event Data TRB, in the second
         // segment and with the flipped cycle bit.
         #expect(events[2].parameter == fixture.ram.address(secondSegment + 16))
@@ -2271,7 +2276,7 @@ struct XHCIDataTransferTests {
         let events = fixture.drainEvents().filter { $0.type == 32 }
         #expect(events.count == 1)
         #expect(events[0].completionCode == XHCICompletionCode.shortPacket)
-        #expect(events[0].transferLength == 6)
+        #expect(events[0].eventResidual == 6)
     }
 
     @Test("Bulk OUT hands the bytes to the device and completes with Success")
@@ -2428,7 +2433,7 @@ struct XHCIDataTransferTests {
         let events = fixture.drainEvents().filter { $0.type == 32 }
         #expect(events.count == 1)
         #expect(events[0].completionCode == XHCICompletionCode.stopped)
-        #expect(events[0].transferLength == 8)
+        #expect(events[0].eventResidual == 8)
         #expect(events[0].eventEndpointID == 3)
     }
 
@@ -3152,5 +3157,329 @@ struct XHCISpecificationTests {
         #expect(events[0].completionCode == XHCICompletionCode.success)
         #expect(events[0].parameter == fixture.ram.address(secondRing))
         #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 8) == [1, 2, 3, 4, 5, 6, 7, 8])
+    }
+}
+
+@Suite("xHCI Windows shaped bulk reads")
+struct XHCIWindowsBulkReadTests {
+    /// A bulk IN fake whose single IN endpoint hands over `payload` on the
+    /// first poll and then keeps answering `noData`.
+    private func bulkInSetup(
+        payload: [UInt8],
+        ramBase: UInt64 = 0x4000_0000
+    ) -> (Fixture, FakeDevice, Int) {
+        let fixture = Fixture(ramBase: ramBase)
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x81, transferType: 2, maxPacketSize: 512, interval: 0)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: 3, kind: .bulkIn, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 3))
+        _ = fixture.drainEvents()
+        device.queueIn([.data(payload)])
+        return (fixture, device, slot)
+    }
+
+    /// Fills `count` bytes at `offset` with a guard value so a write outside
+    /// the TRB buffers is visible.
+    private func paintGuard(_ fixture: Fixture, offset: Int, count: Int, value: UInt8) {
+        fixture.ram.writeBytes([UInt8](repeating: value, count: count), at: offset)
+    }
+
+    @Test("64 KiB over sixteen 4 KiB TRBs lands in order and never leaves the buffers")
+    func sixteenPageSizedTRBs() {
+        let byteCount = 64 * 1024
+        let chunk = 4096
+        let payload = (0..<byteCount).map { UInt8(truncatingIfNeeded: $0 * 31 &+ 7) }
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+
+        // The first buffer starts in the middle of a page and the run therefore
+        // straddles a page boundary, which is where a wrong offset shows up.
+        let start = Fixture.buffer + 0x123
+        // Paint guard bytes around the whole run and in the gaps a wrong
+        // pointer arithmetic step would land in.
+        paintGuard(fixture, offset: start - 0x200, count: byteCount + 0x400, value: 0xEE)
+
+        var buffers: [Int] = []
+        for index in 0..<(byteCount / chunk) {
+            let offset = start + index * chunk
+            buffers.append(offset)
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(offset),
+                    length: chunk,
+                    // Windows chains every Normal TRB of the TD up to the
+                    // closing Event Data TRB.
+                    chain: true
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: 0xDEAD_BEEF_0000_0001, interruptOnCompletion: true),
+            at: Fixture.epRing + (byteCount / chunk) * 16
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].isEventData)
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(events[0].eventResidual == UInt32(byteCount))
+
+        // Every byte of every buffer, in order.
+        for (index, offset) in buffers.enumerated() {
+            let expected = Array(payload[(index * chunk)..<((index + 1) * chunk)])
+            #expect(fixture.ram.readBytes(at: offset, count: chunk) == expected)
+        }
+        // One byte outside the run on each side is untouched.
+        #expect(fixture.ram.readBytes(at: start - 1, count: 1) == [0xEE])
+        #expect(fixture.ram.readBytes(at: start + byteCount, count: 1) == [0xEE])
+    }
+
+    @Test("Two TDs of one READ each report their own bytes and do not overwrite each other")
+    func twoTDsForOneRead() {
+        let firstCount = 32 * 1024
+        let secondCount = 32 * 1024
+        let chunk = 4096
+        let total = firstCount + secondCount
+        let payload = (0..<total).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 5) }
+        let (fixture, device, slot) = bulkInSetup(payload: payload)
+
+        let firstStart = Fixture.buffer
+        let secondStart = Fixture.buffer + 0x9000
+        paintGuard(fixture, offset: Fixture.buffer, count: 0x18000, value: 0xCC)
+
+        var index = 0
+        for offset in stride(from: firstStart, to: firstStart + firstCount, by: chunk) {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(offset), length: chunk,
+                    chain: true
+                ),
+                at: Fixture.epRing + index * 16
+            )
+            index += 1
+        }
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: 0xAAAA_0001, interruptOnCompletion: true),
+            at: Fixture.epRing + index * 16
+        )
+        index += 1
+        // The second TD of the same READ, with its own Event Data.
+        for offset in stride(from: secondStart, to: secondStart + secondCount, by: chunk) {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(offset), length: chunk,
+                    chain: true
+                ),
+                at: Fixture.epRing + index * 16
+            )
+            index += 1
+        }
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: 0xAAAA_0002, interruptOnCompletion: true),
+            at: Fixture.epRing + index * 16
+        )
+
+        // Two IN tokens: one payload per Transfer Descriptor, as the device
+        // hands over one command's data per poll.
+        device.queueIn([.data(Array(payload[firstCount...]))])
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 2)
+        guard events.count == 2 else { return }
+        #expect(events[0].parameter == 0xAAAA_0001)
+        #expect(events[0].eventResidual == UInt32(firstCount))
+        #expect(events[1].parameter == 0xAAAA_0002)
+        #expect(events[1].eventResidual == UInt32(secondCount))
+        #expect(fixture.ram.readBytes(at: firstStart, count: firstCount)
+            == Array(payload[0..<firstCount]))
+        #expect(fixture.ram.readBytes(at: secondStart, count: secondCount)
+            == Array(payload[firstCount..<total]))
+        // The gap between the two TDs is untouched.
+        #expect(fixture.ram.readBytes(at: firstStart + firstCount, count: 16)
+            == [UInt8](repeating: 0xCC, count: 16))
+    }
+
+    @Test("A TD whose buffers sit above 4 GiB still lands where the guest asked")
+    func buffersAboveFourGiB() {
+        let chunk = 4096
+        let count = 8
+        let byteCount = chunk * count
+        let payload = (0..<byteCount).map { UInt8(truncatingIfNeeded: $0 &* 3 &+ 1) }
+        // The whole fixture is placed above 4 GiB, so every address the
+        // controller computes has bit 32 set.
+        let ramBase: UInt64 = 0x1_0000_0000
+        let (fixture, _, slot) = bulkInSetup(payload: payload, ramBase: ramBase)
+        #expect(fixture.ram.address(Fixture.buffer) > 0xFFFF_FFFF)
+
+        let start = Fixture.buffer
+        paintGuard(fixture, offset: start, count: byteCount + 0x1000, value: 0x7B)
+        for index in 0..<count {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(start + index * chunk),
+                    length: chunk,
+                    chain: true
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: 0x1234_5678_9ABC_DEF0, interruptOnCompletion: true),
+            at: Fixture.epRing + count * 16
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].eventResidual == UInt32(byteCount))
+        #expect(fixture.ram.readBytes(at: start, count: byteCount) == payload)
+        #expect(fixture.ram.readBytes(at: start + byteCount, count: 1) == [0x7B])
+    }
+
+    @Test("A Windows TD whose first TRB reports TD Size 31 moves only its own 4 KiB")
+    func chainedTRBWithSaturatedTDSize() {
+        // The exact word from the failing Windows log: a 4 KiB Normal TRB whose
+        // status dword is 0x003E1000 (len 4096, TD Size 31). The controller
+        // decoded the length with a 24 bit mask, so it read 4067328 bytes and
+        // reported "acc=65536/4067328 short=true" for a successful read.
+        let chunk = 4096
+        let count = 8
+        let byteCount = chunk * count
+        let payload = (0..<byteCount).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 11) }
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+
+        let start = Fixture.buffer
+        paintGuard(fixture, offset: start, count: byteCount + 0x1000, value: 0x6D)
+        for index in 0..<count {
+            var trb = XHCITRB.normal(
+                buffer: fixture.ram.address(start + index * chunk),
+                length: chunk,
+                chain: true
+            )
+            // TD Size 31: 31 or more 512-byte packets remain in the descriptor,
+            // which is how Windows marks every TRB of a large read.
+            trb.status |= UInt32(31) << 17
+            fixture.ram.writeTRB(trb, at: Fixture.epRing + index * 16)
+        }
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: 0x7D0D_0001, interruptOnCompletion: true),
+            at: Fixture.epRing + count * 16
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        // EDTLA of the whole descriptor, not of the first TRB's misread length.
+        #expect(events[0].eventResidual == UInt32(byteCount))
+        #expect(fixture.ram.readBytes(at: start, count: byteCount) == payload)
+        #expect(fixture.ram.readBytes(at: start + byteCount, count: 1) == [0x6D])
+    }
+
+    @Test("A zero length Normal TRB inside a chained TD moves nothing and is not an error")
+    func zeroLengthTRBInChain() {
+        // Windows pads a TD out to its page ring with a Normal TRB of length 0
+        // (status 0x00000000) when the data phase ends short of the ring slot.
+        // Treating it as a buffer error failed the whole descriptor with a Data
+        // Buffer Error even though every real TRB had already moved its bytes;
+        // the command then came back as a CRC error.
+        let chunk = 4096
+        let count = 4
+        let byteCount = chunk * count
+        let payload = (0..<byteCount).map { UInt8(truncatingIfNeeded: $0 &* 5 &+ 9) }
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+
+        let start = Fixture.buffer
+        paintGuard(fixture, offset: start, count: byteCount + 0x1000, value: 0x3C)
+        for index in 0..<count {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(start + index * chunk),
+                    length: chunk, chain: true
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+        // The zero-length padding TRB, still chained.
+        fixture.ram.writeTRB(
+            XHCITRB.normal(buffer: 0, length: 0, chain: true),
+            at: Fixture.epRing + count * 16
+        )
+        fixture.ram.writeTRB(
+            XHCITRB.eventData(value: 0x0BAD_0001, interruptOnCompletion: true),
+            at: Fixture.epRing + (count + 1) * 16
+        )
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].completionCode == XHCICompletionCode.success)
+        #expect(events[0].eventResidual == UInt32(byteCount))
+        #expect(fixture.ram.readBytes(at: start, count: byteCount) == payload)
+        #expect(fixture.ram.readBytes(at: start + byteCount, count: 1) == [0x3C])
+    }
+
+    @Test("A TRB chain that does not fit one segment crosses a Link TRB and keeps order")
+    func chainAcrossLinkTRB() {
+        let chunk = 4096
+        let before = 4
+        let after = 4
+        let total = (before + after) * chunk
+        let payload = (0..<total).map { UInt8(truncatingIfNeeded: $0 &* 17 &+ 3) }
+        let (fixture, _, slot) = bulkInSetup(payload: payload)
+
+        // The ring's last slot holds a Link TRB that wraps to a second segment.
+        let secondSegment = Fixture.epRing + 0x400
+        let start = Fixture.buffer
+        // One guard byte on each side of the run, so a write one byte out of
+        // bounds is visible.
+        paintGuard(fixture, offset: start - 1, count: total + 2, value: 0x55)
+
+        for index in 0..<before {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(start + index * chunk),
+                    length: chunk, chain: true
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+        fixture.ram.writeTRB(
+            XHCITRB.link(to: fixture.ram.address(secondSegment), toggleCycle: true),
+            at: Fixture.epRing + before * 16
+        )
+        for index in 0..<after {
+            var trb = XHCITRB.normal(
+                buffer: fixture.ram.address(start + (before + index) * chunk),
+                length: chunk,
+                chain: true
+            )
+            trb.cycle = false
+            fixture.ram.writeTRB(trb, at: secondSegment + index * 16)
+        }
+        var eventData = XHCITRB.eventData(value: 0xBEEF_0001, interruptOnCompletion: true)
+        eventData.cycle = false
+        fixture.ram.writeTRB(eventData, at: secondSegment + after * 16)
+
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        guard events.count == 1 else { return }
+        #expect(events[0].eventResidual == UInt32(total))
+        #expect(fixture.ram.readBytes(at: start, count: total) == payload)
+        #expect(fixture.ram.readBytes(at: start - 1, count: 1) == [0x55])
+        #expect(fixture.ram.readBytes(at: start + total, count: 1) == [0x55])
     }
 }

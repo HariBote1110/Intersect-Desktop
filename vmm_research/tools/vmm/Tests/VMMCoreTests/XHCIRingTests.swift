@@ -71,6 +71,22 @@ struct XHCIRingTests {
         #expect(decoded.type == XHCITRBType.dataStage)
     }
 
+    @Test("A transfer TRB length is 17 bits and TD Size sits above it")
+    func transferLengthIsSeventeenBits() {
+        // The word Windows wrote in the failing log: a 4 KiB TRB that is the
+        // first of a chained descriptor, so TD Size saturates at 31. Decoding
+        // the length with a 24 bit mask turned this into 4067328 bytes and made
+        // the controller believe the whole READ belonged to one 4 KiB buffer.
+        var trb = XHCITRB(parameter: 0x1_05EC_1000, status: 0x003E_1000, control: 0)
+        trb.type = XHCITRBType.normal
+        #expect(trb.transferLength == 4096)
+
+        // The largest length the field can express, with TD Size 0.
+        var widest = XHCITRB(parameter: 0, status: 0x0001_FFFF, control: 0)
+        widest.type = XHCITRBType.normal
+        #expect(widest.transferLength == 0x1_FFFF)
+    }
+
     @Test("TRB type occupies control bits 15:10")
     func trbTypeBits() {
         var trb = XHCITRB()
