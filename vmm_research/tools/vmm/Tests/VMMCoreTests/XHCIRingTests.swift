@@ -282,17 +282,25 @@ struct XHCIRingTests {
             .init(base: ram.address(0x2000), size: 2),
         ])
 
-        for port in 1...4 {
+        // One slot is always kept free (§4.9.4), so three of the four fit.
+        for port in 1...3 {
             let written = writer.write(XHCITRB.portStatusChangeEvent(port: UInt8(port)), memory: ram.memory)
             #expect(written)
         }
-        // Four events in a four slot ring: wrap the whole table and toggle.
+        #expect(writer.hasSpace == false)
+        // The guest consumes the first segment; the writer takes the fourth
+        // slot, which wraps the whole table and toggles.
+        writer.dequeuePointer = ram.address(0x2000)
+        let fourth = writer.write(XHCITRB.portStatusChangeEvent(port: 4), memory: ram.memory)
+        #expect(fourth)
         #expect(writer.cycle == false)
         #expect(writer.segmentIndex == 0)
         #expect(writer.offset == 0)
-        // Having lapped, the writer is back at the guest's dequeue pointer, so
-        // the ring is full until ERDP moves.
-        #expect(writer.hasSpace == false)
+        // Two events are still unread (the tail of the second segment), so the
+        // ring is full only once the next slot reaches the dequeue pointer
+        // again.
+        #expect(writer.outstanding == 2)
+        #expect(writer.hasSpace)
 
         writer.dequeuePointer = ram.address(0x2000)
         let fifth = writer.write(XHCITRB.portStatusChangeEvent(port: 1), memory: ram.memory)
@@ -313,19 +321,149 @@ struct XHCIRingTests {
 
         let firstWritten = writer.write(XHCITRB.portStatusChangeEvent(port: 1), memory: ram.memory)
         #expect(firstWritten)
+        // Two slots, one kept free: the second write is refused until ERDP moves.
         let secondWritten = writer.write(XHCITRB.portStatusChangeEvent(port: 2), memory: ram.memory)
-        #expect(secondWritten)
-        // Back at the guest's dequeue pointer, which has not moved: full.
+        #expect(secondWritten == false)
         #expect(writer.hasSpace == false)
         let refused = writer.write(XHCITRB.portStatusChangeEvent(port: 3), memory: ram.memory)
         #expect(refused == false)
 
-        // The guest consumed both events.
+        // The guest consumed the event it had; the next slot is free.
         writer.dequeuePointer = ram.address(0x1010)
         #expect(writer.hasSpace)
         let thirdWritten = writer.write(XHCITRB.portStatusChangeEvent(port: 3), memory: ram.memory)
         #expect(thirdWritten)
-        #expect(ram.readTRB(at: 0x1000).portID == 3)
+        #expect(ram.readTRB(at: 0x1010).portID == 3)
+    }
+
+    @Test("Space is measured from ERDP, not reset by every ERDP write")
+    func eventRingSpaceFollowsDequeuePointer() {
+        let ram = GuestRAM()
+        let slots = 8
+        var writer = XHCIEventRing(segments: [.init(base: ram.address(0x1000), size: UInt32(slots))])
+
+        let placed = 5
+        for port in 1...placed {
+            let written = writer.write(
+                XHCITRB.portStatusChangeEvent(port: UInt8(port)), memory: ram.memory
+            )
+            #expect(written)
+        }
+
+        // The guest read two events and published that position: three events
+        // are still unread, and one slot is always kept free (§4.9.4).
+        let read = 2
+        writer.dequeuePointer = ram.address(0x1000 + read * 16)
+        let unread = placed - read
+        #expect(writer.outstanding == unread)
+
+        let free = slots - 1 - unread
+        for port in 1...free {
+            let written = writer.write(
+                XHCITRB.portStatusChangeEvent(port: UInt8(0x40 + port)), memory: ram.memory
+            )
+            #expect(written)
+        }
+        // The ring is full: enqueue is one slot before dequeue, so there is no
+        // room left and the oldest unread event must not be overwritten.
+        #expect(writer.hasSpace == false)
+        #expect(writer.write(XHCITRB.portStatusChangeEvent(port: 0x7F), memory: ram.memory) == false)
+    }
+
+    @Test("A refused write leaves every unread event in guest memory untouched")
+    func eventRingRefusalKeepsUnreadEvents() {
+        let ram = GuestRAM()
+        let slots = 8
+        var writer = XHCIEventRing(segments: [.init(base: ram.address(0x1000), size: UInt32(slots))])
+        for port in 1...slots - 1 {
+            let written = writer.write(
+                XHCITRB.portStatusChangeEvent(port: UInt8(port)), memory: ram.memory
+            )
+            #expect(written)
+        }
+
+        let read = 3
+        writer.dequeuePointer = ram.address(0x1000 + read * 16)
+        let before = (read..<(slots - 1)).map { ram.readBytes(at: 0x1000 + $0 * 16, count: 16) }
+        let unreadAddresses = (read..<(slots - 1)).map { ram.address(0x1000 + $0 * 16) }
+
+        for port in 0..<4 {
+            _ = writer.write(XHCITRB.portStatusChangeEvent(port: UInt8(0x50 + port)), memory: ram.memory)
+        }
+
+        for (index, address) in unreadAddresses.enumerated() {
+            #expect(ram.readBytes(at: Int(address - ram.base), count: 16) == before[index])
+        }
+    }
+
+    @Test("ERDP at the enqueue position empties the ring again")
+    func eventRingDequeueAtEnqueueEmpties() {
+        let ram = GuestRAM()
+        let slots = 8
+        var writer = XHCIEventRing(segments: [.init(base: ram.address(0x1000), size: UInt32(slots))])
+        let placed = 5
+        for port in 1...placed {
+            let written = writer.write(
+                XHCITRB.portStatusChangeEvent(port: UInt8(port)), memory: ram.memory
+            )
+            #expect(written)
+        }
+
+        writer.dequeuePointer = ram.address(0x1000 + placed * 16)
+        #expect(writer.outstanding == 0)
+        #expect(writer.hasSpace)
+        for port in 1...slots - 1 {
+            let written = writer.write(
+                XHCITRB.portStatusChangeEvent(port: UInt8(0x60 + port)), memory: ram.memory
+            )
+            #expect(written)
+        }
+        #expect(writer.hasSpace == false)
+    }
+
+    @Test("Distance is counted across both ERST segments")
+    func eventRingDistanceAcrossSegments() {
+        let ram = GuestRAM()
+        let first = 4
+        let second = 4
+        var writer = XHCIEventRing(segments: [
+            .init(base: ram.address(0x1000), size: UInt32(first)),
+            .init(base: ram.address(0x2000), size: UInt32(second)),
+        ])
+        let placed = first + 2
+        for port in 1...placed {
+            let written = writer.write(
+                XHCITRB.portStatusChangeEvent(port: UInt8(port)), memory: ram.memory
+            )
+            #expect(written)
+        }
+        #expect(writer.segmentIndex == 1)
+        #expect(writer.offset == 2)
+
+        // ERDP in the second segment, at its first slot: two unread events.
+        writer.dequeuePointer = ram.address(0x2000)
+        #expect(writer.outstanding == 2)
+
+        // ERDP in the first segment, two slots in: four unread events.
+        writer.dequeuePointer = ram.address(0x1000 + 2 * 16)
+        #expect(writer.outstanding == placed - 2)
+        #expect(writer.hasSpace)
+    }
+
+    @Test("An ERDP outside every segment blocks writes instead of overwriting")
+    func eventRingDequeueOutsideRingBlocksWrites() {
+        let ram = GuestRAM()
+        var writer = XHCIEventRing(segments: [.init(base: ram.address(0x1000), size: 8)])
+        let firstWritten = writer.write(XHCITRB.portStatusChangeEvent(port: 1), memory: ram.memory)
+        #expect(firstWritten)
+        let written = ram.readBytes(at: 0x1000, count: 16)
+
+        // ERSTBA was reprogrammed and ERDP is still zero, or the guest wrote a
+        // pointer that belongs to no segment: nothing may be placed.
+        writer.dequeuePointer = 0
+        #expect(writer.hasSpace == false)
+        #expect(writer.write(XHCITRB.portStatusChangeEvent(port: 2), memory: ram.memory) == false)
+        #expect(ram.readBytes(at: 0x1000, count: 16) == written)
     }
 
     // MARK: - Contexts

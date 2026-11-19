@@ -2923,8 +2923,10 @@ struct XHCIInterruptTests {
         _ = fixture.drainEvents()
 
         // Twenty completions on one doorbell, against a sixteen slot event
-        // ring: four cannot be placed, and the controller must keep them
-        // instead of dropping the oldest.
+        // ring: the ring keeps one slot free (§4.9.4), so five cannot be
+        // placed, and the controller must keep them instead of dropping the
+        // oldest.
+        let ringSlots = 16
         let completions = 20
         device.queueIn((0..<completions).map { _ in .data([0x04, 0, 0, 0, 0, 0, 0, 0]) })
         for index in 0..<completions {
@@ -2937,12 +2939,14 @@ struct XHCIInterruptTests {
         }
         fixture.ringEndpointDoorbell(slot: slot, dci: 3)
 
-        // The first pass fills the ring exactly.
+        // The first pass fills the ring, leaving the mandated free slot.
         let firstBatch = fixture.drainEvents(maximum: 64)
-        #expect(firstBatch.count == 16)
+        #expect(firstBatch.count == ringSlots - 1)
 
         // Freeing space lets the kept events through, and the controller says
-        // it overflowed before handing them over.
+        // it overflowed before handing them over. The Event Ring Full event
+        // takes the free slot, so only the rest of the first batch's worth of
+        // space carries events now.
         let secondBatch = fixture.drainEvents(maximum: 64)
         #expect(secondBatch.first?.completionCode == XHCICompletionCode.eventRingFull)
         // xHCI 1.2 §6.4.2.8: the overflow is a Host Controller Event TRB
@@ -2950,9 +2954,65 @@ struct XHCIInterruptTests {
         #expect(secondBatch.first?.type == 37)
         #expect(secondBatch.first?.eventSlotID == 0)
         #expect(secondBatch.first?.eventEndpointID == 0)
-        #expect(secondBatch.count == 1 + (completions - 16))
+        #expect(secondBatch.count == 1 + (completions - (ringSlots - 1)))
         #expect(secondBatch.dropFirst().allSatisfy { $0.type == 32 })
         #expect(secondBatch.dropFirst().allSatisfy { $0.completionCode == 1 })
+    }
+
+    @Test("More than the old queue bound of events is never discarded")
+    func eventQueueKeepsEveryEvent() {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(address: 0x81, transferType: 3, maxPacketSize: 8, interval: 10)
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: 3, kind: .interruptIn, maxPacketSize: 8,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 3))
+        _ = fixture.drainEvents()
+
+        // Well past the 64 entries the internal queue used to hold: the event
+        // ring is sixteen slots, so the queue is what has to survive.
+        let ringSlots = 16
+        let completions = 96
+        device.queueIn((0..<completions).map { _ in .data([0x04, 0, 0, 0, 0, 0, 0, 0]) })
+        for index in 0..<completions {
+            fixture.ram.writeTRB(
+                XHCITRB.normal(
+                    buffer: fixture.ram.address(Fixture.buffer + index * 8), length: 8
+                ),
+                at: Fixture.epRing + index * 16
+            )
+        }
+        fixture.ringEndpointDoorbell(slot: slot, dci: 3)
+
+        // Every completion arrives, in order, with exactly one Event Ring Full
+        // between the two batches. Nothing is dropped from the oldest end.
+        var reports: [XHCITRB] = []
+        for _ in 0..<(completions / (ringSlots - 1) + 2) {
+            let batch = fixture.drainEvents(maximum: 256)
+            if batch.isEmpty { break }
+            reports.append(contentsOf: batch)
+        }
+
+        let completionsSeen = reports.filter { $0.type == 32 }
+        let overflow = reports.filter { $0.type == 37 }
+        #expect(completionsSeen.count == completions)
+        // Every time the ring refills, one Event Ring Full report goes out: the
+        // count follows from the ring size, not from a queue bound.
+        let batches = (completions - 1) / (ringSlots - 1)
+        #expect(overflow.count == batches)
+        #expect(overflow.allSatisfy { $0.completionCode == XHCICompletionCode.eventRingFull })
+
+        // Order: the TRB address each Transfer Event names must climb without a
+        // gap, which is what "the oldest event was dropped" would break.
+        let addresses = completionsSeen.map { $0.parameter }
+        #expect(addresses == addresses.sorted())
+
+        let expected = (0..<completions).map { fixture.ram.address(Fixture.epRing + $0 * 16) }
+        #expect(addresses == expected)
     }
 }
 
