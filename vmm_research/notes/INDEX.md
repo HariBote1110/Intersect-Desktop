@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-install5.md](v4f-install5.md) — V4f 結果: 割り込みの修正 c69677a で Setup が USB の CD-ROM を見つけられなくなる回帰（「メディア ドライバーがありません」、A/B で確定）。追記: MSI-X では IP がメッセージの送信で自動的に消える規則（§5.5.2.1）を外していたため。main で取り消し、作り直す
 - [v4f-lostcsw.md](v4f-lostcsw.md) — V4f 結果: CSW が返らないとき、BOT は CSW を用意し、知らせも pollDevice も正しく動いていた。IN のリングにゲストの TRB が無い（ゲストが積んでいない）。追記: ゲストは CBW の完了を受け取っていないと読み、ERDP の書き込みが IMAN.IP を消す割り込みの取りこぼしを見つけた
 - [v4f-recovery.md](v4f-recovery.md) — V4f 結果: 回復の引き金を特定。TEST UNIT READY の CBW を受け取ったのに CSW を 1 個だけ返さず（CBW 14,777 / CSW 14,776）、20 秒後に Windows が Stop Endpoint とポートのリセットで回復に入り、その途中で 0x133。書き換え中の TRB は 0 件。追記: CSW の受け皿の IN の TRB はあったと読み、VMM が CSW を渡し損ねたと疑う
 - [v4f-install4.md](v4f-install4.md) — V4f 結果: 書き換え中の TRB の読み直しの修正（6b2f70e）を入れても、インストールは 10% で 0x133（画面は前回と同一）。読み直しの抜けも回復の引き金ではなかった
