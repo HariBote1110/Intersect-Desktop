@@ -620,6 +620,58 @@ struct XHCIRingTests {
         #expect(reads == XHCITRBSnapshot.attempts * 2)
     }
 
+    @Test("A slot that never settles is reported as still being written, not as the guest's")
+    func tornReadIsDistinguishedFromGuestOwnership() {
+        // A guest that rewrites the slot on every read never yields a matching
+        // pair. That is a slot the controller must come back to on its own; it
+        // is not a TRB the guest has kept, which is what an idle ring looks
+        // like. The two must be distinguishable so the caller can reserve a
+        // re-read only in the first case.
+        var flip = false
+        let read: (UInt64) -> [UInt8]? = { _ in
+            flip.toggle()
+            return flip
+                ? XHCITRB.normal(buffer: 0, length: 2048).bytes
+                : XHCITRB.normal(buffer: 0x4000_2000, length: 512).bytes
+        }
+
+        let outcome = XHCITRBSnapshot.readOutcome(
+            address: 0x4000_1000, expectedCycle: true, read: read, pause: {}
+        )
+
+        #expect(outcome == .torn)
+    }
+
+    @Test("A slot whose cycle bit still belongs to the guest is reported as the guest's")
+    func unownedReadIsReportedAsTheGuest() {
+        var reads = 0
+        let read: (UInt64) -> [UInt8]? = { _ in
+            reads += 1
+            var trb = XHCITRB.normal(buffer: 0x4000_2000, length: 512)
+            trb.cycle = false
+            return trb.bytes
+        }
+
+        let outcome = XHCITRBSnapshot.readOutcome(
+            address: 0x4000_1000, expectedCycle: true, read: read, pause: {}
+        )
+
+        #expect(outcome == .guest)
+        #expect(reads == 1)
+    }
+
+    @Test("A settled slot is reported as the TRB the controller owns")
+    func settledReadIsReportedAsReady() {
+        let trb = XHCITRB.normal(buffer: 0x4000_2000, length: 512)
+        let read: (UInt64) -> [UInt8]? = { _ in trb.bytes }
+
+        let outcome = XHCITRBSnapshot.readOutcome(
+            address: 0x4000_1000, expectedCycle: true, read: read, pause: {}
+        )
+
+        #expect(outcome == .ready(trb))
+    }
+
     @Test("A TRB the guest has not handed over is not torn and costs one read")
     func unownedTRBStopsAtTheCycleBit() {
         // The cycle bit is the ownership token: a slot that still belongs to

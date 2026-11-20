@@ -3581,3 +3581,223 @@ struct XHCIWindowsBulkReadTests {
             == [UInt8](repeating: 0xA7, count: 16))
     }
 }
+
+/// Collects the deferred re-reads the controller reserves, so a test can run
+/// them at the moment of its choosing instead of waiting for a real queue.
+private final class RetryRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bodies: [@Sendable () -> Void] = []
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return bodies.count
+    }
+
+    var scheduler: @Sendable (@escaping @Sendable () -> Void) -> Void {
+        { body in
+            self.lock.lock()
+            self.bodies.append(body)
+            self.lock.unlock()
+        }
+    }
+
+    /// Runs every reservation made so far, in the order it was made.
+    func runAll() {
+        lock.lock()
+        let pending = bodies
+        bodies.removeAll()
+        lock.unlock()
+        for body in pending { body() }
+    }
+}
+
+/// A transfer the controller abandoned because the guest was still writing the
+/// ring slot must be picked up again by the controller itself: an OUT endpoint
+/// otherwise waits for the guest's next doorbell and an IN one for the device,
+/// so a torn CBW would hold up the whole SCSI command until the guest times out.
+@Suite("xHCI torn TRB re-read")
+struct XHCITornTRBRetryTests {
+    private func bulkFixture(
+        inDirection: Bool
+    ) -> (Fixture, FakeDevice, Int) {
+        let fixture = Fixture()
+        let device = FakeDevice(endpoints: [
+            USBEndpoint(
+                address: inDirection ? 0x81 : 0x01,
+                transferType: 2, maxPacketSize: 512, interval: 0
+            )
+        ])
+        let slot = fixture.enumerateSlot(port: 1, device: device)
+        fixture.writeEndpointContext(
+            dci: inDirection ? 3 : 2,
+            kind: inDirection ? .bulkIn : .bulkOut,
+            maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        _ = fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << (inDirection ? 3 : 2)))
+        _ = fixture.drainEvents()
+        return (fixture, device, slot)
+    }
+
+    /// Serves `torn` for the first read of the transfer ring slot, then reads
+    /// guest RAM. Fails the test if the controller asks about any other slot.
+    private func installTornRead(_ fixture: Fixture, times: Int = 1) -> (() -> Int) {
+        let slotAddress = fixture.ram.address(Fixture.epRing)
+        var remaining = times
+        fixture.controller.trbReadHook = { address in
+            guard address == slotAddress else { return nil }
+            guard remaining > 0 else { return nil }
+            remaining -= 1
+            return .torn
+        }
+        return { remaining }
+    }
+
+    @Test("A torn bulk OUT TRB is processed by the re-read alone")
+    func bulkOutTornTRBIsRetried() {
+        let (fixture, device, slot) = bulkFixture(inDirection: false)
+        let recorder = RetryRecorder()
+        fixture.controller.retryScheduler = recorder.scheduler
+        _ = installTornRead(fixture)
+
+        let cbw = (0..<31).map { UInt8($0) }
+        fixture.ram.writeBytes(cbw, at: Fixture.buffer)
+        fixture.dataTransfer(
+            slot: slot, dci: 2,
+            trb: XHCITRB.normal(buffer: fixture.ram.address(Fixture.buffer), length: 31)
+        )
+
+        // Nothing ran and no second doorbell is coming: the reservation is the
+        // only thing that will fetch the CBW.
+        #expect(device.outbound.isEmpty)
+        #expect(fixture.drainEvents().isEmpty)
+        #expect(recorder.count == 1)
+
+        recorder.runAll()
+
+        #expect(device.outbound == [cbw])
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        #expect(events.first?.completionCode == XHCICompletionCode.success)
+        #expect(events.first?.eventEndpointID == 2)
+        // A re-read that settles the slot leaves no reservation behind.
+        #expect(recorder.count == 0)
+    }
+
+    @Test("A torn bulk IN TRB is processed by the re-read alone")
+    func bulkInTornTRBIsRetried() {
+        let (fixture, device, slot) = bulkFixture(inDirection: true)
+        let recorder = RetryRecorder()
+        fixture.controller.retryScheduler = recorder.scheduler
+        _ = installTornRead(fixture)
+
+        let payload = [UInt8](repeating: 0x3C, count: 64)
+        device.queueIn([.data(payload)])
+        fixture.dataTransfer(
+            slot: slot, dci: 3,
+            trb: XHCITRB.normal(buffer: fixture.ram.address(Fixture.buffer), length: 64)
+        )
+
+        // The device has already announced this payload; without a re-read it
+        // would never be asked for it.
+        #expect(device.inAddresses.isEmpty)
+        #expect(fixture.drainEvents().isEmpty)
+        #expect(recorder.count == 1)
+
+        recorder.runAll()
+
+        #expect(fixture.ram.readBytes(at: Fixture.buffer, count: 64) == payload)
+        let events = fixture.drainEvents().filter { $0.type == 32 }
+        #expect(events.count == 1)
+        #expect(events.first?.completionCode == XHCICompletionCode.success)
+        #expect(events.first?.eventEndpointID == 3)
+    }
+
+    @Test("A settled slot after several torn reads still needs only one reservation")
+    func repeatedTornReadsDoNotStack() {
+        let (fixture, device, slot) = bulkFixture(inDirection: false)
+        let recorder = RetryRecorder()
+        fixture.controller.retryScheduler = recorder.scheduler
+        let remaining = installTornRead(fixture, times: 2)
+
+        fixture.ram.writeBytes([UInt8](repeating: 0x11, count: 8), at: Fixture.buffer)
+        fixture.dataTransfer(
+            slot: slot, dci: 2,
+            trb: XHCITRB.normal(buffer: fixture.ram.address(Fixture.buffer), length: 8)
+        )
+        #expect(recorder.count == 1)
+        #expect(remaining() == 1)
+
+        // First re-read is still torn: exactly one new reservation, not a pile.
+        recorder.runAll()
+        #expect(recorder.count == 1)
+        #expect(remaining() == 0)
+
+        recorder.runAll()
+        #expect(recorder.count == 0)
+        #expect(device.outbound.count == 1)
+        #expect(fixture.drainEvents().filter { $0.type == 32 }.count == 1)
+    }
+
+    @Test("Stop Endpoint drops the reservation, so a later re-read does nothing")
+    func stopEndpointCancelsTheReservation() {
+        let (fixture, device, slot) = bulkFixture(inDirection: false)
+        let recorder = RetryRecorder()
+        fixture.controller.retryScheduler = recorder.scheduler
+        _ = installTornRead(fixture)
+
+        fixture.ram.writeBytes([UInt8](repeating: 0x22, count: 8), at: Fixture.buffer)
+        fixture.dataTransfer(
+            slot: slot, dci: 2,
+            trb: XHCITRB.normal(buffer: fixture.ram.address(Fixture.buffer), length: 8)
+        )
+        #expect(recorder.count == 1)
+
+        // The guest stops the endpoint: the queued descriptor is reported
+        // Stopped and the reservation is no longer wanted.
+        _ = fixture.simpleCommand(XHCITRBType.stopEndpoint, slot: slot, endpoint: 2)
+        #expect(fixture.drainEvents().filter { $0.type == 32 }.count == 1)
+
+        recorder.runAll()
+
+        #expect(device.outbound.isEmpty)
+        #expect(fixture.drainEvents().isEmpty)
+    }
+
+    @Test("A torn command ring TRB is retried without another doorbell")
+    func tornCommandTRBIsRetried() {
+        let fixture = Fixture()
+        let recorder = RetryRecorder()
+        fixture.controller.retryScheduler = recorder.scheduler
+        fixture.start()
+
+        var trb = XHCITRB(parameter: 0, status: 0, control: 0)
+        trb.type = XHCITRBType.enableSlot
+        trb.cycle = true
+
+        let commandAddress = fixture.ram.address(Fixture.commandRing)
+        var torn = 1
+        fixture.controller.trbReadHook = { gpa in
+            guard gpa == commandAddress, torn > 0 else { return nil }
+            torn -= 1
+            return .torn
+        }
+
+        // The doorbell that would have fetched it leaves the ring untouched.
+        let address = fixture.post(trb)
+        #expect(fixture.drainEvents().isEmpty)
+        #expect(recorder.count == 1)
+
+        recorder.runAll()
+
+        let events = fixture.drainEvents()
+        guard let completion = events.first(where: { $0.type == 33 && $0.parameter == address })
+        else {
+            Issue.record("no command completion after the re-read")
+            return
+        }
+        #expect(completion.completionCode == XHCICompletionCode.success)
+        #expect(completion.eventSlotID == 1)
+    }
+}
