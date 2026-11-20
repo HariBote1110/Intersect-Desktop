@@ -389,10 +389,14 @@ private final class Fixture {
             }
         }
         if !events.isEmpty {
+            // The guest acknowledges the events it read with EHB = 1, then
+            // clears the interrupter's pending bit with its own 1 write
+            // (xHCI 1.2 §5.5.2.1: ERDP never clears IMAN.IP).
             write64(
                 0x1038,
-                ram.address(Fixture.eventRingSegment + eventOffset * 16)
+                ram.address(Fixture.eventRingSegment + eventOffset * 16) | 0x8
             )
+            write32(0x1020, 0x1)
         }
         return events
     }
@@ -2879,16 +2883,111 @@ struct XHCIInterruptTests {
         #expect(fixture.read32(0x1020) & 1 == 0)
     }
 
-    @Test("ERDP writes clear IP even when EHB is not set")
-    func erdpClearsPending() {
+    @Test("ERDP writes do not clear IP")
+    func erdpDoesNotClearPending() {
         let fixture = Fixture()
         fixture.start()
         fixture.interruptEnable()
         _ = fixture.postEnableSlot()
         #expect(fixture.read32(0x1020) & 1 != 0)
 
+        // Acknowledging the event with EHB = 1 leaves the pending bit alone;
+        // xHCI 1.2 §5.5.2.1 makes IMAN.IP its own write-one-to-clear bit.
         fixture.write64(0x1038, fixture.ram.address(Fixture.eventRingSegment) | 0x8)
+        #expect(fixture.read32(0x1020) & 1 != 0)
+        #expect(fixture.read32(0x1038) & 0x8 == 0)        // EHB was cleared
+    }
+
+    @Test("ERDP reads out EHB, and a write of one to bit 3 clears it")
+    func erdpEventHandlerBusy() {
+        let fixture = Fixture()
+        fixture.start()
+        _ = fixture.postEnableSlot()
+
+        // A newly placed event leaves the handler busy until the guest says it
+        // has caught up.
+        #expect(fixture.read32(0x1038) & 0x8 == 0x8)
+        fixture.write64(
+            0x1038,
+            fixture.ram.address(Fixture.eventRingSegment + 16) | 0x8
+        )
+        #expect(fixture.read32(0x1038) & 0x8 == 0)
+        // DESI stays zero.
+        #expect(fixture.read32(0x1038) & 0x7 == 0)
+    }
+
+    @Test("An event that arrives while the guest acknowledges it is signalled again")
+    func erdpDoesNotLoseInterrupt() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.write32(0x3000, 0xFEE0_0000)   // message address low
+        fixture.write32(0x3004, 0x0000_0000)   // message address high
+        fixture.write32(0x3008, 0x0020_0041)   // message data
+        fixture.enableMSIX()
+
+        // 1. One event arrives and one MSI-X message goes out.
+        _ = fixture.postEnableSlot()
+        #expect(fixture.msi.count == 1)
+        #expect(fixture.read32(0x1020) & 1 != 0)
+
+        // 2. The guest's DPC clears IP with its own one write and 3. advances
+        // ERDP over the event it read (EHB = 1).
+        fixture.write32(0x1020, 0x1)
+        fixture.write64(
+            0x1038,
+            fixture.ram.address(Fixture.eventRingSegment + 16) | 0x8
+        )
         #expect(fixture.read32(0x1020) & 1 == 0)
+
+        // 4. A second event arrives before the guest gets back to ERDP: IP is
+        // raised and another MSI-X message goes out.
+        _ = fixture.postEnableSlot()
+        #expect(fixture.msi.count == 2)
+        fixture.write32(0x1020, 0x1)
+
+        // 5. The guest writes the position it had reached before that event,
+        // which is *not* the write position: one event is still unread.
+        fixture.write64(
+            0x1038,
+            fixture.ram.address(Fixture.eventRingSegment + 16) | 0x8
+        )
+        #expect(fixture.read32(0x1020) & 1 != 0)
+
+        // While events stay unread, every acknowledgement the guest makes ends
+        // with the interrupter pending again.
+        for _ in 0..<3 {
+            fixture.write32(0x1020, 0x1)
+            fixture.write64(0x1038, fixture.read64(0x1038) | 0x8)
+            #expect(fixture.read32(0x1020) & 1 != 0)
+            #expect(fixture.read32(0x1038) & 0x8 == 0)
+        }
+        let messages = fixture.msi.count
+        #expect(messages >= 2)
+    }
+
+    @Test("Nothing is raised when the guest has read every event")
+    func erdpPastAllEventsStaysQuiet() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.write32(0x3000, 0xFEE0_0000)
+        fixture.write32(0x3008, 0x0020_0041)
+        fixture.enableMSIX()
+
+        _ = fixture.postEnableSlot()
+        _ = fixture.drainEvents()
+        #expect(fixture.read32(0x1020) & 1 == 0)
+        let messages = fixture.msi.count
+
+        // The write position is where the guest already is: nothing unread, so
+        // neither IP nor another message appears.
+        fixture.write64(
+            0x1038,
+            fixture.ram.address(Fixture.eventRingSegment + 16) | 0x8
+        )
+        #expect(fixture.read32(0x1020) & 1 == 0)
+        #expect(fixture.msi.count == messages)
     }
 
     @Test("INTE=0 in USBCMD keeps IP but raises neither line nor message")
