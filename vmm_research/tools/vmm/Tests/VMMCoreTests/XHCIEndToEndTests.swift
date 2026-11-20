@@ -787,7 +787,10 @@ private final class Driver {
             }
         }
         if !events.isEmpty {
-            write64(0x1038, ram.address(Driver.eventSegment + eventIndex * 16))
+            // The guest says it is done with the ring by writing EHB = 1 with
+            // the dequeue pointer (xHCI 1.2 §5.5.2.3.3). IMAN.IP is not
+            // touched here: only IMAN clears it (§5.5.2.1).
+            write64(0x1038, ram.address(Driver.eventSegment + eventIndex * 16) | 0x8)
         }
         return events
     }
@@ -927,6 +930,38 @@ struct XHCIEndToEndTests {
                 == [0x00, 0x00, 0x04, 0, 0, 0, 0, 0]
         )
         #expect(driver.msi.count >= 1)
+        // A driver that never writes IMAN.IP (Windows does not: the message
+        // clears it) still sees the interrupter idle after publishing ERDP.
+        #expect(driver.pendingInterrupt == false)
+    }
+
+    @Test("Ten interrupt rounds each deliver one MSI-X message without an IMAN write")
+    func repeatedInterruptRounds() {
+        let driver = Driver()
+        let keyboard = FakeKeyboard()
+        driver.start()
+        guard let slot = driver.enumerate(
+            keyboard, port: 1, ringBase: Driver.interruptRing
+        ) else {
+            Issue.record("enumeration failed")
+            return
+        }
+        _ = driver.drainEvents()
+        let baseline = driver.msi.count
+
+        // The Windows shape: an event arrives, the handler reads the ring and
+        // publishes EHB = 1, and IMAN.IP is never written by software.
+        for round in 0..<10 {
+            driver.postTransfer(
+                slot: slot, dci: 3, bufferOffset: Driver.buffer, length: 8
+            )
+            keyboard.press([0x04, 0, 0, 0, 0, 0, 0, UInt8(round)])
+            let events = driver.drainEvents()
+            #expect(events.filter { $0.type == 32 }.count == 1)
+        }
+        #expect(driver.msi.count - baseline == 10)
+        #expect(driver.pendingInterrupt == false)
+        #expect(driver.read32(0x1038) & 0x8 == 0)
     }
 
     @Test("Bulk CBW, media data and CSW over two bulk endpoints")

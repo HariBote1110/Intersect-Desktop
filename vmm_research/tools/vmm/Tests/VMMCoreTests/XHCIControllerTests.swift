@@ -370,8 +370,22 @@ private final class Fixture {
     }
 
     /// Reads every event the controller has published since the last call and
-    /// advances ERDP past them, exactly like a guest interrupt handler.
+    /// advances ERDP past them, exactly like a guest interrupt handler. The
+    /// write carries EHB = 1, which is the guest saying it has finished with
+    /// the ring (xHCI 1.2 §5.5.2.3.3).
     func drainEvents(maximum: Int = 64) -> [XHCITRB] {
+        let fromRing = parkedEvents.isEmpty
+        let events = readEvents(maximum: maximum)
+        if fromRing && !events.isEmpty {
+            publishDequeue(after: eventOffset)
+        }
+        return events
+    }
+
+    /// Reads the event ring without touching ERDP: the first half of a handler,
+    /// so a test can place an event between the read and the write and see what
+    /// the controller does with it.
+    func readEvents(maximum: Int = 64) -> [XHCITRB] {
         var events: [XHCITRB] = parkedEvents
         parkedEvents.removeAll()
         if !events.isEmpty {
@@ -388,14 +402,39 @@ private final class Fixture {
                 eventCycle.toggle()
             }
         }
-        if !events.isEmpty {
-            write64(
-                0x1038,
-                ram.address(Fixture.eventRingSegment + eventOffset * 16)
-            )
-        }
         return events
     }
+
+    /// Publishes `slots` events of the ring as consumed, with EHB = 1 so the
+    /// guest's write is also the promise that it is done with the ring.
+    func publishDequeue(after slots: Int) {
+        write64(
+            0x1038,
+            ram.address(Fixture.eventRingSegment + (slots % 16) * 16) | 0x8
+        )
+    }
+
+    /// Publishes the reader position `readEvents` has reached.
+    func publishDequeue() {
+        publishDequeue(after: eventOffset)
+    }
+
+    /// A one-byte write of bit 0 to IMAN, the way a driver acknowledges an
+    /// interrupt without disturbing IMAN.IE in the upper byte.
+    func acknowledgeInterrupt() {
+        controller.barWrite(bar: 0, offset: 0x1020, size: 1, value: 1)
+    }
+
+    /// MSI-X enabled with one addressable table entry.
+    func configureMSIX() {
+        write32(0x3000, 0xFEE0_0000)   // message address low
+        write32(0x3004, 0x0000_0000)   // message address high
+        write32(0x3008, 0x0020_0041)   // message data
+        enableMSIX()
+    }
+
+    var imanPending: Bool { read32(0x1020) & 1 != 0 }
+    var eventHandlerBusy: Bool { read32(0x1038) & 0x8 != 0 }
 
     /// A single command submitted through the command ring; returns the
     /// completion event naming it.
@@ -2823,7 +2862,207 @@ struct XHCIInterruptTests {
         #expect(fixture.msi.count == 1)
     }
 
-    @Test("INTx asserts while IP && IE and deasserts on an ERDP write")
+    @Test("MSI-X clears IP when the message goes out and leaves EHB set")
+    func msixAutoClearsPending() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.configureMSIX()
+
+        _ = fixture.postEnableSlot()
+        #expect(fixture.msi.count == 1)
+        // xHCI 1.2 §5.5.2.1: a message-signalled interrupt clears IP by itself.
+        #expect(fixture.imanPending == false)
+        // §5.5.2.3.3: placing the event left the handler busy.
+        #expect(fixture.eventHandlerBusy)
+        #expect(fixture.read32(0x1038) & 0x7 == 0)   // DESI reads zero
+    }
+
+    @Test("Events placed while EHB is set stay silent, and the ERDP write re-raises")
+    func ehbHoldsNewEvents() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.configureMSIX()
+
+        _ = fixture.postEnableSlot()                 // event 1
+        #expect(fixture.msi.count == 1)
+        #expect(fixture.eventHandlerBusy)
+
+        // xHCI 1.2 §4.17.2: the guest is still busy with the ring, so a second
+        // event must not raise another interrupt.
+        _ = fixture.postEnableSlot()                 // event 2
+        #expect(fixture.msi.count == 1)
+        #expect(fixture.imanPending == false)
+
+        // The guest reads only the first event and publishes that position with
+        // EHB = 1. One event is still unread, so it has to be told again.
+        #expect(fixture.readEvents(maximum: 1).count == 1)
+        fixture.publishDequeue()
+        #expect(fixture.msi.count == 2)
+        #expect(fixture.eventHandlerBusy)
+
+        // Reading the rest leaves nothing outstanding: no third message.
+        #expect(fixture.readEvents(maximum: 1).count == 1)
+        fixture.publishDequeue()
+        #expect(fixture.msi.count == 2)
+        #expect(fixture.eventHandlerBusy == false)
+    }
+
+    @Test("Ten Windows style rounds each deliver exactly one MSI-X message")
+    func msixWindowsStyleNeverLosesAnInterrupt() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.configureMSIX()
+
+        // Windows' driver never writes IMAN.IP: the message clears it, and the
+        // handler only has to read the ring and publish EHB = 1.
+        for _ in 0..<10 {
+            _ = fixture.postEnableSlot()
+            #expect(fixture.readEvents().count == 1)
+            fixture.publishDequeue()
+        }
+        #expect(fixture.msi.count == 10)
+        #expect(fixture.imanPending == false)
+        #expect(fixture.eventHandlerBusy == false)
+    }
+
+    @Test("Ten Linux style rounds acknowledge IP before ERDP and never lose one either")
+    func msixLinuxStyleNeverLosesAnInterrupt() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.configureMSIX()
+
+        for _ in 0..<10 {
+            _ = fixture.postEnableSlot()
+            #expect(fixture.readEvents().count == 1)
+            // Linux writes IMAN first, then publishes the dequeue pointer.
+            fixture.acknowledgeInterrupt()
+            fixture.publishDequeue()
+        }
+        #expect(fixture.msi.count == 10)
+        #expect(fixture.imanPending == false)
+    }
+
+    @Test("An event placed between the guest's read and ERDP write is announced again")
+    func eventBetweenReadAndErdp() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.configureMSIX()
+
+        _ = fixture.postEnableSlot()                 // event 1
+        #expect(fixture.msi.count == 1)
+        #expect(fixture.readEvents(maximum: 1).count == 1)
+
+        // The guest has read the ring but not written ERDP yet.
+        _ = fixture.postEnableSlot()                 // event 2, EHB = 1: silent
+        #expect(fixture.msi.count == 1)
+
+        // Publishing the position it reached leaves event 2 unread, so the
+        // controller raises the interrupter once more.
+        fixture.publishDequeue()
+        #expect(fixture.msi.count == 2)
+        #expect(fixture.imanPending == false)
+    }
+
+    @Test("An event placed between the read and ERDP keeps the INTx line up")
+    func eventBetweenReadAndErdpIntx() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+
+        _ = fixture.postEnableSlot()                 // event 1
+        #expect(fixture.lines.level == true)
+        #expect(fixture.readEvents(maximum: 1).count == 1)
+        _ = fixture.postEnableSlot()                 // event 2, EHB = 1
+        #expect(fixture.lines.level == true)
+
+        // The ERDP write that publishes event 1 finds event 2 unread: the line
+        // has to be (and stay) asserted.
+        fixture.publishDequeue()
+        #expect(fixture.lines.level == true)
+        #expect(fixture.imanPending)
+    }
+
+    @Test("INTx deasserts on IMAN.IP, stays quiet while EHB is set, and re-raises for unread events")
+    func intxAcknowledgeAndReRaise() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+
+        _ = fixture.postEnableSlot()                 // event 1
+        #expect(fixture.lines.level == true)
+        #expect(fixture.eventHandlerBusy)
+        #expect(fixture.readEvents(maximum: 1).count == 1)
+
+        // EHB is still set, so acknowledging IP must not raise it again: the
+        // guest has not said it is done with the ring (§4.17.2).
+        fixture.acknowledgeInterrupt()
+        #expect(fixture.imanPending == false)
+        #expect(fixture.lines.level == false)
+
+        // ERDP with EHB = 1 and nothing unread stays quiet.
+        fixture.publishDequeue()
+        #expect(fixture.lines.level == false)
+        #expect(fixture.eventHandlerBusy == false)
+
+        // The next event, placed with EHB = 0, asserts the line again.
+        _ = fixture.postEnableSlot()                 // event 2
+        #expect(fixture.lines.level == true)
+
+        // xHCI 1.2 §5.5.2.1: an ERDP write never clears IP, so the line is
+        // still up until the guest acknowledges through IMAN.
+        fixture.publishDequeue()
+        #expect(fixture.lines.level == true)
+        #expect(fixture.imanPending)
+
+        // The guest acknowledges, but event 2 is still unread and EHB is now
+        // clear: the interrupter has to be raised again (§4.17.2).
+        fixture.acknowledgeInterrupt()
+        #expect(fixture.imanPending)
+        #expect(fixture.lines.level == true)
+
+        // Reading the event and publishing it leaves nothing unread; the IP
+        // that the re-raise set stays until the guest writes IMAN.
+        #expect(fixture.readEvents(maximum: 1).count == 1)
+        fixture.publishDequeue()
+        #expect(fixture.eventHandlerBusy == false)
+        #expect(fixture.imanPending)
+        fixture.acknowledgeInterrupt()
+        #expect(fixture.imanPending == false)
+        #expect(fixture.lines.level == false)
+    }
+
+    @Test("A message held by a masked vector goes out exactly once on unmask")
+    func maskedVectorDeliversOnceOnUnmask() {
+        let fixture = Fixture()
+        fixture.start()
+        fixture.interruptEnable()
+        fixture.configureMSIX()
+        fixture.write32(0x300C, 1)   // vector control: mask
+
+        _ = fixture.postEnableSlot()                 // event 1
+        _ = fixture.postEnableSlot()                 // event 2, EHB = 1
+        #expect(fixture.msi.count == 0)
+        #expect(fixture.read32(0x3800) & 1 == 1)     // PBA bit 0
+        #expect(fixture.imanPending)
+
+        fixture.write32(0x300C, 0)                   // unmask
+        #expect(fixture.msi.count == 1)
+        #expect(fixture.read32(0x3800) & 1 == 0)
+        // §5.5.2.1: the message just sent clears IP.
+        #expect(fixture.imanPending == false)
+
+        // The two events were read; publishing them raises nothing more.
+        #expect(fixture.readEvents().count == 2)
+        fixture.publishDequeue()
+        #expect(fixture.msi.count == 1)
+    }
+
+    @Test("INTx asserts while IP && IE and stays up until IMAN acknowledges IP")
     func intxLevel() {
         let fixture = Fixture()
         fixture.start()
@@ -2833,7 +3072,12 @@ struct XHCIInterruptTests {
         #expect(fixture.lines.level == true)
         #expect(fixture.msi.count == 0)
 
+        // Reading the ring through ERDP does not clear IP: only IMAN does.
         _ = fixture.drainEvents()
+        #expect(fixture.lines.level == true)
+        #expect(fixture.imanPending)
+
+        fixture.acknowledgeInterrupt()
         #expect(fixture.lines.level == false)
         #expect(fixture.lines.recorded == [true, false])
     }
@@ -2844,14 +3088,24 @@ struct XHCIInterruptTests {
         let controller = fixture.controller
         fixture.start()
         fixture.interruptEnable()
-        fixture.write32(0x3000, 0xFEE0_0000)
-        fixture.write32(0x3008, 0x0020_0041)
-        controller.capabilityWrite(capabilityIndex: 0, offset: 0, size: 2, value: 0x8000)
+        fixture.configureMSIX()
 
         _ = fixture.postEnableSlot()
         #expect(fixture.msi.count == 1)
 
+        // The message cleared IP (§5.5.2.1) and the handler has not said it is
+        // done with the ring (EHB is set), so with INTx there is nothing to
+        // assert yet: §4.17.2 gates the line on IP.
         controller.capabilityWrite(capabilityIndex: 0, offset: 0, size: 2, value: 0x0000)
+        #expect(fixture.lines.level != true)
+
+        // Publishing the dequeue pointer finds nothing unread, so still quiet.
+        _ = fixture.readEvents()
+        fixture.publishDequeue()
+        #expect(fixture.lines.level != true)
+
+        // A new event now raises IP and with it the line.
+        _ = fixture.postEnableSlot()
         #expect(fixture.lines.level == true)
     }
 
@@ -2879,16 +3133,34 @@ struct XHCIInterruptTests {
         #expect(fixture.read32(0x1020) & 1 == 0)
     }
 
-    @Test("ERDP writes clear IP even when EHB is not set")
-    func erdpClearsPending() {
+    @Test("ERDP reads EHB, its write of one clears it, and it never clears IP")
+    func erdpEventHandlerBusy() {
         let fixture = Fixture()
         fixture.start()
         fixture.interruptEnable()
         _ = fixture.postEnableSlot()
         #expect(fixture.read32(0x1020) & 1 != 0)
+        // A newly placed event leaves the handler busy until the guest says it
+        // has caught up (xHCI 1.2 §5.5.2.3.3).
+        #expect(fixture.read32(0x1038) & 0x8 == 0x8)
+        #expect(fixture.read32(0x1038) & 0x7 == 0)        // DESI reads zero
 
-        fixture.write64(0x1038, fixture.ram.address(Fixture.eventRingSegment) | 0x8)
-        #expect(fixture.read32(0x1020) & 1 == 0)
+        // An ERDP write publishes the dequeue pointer and clears EHB, but
+        // IMAN.IP is its own write-one-to-clear bit (§5.5.2.1).
+        fixture.write64(
+            0x1038,
+            fixture.ram.address(Fixture.eventRingSegment + 16) | 0x8
+        )
+        #expect(fixture.read32(0x1038) & 0x8 == 0)
+        #expect(fixture.read32(0x1020) & 1 != 0)
+        // An ERDP write without bit 3 leaves EHB alone.
+        _ = fixture.postEnableSlot()
+        #expect(fixture.read32(0x1038) & 0x8 == 0x8)
+        fixture.write64(
+            0x1038,
+            fixture.ram.address(Fixture.eventRingSegment + 32)
+        )
+        #expect(fixture.read32(0x1038) & 0x8 == 0x8)
     }
 
     @Test("INTE=0 in USBCMD keeps IP but raises neither line nor message")
