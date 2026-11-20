@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-install3.md](v4f-install3.md) — V4f 結果: イベントリングの修正（4cd7647）を入れても 0x133 は出る（4 回、最大 28%）。イベントの喪失は回復の引き金ではなかった
 - [v4f-xhcistate.md](v4f-xhcistate.md) — V4f 結果: 0x133 のループの最中、VMM の xHCI は何もしていない（取りこぼし 0、送らなかった割り込み 0）。直前の 12 秒、Windows は CD-ROM の装置の回復（Reset Endpoint・Disable Slot・Address Device の繰り返し）をしていた。Address Device のあと、消えた Endpoint Context が RAM に Running のまま残る食い違い（D-1）がある。追記: 回復に入る理由はイベントの喪失（4cd7647 で修正）と読む
 - [v4f-stuckdpc.md](v4f-stuckdpc.md) — V4f 結果: 0x133 の犯人は usbxhci.sys の DPC（イベントリングの処理 usbxhci+0xf8fc から入るリトライのループ usbxhci+0x47a50）。vCPU 0 が 23.2 秒、[obj+0x6c] = 3 が変わるのを待って回り続けた。各 vCPU が自分のスレッドで PC を読むサンプリングと、RAM の PE ヘッダーから特定
 - [v4f-bugcheck.md](v4f-bugcheck.md) — V4f 結果: 0x133 の引数を RAM の KiBugCheckData とスタックから読んだ: 0, 0x500, 0x500, triage block。1 つの DPC か ISR が 20 秒の上限を使い切った（合計時間ではない）。リセット時のスタックには犯人のフレームが無い。前回の PC のサンプリングは別スレッドから読んでいてあてにならない
