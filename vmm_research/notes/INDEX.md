@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-recovery.md](v4f-recovery.md) — V4f 結果: 回復の引き金を特定。TEST UNIT READY の CBW を受け取ったのに CSW を 1 個だけ返さず（CBW 14,777 / CSW 14,776）、20 秒後に Windows が Stop Endpoint とポートのリセットで回復に入り、その途中で 0x133。書き換え中の TRB は 0 件。追記: CSW の受け皿の IN の TRB はあったと読み、VMM が CSW を渡し損ねたと疑う
 - [v4f-install4.md](v4f-install4.md) — V4f 結果: 書き換え中の TRB の読み直しの修正（6b2f70e）を入れても、インストールは 10% で 0x133（画面は前回と同一）。読み直しの抜けも回復の引き金ではなかった
 - [v4f-install3.md](v4f-install3.md) — V4f 結果: イベントリングの修正（4cd7647）を入れても 0x133 は出る（4 回、最大 28%）。イベントの喪失は回復の引き金ではなかった
 - [v4f-xhcistate.md](v4f-xhcistate.md) — V4f 結果: 0x133 のループの最中、VMM の xHCI は何もしていない（取りこぼし 0、送らなかった割り込み 0）。直前の 12 秒、Windows は CD-ROM の装置の回復（Reset Endpoint・Disable Slot・Address Device の繰り返し）をしていた。Address Device のあと、消えた Endpoint Context が RAM に Running のまま残る食い違い（D-1）がある。追記: 回復に入る理由はイベントの喪失（4cd7647 で修正）と読む
