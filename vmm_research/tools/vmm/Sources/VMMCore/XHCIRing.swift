@@ -403,6 +403,25 @@ public struct XHCITRB: Equatable, Sendable {
     }
 }
 
+/// The outcome of reading one transfer ring slot.
+///
+/// The three cases must stay apart, because they call for different work:
+/// `ready` is a TRB the controller may act on, `guest` is a slot the guest has
+/// not handed over (or has taken back, or that lies outside RAM), and `torn` is
+/// a slot the guest is in the middle of writing. Only `torn` leaves work
+/// behind: the transfer has not run, and no doorbell or device announcement is
+/// coming to fetch it again.
+public enum XHCITRBRead: Equatable, Sendable {
+    /// Both reads agreed: the guest has published this TRB.
+    case ready(XHCITRB)
+    /// The slot belongs to the guest: the cycle bit is not ours, or the
+    /// address is outside guest RAM (or not 16 byte aligned).
+    case guest
+    /// The guest kept writing the slot for every attempt, so the 16 bytes never
+    /// formed a consistent snapshot.
+    case torn
+}
+
 /// Reads one TRB out of guest RAM as a consistent snapshot (xHCI 1.2 §4.9.1).
 ///
 /// Software fills a transfer ring slot's parameter and status dwords and then
@@ -418,10 +437,11 @@ public struct XHCITRB: Equatable, Sendable {
 ///
 /// The whole 16 bytes are therefore read twice and only a pair that matches is
 /// used; a producer that is still writing makes the pair differ and the attempt
-/// repeats. Returning nil leaves the TRB queued, and the next doorbell or poll
-/// picks it up once the guest has finished publishing it.
+/// repeats. A slot that never settles is reported as `.torn`, so the caller can
+/// come back to it on its own rather than wait for a doorbell that is not
+/// coming; a slot the guest still owns is `.guest` and needs nothing.
 public struct XHCITRBSnapshot: Sendable {
-    /// Attempts before the TRB is left for the next doorbell or poll.
+    /// Attempts before the TRB is reported as `torn` and left for a retry.
     public static let attempts = 8
 
     /// - Parameters:
@@ -430,23 +450,37 @@ public struct XHCITRBSnapshot: Sendable {
     ///   - read: reads all 16 bytes at `address`, or nil outside guest RAM.
     ///   - pause: called between two attempts, so a producer on another thread
     ///     gets a chance to finish the slot it is writing.
+    public static func readOutcome(
+        address: UInt64,
+        expectedCycle: Bool,
+        read: (UInt64) -> [UInt8]?,
+        pause: () -> Void = { usleep(20) }
+    ) -> XHCITRBRead {
+        for attempt in 0..<attempts {
+            guard let first = read(address), first.count == 16 else { return .guest }
+            let trb = XHCITRB(bytes: first)
+            // A TRB the guest has not handed over stays with the guest. This is
+            // not a torn read: the cycle bit is the ownership token, so stop.
+            guard trb.cycle == expectedCycle else { return .guest }
+            guard let second = read(address), second.count == 16 else { return .guest }
+            if first == second { return .ready(trb) }
+            if attempt + 1 < attempts { pause() }
+        }
+        return .torn
+    }
+
+    /// The settled TRB, or nil when the slot belongs to the guest or is still
+    /// being written.
     public static func read(
         address: UInt64,
         expectedCycle: Bool,
         read: (UInt64) -> [UInt8]?,
         pause: () -> Void = { usleep(20) }
     ) -> XHCITRB? {
-        for attempt in 0..<attempts {
-            guard let first = read(address), first.count == 16 else { return nil }
-            let trb = XHCITRB(bytes: first)
-            // A TRB the guest has not handed over stays with the guest. This is
-            // not a torn read: the cycle bit is the ownership token, so stop.
-            guard trb.cycle == expectedCycle else { return nil }
-            guard let second = read(address), second.count == 16 else { return nil }
-            if first == second { return trb }
-            if attempt + 1 < attempts { pause() }
-        }
-        return nil
+        guard case .ready(let trb) = readOutcome(
+            address: address, expectedCycle: expectedCycle, read: read, pause: pause
+        ) else { return nil }
+        return trb
     }
 }
 
@@ -477,8 +511,17 @@ public struct XHCIRingWalker: Equatable, Sendable {
     /// when the address is outside guest RAM, the cycle bit still belongs to the
     /// guest, or the guest is in the middle of writing the slot.
     public func peek(memory: GuestMemory) -> XHCITRB? {
-        guard address & 0xF == 0, memory.contains(address, length: 16) else { return nil }
-        return XHCITRBSnapshot.read(
+        guard case .ready(let trb) = peekOutcome(memory: memory) else { return nil }
+        return trb
+    }
+
+    /// The full outcome of reading the slot: the settled TRB, a slot that still
+    /// belongs to the guest, or one the guest is in the middle of writing.
+    public func peekOutcome(memory: GuestMemory) -> XHCITRBRead {
+        guard address & 0xF == 0, memory.contains(address, length: 16) else {
+            return .guest
+        }
+        return XHCITRBSnapshot.readOutcome(
             address: address,
             expectedCycle: cycle,
             read: { gpa in

@@ -2242,6 +2242,21 @@ private func main() {
                     + hex32(UInt32(bitPattern: result)) + "\n").utf8))
             }
         }
+
+        // A ring slot the guest is still writing is re-read shortly after the
+        // doorbell or poll gave up on it. An OUT endpoint would otherwise wait
+        // for the guest's next doorbell and an IN one for the device, which
+        // leaves a torn CBW or read stuck until the guest times out. The
+        // executor is the one the BOT device uses and for the same reason: run
+        // `body` off the locking thread, under `dataAbortLock`, so a re-read can
+        // never touch the controller while a warm reset is putting it back.
+        // A re-read that a reset overtook finds the endpoint or slot gone and
+        // does nothing.
+        controller.retryScheduler = { body in
+            DispatchQueue.global().asyncAfter(deadline: .now() + .microseconds(200)) {
+                dataAbortLock.withLock { body() }
+            }
+        }
         pciBridge.attach(controller, slot: 3)
 
         // Every device sits on a USB 2 root port. The model's keyboard and

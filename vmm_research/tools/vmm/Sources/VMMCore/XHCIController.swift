@@ -123,6 +123,12 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         /// Set when the device answered noData (IN) or notReady (OUT): the
         /// descriptor is still queued and `pollDevice` will retry it.
         var awaitingDevice = false
+        /// Set when the walker found the next slot still being written and the
+        /// controller reserved a re-read. Nothing else will fetch that TRB (an
+        /// OUT endpoint waits for its doorbell, an IN one for the device), so
+        /// the reservation is what keeps the transfer from stalling until the
+        /// guest gives up. One per endpoint: a second torn read does not stack.
+        var retryScheduled = false
         /// Bytes the device returned that the current Transfer Descriptor has not
         /// consumed yet. A device hands over a whole payload, while a chained
         /// descriptor is split over several Normal TRBs, so the tail is carried
@@ -279,6 +285,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     private static let maximumRingWalk = 16384
 
     private var commandRing = XHCIRingWalker(address: 0, cycle: true)
+    /// Set while a re-read of the command ring is reserved for a slot the guest
+    /// was still writing. One at a time, like an endpoint's reservation.
+    private var commandRetryScheduled = false
 
     private var ports = (0..<XHCIController.portCount).map { _ in Port() }
     private var slots = (0..<XHCIController.slotCount).map { _ in Slot() }
@@ -327,6 +336,32 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         lock.lock()
         interruptHandler = setLevel
         lock.unlock()
+    }
+
+    /// Where a deferred re-read of a ring slot is run.
+    ///
+    /// The contract matches `USBMassStorageBOT.notificationExecutor`: run
+    /// `body` asynchronously, never synchronously on the caller's thread. The
+    /// caller holds the controller's lock when it asks for the re-read, so an
+    /// inline call would deadlock. The VMM's executor also takes
+    /// `dataAbortLock`, keeping the re-read out of a warm reset.
+    ///
+    /// Unset by default: a controller nobody drives in the background (most
+    /// tests) then behaves as it always did and leaves a torn TRB for the next
+    /// doorbell or poll.
+    public var retryScheduler: (@Sendable (@escaping @Sendable () -> Void) -> Void)?
+
+    /// Replaces the guest RAM read of a ring slot. Used by tests to hold a slot
+    /// in the "still being written" state: return nil to read guest RAM, or the
+    /// outcome to report for that address.
+    var trbReadHook: ((UInt64) -> XHCITRBRead?)?
+
+    /// Reads the slot the walker points at, honouring `trbReadHook`.
+    private func peekLocked(_ walker: XHCIRingWalker) -> XHCITRBRead {
+        if let hook = trbReadHook, let outcome = hook(walker.address) {
+            return outcome
+        }
+        return walker.peekOutcome(memory: memory)
     }
 
     // MARK: - Capability
@@ -954,6 +989,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         dcbaap = 0
         config = 0
         commandRing = XHCIRingWalker(address: 0, cycle: true)
+        cancelCommandRetryLocked()
         eventQueue.removeAll()
         eventRingFullLatched = false
 
@@ -963,6 +999,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             slot.port = 0
             slot.address = 0
             slot.deviceContextAddress = 0
+            for endpoint in slot.endpoints.values {
+                cancelRetryLocked(endpoint)
+            }
             slot.endpoints.removeAll()
         }
 
@@ -1024,7 +1063,11 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         var guardCount = 0
         while guardCount < Self.maximumRingWalk {
             guardCount += 1
-            guard let trb = commandRing.peek(memory: memory) else { break }
+            let outcome = peekLocked(commandRing)
+            guard case .ready(let trb) = outcome else {
+                if outcome == .torn { scheduleCommandRetryLocked() }
+                break
+            }
             let address = commandRing.address
             commandRing.consume(trb)
 
@@ -1074,6 +1117,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 endpoint.halted = false
                 endpoint.stopped = false
                 endpoint.stoppedDequeue = nil
+                cancelRetryLocked(endpoint)
                 writeDeviceContextLocked(slot: slot, slotID: slotID)
                 return XHCICompletionCode.success
             }
@@ -1219,6 +1263,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     effects: &effects,
                     onlyEndpoint: dci
                 )
+                slot.endpoints[dci].map(cancelRetryLocked)
                 slot.endpoints[dci] = nil
             }
             slot.context.contextEntries = 1
@@ -1230,7 +1275,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         // flags, so one command may recreate a DCI (Linux does exactly that for
         // a re-added interface). EP0 cannot be dropped.
         for dci in 2...31 where input.dropFlags & (UInt32(1) << UInt32(dci)) != 0 {
-            if slot.endpoints[dci] != nil {
+            if let endpoint = slot.endpoints[dci] {
+                cancelRetryLocked(endpoint)
                 completePendingLocked(
                     slot: slot,
                     code: XHCICompletionCode.stopped,
@@ -1306,6 +1352,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             return XHCICompletionCode.endpointNotEnabled
         }
         let stoppedAt = endpoint.walker.address
+        cancelRetryLocked(endpoint)
         completePendingEndpointLocked(
             slot: slot,
             dci: dci,
@@ -1362,6 +1409,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         let slot = slots[slotID - 1]
 
         for (dci, endpoint) in slot.endpoints where dci != 1 {
+            cancelRetryLocked(endpoint)
             completePendingEndpointLocked(
                 slot: slot,
                 dci: dci,
@@ -1400,6 +1448,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         slot.port = 0
         slot.address = 0
         slot.deviceContextAddress = 0
+        for endpoint in slot.endpoints.values {
+            cancelRetryLocked(endpoint)
+        }
         slot.endpoints.removeAll()
         slot.context.state = .disabled
     }
@@ -1652,6 +1703,115 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
 
     // MARK: - Bulk and interrupt transfers
 
+    /// The TRB at the endpoint's dequeue pointer, or nil when it must be left
+    /// alone. A slot the guest is still writing gets a re-read reservation: the
+    /// transfer has not run, and neither an OUT doorbell nor a device
+    /// announcement is coming to fetch it, so nothing else would.
+    private func readyTRBLocked(
+        slotID: Int,
+        endpoint: EndpointState
+    ) -> XHCITRB? {
+        switch peekLocked(endpoint.walker) {
+        case .ready(let trb):
+            return trb
+        case .guest:
+            return nil
+        case .torn:
+            scheduleRetryLocked(endpoint: endpoint, slotID: slotID)
+            return nil
+        }
+    }
+
+    /// Reserves one re-read of the command ring. A command ring slot the guest
+    /// was still writing leaves the ring untouched and the doorbell has already
+    /// been consumed, so without this the command would wait for the guest to
+    /// ring again for something else.
+    private func scheduleCommandRetryLocked() {
+        guard !commandRetryScheduled else { return }
+        guard let scheduler = retryScheduler else { return }
+        commandRetryScheduled = true
+        scheduler { [weak self] in
+            self?.retryCommandRing()
+        }
+    }
+
+    private func retryCommandRing() {
+        var effects = Effects()
+        lock.lock()
+        guard commandRetryScheduled else {
+            lock.unlock()
+            return
+        }
+        commandRetryScheduled = false
+        guard !halted else {
+            lock.unlock()
+            return
+        }
+        processCommandRingLocked(effects: &effects)
+        lock.unlock()
+        apply(effects)
+    }
+
+    /// Drops a command ring reservation (HCRST).
+    private func cancelCommandRetryLocked() {
+        commandRetryScheduled = false
+    }
+
+    /// Reserves one re-read of the endpoint's ring slot, unless one is already
+    /// reserved. The body runs the same walk a doorbell does, under the
+    /// controller's lock and with its effects applied after unlocking.
+    private func scheduleRetryLocked(endpoint: EndpointState, slotID: Int) {
+        guard !endpoint.retryScheduled else { return }
+        guard let scheduler = retryScheduler else { return }
+        endpoint.retryScheduled = true
+        // Only value types go into the executor: the endpoint itself is looked
+        // up again under the lock, so one that a command replaced in between is
+        // not touched (its identity differs).
+        let dci = endpoint.dci
+        let identity = ObjectIdentifier(endpoint)
+        scheduler { [weak self] in
+            self?.retryEndpoint(slotID: slotID, dci: dci, identity: identity)
+        }
+    }
+
+    private func retryEndpoint(slotID: Int, dci: Int, identity: ObjectIdentifier) {
+        var effects = Effects()
+        lock.lock()
+        guard slotID >= 1, slotID <= Self.slotCount else {
+            lock.unlock()
+            return
+        }
+        let slot = slots[slotID - 1]
+        guard let endpoint = slot.endpoints[dci], ObjectIdentifier(endpoint) == identity else {
+            lock.unlock()
+            return
+        }
+        // The reservation is spent whether or not the endpoint still exists: a
+        // Stop, Reset, Configure or HCRST in between has already cancelled it.
+        guard endpoint.retryScheduled else {
+            lock.unlock()
+            return
+        }
+        endpoint.retryScheduled = false
+        guard !halted, slot.enabled, slot.device != nil,
+              !endpoint.halted, !endpoint.stopped
+        else {
+            lock.unlock()
+            return
+        }
+        processEndpointLocked(
+            slot: slot, slotID: slotID, endpoint: endpoint, effects: &effects
+        )
+        lock.unlock()
+        apply(effects)
+    }
+
+    /// Drops a reservation that a command has overtaken. The re-read still
+    /// runs, finds the flag clear and does nothing.
+    private func cancelRetryLocked(_ endpoint: EndpointState) {
+        endpoint.retryScheduled = false
+    }
+
     private func processEndpointLocked(
         slot: Slot,
         slotID: Int,
@@ -1668,7 +1828,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         while iterations < Self.maximumRingWalk {
             iterations += 1
             guard !halted else { return }
-            guard let trb = endpoint.walker.peek(memory: memory) else { return }
+            guard let trb = readyTRBLocked(slotID: slotID, endpoint: endpoint) else { return }
 
             switch trb.type {
             case XHCITRBType.noOpTransfer:
