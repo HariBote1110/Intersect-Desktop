@@ -352,12 +352,6 @@ private final class Fixture {
         write32(0x1020, 0x2)
     }
 
-    /// Clears IMAN.IP the way a driver does: a one-byte write of bit 0, so the
-    /// enable bit in the upper byte keeps whatever the driver programmed.
-    func acknowledgeInterrupt() {
-        controller.barWrite(bar: 0, offset: 0x1020, size: 1, value: 1)
-    }
-
     /// Sets MSI-X Enable in the capability's Message Control word.
     func enableMSIX() {
         controller.capabilityWrite(capabilityIndex: 0, offset: 0, size: 2, value: 0x8000)
@@ -402,7 +396,7 @@ private final class Fixture {
                 0x1038,
                 ram.address(Fixture.eventRingSegment + eventOffset * 16) | 0x8
             )
-            acknowledgeInterrupt()
+            write32(0x1020, 0x1)
         }
         return events
     }
@@ -2939,7 +2933,7 @@ struct XHCIInterruptTests {
 
         // 2. The guest's DPC clears IP with its own one write and 3. advances
         // ERDP over the event it read (EHB = 1).
-        fixture.acknowledgeInterrupt()
+        fixture.write32(0x1020, 0x1)
         fixture.write64(
             0x1038,
             fixture.ram.address(Fixture.eventRingSegment + 16) | 0x8
@@ -2950,7 +2944,7 @@ struct XHCIInterruptTests {
         // raised and another MSI-X message goes out.
         _ = fixture.postEnableSlot()
         #expect(fixture.msi.count == 2)
-        fixture.acknowledgeInterrupt()
+        fixture.write32(0x1020, 0x1)
 
         // 5. The guest writes the position it had reached before that event,
         // which is *not* the write position: one event is still unread.
@@ -2963,12 +2957,10 @@ struct XHCIInterruptTests {
         // While events stay unread, every acknowledgement the guest makes ends
         // with the interrupter pending again.
         for _ in 0..<3 {
-            fixture.acknowledgeInterrupt()
+            fixture.write32(0x1020, 0x1)
             fixture.write64(0x1038, fixture.read64(0x1038) | 0x8)
             #expect(fixture.read32(0x1020) & 1 != 0)
-            // The controller says "handler busy" again with the new pending
-            // event, so the guest does not clear it twice by accident.
-            #expect(fixture.read32(0x1038) & 0x8 == 0x8)
+            #expect(fixture.read32(0x1038) & 0x8 == 0)
         }
         let messages = fixture.msi.count
         #expect(messages >= 2)

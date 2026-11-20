@@ -105,14 +105,6 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         static let enabled: UInt32 = 1 << 1
     }
 
-    private enum EventRingBits {
-        /// Event Handler Busy (xHCI 1.2 §5.5.2.3.3): the controller raises it
-        /// when it places an event and the guest clears it by writing one.
-        static let handlerBusy: UInt64 = 1 << 3
-        /// Dequeue Segment Index, bits 2:0. Only one segment is ever reported.
-        static let dequeueSegmentMask: UInt64 = 0x7
-    }
-
     // MARK: - Nested state
 
     private final class EndpointState {
@@ -280,9 +272,6 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     private var erstsz: UInt32 = 0
     private var erstba: UInt64 = 0
     private var erdp: UInt64 = 0
-    /// Event Handler Busy, kept apart from `erdp` because the pointer's low
-    /// bits are masked when the guest writes them.
-    private var eventHandlerBusy = false
     private var eventRing: XHCIEventRing?
     private var eventQueue: [XHCITRB] = []
     /// Set when the event ring had no room, so the guest is told with an Event
@@ -707,10 +696,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         case 0x34:
             return UInt32(truncatingIfNeeded: erstba >> 32)
         case 0x38:
-            var value = UInt32(truncatingIfNeeded: erdp)
-                & ~UInt32(EventRingBits.dequeueSegmentMask)
-            if eventHandlerBusy { value |= UInt32(EventRingBits.handlerBusy) }
-            return value
+            return UInt32(truncatingIfNeeded: erdp)
         case 0x3C:
             return UInt32(truncatingIfNeeded: erdp >> 32)
         default:
@@ -802,13 +788,6 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             if byteMask & 0xFF != 0 && value & InterrupterBits.pending != 0 {
                 iman &= ~InterrupterBits.pending
                 messageSignalled = false
-                // Clearing IP acknowledges the interrupt, not the events: if
-                // the guest has not caught up with the ring and is not still
-                // busy with it, the interrupter has to stay pending, or the
-                // events would wait for an interrupt that already went out.
-                if (eventRing?.outstanding ?? 0) > 0 && !eventHandlerBusy {
-                    iman |= InterrupterBits.pending
-                }
             }
             if byteMask & 0xFF00 != 0 {
                 if value & InterrupterBits.enabled != 0 {
@@ -838,22 +817,20 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
             flushEventsLocked(effects: &effects)
 
         case Runtime.erdp:
-            erdp = (erdp & 0xFFFF_FFFF_0000_0000)
-                | UInt64(value & ~UInt32(EventRingBits.dequeueSegmentMask | 0x8))
-            if byteMask & UInt32(EventRingBits.handlerBusy) != 0
-                && value & UInt32(EventRingBits.handlerBusy) != 0 {
-                // RW1C: writing one acknowledges the events the guest read.
-                eventHandlerBusy = false
-            }
+            erdp = (erdp & 0xFFFF_FFFF_0000_0000) | UInt64(value & ~UInt32(0xF))
             eventRing?.dequeuePointer = erdp
+            iman &= ~InterrupterBits.pending
+            messageSignalled = false
             flushEventsLocked(effects: &effects)
-            raiseInterruptForUnreadEventsLocked(effects: &effects)
+            updateInterruptLocked(effects: &effects)
 
         case Runtime.erdp + 4:
             erdp = (erdp & 0x0000_0000_FFFF_FFFF) | (UInt64(value) << 32)
             eventRing?.dequeuePointer = erdp
+            iman &= ~InterrupterBits.pending
+            messageSignalled = false
             flushEventsLocked(effects: &effects)
-            raiseInterruptForUnreadEventsLocked(effects: &effects)
+            updateInterruptLocked(effects: &effects)
 
         case Region.msixTable..<Region.pba:
             writeMSIXTableLocked(
@@ -2362,23 +2339,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
 
         if placed {
             iman |= InterrupterBits.pending
-            eventHandlerBusy = true
             eventInterrupt = true
             updateInterruptLocked(effects: &effects)
         }
-    }
-
-    /// ERDP is the guest's promise that it has read everything below the
-    /// pointer. An event above it is still unread, so if the interrupter is not
-    /// already pending the controller has to raise it again: the message that
-    /// announced that event may already have been answered by an ISR that saw
-    /// IP = 0 and did nothing (xHCI 1.2 §5.5.2.1, §5.5.2.3.3).
-    private func raiseInterruptForUnreadEventsLocked(effects: inout Effects) {
-        guard let ring = eventRing, ring.outstanding > 0,
-              iman & InterrupterBits.pending == 0 else { return }
-        iman |= InterrupterBits.pending
-        eventHandlerBusy = true
-        updateInterruptLocked(effects: &effects)
     }
 
     private func rebuildEventRingLocked() {
