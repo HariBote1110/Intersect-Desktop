@@ -1257,13 +1257,15 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         let deconfigure = input.controlContext[3] & 1 != 0
         if deconfigure {
             for dci in slot.endpoints.keys where dci != 1 {
+                if let endpoint = slot.endpoints[dci] {
+                    cancelRetryLocked(endpoint)
+                }
                 completePendingLocked(
                     slot: slot,
                     code: XHCICompletionCode.stopped,
                     effects: &effects,
                     onlyEndpoint: dci
                 )
-                slot.endpoints[dci].map(cancelRetryLocked)
                 slot.endpoints[dci] = nil
             }
             slot.context.contextEntries = 1
