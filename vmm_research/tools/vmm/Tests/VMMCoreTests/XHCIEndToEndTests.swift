@@ -787,7 +787,11 @@ private final class Driver {
             }
         }
         if !events.isEmpty {
-            write64(0x1038, ram.address(Driver.eventSegment + eventIndex * 16))
+            // The driver acknowledges what it read with EHB = 1 and clears the
+            // interrupter's pending bit with a one-byte write of its own; an
+            // ERDP write never touches IMAN.IP (xHCI 1.2 §5.5.2.1).
+            write64(0x1038, ram.address(Driver.eventSegment + eventIndex * 16) | 0x8)
+            controller.barWrite(bar: 0, offset: 0x1020, size: 1, value: 1)
         }
         return events
     }
