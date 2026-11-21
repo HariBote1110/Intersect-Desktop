@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-install7.md](v4f-install7.md) — V4f 結果: 841441b で 2 回目のインストールも最後まで通り、NVMe から 2 回起動して OOBE に到達（最大 88% を確認、0x133 は 0 回、ディスク 15 GB）。2 回中 2 回で再現。Qwen のレビューも ship
 - [v4f-install6.md](v4f-install6.md) — V4f 結果: 割り込みの修正 841441b で、Windows 11 arm64 のインストールが最後まで通り、NVMe から 2 回起動して OOBE の「国または地域を選択してください」に到達（0x133 は 0 回、所要 約 15 分、ディスク 14 GB）。初めての成功。再現性は未確認
 - [v4f-install5.md](v4f-install5.md) — V4f 結果: 割り込みの修正 c69677a で Setup が USB の CD-ROM を見つけられなくなる回帰（「メディア ドライバーがありません」、A/B で確定）。追記: MSI-X では IP がメッセージの送信で自動的に消える規則（§5.5.2.1）を外していたため。main で取り消し、作り直す
 - [v4f-lostcsw.md](v4f-lostcsw.md) — V4f 結果: CSW が返らないとき、BOT は CSW を用意し、知らせも pollDevice も正しく動いていた。IN のリングにゲストの TRB が無い（ゲストが積んでいない）。追記: ゲストは CBW の完了を受け取っていないと読み、ERDP の書き込みが IMAN.IP を消す割り込みの取りこぼしを見つけた
