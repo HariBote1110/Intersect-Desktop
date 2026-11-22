@@ -267,7 +267,10 @@ private final class Fixture {
     static let erst = 0x2000
     static let inputContext = 0x3000
     static let deviceContextArray = 0x4000
-    static let deviceContext = 0x5000
+    /// Sixteen Device Contexts of 1 KiB each (32 contexts of 32 bytes, CSZ=0), placed
+    /// above the buffer region so that no other fixture memory overlaps them.
+    static let deviceContext = 0x3_0000
+    static let deviceContextStride = 0x400
     static let ep0Ring = 0x6000
     static let epRing = 0x7000
     static let buffer = 0x8000
@@ -902,7 +905,7 @@ private extension Fixture {
         write64(0x0070, ram.address(Fixture.deviceContextArray))
         for slot in 1...16 {
             ram.write64(
-                ram.address(Fixture.deviceContext + (slot - 1) * 0x80),
+                ram.address(Fixture.deviceContext + (slot - 1) * Fixture.deviceContextStride),
                 at: Fixture.deviceContextArray + slot * 8
             )
         }
@@ -1042,7 +1045,7 @@ struct XHCICommandTests {
         fixture.writeInputContext(port: 1, dequeuePointer: fixture.ram.address(Fixture.ep0Ring) | 1)
         #expect(fixture.addressDevice(slot: Int(slot)) == 1)
 
-        let context = Fixture.deviceContext + (Int(slot) - 1) * 0x80
+        let context = Fixture.deviceContext + (Int(slot) - 1) * Fixture.deviceContextStride
         let slotBytes = fixture.ram.readBytes(at: context, count: 32)
         let slotContext = XHCISlotContext(bytes: slotBytes)
         #expect(slotContext.deviceAddress == slot)
@@ -1070,7 +1073,7 @@ struct XHCICommandTests {
         fixture.writeInputContext(port: 1, dequeuePointer: fixture.ram.address(Fixture.ep0Ring) | 1)
         #expect(fixture.addressDevice(slot: Int(slot), blockSetAddress: true) == 1)
 
-        let context = Fixture.deviceContext + (Int(slot) - 1) * 0x80
+        let context = Fixture.deviceContext + (Int(slot) - 1) * Fixture.deviceContextStride
         let slotContext = XHCISlotContext(
             bytes: fixture.ram.readBytes(at: context, count: 32)
         )
@@ -1113,7 +1116,7 @@ struct XHCICommandTests {
         )
         #expect(fixture.configureEndpoint(slot: Int(slot), addFlags: 0x3 | (1 << 3)) == 1)
 
-        let context = Fixture.deviceContext + (Int(slot) - 1) * 0x80
+        let context = Fixture.deviceContext + (Int(slot) - 1) * Fixture.deviceContextStride
         let slotContext = XHCISlotContext(
             bytes: fixture.ram.readBytes(at: context, count: 32)
         )
@@ -1148,7 +1151,7 @@ struct XHCICommandTests {
         fixture.ram.write32(1, at: Fixture.inputContext + 12)   // DC
         #expect(fixture.configureEndpoint(slot: Int(slot), addFlags: 0) == 1)
 
-        let context = Fixture.deviceContext + (Int(slot) - 1) * 0x80
+        let context = Fixture.deviceContext + (Int(slot) - 1) * Fixture.deviceContextStride
         let slotContext = XHCISlotContext(
             bytes: fixture.ram.readBytes(at: context, count: 32)
         )
@@ -1161,7 +1164,7 @@ struct XHCICommandTests {
     /// The Device Context bytes of `dci` (0 is the Slot Context) for `slot`, as
     /// the controller last wrote them to guest RAM.
     private func deviceContextBytes(fixture: Fixture, slot: Int, dci: Int) -> [UInt8] {
-        fixture.ram.readBytes(at: Fixture.deviceContext + (slot - 1) * 0x80 + dci * 32, count: 32)
+        fixture.ram.readBytes(at: Fixture.deviceContext + (slot - 1) * Fixture.deviceContextStride + dci * 32, count: 32)
     }
 
     /// A configured slot with EP2 (Bulk OUT) and EP3 (Bulk IN) on top of EP0.
@@ -2706,7 +2709,7 @@ struct XHCIDataTransferTests {
         #expect(fixture.simpleCommand(XHCITRBType.resetDevice, slot: slot) == 1)
         #expect(device.resets == 1)
 
-        let context = Fixture.deviceContext + (slot - 1) * 0x80
+        let context = Fixture.deviceContext + (slot - 1) * Fixture.deviceContextStride
         let slotContext = XHCISlotContext(
             bytes: fixture.ram.readBytes(at: context, count: 32)
         )
@@ -2737,7 +2740,7 @@ struct XHCIDataTransferTests {
         )
         _ = fixture.drainEvents()
 
-        let base = Fixture.deviceContext + (slot - 1) * 0x80 + 3 * 32
+        let base = Fixture.deviceContext + (slot - 1) * Fixture.deviceContextStride + 3 * 32
         #expect(XHCIEndpointContext(bytes: fixture.ram.readBytes(at: base, count: 32))
             .state == .halted)
 
@@ -2772,7 +2775,7 @@ struct XHCIDataTransferTests {
             XHCITRBType.stopEndpoint, slot: slot, endpoint: 3
         ) == 1)
 
-        let base = Fixture.deviceContext + (slot - 1) * 0x80 + 3 * 32
+        let base = Fixture.deviceContext + (slot - 1) * Fixture.deviceContextStride + 3 * 32
         let context = XHCIEndpointContext(bytes: fixture.ram.readBytes(at: base, count: 32))
         #expect(context.state == .stopped)
         #expect(context.dequeuePointer == fixture.ram.address(Fixture.epRing))

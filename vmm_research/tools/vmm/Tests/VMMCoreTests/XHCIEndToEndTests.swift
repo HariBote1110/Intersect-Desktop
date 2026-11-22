@@ -356,6 +356,9 @@ private final class Driver {
     static let inputContext = 0x3000
     static let dcbaa = 0x4000
     static let deviceContexts = 0x5000
+    /// One 1 KiB Device Context per slot (32 contexts of 32 bytes, CSZ=0), so a
+    /// slot's write-back never reaches the next slot's contexts.
+    static let deviceContextStride = 0x400
     /// Every slot owns an EP0 ring of its own, as a real driver would give it:
     /// they live above the data rings so the two never overlap.
     static let ep0Ring = 0x30000
@@ -437,7 +440,7 @@ private final class Driver {
         write64(0x0070, ram.address(Driver.dcbaa))
         for slot in 1...16 {
             ram.write64(
-                ram.address(Driver.deviceContexts + (slot - 1) * 0x100),
+                ram.address(Driver.deviceContexts + (slot - 1) * Driver.deviceContextStride),
                 at: Driver.dcbaa + slot * 8
             )
         }
@@ -468,7 +471,7 @@ private final class Driver {
         write64(0x0070, ram.address(Driver.dcbaa))
         for slot in 1...16 {
             ram.write64(
-                ram.address(Driver.deviceContexts + (slot - 1) * 0x100),
+                ram.address(Driver.deviceContexts + (slot - 1) * Driver.deviceContextStride),
                 at: Driver.dcbaa + slot * 8
             )
         }
@@ -620,7 +623,7 @@ private final class Driver {
     }
 
     func deviceContext(slot: Int) -> (slot: XHCISlotContext, ep0: XHCIEndpointContext) {
-        let base = Driver.deviceContexts + (slot - 1) * 0x100
+        let base = Driver.deviceContexts + (slot - 1) * Driver.deviceContextStride
         return (
             XHCISlotContext(bytes: ram.readBytes(at: base, count: 32)),
             XHCIEndpointContext(bytes: ram.readBytes(at: base + 32, count: 32))
@@ -628,7 +631,7 @@ private final class Driver {
     }
 
     func endpointContext(slot: Int, dci: Int) -> XHCIEndpointContext {
-        let base = Driver.deviceContexts + (slot - 1) * 0x100 + dci * 32
+        let base = Driver.deviceContexts + (slot - 1) * Driver.deviceContextStride + dci * 32
         return XHCIEndpointContext(bytes: ram.readBytes(at: base, count: 32))
     }
 
