@@ -150,3 +150,16 @@ public struct VCPUStateText: Sendable {
         (["vcpu \(index)"] + lines).map { $0 + "\n" }.joined()
     }
 }
+
+// V4f: a vCPU that waits for PSCI CPU_ON cannot report, so the dump writes it as
+// powered off instead, and such a vCPU counts as quiescent.
+
+/// The line a vCPU that is waiting for PSCI CPU_ON takes in a state dump.
+public func stateDumpPoweredOffLine(index: Int) -> String {
+    "vcpu \(index): powered off (waiting for PSCI CPU_ON)\n"
+}
+
+/// Whether a dump is quiescent: every vCPU either reported or is powered off.
+public func isStateDumpQuiescent(vcpuCount: Int, reported: Int, poweredOff: Int) -> Bool {
+    reported + poweredOff >= vcpuCount
+}

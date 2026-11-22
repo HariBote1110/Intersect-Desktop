@@ -337,6 +337,11 @@ private final class Control: @unchecked Sendable {
     }
 
     private var slots = [Slot()]
+    /// V4f: per vCPU, true while the vCPU waits in PSCI for CPU_ON (or for the
+    /// CPU_OFF restart). Such a vCPU never reaches the top of its run loop, so a
+    /// state dump reads this flag instead of waiting for a report. Guarded by
+    /// `mutex`, which the waiter holds except while it sleeps on `condition`.
+    private var waitingForStart = [false]
     private var exitRequested = false
     private var inputPending = false
     private var exitCode: Int32 = 0
@@ -367,6 +372,7 @@ private final class Control: @unchecked Sendable {
         mutex.withLock {
             precondition(cpuCount >= 1)
             slots = (0 ..< cpuCount).map { _ in Slot() }
+            waitingForStart = Array(repeating: false, count: cpuCount)
             resetBarrier = ResetBarrier(vcpuCount: cpuCount)
         }
     }
@@ -415,6 +421,8 @@ private final class Control: @unchecked Sendable {
     /// moves to ON_PENDING on entry and to ON once the vCPU has its registers.
     func waitForStart(_ index: Int) -> ParkOutcome {
         mutex.withLock {
+            waitingForStart[index] = true
+            defer { waitingForStart[index] = false }
             while slots[index].phase == .off, !exitRequested, !resetRequested {
                 condition.wait(mutex)
             }
@@ -426,6 +434,11 @@ private final class Control: @unchecked Sendable {
     }
 
     // MARK: Warm reset (V4e)
+
+    /// V4f: whether vCPU `index` is parked in `waitForStart`, i.e. powered off.
+    func isWaitingForStart(_ index: Int) -> Bool {
+        mutex.withLock { waitingForStart[index] }
+    }
 
     /// True while a warm reset is being coordinated. A vCPU that sees it must
     /// leave `hv_vcpu_run` and go to the barrier instead of re-entering the
@@ -1483,10 +1496,15 @@ private func performStateDump(memory: GuestMemory) {
     body += "park=\(park)\n"
     body += "vcpus=\(vcpuCount)\n"
     var reported = 0
+    var poweredOff = 0
     for index in 0 ..< vcpuCount {
         if let text = reports[index] {
             body += text
             reported += 1
+        } else if control.isWaitingForStart(index) {
+            // V4f: a secondary waiting for PSCI CPU_ON cannot report; say so.
+            body += stateDumpPoweredOffLine(index: index)
+            poweredOff += 1
         } else {
             body += "vcpu \(index): no report\n"
         }
@@ -1511,7 +1529,7 @@ private func performStateDump(memory: GuestMemory) {
         } else {
             line += ", ram \(ramPath) write failed"
         }
-        if reported < vcpuCount {
+        if !isStateDumpQuiescent(vcpuCount: vcpuCount, reported: reported, poweredOff: poweredOff) {
             line += ", not quiescent"
         }
     }
