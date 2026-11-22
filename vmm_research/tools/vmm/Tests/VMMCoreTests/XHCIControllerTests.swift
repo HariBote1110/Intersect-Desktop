@@ -1158,6 +1158,122 @@ struct XHCICommandTests {
         #expect(fixture.drainEvents().isEmpty)
     }
 
+    /// The Device Context bytes of `dci` (0 is the Slot Context) for `slot`, as
+    /// the controller last wrote them to guest RAM.
+    private func deviceContextBytes(fixture: Fixture, slot: Int, dci: Int) -> [UInt8] {
+        fixture.ram.readBytes(at: Fixture.deviceContext + (slot - 1) * 0x80 + dci * 32, count: 32)
+    }
+
+    /// A configured slot with EP2 (Bulk OUT) and EP3 (Bulk IN) on top of EP0.
+    private func slotWithBulkEndpoints(fixture: Fixture) -> Int {
+        let slot = fixture.enumerateSlot(port: 1, device: FakeDevice())
+        fixture.writeEndpointContext(
+            dci: 2, kind: .bulkOut, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        fixture.writeEndpointContext(
+            dci: 3, kind: .bulkIn, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.scratch) | 1
+        )
+        #expect(fixture.configureEndpoint(slot: slot, addFlags: 0x3 | (1 << 2) | (1 << 3)) == 1)
+        _ = fixture.drainEvents()
+        return slot
+    }
+
+    @Test("Reset Device disables the endpoints it drops and keeps the rest of their context")
+    func resetDeviceDisablesDroppedEndpoints() {
+        let fixture = Fixture()
+        let slot = slotWithBulkEndpoints(fixture: fixture)
+        let before2 = deviceContextBytes(fixture: fixture, slot: slot, dci: 2)
+        let before3 = deviceContextBytes(fixture: fixture, slot: slot, dci: 3)
+        #expect(XHCIEndpointContext(bytes: before2).state == .running)
+        #expect(XHCIEndpointContext(bytes: before3).state == .running)
+
+        #expect(fixture.simpleCommand(XHCITRBType.resetDevice, slot: slot) == 1)
+        #expect(fixture.addressDevice(slot: slot) == 1)
+
+        for (dci, before) in [(2, before2), (3, before3)] {
+            let after = deviceContextBytes(fixture: fixture, slot: slot, dci: dci)
+            // xHCI 1.2 §6.2.3: only the endpoint state (DW0 bits 2:0) changes.
+            #expect(XHCIEndpointContext(bytes: after).state == .disabled)
+            #expect(after[0] & 0xF8 == before[0] & 0xF8)
+            #expect(Array(after.dropFirst()) == Array(before.dropFirst()))
+            #expect(XHCIEndpointContext(bytes: after).dequeuePointer == XHCIEndpointContext(bytes: before).dequeuePointer)
+        }
+    }
+
+    @Test("Configure Endpoint with DC=1 moves the slot to Addressed and disables the endpoints it removes")
+    func deconfigureMovesSlotToAddressed() {
+        let fixture = Fixture()
+        let slot = slotWithBulkEndpoints(fixture: fixture)
+
+        fixture.ram.write32(1, at: Fixture.inputContext + 12)   // DC
+        #expect(fixture.configureEndpoint(slot: slot, addFlags: 0) == 1)
+
+        let slotContext = XHCISlotContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 0))
+        #expect(slotContext.state == .addressed)
+        #expect(slotContext.contextEntries == 1)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 2)).state == .disabled)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 3)).state == .disabled)
+    }
+
+    @Test("Configure Endpoint that drops every non-EP0 endpoint moves the slot to Addressed")
+    func dropAllEndpointsMovesSlotToAddressed() {
+        let fixture = Fixture()
+        let slot = slotWithBulkEndpoints(fixture: fixture)
+
+        #expect(fixture.configureEndpoint(slot: slot, addFlags: 0, dropFlags: (1 << 2) | (1 << 3)) == 1)
+
+        let slotContext = XHCISlotContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 0))
+        #expect(slotContext.state == .addressed)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 1)).state == .running)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 2)).state == .disabled)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 3)).state == .disabled)
+    }
+
+    @Test("Configure Endpoint that drops one of two endpoints keeps the slot Configured")
+    func dropOneEndpointKeepsSlotConfigured() {
+        let fixture = Fixture()
+        let slot = slotWithBulkEndpoints(fixture: fixture)
+
+        #expect(fixture.configureEndpoint(slot: slot, addFlags: 0, dropFlags: 1 << 3) == 1)
+
+        let slotContext = XHCISlotContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 0))
+        #expect(slotContext.state == .configured)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 2)).state == .running)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 3)).state == .disabled)
+    }
+
+    @Test("Reset Device sets Context Entries back to one and disables the endpoints it drops")
+    func resetDeviceResetsContextEntries() {
+        let fixture = Fixture()
+        let slot = slotWithBulkEndpoints(fixture: fixture)
+        #expect(XHCISlotContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 0)).contextEntries == 3)
+
+        #expect(fixture.simpleCommand(XHCITRBType.resetDevice, slot: slot) == 1)
+
+        let slotContext = XHCISlotContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 0))
+        #expect(slotContext.contextEntries == 1)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 2)).state == .disabled)
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: slot, dci: 3)).state == .disabled)
+    }
+
+    @Test("Device Context entries the model never had only lose their endpoint state bits")
+    func unusedContextsKeepTheirBytes() {
+        let fixture = Fixture()
+        let slot = fixture.enumerateSlot(port: 1, device: FakeDevice())
+
+        // DCI 4 to 31 start as 0xAA. 0xAA & 7 is 2, so only that state field may change.
+        fixture.ram.writeBytes([UInt8](repeating: 0xAA, count: 28 * 32), at: Fixture.deviceContext + 4 * 32)
+        #expect(fixture.simpleCommand(XHCITRBType.resetDevice, slot: slot) == 1)
+
+        for dci in 4...31 {
+            let bytes = deviceContextBytes(fixture: fixture, slot: slot, dci: dci)
+            #expect(bytes[0] == 0xA8)
+            #expect(Array(bytes.dropFirst()) == [UInt8](repeating: 0xAA, count: 31))
+        }
+    }
+
     @Test("Evaluate Context is accepted and copies the interrupter target")
     func evaluateContext() {
         let fixture = Fixture()
