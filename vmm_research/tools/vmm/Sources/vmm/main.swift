@@ -653,6 +653,16 @@ private final class Control: @unchecked Sendable {
     func countVTimer(_ index: Int) { mutex.withLock { slots[index].vtimer += 1 } }
     func countWFI(_ index: Int) { mutex.withLock { slots[index].wfi += 1 } }
 
+    /// This vCPU's exit counters, for a state dump.
+    func exitCounts(_ index: Int) -> [(name: String, value: Int)] {
+        mutex.withLock {
+            let slot = slots[index]
+            return [("data_aborts", slot.dataAborts), ("hvc", slot.hvc),
+                    ("sysreg_traps", slot.systemRegisterTraps), ("vtimer_exits", slot.vtimer),
+                    ("wfi_wfe", slot.wfi)]
+        }
+    }
+
     /// Totals over every vCPU, for the one-line end-of-run summary.
     func summary() -> String {
         mutex.withLock {
@@ -745,6 +755,8 @@ private struct Options {
     var usbCDROMPath: String?
     /// `--usb-input`: attach a USB keyboard and an absolute pointer tablet.
     var usbInput = false
+    /// `--state-dump-dir <dir>`: where SIGUSR2 writes the vCPU state dumps.
+    var stateDumpDirectory: String?
 }
 
 private func printUsage() {
@@ -774,6 +786,11 @@ private func printUsage() {
                            instead of resetting the machine and booting again
       --screenshot <path>  write the ramfb frame as a PNG to this path when the VMM
                            stops and whenever SIGUSR1 arrives (firmware mode)
+      --state-dump-dir <dir>
+                           on SIGUSR2, write every vCPU's registers and GIC state to
+                           <dir>/state-NNN.txt; with an empty file named
+                           park-and-dump-ram in <dir>, also park the vCPUs and write
+                           guest RAM to <dir>/ram-NNN.bin
       --nvme <file>        raw image exposed as an NVMe namespace (/dev/nvme0n1) in
                            PCI slot 2, MSI-X with an INTx fallback
       --nvme-readonly      open the NVMe image read only
@@ -841,6 +858,8 @@ private func parseOptions() -> Options {
             options.noReboot = true
         case "--screenshot":
             options.screenshotPath = value()
+        case "--state-dump-dir":
+            options.stateDumpDirectory = value()
         case "--nvme":
             options.nvmePath = value()
         case "--nvme-readonly":
@@ -1176,6 +1195,19 @@ private let screenshot = ScreenshotRequest()
 // Initialised before main() installs the SIGUSR1 handler.
 private let pendingScreenshot = PendingSignalFlag()
 
+// MARK: - vCPU state dump (SIGUSR2)
+
+/// Set by SIGUSR2. The dump itself is written on the orchestrator thread.
+private let pendingStateDump = PendingSignalFlag()
+/// The round the vCPU threads answer. Created before they start.
+nonisolated(unsafe) private var stateRound: StateSnapshotRound?
+/// `--state-dump-dir`, or nil when no dump was asked for.
+nonisolated(unsafe) private var stateDumpDirectory: String?
+/// The monotonic clock at start-up, so dumps can say how long the VMM has run.
+nonisolated(unsafe) private var stateDumpOriginNanos: UInt64 = 0
+/// Dumps taken so far. Only the orchestrator thread touches it.
+nonisolated(unsafe) private var stateDumpCount = 0
+
 // MARK: - vars flash direct mapping (V4a follow-up)
 
 /// Keeps the vars flash bank (bank 1) mapped read-only while the CFI model is
@@ -1327,6 +1359,165 @@ private func readSystemRegister(_ vcpu: hv_vcpu_t, _ which: hv_sys_reg_t) -> UIn
     var value: UInt64 = 0
     check("hv_vcpu_get_sys_reg", hv_vcpu_get_sys_reg(vcpu, which, &value))
     return value
+}
+
+// MARK: - vCPU state dump (vCPU side and writer)
+
+/// Reads one vCPU's registers and interrupt state. Runs on that vCPU's own
+/// thread, where HVF allows the reads. A read the hypervisor refuses is recorded
+/// as an error and the dump carries on: a state dump must never stop the VMM.
+private func collectVCPUState(_ vcpu: hv_vcpu_t, index: Int, lastReason: String,
+                              lastPC: UInt64, lastESR: UInt64, lastFAR: UInt64,
+                              lastIPA: UInt64) -> String {
+    var text = VCPUStateText(index: index)
+
+    func register(_ name: String, _ which: hv_reg_t) {
+        var value: UInt64 = 0
+        let result = hv_vcpu_get_reg(vcpu, which, &value)
+        if result == 0 { text.add(name, value) } else { text.addFailure(name, code: result) }
+    }
+    func systemRegister(_ name: String, _ which: hv_sys_reg_t) {
+        var value: UInt64 = 0
+        let result = hv_vcpu_get_sys_reg(vcpu, which, &value)
+        if result == 0 { text.add(name, value) } else { text.addFailure(name, code: result) }
+    }
+    func gicRegister(_ name: String, _ which: hv_gic_icc_reg_t) {
+        var value: UInt64 = 0
+        let result = hv_gic_get_icc_reg(vcpu, which, &value)
+        if result == 0 { text.add(name, value) } else { text.addFailure(name, code: result) }
+    }
+
+    register("pc", HV_REG_PC)
+    register("cpsr", HV_REG_CPSR)
+    for number in 0 ... 30 {
+        register("x\(number)", generalRegister(UInt64(number)))
+    }
+
+    let systemRegisters: [(String, hv_sys_reg_t)] = [
+        ("sp_el0", HV_SYS_REG_SP_EL0), ("sp_el1", HV_SYS_REG_SP_EL1),
+        ("elr_el1", HV_SYS_REG_ELR_EL1), ("spsr_el1", HV_SYS_REG_SPSR_EL1),
+        ("esr_el1", HV_SYS_REG_ESR_EL1), ("far_el1", HV_SYS_REG_FAR_EL1),
+        ("vbar_el1", HV_SYS_REG_VBAR_EL1), ("tpidr_el0", HV_SYS_REG_TPIDR_EL0),
+        ("tpidr_el1", HV_SYS_REG_TPIDR_EL1), ("ttbr0_el1", HV_SYS_REG_TTBR0_EL1),
+        ("ttbr1_el1", HV_SYS_REG_TTBR1_EL1), ("tcr_el1", HV_SYS_REG_TCR_EL1),
+        ("sctlr_el1", HV_SYS_REG_SCTLR_EL1), ("mpidr_el1", HV_SYS_REG_MPIDR_EL1),
+        ("cntv_ctl_el0", HV_SYS_REG_CNTV_CTL_EL0), ("cntv_cval_el0", HV_SYS_REG_CNTV_CVAL_EL0),
+    ]
+    for (name, which) in systemRegisters {
+        systemRegister(name, which)
+    }
+
+    var masked = false
+    let maskResult = hv_vcpu_get_vtimer_mask(vcpu, &masked)
+    if maskResult == 0 { text.add("vtimer_masked", masked ? 1 : 0) } else { text.addFailure("vtimer_masked", code: maskResult) }
+    var offset: UInt64 = 0
+    let offsetResult = hv_vcpu_get_vtimer_offset(vcpu, &offset)
+    if offsetResult == 0 { text.add("vtimer_offset", offset) } else { text.addFailure("vtimer_offset", code: offsetResult) }
+
+    for (name, type) in [("irq_pending", HV_INTERRUPT_TYPE_IRQ), ("fiq_pending", HV_INTERRUPT_TYPE_FIQ)] {
+        var pending = false
+        let result = hv_vcpu_get_pending_interrupt(vcpu, type, &pending)
+        if result == 0 { text.add(name, pending ? 1 : 0) } else { text.addFailure(name, code: result) }
+    }
+
+    // The GIC CPU interface. ICC_HPPIR1_EL1 has no HV_GIC_ICC_REG name in this
+    // SDK; its encoding (S3_0_C12_C12_2) packs to 0xc662 like the names above.
+    gicRegister("icc_pmr_el1", HV_GIC_ICC_REG_PMR_EL1)
+    gicRegister("icc_rpr_el1", HV_GIC_ICC_REG_RPR_EL1)
+    gicRegister("icc_ap1r0_el1", HV_GIC_ICC_REG_AP1R0_EL1)
+    gicRegister("icc_igrpen1_el1", HV_GIC_ICC_REG_IGRPEN1_EL1)
+    gicRegister("icc_ctlr_el1", HV_GIC_ICC_REG_CTLR_EL1)
+    gicRegister("icc_bpr1_el1", HV_GIC_ICC_REG_BPR1_EL1)
+    gicRegister("icc_hppir1_el1", hv_gic_icc_reg_t(rawValue: 0xc662))
+
+    for (name, value) in control.exitCounts(index) {
+        text.add(name, UInt64(value))
+    }
+    text.addLabel("last_exit", lastReason)
+    text.add("last_pc", lastPC)
+    text.add("last_esr", lastESR)
+    text.add("last_far", lastFAR)
+    text.add("last_ipa", lastIPA)
+    return text.text
+}
+
+/// Writes all of guest RAM to `path`. Returns the byte count, or nil on failure.
+private func writeGuestRAM(_ memory: GuestMemory, to path: String) -> Int? {
+    let descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+    guard descriptor >= 0 else { return nil }
+    defer { close(descriptor) }
+    guard let start = memory.pointer(at: memory.base, length: memory.size) else { return nil }
+    var written = 0
+    while written < memory.size {
+        let count = write(descriptor, start + written, memory.size - written)
+        if count < 0, errno == EINTR { continue }
+        guard count > 0 else { return nil }
+        written += count
+    }
+    return written
+}
+
+/// Writes one state dump for the SIGUSR2 request. Runs on the orchestrator
+/// thread, which holds no device lock. With `park-and-dump-ram` present in the
+/// dump directory, the vCPUs that report stay parked while RAM is written out.
+private func performStateDump(memory: GuestMemory) {
+    guard let directory = stateDumpDirectory, let round = stateRound else {
+        print("[v4f] SIGUSR2 ignored: no --state-dump-dir was given")
+        return
+    }
+    guard !control.isResetRequested else {
+        print("[v4f] SIGUSR2 ignored: a warm reset is in progress, so no state was dumped")
+        return
+    }
+
+    stateDumpCount += 1
+    let number = String(format: "%03d", stateDumpCount)
+    let park = FileManager.default.fileExists(atPath: directory + "/park-and-dump-ram")
+    let generation = round.request(park: park)
+    control.kickAllVCpus()
+    let reports = round.wait(timeout: 2.0)
+
+    let vcpuCount = control.cpuCount
+    var body = "state dump \(number)\n"
+    body += "time=\(ISO8601DateFormatter().string(from: Date()))\n"
+    body += "monotonic_s=\(String(format: "%.6f", Double(monotonicNanos() - stateDumpOriginNanos) / 1_000_000_000))\n"
+    body += "generation=\(generation)\n"
+    body += "park=\(park)\n"
+    body += "vcpus=\(vcpuCount)\n"
+    var reported = 0
+    for index in 0 ..< vcpuCount {
+        if let text = reports[index] {
+            body += text
+            reported += 1
+        } else {
+            body += "vcpu \(index): no report\n"
+        }
+    }
+
+    let statePath = directory + "/state-\(number).txt"
+    do {
+        try body.write(toFile: statePath, atomically: true, encoding: .utf8)
+    } catch {
+        print("[v4f] state dump \(number): cannot write \(statePath): \(error)")
+    }
+
+    var line = "[v4f] state dump \(number): \(statePath) (\(reported)/\(vcpuCount) vCPUs)"
+    if park {
+        let ramPath = directory + "/ram-\(number).bin"
+        let bytes = writeGuestRAM(memory, to: ramPath)
+        // Released whatever happened to the write: a parked vCPU must never be
+        // left waiting on a dump that has finished.
+        round.release()
+        if let bytes {
+            line += ", ram \(ramPath) \(bytes) bytes"
+        } else {
+            line += ", ram \(ramPath) write failed"
+        }
+        if reported < vcpuCount {
+            line += ", not quiescent"
+        }
+    }
+    print(line)
 }
 
 /// X0..X30 are numbered consecutively from HV_REG_X0.
@@ -1613,6 +1804,12 @@ private func main() {
         mmioStatistics.enable()
     }
     control.configure(cpuCount: options.cpuCount)
+    stateRound = StateSnapshotRound(vcpuCount: options.cpuCount)
+    stateDumpDirectory = options.stateDumpDirectory
+    stateDumpOriginNanos = monotonicNanos()
+    if let directory = options.stateDumpDirectory {
+        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+    }
 
     let pageSize = UInt64(getpagesize())
     let ramSize = options.memoryMiB * 1024 * 1024
@@ -2476,6 +2673,9 @@ private func main() {
                 print(line)
             }
         }
+        if pendingStateDump.consume() {
+            performStateDump(memory: devices.memory)
+        }
     }
     let elapsed = monotonicNanos() - started
 
@@ -2567,6 +2767,14 @@ private func installSignalHandlers() {
     sigemptyset(&userAction.sa_mask)
     userAction.sa_flags = 0
     sigaction(SIGUSR1, &userAction, nil)
+    // SIGUSR2 asks for a vCPU state dump, handled the same way: a flag only.
+    var dumpAction = sigaction()
+    dumpAction.__sigaction_u.__sa_handler = { _ in
+        pendingStateDump.raise()
+    }
+    sigemptyset(&dumpAction.sa_mask)
+    dumpAction.sa_flags = 0
+    sigaction(SIGUSR2, &dumpAction, nil)
     atexit {
         restoreTerminal()
     }
@@ -2845,6 +3053,15 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
             if control.isResetRequested {
                 resetReady = true
                 break runLoop
+            }
+            // A state dump asked for by SIGUSR2. Read on this thread, the owner
+            // of the vCPU, before the guest runs again; a parked dump holds the
+            // vCPU in report() until the RAM has been written.
+            if let round = stateRound, let generation = round.pending(for: index) {
+                let text = collectVCPUState(vcpu, index: index, lastReason: lastReason,
+                                            lastPC: lastPC, lastESR: lastESR,
+                                            lastFAR: lastFAR, lastIPA: lastIPA)
+                round.report(index: index, generation: generation, text: text)
             }
             let result = hv_vcpu_run(vcpu)
             guard result == 0 else {
