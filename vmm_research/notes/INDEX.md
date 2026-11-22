@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-gicreset.md](v4f-gicreset.md) — V4f 結果: hv_gic_reset() は vCPU ごとの GIC の CPU インターフェイス（AP1R0・PMR）を戻さないと probe で確かめた。warm reset と CPU_ON で起動時の値に書き戻す修正（fd2b717〜89f9e3a）のあと、負荷ありのインストールは 5/5 で OOBE（warm reset 10 回、止まりなし）。warm reset のあとの止まりの原因と読む
 - [v4f-cond.md](v4f-cond.md) — V4f 結果: ホストに負荷をかけて流した 2 回目で、warm reset のあとのファームウェアの止まりを捕まえた。vCPU 0 は受け付け中の優先度 0x50（AP1R0=0x400、RPR=0x50）が残り、タイマーは鳴ったまま隠れていた。warm reset が vCPU ごとの GIC の CPU インターフェイスを戻していない、という仮説（未確認）。RAM のダンプは 4 GiB の write(2) の EINVAL で失敗
 - [v4f-rep.md](v4f-rep.md) — V4f 結果: 状態ダンプと見張りを入れた VMM（0d2df45）で、インストールを 4 回繰り返した。4/4 で 2 回再起動して OOBE に着き（各回およそ 16 分）、作業 T の止まりは捕まらなかった。止まりは 10 回に 1 回ほどの珍しいものと読む
 - [v4f-ab-d1.md](v4f-ab-d1.md) — V4f 結果: 作業 T のディスクのクローンを、D-1 の修正あり（A）／なし（B）で起動。どちらも約 1.5 分で OOBE に着き、作業 T の止まりは再現しなかった。止まりは時々しか起きないものと読む。D-1 が原因という証拠は無い
