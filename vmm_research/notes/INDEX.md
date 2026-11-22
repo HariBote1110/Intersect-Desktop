@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-sigusr1.md](v4f-sigusr1.md) — V4f 結果: 作業 S の VMM の固まりは、SIGUSR1 のハンドラが NSLock を取るための自己デッドロックだった（修正の前は負荷で 3/3 固まり、sample でハンドラの中の mutex 待ちを確認）。993507c で原子的な旗に替え、3/3 で固まらない。Windows・D-1 とは無関係
 - [v4f-install8.md](v4f-install8.md) — V4f 結果: D-1 の修正（acf5987）のあとの 3 回目は、Setup の「セットアップ オプションの選択」の直後（18:30:21）に VMM のプロセスごと止まった（スクリーンショットにも SIGTERM にも反応せず、CPU 0%）。スタックは未採取で、原因・D-1 との関係は不明
 - [v4f-install7.md](v4f-install7.md) — V4f 結果: 841441b で 2 回目のインストールも最後まで通り、NVMe から 2 回起動して OOBE に到達（最大 88% を確認、0x133 は 0 回、ディスク 15 GB）。2 回中 2 回で再現。Qwen のレビューも ship
 - [v4f-install6.md](v4f-install6.md) — V4f 結果: 割り込みの修正 841441b で、Windows 11 arm64 のインストールが最後まで通り、NVMe から 2 回起動して OOBE の「国または地域を選択してください」に到達（0x133 は 0 回、所要 約 15 分、ディスク 14 GB）。初めての成功。再現性は未確認
