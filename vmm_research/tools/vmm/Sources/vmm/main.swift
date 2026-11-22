@@ -1129,14 +1129,11 @@ private func openVariableStore(_ path: String) -> (store: VariableStore, content
 
 // MARK: - Screenshot (V4b ramfb)
 
-/// The ramfb model and the path from `--screenshot`, if given. The signal
-/// handler runs with almost nothing safe to do, so SIGUSR1 only records that a
-/// frame was asked for; the orchestrator loop writes the PNG.
+/// The ramfb model, output path and frame count. Never used by a signal handler.
 private final class ScreenshotRequest: @unchecked Sendable {
     private let lock = NSLock()
     private var ramfbValue: RamFB?
     private var pathValue: URL?
-    private var pending = false
     private var writtenCount = 0
 
     func configure(ramfb: RamFB?, path: String?) {
@@ -1144,20 +1141,6 @@ private final class ScreenshotRequest: @unchecked Sendable {
         ramfbValue = ramfb
         pathValue = path.map { URL(fileURLWithPath: $0) }
         lock.unlock()
-    }
-
-    func ask() {
-        lock.lock()
-        pending = true
-        lock.unlock()
-    }
-
-    func consume() -> (ramfb: RamFB?, path: URL?)? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard pending else { return nil }
-        pending = false
-        return (ramfbValue, pathValue)
     }
 
     /// Writes one frame. Returns a short line for the console, or nil when
@@ -1190,6 +1173,8 @@ private final class ScreenshotRequest: @unchecked Sendable {
 }
 
 private let screenshot = ScreenshotRequest()
+// Initialized before main() installs the SIGUSR1 handler.
+private let pendingScreenshot = PendingSignalFlag()
 
 // MARK: - vars flash direct mapping (V4a follow-up)
 
@@ -2433,7 +2418,7 @@ private func main() {
             // Drop a screenshot that was asked for during the reset: the frame
             // buffer is about to be released, so a frame written now would be
             // the previous boot's, or nothing at all.
-            _ = screenshot.consume()
+            _ = pendingScreenshot.consume()
 
             // No vCPU runs from here until finishReset(), so nothing can touch
             // the devices or the GIC while they are being put back. The wait is
@@ -2486,7 +2471,7 @@ private func main() {
         usleep(10_000)
         // SIGUSR1 only sets a flag; the frame is written here, off the signal
         // handler, so that ImageIO never runs inside it.
-        if screenshot.consume() != nil {
+        if pendingScreenshot.consume() {
             if let line = screenshot.writeFrame(reason: "SIGUSR1") {
                 print(line)
             }
@@ -2577,7 +2562,7 @@ private func installSignalHandlers() {
     // handled separately from the signals that do.
     var userAction = sigaction()
     userAction.__sigaction_u.__sa_handler = { _ in
-        screenshot.ask()
+        pendingScreenshot.raise()
     }
     sigemptyset(&userAction.sa_mask)
     userAction.sa_flags = 0
