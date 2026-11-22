@@ -1274,6 +1274,43 @@ struct XHCICommandTests {
         }
     }
 
+    @Test("Two slots' Device Contexts do not overlap, so deconfiguring one leaves the other's EP0 Running")
+    func slotsDoNotShareDeviceContextBytes() {
+        let fixture = Fixture()
+        fixture.attach(FakeDevice(), port: 1)
+        fixture.attach(FakeDevice(), port: 2)
+        fixture.programDeviceContexts()
+        fixture.start()
+
+        let first = Int(fixture.enableSlot()!)
+        fixture.writeInputContext(port: 1, dequeuePointer: fixture.ram.address(Fixture.ep0Ring) | 1)
+        #expect(fixture.addressDevice(slot: first) == 1)
+        let second = Int(fixture.enableSlot()!)
+        fixture.writeInputContext(port: 2, dequeuePointer: fixture.ram.address(Fixture.ep0Ring) | 1)
+        #expect(fixture.addressDevice(slot: second) == 1)
+
+        // Slot 2's EP0 must be Running before slot 1 touches its own context.
+        #expect(XHCIEndpointContext(bytes: deviceContextBytes(fixture: fixture, slot: second, dci: 1)).state == .running)
+
+        fixture.writeEndpointContext(
+            dci: 2, kind: .bulkOut, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.epRing) | 1
+        )
+        fixture.writeEndpointContext(
+            dci: 3, kind: .bulkIn, maxPacketSize: 512,
+            dequeuePointer: fixture.ram.address(Fixture.scratch) | 1
+        )
+        #expect(fixture.configureEndpoint(slot: first, addFlags: 0x3 | (1 << 2) | (1 << 3)) == 1)
+
+        fixture.ram.write32(1, at: Fixture.inputContext + 12)   // DC
+        #expect(fixture.configureEndpoint(slot: first, addFlags: 0) == 1)
+
+        // Slot 1's write-back must not reach slot 2's Device Context.
+        let secondEP0 = deviceContextBytes(fixture: fixture, slot: second, dci: 1)
+        #expect(secondEP0[0] & 0x7 == 1)
+        #expect(XHCIEndpointContext(bytes: secondEP0).state == .running)
+    }
+
     @Test("Evaluate Context is accepted and copies the interrupter target")
     func evaluateContext() {
         let fixture = Fixture()
