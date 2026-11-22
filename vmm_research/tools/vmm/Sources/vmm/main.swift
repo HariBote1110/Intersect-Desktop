@@ -2902,6 +2902,50 @@ private let resetSystemRegisters: [(hv_sys_reg_t, UInt64)] = [
     (HV_SYS_REG_CNTV_CVAL_EL0, 0),
 ]
 
+/// V4f: the Hypervisor.framework name of each CPU-interface register that a
+/// warm reset restores. Must be called by the vCPU's own thread.
+private func hypervisorGICRegister(_ register: GICCPUInterfaceRegister) -> hv_gic_icc_reg_t {
+    switch register {
+    case .pmr: return HV_GIC_ICC_REG_PMR_EL1
+    case .bpr0: return HV_GIC_ICC_REG_BPR0_EL1
+    case .bpr1: return HV_GIC_ICC_REG_BPR1_EL1
+    case .ap0r0: return HV_GIC_ICC_REG_AP0R0_EL1
+    case .ap1r0: return HV_GIC_ICC_REG_AP1R0_EL1
+    case .ctlr: return HV_GIC_ICC_REG_CTLR_EL1
+    case .igrpen0: return HV_GIC_ICC_REG_IGRPEN0_EL1
+    case .igrpen1: return HV_GIC_ICC_REG_IGRPEN1_EL1
+    case .sre1: return HV_GIC_ICC_REG_SRE_EL1
+    }
+}
+
+/// V4f: reads the restorable CPU-interface registers of `vcpu`. Must be called
+/// by the vCPU's own thread, before the vCPU first runs.
+private func snapshotGICCPUInterface(vcpu: hv_vcpu_t, index: Int) -> GICCPUInterfaceSnapshot {
+    var snapshot = GICCPUInterfaceSnapshot()
+    for register in GICCPUInterfaceRegister.restoreOrder {
+        var value: UInt64 = 0
+        let result = hv_gic_get_icc_reg(vcpu, hypervisorGICRegister(register), &value)
+        if result == 0 {
+            snapshot[register] = value
+        } else {
+            print("[v4f] vCPU \(index): ICC \(register.name) snapshot failed \(result)")
+        }
+    }
+    return snapshot
+}
+
+/// V4f: writes a snapshot back in `GICCPUInterfaceRegister.restoreOrder`. A
+/// failed write is reported and the restore carries on; it must not stop the VMM.
+private func restoreGICCPUInterface(vcpu: hv_vcpu_t, index: Int, snapshot: GICCPUInterfaceSnapshot) {
+    for register in GICCPUInterfaceRegister.restoreOrder {
+        guard let value = snapshot[register] else { continue }
+        let result = hv_gic_set_icc_reg(vcpu, hypervisorGICRegister(register), value)
+        if result != 0 {
+            print("[v4f] vCPU \(index): ICC \(register.name) restore failed \(result)")
+        }
+    }
+}
+
 /// Creates, runs and destroys one vCPU. All of that happens on this thread, as
 /// HVF requires. vCPU 0 is the boot CPU; the others stay off until PSCI CPU_ON
 /// names them, and go back to waiting when the guest issues CPU_OFF.
@@ -2959,6 +3003,11 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
     }
 
+    // V4f: the CPU-interface registers as they stand before the guest runs. A
+    // warm reset does not put them back (hv_gic_reset leaves them alone), so
+    // reset(to:x0:) writes these values back on this thread.
+    let giccStartUp = snapshotGICCPUInterface(vcpu: vcpu, index: index)
+
     /// Places the vCPU at `entry` in EL1h with every interrupt masked, as the
     /// PSCI specification requires of a CPU_ON target.
     ///
@@ -2984,6 +3033,8 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         // A warm reset puts the PMU back to its reset values as well; the
         // registers live in the VMM, not in the vCPU, so HVF will not do it.
         pmu.reset()
+        // V4f: the GIC CPU interface of this vCPU, back to its start-up values.
+        restoreGICCPUInterface(vcpu: vcpu, index: index, snapshot: giccStartUp)
     }
 
     if index == 0 {
