@@ -515,3 +515,20 @@ D-2 は割り込みのタイミングをゲストの ERDP 書き込みに縛る�
 - ループに入る前の 12 秒、Windows は CD-ROM（slot 3）に対して Reset Endpoint → Address Device → Set TR Dequeue → Disable Slot → Address Device を繰り返している。これは USB の装置の回復（作り直し）の動き。**回復に入った理由は、この 60 秒の窓より前にある。** 完了のイベントが消えて BOT のコマンドが時間切れになり、回復に入った、という筋が自然で、4cd7647 で直したイベントの上書き・破棄と合う。
 - ループの最中、VMM の側には取りこぼし（dropped=0）も、送らなかった割り込みも無かった。最後のイベント（offset 213、Address Device の完了）はサイクルビット 0 で正しく置かれ、MSI-X も送っている。待ちの正体は、回復の途中のドライバの状態（D-1 の、Endpoint Context が RAM 上で Running のまま残る食い違いが関わる可能性）。
 - 次: 4cd7647 を入れた VMM でインストールを試し（作業 H）、回復そのものに入らなくなるかを見る。入るなら D-1 を直す。
+
+## 追記（2026-11-22）: D-1 を直した
+
+- 直したコミット: テストは e15469a、修正は acf5987。
+- 修正の中身:
+  - `writeDeviceContextLocked` は、モデルに無い DCI 2〜31 について、RAM の Endpoint Context の EP State（DW0 bit 2:0）を 0（Disabled）にする。ほかのフィールドは残す（QEMU の xhci_disable_ep と同じ）。
+  - Deconfigure のあとと、EP0 しか残らない Configure Endpoint のあとは、Slot State を Addressed にする（§4.6.6）。
+  - Reset Device のあとは、Context Entries を 1 にする（§4.6.11）。
+- ついでに見つかったテストの不具合: fixture が Device Context を Slot ごとに 0x80 間隔（E2E は 0x100）で置いていて、Slot 同士が重なっていた。1 KiB 間隔に直した（テストは b5689cd、直しは 786aba7）。
+- 確かめたこと:
+  - swift test は 900 件すべて通過。
+  - Linux は USB の CD-ROM を認識して /bin/sh まで起動した。
+  - Windows は Setup の言語選択の画面まで出た（Qwen の読み）。
+  - インストール全体はこの修正のあと流していない。
+- 直していない差異:
+  - Address Device の Slot State の検査（Context State Error）。
+  - enum の `.enabled` は、仕様の Default を意味している（名前と意味のずれ）。
