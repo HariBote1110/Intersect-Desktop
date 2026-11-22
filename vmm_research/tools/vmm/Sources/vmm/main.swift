@@ -1173,7 +1173,7 @@ private final class ScreenshotRequest: @unchecked Sendable {
 }
 
 private let screenshot = ScreenshotRequest()
-// Initialized before main() installs the SIGUSR1 handler.
+// Initialised before main() installs the SIGUSR1 handler.
 private let pendingScreenshot = PendingSignalFlag()
 
 // MARK: - vars flash direct mapping (V4a follow-up)
