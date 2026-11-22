@@ -1300,6 +1300,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 slot.endpoints[dci] = nil
             }
             slot.context.contextEntries = 1
+            // xHCI 1.2 §4.6.6: with no endpoint beyond EP0 left, the slot is Addressed.
+            slot.context.state = .addressed
             writeDeviceContextLocked(slot: slot, slotID: slotID)
             return XHCICompletionCode.success
         }
@@ -1345,7 +1347,9 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         slot.context.contextEntries = XHCISlotContext.contextEntries(forHighestDCI: highest)
         if input.slotContext.state != .disabled || input.addFlags & 1 != 0 {
             slot.context.deviceAddress = slot.address
-            slot.context.state = .configured
+            // xHCI 1.2 §4.6.6: Configured only while an endpoint beyond EP0 exists.
+            let hasEndpointBeyondEP0 = slot.endpoints.keys.contains { $0 != 1 }
+            slot.context.state = hasEndpointBeyondEP0 ? .configured : .addressed
         }
         writeDeviceContextLocked(slot: slot, slotID: slotID)
         return XHCICompletionCode.success
@@ -1461,6 +1465,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         // xHCI 1.2 §6.4.3.10: Reset Device returns the slot to Default with a
         // device address of zero; the driver re-issues Address Device.
         slot.context.state = .enabled
+        // xHCI 1.2 §4.6.11: only EP0 is left, so Context Entries is one.
+        slot.context.contextEntries = 1
         slot.context.deviceAddress = 0
         slot.address = 0
         slot.device?.reset()
@@ -2589,6 +2595,19 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                 bytes.withUnsafeBytes { source in
                     destination.copyMemory(from: source.baseAddress!, byteCount: 32)
                 }
+            }
+        }
+
+        // xHCI 1.2 §4.6.6, §4.6.11 and §6.2.3: an endpoint the model no longer has
+        // (dropped, deconfigured, or cleared by Reset Device or Address Device) is
+        // Disabled. Only the endpoint state (DW0 bits 2:0) changes, as QEMU's
+        // xhci_disable_ep does; the other fields keep their last values.
+        for dci in 2...31 where slot.endpoints[dci] == nil {
+            let state = base + UInt64(dci) * 32
+            guard let byte = memory.pointer(at: state, length: 1) else { continue }
+            let value = byte.load(as: UInt8.self)
+            if value & 0x7 != 0 {
+                byte.storeBytes(of: value & 0xF8, as: UInt8.self)
             }
         }
     }
