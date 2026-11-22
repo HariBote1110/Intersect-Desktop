@@ -1447,14 +1447,12 @@ private func writeGuestRAM(_ memory: GuestMemory, to path: String) -> Int? {
     guard descriptor >= 0 else { return nil }
     defer { close(descriptor) }
     guard let start = memory.pointer(at: memory.base, length: memory.size) else { return nil }
-    var written = 0
-    while written < memory.size {
-        let count = write(descriptor, start + written, memory.size - written)
-        if count < 0, errno == EINTR { continue }
-        guard count > 0 else { return nil }
-        written += count
+    // V4f: write(2) fails with EINVAL above INT_MAX, so a 4 GiB dump goes out
+    // in 1 GiB pieces (see ChunkedWrite.swift).
+    return writeInChunks(start: UnsafeRawPointer(start), count: memory.size,
+                         maxChunk: 1 << 30) { pointer, length in
+        write(descriptor, pointer, length)
     }
-    return written
 }
 
 /// Writes one state dump for the SIGUSR2 request. Runs on the orchestrator
