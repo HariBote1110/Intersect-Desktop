@@ -85,11 +85,13 @@ import Testing
     // The reporting thread must still be parked after the wait has arrived.
     #expect(round.wait(timeout: 2) == [0: "vcpu 0\n"])
     Thread.sleep(forTimeInterval: 0.2)
-    #expect(!returned.load(ordering: .acquiring))
+    let stillParked = !returned.load(ordering: .acquiring)
+    #expect(stillParked)
 
     round.release()
     workers.wait()
-    #expect(returned.load(ordering: .acquiring))
+    let released = returned.load(ordering: .acquiring)
+    #expect(released)
 }
 
 @Test func parkedReportGivesUpAfterTheSafetyTimeout() {
