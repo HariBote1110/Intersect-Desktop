@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-idle-cpu.md](v4f-idle-cpu.md) — V4f 結果: 暇なときのホストの CPU は、ゲストの NCM での取得（約 2.3 GB、4〜56 MB/s）の負荷だった。VMM の欠陥は見つからず、取得の後のアイドルは約 7 %（release）。WFI の exit が 0 なのは HVF が内部で眠らせるため（未確認）。
 - [v4f-perf.md](v4f-perf.md) — V4f 結果: Windows デスクトップの性能の下見。起動 約 26 s、操作の体感は使える範囲。暇なときに 4 vCPU が 1.3〜2.3 コアを回し、wfi/wfe と vtimer の exit が 0、data abort が毎秒約 2,000
 - [v4f-net-display.md](v4f-net-display.md) — V4f 結果: Windows のネットワークが通った（LANGID の STALL、NCM のデータ IF の protocol 00h→01h、libslirp の設定の版 4 での NULL 呼び出しを直し、DHCP・ping・DNS・HTTP 200）。画面は edk2 の PlatformConfig で 1024×768 まで、それ以上は ramfb の一覧に無い
 - [v4f-desktop.md](v4f-desktop.md) — V4f 結果: Windows 11 arm64 が OOBE をローカルアカウント（ms-cxh:localonly）で越えてデスクトップに着いた。問題のあるデバイスは 0、電源断と再起動も動く。残りは UsbNcm の開始の失敗（コード 10）と、800×600 の画面
