@@ -1082,6 +1082,70 @@ struct XHCICommandTests {
         #expect(slotContext.state == .enabled)
     }
 
+    @Test("Address Device with BSR=0 on an Addressed slot reports Context State Error")
+    func addressDeviceOnAddressedSlot() {
+        let fixture = Fixture()
+        fixture.attach(FakeDevice(), port: 1)
+        fixture.programDeviceContexts()
+        fixture.start()
+
+        let slot = fixture.enableSlot()!
+        fixture.writeInputContext(port: 1, dequeuePointer: fixture.ram.address(Fixture.ep0Ring) | 1)
+        #expect(fixture.addressDevice(slot: Int(slot)) == 1)
+
+        // xHCI 1.2 §4.6.5: with BSR=0 the slot must be Enabled or Default;
+        // Addressed gets a Context State Error and keeps its context.
+        #expect(fixture.addressDevice(slot: Int(slot)) == XHCICompletionCode.contextStateError)
+        let context = Fixture.deviceContext + (Int(slot) - 1) * Fixture.deviceContextStride
+        let slotContext = XHCISlotContext(
+            bytes: fixture.ram.readBytes(at: context, count: 32)
+        )
+        #expect(slotContext.state == .addressed)
+        #expect(slotContext.deviceAddress == slot)
+    }
+
+    @Test("Address Device with BSR=1 on an Addressed slot reports Context State Error")
+    func addressDeviceBSROnAddressedSlot() {
+        let fixture = Fixture()
+        fixture.attach(FakeDevice(), port: 1)
+        fixture.programDeviceContexts()
+        fixture.start()
+
+        let slot = fixture.enableSlot()!
+        fixture.writeInputContext(port: 1, dequeuePointer: fixture.ram.address(Fixture.ep0Ring) | 1)
+        #expect(fixture.addressDevice(slot: Int(slot)) == 1)
+
+        // xHCI 1.2 §4.6.5: with BSR=1 only the Enabled state is allowed.
+        #expect(fixture.addressDevice(slot: Int(slot), blockSetAddress: true) == XHCICompletionCode.contextStateError)
+        let context = Fixture.deviceContext + (Int(slot) - 1) * Fixture.deviceContextStride
+        let slotContext = XHCISlotContext(
+            bytes: fixture.ram.readBytes(at: context, count: 32)
+        )
+        #expect(slotContext.state == .addressed)
+        #expect(slotContext.deviceAddress == slot)
+    }
+
+    @Test("Address Device with BSR=0 on a Default slot moves it to Addressed")
+    func addressDeviceFromDefaultState() {
+        let fixture = Fixture()
+        fixture.attach(FakeDevice(), port: 1)
+        fixture.programDeviceContexts()
+        fixture.start()
+
+        let slot = fixture.enableSlot()!
+        fixture.writeInputContext(port: 1, dequeuePointer: fixture.ram.address(Fixture.ep0Ring) | 1)
+        #expect(fixture.addressDevice(slot: Int(slot), blockSetAddress: true) == 1)
+
+        // xHCI 1.2 §4.6.5: BSR=0 from Default is the legacy-device second step.
+        #expect(fixture.addressDevice(slot: Int(slot)) == 1)
+        let context = Fixture.deviceContext + (Int(slot) - 1) * Fixture.deviceContextStride
+        let slotContext = XHCISlotContext(
+            bytes: fixture.ram.readBytes(at: context, count: 32)
+        )
+        #expect(slotContext.state == .addressed)
+        #expect(slotContext.deviceAddress == slot)
+    }
+
     @Test("Commands naming a disabled slot report Slot Not Enabled")
     func slotNotEnabled() {
         let fixture = Fixture()
