@@ -34,16 +34,28 @@ extension VirtioDeviceBackend {
 /// The register model follows `struct virtio_pci_common_cfg` and the four
 /// vendor-specific capabilities of the specification. Only the legacy-free
 /// ("modern") interface is implemented: the device always offers
-/// `VIRTIO_F_VERSION_1`, MSI-X is absent and every MSI-X vector register reads
-/// as `NO_VECTOR`.
+/// `VIRTIO_F_VERSION_1`.
+///
+/// Interrupts use INTx (a level triggered line, with the ISR status register)
+/// until the driver enables MSI-X through its PCI capability. The MSI-X table
+/// and pending bit array sit in BAR 0 after the virtio regions, and hold one
+/// entry per queue plus one for configuration changes (at least two). While
+/// MSI-X is enabled, a used buffer notification sends the queue's message and a
+/// configuration change sends the configuration message; a vector that was not
+/// assigned, or one beyond the table, reads as `NO_VECTOR` and sends nothing.
+/// A masked entry or the function mask holds its message in the pending bit
+/// array until it is cleared. Messages leave through `connectMSI`, where the
+/// data is the INTID, as for NVMe.
 ///
 /// The model is thread safe: the vCPU thread performs the BAR accesses while
 /// the interrupt line may be observed from the host side. All state is guarded
 /// by a lock, and the interrupt callback is invoked after the lock has been
 /// released.
 public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
-    /// Size of the memory BAR exposed by the transport.
-    public static let barSize: UInt64 = 0x4000
+    /// Size of the memory BAR exposed by the transport. It must be a power of
+    /// two, so the MSI-X table and pending bit array at 0x4000 and 0x5000 fit
+    /// in a 32 KiB BAR.
+    public static let barSize: UInt64 = 0x8000
 
     /// Region layout inside BAR 0, from the virtio 1.2 specification 4.1.4.
     private enum Region {
@@ -58,6 +70,10 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         static let notifyOffset: UInt32 = 0x3000
         /// Each queue owns four bytes in the notification area.
         static let notifyMultiplier: UInt32 = 4
+        /// MSI-X table, sixteen bytes per entry, after the notification area.
+        static let msixTableOffset: UInt32 = 0x4000
+        /// MSI-X pending bit array, after the table.
+        static let msixPBAOffset: UInt32 = 0x5000
     }
 
     /// Offsets of `struct virtio_pci_common_cfg` (virtio 1.2, 4.1.4.3).
@@ -100,6 +116,9 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     /// Value read from the MSI-X vector registers when no vector is assigned.
     private static let noVector: UInt16 = 0xFFFF
 
+    /// Index of the MSI-X capability in `capabilities`, after the four virtio ones.
+    private static let msixCapabilityIndex = 4
+
     /// State of one virtqueue as configured through the common configuration.
     private struct QueueState {
         var size: UInt16
@@ -108,6 +127,22 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         var driverAddress: UInt64 = 0
         var deviceAddress: UInt64 = 0
         var queue: VirtQueue?
+        /// Vector of this queue's MSI-X message, or NO_VECTOR.
+        var msixVector: UInt16 = VirtioPCIDevice.noVector
+    }
+
+    /// Work collected while the lock is held and performed after it is released.
+    private struct Effects {
+        /// New state of the INTx line, when it changes.
+        var line: Bool?
+        var messages: [(address: UInt64, data: UInt32)] = []
+    }
+
+    /// One MSI-X table entry in the standard PCI layout.
+    private struct MSIXEntry {
+        var address: UInt64 = 0
+        var data: UInt32 = 0
+        var masked = false
     }
 
     private enum AddressField {
@@ -137,12 +172,28 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     /// Interrupt status byte. Only bit 0 (queue interrupt) is modelled.
     private var interruptStatus: UInt8 = 0
 
+    /// Message Control bits the driver can set: Function Mask (bit 14) and
+    /// Enable (bit 15). The table size is added when the word is reported.
+    private var msixControl: UInt16 = 0
+    /// Number of table entries: one per queue plus the configuration vector.
+    private let vectorCount: Int
+    private var msixTable: [MSIXEntry]
+    /// Pending bit array: one bit per entry, set while its message is held.
+    private var pendingVectors: [Bool]
+    /// `config_msix_vector`, or NO_VECTOR.
+    private var configVector: UInt16 = VirtioPCIDevice.noVector
+    private var msiSignal: ((UInt64, UInt32) -> Void)?
+
     public init(backend: VirtioDeviceBackend, memory: GuestMemory) {
+        let vectors = max(backend.queueCount + 1, 2)
         self.backend = backend
         self.memory = memory
         self.queues = (0..<max(backend.queueCount, 0)).map { _ in
             QueueState(size: backend.maxQueueSize)
         }
+        self.vectorCount = vectors
+        self.msixTable = Array(repeating: MSIXEntry(), count: vectors)
+        self.pendingVectors = Array(repeating: false, count: vectors)
     }
 
     // MARK: - PCI identity
@@ -185,6 +236,10 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
                 type: .device,
                 offset: Region.deviceOffset,
                 length: Region.deviceLength
+            ),
+            PCICapability(
+                id: 0x11,
+                body: msixCapabilityBody(control: UInt16(vectorCount - 1))
             )
         ]
     }
@@ -195,18 +250,77 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Installs the MSI-X delivery callback; `data` is the INTID, as for NVMe.
+    public func connectMSI(_ signal: @escaping (_ address: UInt64, _ data: UInt32) -> Void) {
+        lock.lock()
+        msiSignal = signal
+        lock.unlock()
+    }
+
+    /// Signals a configuration change. While MSI-X is enabled and a configuration
+    /// vector is assigned, this sends its message; otherwise nothing happens.
+    public func signalConfigurationChange() {
+        lock.lock()
+        var effects = Effects()
+        if msixEnabled, configVector != Self.noVector {
+            effects = signalVectorLocked(Int(configVector))
+        }
+        lock.unlock()
+        apply(effects)
+    }
+
+    /// The MSI-X body is live, so the Message Control word reflects the driver's
+    /// choices. The virtio capabilities keep their static bodies.
+    public func capabilityBody(capabilityIndex: Int) -> [UInt8] {
+        guard capabilityIndex == Self.msixCapabilityIndex else {
+            let entries = capabilities
+            guard entries.indices.contains(capabilityIndex) else { return [] }
+            return entries[capabilityIndex].body
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return msixCapabilityBody(control: msixControlWordLocked())
+    }
+
+    /// Handles a write to the MSI-X capability. Only Function Mask (bit 14) and
+    /// Enable (bit 15) of Message Control are writable; the virtio capabilities
+    /// are read only.
+    public func capabilityWrite(capabilityIndex: Int, offset: Int, size: Int, value: UInt32) {
+        guard capabilityIndex == Self.msixCapabilityIndex, size > 0 else { return }
+
+        lock.lock()
+        var effects = Effects()
+        if offset < 2 {
+            let shift = UInt32(offset * 8)
+            let width = UInt32(min(size, 2 - offset) * 8)
+            let fieldMask = ((UInt32(1) << width) - 1) << shift
+            let writable = UInt32(0xC000) & fieldMask
+            let insertion = (value << shift) & writable
+            let wasEnabled = msixEnabled
+            msixControl = UInt16(truncatingIfNeeded: (UInt32(msixControl) & ~writable) | insertion)
+            if wasEnabled && !msixEnabled {
+                // MSI-X gave way to INTx: held messages are dropped and the
+                // vectors are cleared, so the driver must assign them again.
+                pendingVectors = Array(repeating: false, count: vectorCount)
+                configVector = Self.noVector
+                for index in queues.indices {
+                    queues[index].msixVector = Self.noVector
+                }
+            }
+            effects.messages = deliverPendingLocked()
+            effects.line = lowerLineForMSIXLocked()
+        }
+        lock.unlock()
+        apply(effects)
+    }
+
     /// Resets the transport and the backend, as a write of zero to
     /// `device_status` does. The driver then negotiates from scratch.
     public func reset() {
-        var pendingLineState: Bool?
-
         lock.lock()
-        pendingLineState = resetLocked()
+        let effects = resetLocked()
         lock.unlock()
-
-        if let state = pendingLineState {
-            interruptHandler?(state)
-        }
+        apply(effects)
     }
 
     // MARK: - BAR access
@@ -214,7 +328,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     public func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64 {
         guard bar == 0, size > 0, offset < Self.barSize else { return 0 }
 
-        var pendingLineState: Bool?
+        var effects = Effects()
         var value: UInt64 = 0
 
         lock.lock()
@@ -230,7 +344,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
                 interruptStatus = 0
                 if interruptLineActive {
                     interruptLineActive = false
-                    pendingLineState = false
+                    effects.line = false
                 }
             }
 
@@ -240,27 +354,39 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
                 size: size
             )
 
+        case UInt64(Region.msixTableOffset)..<UInt64(Region.msixPBAOffset):
+            value = bytesValue(
+                msixTableBytesLocked(),
+                offset: Int(offset - UInt64(Region.msixTableOffset)),
+                size: size
+            )
+
+        case UInt64(Region.msixPBAOffset)..<Self.barSize:
+            value = bytesValue(
+                pbaBytesLocked(),
+                offset: Int(offset - UInt64(Region.msixPBAOffset)),
+                size: size
+            )
+
         default:
             // The notification area is write only.
             value = 0
         }
         lock.unlock()
 
-        if let state = pendingLineState {
-            interruptHandler?(state)
-        }
+        apply(effects)
         return mask(value, size: size)
     }
 
     public func barWrite(bar: Int, offset: UInt64, size: Int, value: UInt64) {
         guard bar == 0, size > 0, offset < Self.barSize else { return }
 
-        var pendingLineState: Bool?
+        var effects = Effects()
 
         lock.lock()
         switch offset {
         case ..<UInt64(Region.isrOffset):
-            pendingLineState = writeCommonLocked(offset: offset, size: size, value: value)
+            effects = writeCommonLocked(offset: offset, size: size, value: value)
 
         case UInt64(Region.isrOffset)..<UInt64(Region.deviceOffset):
             // The ISR status register is read only.
@@ -273,14 +399,23 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
                 value: mask(value, size: size)
             )
 
+        case UInt64(Region.notifyOffset)..<UInt64(Region.msixTableOffset):
+            effects = notifyLocked(offset: offset)
+
+        case UInt64(Region.msixTableOffset)..<UInt64(Region.msixPBAOffset):
+            effects = writeMSIXTableLocked(
+                offset: Int(offset - UInt64(Region.msixTableOffset)),
+                size: size,
+                value: mask(value, size: size)
+            )
+
         default:
-            pendingLineState = notifyLocked(offset: offset)
+            // The pending bit array is read only.
+            break
         }
         lock.unlock()
 
-        if let state = pendingLineState {
-            interruptHandler?(state)
-        }
+        apply(effects)
     }
 
     // MARK: - Common configuration
@@ -310,14 +445,14 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         append(offeredFeatureWordLocked(), width: 4, to: &bytes)              // 0x04
         append(UInt64(driverFeatureSelect), width: 4, to: &bytes)             // 0x08
         append(driverFeatureWordLocked(), width: 4, to: &bytes)               // 0x0C
-        append(UInt64(Self.noVector), width: 2, to: &bytes)                   // 0x10
+        append(UInt64(configVector), width: 2, to: &bytes)                   // 0x10
         append(UInt64(queues.count), width: 2, to: &bytes)                    // 0x12
         append(UInt64(deviceStatus), width: 1, to: &bytes)                    // 0x14
         append(0, width: 1, to: &bytes)                                       // 0x15
         append(UInt64(queueSelect), width: 2, to: &bytes)                     // 0x16
         // A queue that does not exist reports a size of zero.
         append(queue.map { UInt64($0.size) } ?? 0, width: 2, to: &bytes)       // 0x18
-        append(UInt64(Self.noVector), width: 2, to: &bytes)                   // 0x1A
+        append(UInt64(queue?.msixVector ?? Self.noVector), width: 2, to: &bytes)                   // 0x1A
         append(queue?.enabled == true ? 1 : 0, width: 2, to: &bytes)          // 0x1C
         append(UInt64(queueSelect), width: 2, to: &bytes)                     // 0x1E
         append(queue?.descriptorAddress ?? 0, width: 8, to: &bytes)           // 0x20
@@ -339,9 +474,9 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         return UInt64(UInt32(truncatingIfNeeded: driverFeatures >> (32 * UInt64(driverFeatureSelect))))
     }
 
-    /// Writes a common configuration register. Returns the new line state when
-    /// the interrupt line changed and the callback must be invoked.
-    private func writeCommonLocked(offset: UInt64, size: Int, value: UInt64) -> Bool? {
+    /// Writes a common configuration register. The returned effects are
+    /// performed once the lock is released.
+    private func writeCommonLocked(offset: UInt64, size: Int, value: UInt64) -> Effects {
         switch offset {
         case Common.deviceFeatureSelect:
             deviceFeatureSelect = UInt32(truncatingIfNeeded: value)
@@ -351,7 +486,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
 
         case Common.driverFeature:
             let offered = backend.deviceFeatures | Self.version1Feature
-            guard driverFeatureSelect < 2 else { return nil }
+            guard driverFeatureSelect < 2 else { return Effects() }
             let shift = 32 * UInt64(driverFeatureSelect)
             let mask = UInt64(0xFFFF_FFFF) << shift
             let accepted = ((value & 0xFFFF_FFFF) << shift) & offered
@@ -370,7 +505,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             let requested = UInt16(truncatingIfNeeded: value)
             let maximum = backend.maxQueueSize
             guard requested > 0, requested <= maximum, requested & (requested &- 1) == 0 else {
-                return nil
+                return Effects()
             }
             withSelectedQueueLocked { queue in
                 guard !queue.enabled else { return }
@@ -379,6 +514,21 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
 
         case Common.queueEnable:
             setQueueEnabledLocked(UInt16(truncatingIfNeeded: value) != 0)
+
+        case Common.configMSIXVector:
+            // Assignments are accepted only while MSI-X is enabled. Otherwise
+            // the register reads NO_VECTOR and ignores the write.
+            if msixEnabled {
+                configVector = storedVector(UInt16(truncatingIfNeeded: value))
+            }
+
+        case Common.queueMSIXVector:
+            if msixEnabled {
+                let vector = storedVector(UInt16(truncatingIfNeeded: value))
+                withSelectedQueueLocked { queue in
+                    queue.msixVector = vector
+                }
+            }
 
         case Common.queueDescriptor..<(Common.queueDescriptor + 8):
             writeQueueAddressLocked(field: .descriptor, offset: offset, size: size, value: value)
@@ -390,14 +540,14 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             writeQueueAddressLocked(field: .device, offset: offset, size: size, value: value)
 
         default:
-            // device_feature, config_msix_vector, num_queues, config_generation,
-            // queue_msix_vector and queue_notify_off are read only.
+            // device_feature, num_queues, config_generation and
+            // queue_notify_off are read only.
             break
         }
-        return nil
+        return Effects()
     }
 
-    private func writeDeviceStatusLocked(_ value: UInt8) -> Bool? {
+    private func writeDeviceStatusLocked(_ value: UInt8) -> Effects {
         // A write of zero resets the whole transport.
         guard value != 0 else {
             return resetLocked()
@@ -410,11 +560,13 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             status &= ~Status.featuresOK
         }
         deviceStatus = status
-        return nil
+        return Effects()
     }
 
-    /// Resets every transport register and the backend.
-    private func resetLocked() -> Bool? {
+    /// Resets every transport register and the backend. The MSI-X table and
+    /// Message Control are PCI state and stay as the driver left them; only the
+    /// vector assignments and the messages held for them are cleared.
+    private func resetLocked() -> Effects {
         deviceStatus = 0
         deviceFeatureSelect = 0
         driverFeatureSelect = 0
@@ -424,14 +576,16 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         for index in queues.indices {
             queues[index] = QueueState(size: backend.maxQueueSize)
         }
+        configVector = Self.noVector
+        pendingVectors = Array(repeating: false, count: vectorCount)
 
-        var pending: Bool?
+        var effects = Effects()
         if interruptLineActive {
             interruptLineActive = false
-            pending = false
+            effects.line = false
         }
         backend.reset()
-        return pending
+        return effects
     }
 
     private func selectedQueueLocked() -> QueueState? {
@@ -501,29 +655,170 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
 
     // MARK: - Notification and interrupts
 
-    /// Handles a write to the notification area. Returns the new line state when
-    /// the interrupt line changed.
-    private func notifyLocked(offset: UInt64) -> Bool? {
+    /// Handles a write to the notification area. While MSI-X is enabled the
+    /// queue's vector decides how it is signalled; otherwise INTx and the ISR
+    /// are used.
+    private func notifyLocked(offset: UInt64) -> Effects {
         let base = UInt64(Region.notifyOffset)
         let multiplier = UInt64(Region.notifyMultiplier)
-        guard offset >= base, (offset - base) % multiplier == 0 else { return nil }
+        guard offset >= base, (offset - base) % multiplier == 0 else { return Effects() }
 
         // The address selects the queue (`queue_notify_off` = queue index).
         let index = Int((offset - base) / multiplier)
         guard queues.indices.contains(index), queues[index].enabled, let queue = queues[index].queue else {
-            return nil
+            return Effects()
         }
 
-        guard backend.processQueue(index: index, queue: queue) else { return nil }
-        guard queue.shouldInterrupt() else { return nil }
+        guard backend.processQueue(index: index, queue: queue) else { return Effects() }
+        guard queue.shouldInterrupt() else { return Effects() }
+
+        if msixEnabled {
+            // NO_VECTOR means no interrupt at all, so neither INTx nor the ISR
+            // is touched.
+            let vector = queues[index].msixVector
+            guard vector != Self.noVector else { return Effects() }
+            return signalVectorLocked(Int(vector))
+        }
 
         interruptStatus |= 1
-        guard !interruptLineActive else { return nil }
+        guard !interruptLineActive else { return Effects() }
         interruptLineActive = true
-        return true
+        return Effects(line: true)
+    }
+
+    // MARK: - MSI-X
+
+    private var msixEnabled: Bool {
+        msixControl & 0x8000 != 0
+    }
+
+    private var msixFunctionMasked: Bool {
+        msixControl & 0x4000 != 0
+    }
+
+    /// Message Control as reported: the fixed table size plus the live bits.
+    private func msixControlWordLocked() -> UInt16 {
+        msixControl | UInt16(vectorCount - 1)
+    }
+
+    /// Sends the message of `vector` now, or holds it in the pending bit array
+    /// while it is masked.
+    private func signalVectorLocked(_ vector: Int) -> Effects {
+        if msixEnabled, !msixFunctionMasked, !msixTable[vector].masked {
+            return Effects(messages: [(address: msixTable[vector].address, data: msixTable[vector].data)])
+        }
+        pendingVectors[vector] = true
+        return Effects()
+    }
+
+    /// Sends every held message whose entry is no longer masked, and clears its
+    /// pending bit.
+    private func deliverPendingLocked() -> [(address: UInt64, data: UInt32)] {
+        guard msixEnabled, !msixFunctionMasked else { return [] }
+        var messages: [(address: UInt64, data: UInt32)] = []
+        for vector in msixTable.indices where pendingVectors[vector] && !msixTable[vector].masked {
+            pendingVectors[vector] = false
+            messages.append((address: msixTable[vector].address, data: msixTable[vector].data))
+        }
+        return messages
+    }
+
+    /// While MSI-X is enabled the INTx line stays low, so a line raised before
+    /// the switch is lowered.
+    private func lowerLineForMSIXLocked() -> Bool? {
+        guard msixEnabled, interruptLineActive else { return nil }
+        interruptLineActive = false
+        return false
+    }
+
+    /// The table entry for `value`, or NO_VECTOR when it lies beyond the table.
+    private func storedVector(_ value: UInt16) -> UInt16 {
+        Int(value) < vectorCount ? value : Self.noVector
+    }
+
+    private func msixTableBytesLocked() -> [UInt8] {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(vectorCount * 16)
+        for entry in msixTable {
+            append(entry.address, width: 8, to: &bytes)
+            append(UInt64(entry.data), width: 4, to: &bytes)
+            append(entry.masked ? 1 : 0, width: 4, to: &bytes)
+        }
+        return bytes
+    }
+
+    /// The pending bit array, one bit per entry, padded to whole 64 bit words.
+    private func pbaBytesLocked() -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: (vectorCount + 63) / 64 * 8)
+        for vector in pendingVectors.indices where pendingVectors[vector] {
+            bytes[vector / 8] |= UInt8(1) << UInt8(vector % 8)
+        }
+        return bytes
+    }
+
+    /// Writes into the MSI-X table. Changing an entry can release a held message.
+    private func writeMSIXTableLocked(offset: Int, size: Int, value: UInt64) -> Effects {
+        for index in 0..<size {
+            let position = offset + index
+            guard position < vectorCount * 16 else { break }
+            let entryIndex = position / 16
+            let fieldOffset = position % 16
+            let byte = UInt8(truncatingIfNeeded: value >> (8 * UInt64(index)))
+
+            switch fieldOffset {
+            case 0..<8:
+                let shift = UInt64(fieldOffset * 8)
+                msixTable[entryIndex].address &= ~(UInt64(0xFF) << shift)
+                msixTable[entryIndex].address |= UInt64(byte) << shift
+            case 8..<12:
+                let shift = UInt32((fieldOffset - 8) * 8)
+                msixTable[entryIndex].data &= ~(UInt32(0xFF) << shift)
+                msixTable[entryIndex].data |= UInt32(byte) << shift
+            default:
+                // Vector control: bit 0 is the mask; the other bits are reserved.
+                if fieldOffset == 12 {
+                    msixTable[entryIndex].masked = byte & 1 != 0
+                }
+            }
+        }
+        return Effects(messages: deliverPendingLocked())
     }
 
     // MARK: - Helpers
+
+    /// Performs the work collected under the lock. Called with the lock released.
+    private func apply(_ effects: Effects) {
+        for message in effects.messages {
+            msiSignal?(message.address, message.data)
+        }
+        if let line = effects.line {
+            interruptHandler?(line)
+        }
+    }
+
+    /// Body of the MSI-X capability: Message Control, then the table and PBA
+    /// offsets (both in BAR 0). The `id` and `next` bytes are added by the bridge.
+    private func msixCapabilityBody(control: UInt16) -> [UInt8] {
+        var body: [UInt8] = [
+            UInt8(truncatingIfNeeded: control),
+            UInt8(truncatingIfNeeded: control >> 8)
+        ]
+        body.append(contentsOf: littleEndian(Region.msixTableOffset))
+        body.append(contentsOf: littleEndian(Region.msixPBAOffset))
+        return body
+    }
+
+    /// Reads `size` little-endian bytes at `offset` from a register snapshot.
+    /// Bytes beyond the snapshot read as zero.
+    private func bytesValue(_ bytes: [UInt8], offset: Int, size: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for index in 0..<size {
+            let position = offset + index
+            guard bytes.indices.contains(position) else { break }
+            value |= UInt64(bytes[position]) << (8 * UInt64(index))
+        }
+        return value
+    }
 
     /// Builds one vendor-specific capability. `body` excludes the `cap_vndr`
     /// and `cap_next` bytes, which the host bridge fills in.

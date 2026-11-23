@@ -311,7 +311,8 @@ struct VirtioPCITests {
         let capabilities = harness.device.capabilities
 
         #expect(capabilities.count == 5)
-        for capability in capabilities {
+        // The first four are the virtio vendor capabilities; the fifth is MSI-X.
+        for capability in capabilities.prefix(4) {
             #expect(capability.id == 0x09)
         }
 
