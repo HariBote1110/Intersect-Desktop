@@ -288,6 +288,35 @@ struct SlirpNetworkTests {
         #expect(dhcpOption(payload, code: 6) == dnsIP, "DNS option must be 10.0.2.3")
     }
 
+    @Test("UDP: a datagram that opens a new flow does not crash the stack, which still answers")
+    func newUDPFlow() throws {
+        let collector = FrameCollector()
+        let network = try SlirpNetwork(onFrame: { collector.add($0) })
+        defer { network.stop() }
+
+        // libslirp opens a host socket for every new UDP flow (udp_attach) and
+        // then registers it for polling through its callbacks. The callbacks
+        // are read from the config version, so a stack that never sets them
+        // jumps through a null pointer on the first such flow.
+        let destination: [UInt8] = [192, 0, 2, 1]   // TEST-NET-1: no real host
+        let udp = udpDatagram(sourceIP: guestIP, destinationIP: destination,
+                              sourcePort: 40000, destinationPort: 9,
+                              payload: [0x4E, 0x43, 0x4D])
+        let ip = ipv4Header(source: guestIP, destination: destination,
+                            protocolNumber: 17, payloadLength: udp.count)
+        network.send(frame: ethernetFrame(destination: broadcastMAC, source: guestMAC,
+                                          etherType: 0x0800, payload: ip + udp))
+
+        // The slirp thread is still alive if it answers an ARP request after the datagram.
+        network.send(frame: arpRequest(senderMAC: guestMAC, senderIP: guestIP, targetIP: hostIP))
+        let answered = waitUntil {
+            collector.snapshot.contains {
+                isARPReply($0, senderIP: hostIP, targetIP: guestIP, targetMAC: guestMAC)
+            }
+        }
+        #expect(answered, "no ARP reply arrived after a UDP flow was opened")
+    }
+
     @Test("Shutdown: stop() twice is safe and send() after stop is ignored")
     func shutdownIsSafe() throws {
         let collector = FrameCollector()
