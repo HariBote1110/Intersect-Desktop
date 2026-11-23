@@ -2421,20 +2421,26 @@ private func main(options: Options) {
 
         // V4b ramfb. The record is writable, so QemuRamfbDxe can publish the
         // frame buffer it chose; a change reconfigures the model at once.
-        let ramfb = RamFB(memory: memory)
-        ramfb.onWarning = { message in
-            print("[v2] \(message)")
+        // V4f. With --virtio-gpu the ramfb record is not published. Otherwise edk2
+        // has two graphics outputs and the console draws to ramfb, so the virtio-gpu
+        // scanout never receives a TRANSFER_TO_HOST_2D.
+        if options.virtioGPUSize == nil {
+            let ramfb = RamFB(memory: memory)
+            ramfb.onWarning = { message in
+                print("[v2] \(message)")
+            }
+            device.addFile("etc/ramfb",
+                           contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
+                           writable: true,
+                           onWrite: { contents in
+                               ramfb.configure(contents)
+                           })
+            print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
+            ramFB = ramfb
+        } else {
+            print("[v2] fw_cfg: no etc/ramfb (--virtio-gpu is the display)")
         }
-        device.addFile("etc/ramfb",
-                       contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
-                       writable: true,
-                       onWrite: { contents in
-                           ramfb.configure(contents)
-                       })
-        print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
-        screenshot.configure(ramfb: ramfb, path: options.screenshotPath)
-
-        ramFB = ramfb
+        screenshot.configure(ramfb: ramFB, path: options.screenshotPath)
         fwCfg = device
     }
 
