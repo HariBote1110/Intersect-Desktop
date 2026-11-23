@@ -386,7 +386,8 @@ final class DisplayFrameGate: @unchecked Sendable {
     private let isPaused: @Sendable () -> Bool
 
     /// `isPaused` is true while a warm reset puts the frame buffer back.
-    /// The virtio-gpu scanout, when set, is shown in preference to ramfb.
+    /// The virtio-gpu scanout is shown in preference to ramfb once the guest has
+    /// transferred pixels to it.
     init(ramFB: RamFB?, gpu: VirtioGPU? = nil, isPaused: @escaping @Sendable () -> Bool) {
         self.ramFB = ramFB
         self.gpu = gpu
@@ -397,7 +398,7 @@ final class DisplayFrameGate: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !isClosed, !isPaused() else { return nil }
-        if let frame = gpu?.snapshotRGBA() { return frame }
+        if let gpu, gpu.hasScanoutContent, let frame = gpu.snapshotRGBA() { return frame }
         return ramFB?.snapshotRGBA()
     }
 

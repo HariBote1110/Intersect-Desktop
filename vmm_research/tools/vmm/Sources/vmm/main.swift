@@ -1254,7 +1254,7 @@ private final class ScreenshotRequest: @unchecked Sendable {
         lock.unlock()
         guard let path else { return nil }
         do {
-            if let frame = gpu?.snapshotRGBA() {
+            if let gpu, gpu.hasScanoutContent, let frame = gpu.snapshotRGBA() {
                 try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: path)
             } else if let ramfb {
                 try ramfb.writePNG(to: path)
@@ -2421,25 +2421,21 @@ private func main(options: Options) {
 
         // V4b ramfb. The record is writable, so QemuRamfbDxe can publish the
         // frame buffer it chose; a change reconfigures the model at once.
-        // V4f. With --virtio-gpu the ramfb record is not published. Otherwise edk2
-        // has two graphics outputs and the console draws to ramfb, so the virtio-gpu
-        // scanout never receives a TRANSFER_TO_HOST_2D.
-        if options.virtioGPUSize == nil {
-            let ramfb = RamFB(memory: memory)
-            ramfb.onWarning = { message in
-                print("[v2] \(message)")
-            }
-            device.addFile("etc/ramfb",
-                           contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
-                           writable: true,
-                           onWrite: { contents in
-                               ramfb.configure(contents)
-                           })
-            print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
-            ramFB = ramfb
-        } else {
-            print("[v2] fw_cfg: no etc/ramfb (--virtio-gpu is the display)")
+        // With --virtio-gpu it stays published: edk2 and early boot draw to ramfb,
+        // and the screenshot and window show the virtio-gpu scanout only once the
+        // guest has transferred pixels to it (VirtioGPU.hasScanoutContent).
+        let ramfb = RamFB(memory: memory)
+        ramfb.onWarning = { message in
+            print("[v2] \(message)")
         }
+        device.addFile("etc/ramfb",
+                       contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
+                       writable: true,
+                       onWrite: { contents in
+                           ramfb.configure(contents)
+                       })
+        print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
+        ramFB = ramfb
         screenshot.configure(ramfb: ramFB, path: options.screenshotPath)
         fwCfg = device
     }
