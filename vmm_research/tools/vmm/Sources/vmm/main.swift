@@ -776,6 +776,9 @@ private struct Options {
     var usbNet = false
     /// `--state-dump-dir <dir>`: where SIGUSR2 writes the vCPU state dumps.
     var stateDumpDirectory: String?
+    /// `--window`: show the guest display in a window on the main thread, with
+    /// the keyboard and mouse passed to the guest (needs --firmware).
+    var window = false
 }
 
 private func printUsage() {
@@ -787,7 +790,7 @@ private func printUsage() {
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
               [--usb-cdrom <iso>] [--usb-input] [--usb-net] [--control-fifo <path>]
-              [--no-reboot]
+              [--window] [--no-reboot]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -828,6 +831,9 @@ private func printUsage() {
       --usb-net            attach a USB CDC-NCM network adapter (MAC 52:54:00:12:34:56)
                            to the same xHCI controller; libslirp gives the guest a
                            user-mode NAT on 10.0.2.0/24 (gateway 10.0.2.2, DNS 10.0.2.3)
+      --window             show the guest display in a window (firmware mode); the
+                           keyboard and mouse go to the guest when --usb-input is
+                           given; closing the window, or Cmd+Q, stops the VMM
       --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
@@ -900,6 +906,8 @@ private func parseOptions() -> Options {
             options.controlFIFOPath = value()
         case "--usb-net":
             options.usbNet = true
+        case "--window":
+            options.window = true
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -1792,12 +1800,11 @@ private func performWarmReset(devices: Devices, images: BootImages) {
 
 // MARK: - Main
 
-private func main() {
+private func main(options: Options) {
     // Diagnostics and the guest console share stdout; keep the ordering and do
     // not lose lines when stdout is a file or a pipe.
     setvbuf(stdout, nil, _IONBF, 0)
 
-    let options = parseOptions()
     let firmwareMode = options.firmwarePath != nil
     let varsPath = options.varsPath
     if firmwareMode {
@@ -2651,6 +2658,24 @@ private func main() {
         }
     }
 
+    // `--window`: the display window opens on the main thread, where AppKit
+    // runs. Its frames come through a gate that closes before guest RAM is
+    // unmapped at the end of the run.
+    let displayFrames: DisplayFrameGate? = options.window
+        ? DisplayFrameGate(ramFB: devices.ramFB, isPaused: { control.isResetRequested })
+        : nil
+    if let displayFrames {
+        DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                DisplayWindowController.open(
+                    frameSource: { displayFrames.frame() },
+                    keyboard: devices.usbKeyboard, tablet: devices.usbTablet,
+                    onStop: { control.requestExit() })
+            }
+        }
+        print("[ui] --window: display window open, input \(devices.usbKeyboard == nil ? "off" : "on")")
+    }
+
     // -- 9. Orchestrate ----------------------------------------------------
     //
     // Two waiting states. Normally the loop only watches for the exit request
@@ -2772,6 +2797,8 @@ private func main() {
     if let controlThreadID {
         pthread_join(controlThreadID, nil)
     }
+    // The display window stops reading guest RAM here, before it is unmapped.
+    displayFrames?.close()
 
     // The last frame is written once the vCPUs have stopped, while guest RAM
     // is still mapped: the frame buffer lives in guest RAM, so this has to
@@ -3954,4 +3981,19 @@ private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) -> RunOutco
 
 // MARK: - Entry point
 
-main()
+private let parsedOptions = parseOptions()
+if parsedOptions.window {
+    guard parsedOptions.firmwarePath != nil else {
+        FileHandle.standardError.write(Data("ERROR: --window needs --firmware\n".utf8))
+        printUsage()
+        exit(2)
+    }
+    // AppKit needs the main thread, so the whole VMM (set-up, vCPU threads,
+    // control loop) runs on a secondary thread and this thread runs the
+    // application loop. The VMM ends the process itself with exit().
+    runDisplayApplication {
+        _ = startThread { main(options: parsedOptions) }
+    }
+} else {
+    main(options: parsedOptions)
+}
