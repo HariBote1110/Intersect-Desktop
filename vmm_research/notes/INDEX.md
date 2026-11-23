@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-net-display.md](v4f-net-display.md) — V4f 結果: Windows のネットワークが通った（LANGID の STALL、NCM のデータ IF の protocol 00h→01h、libslirp の設定の版 4 での NULL 呼び出しを直し、DHCP・ping・DNS・HTTP 200）。画面は edk2 の PlatformConfig で 1024×768 まで、それ以上は ramfb の一覧に無い
 - [v4f-desktop.md](v4f-desktop.md) — V4f 結果: Windows 11 arm64 が OOBE をローカルアカウント（ms-cxh:localonly）で越えてデスクトップに着いた。問題のあるデバイスは 0、電源断と再起動も動く。残りは UsbNcm の開始の失敗（コード 10）と、800×600 の画面
 - [v4f-pcireentry.md](v4f-pcireentry.md) — V4f 結果: ECAM での MSI-X の Enable の切り替えで INTx が動くと、PCI ブリッジの NSLock を同じスレッドで二重に取る経路が実在した（NVMe・xHCI）。ロックを外してから capability の書き込みを配るよう修正。Qwen4 Max の評価を兼ねた（行の指摘はすべて正確、24 分）
 - [v4f-gicreset.md](v4f-gicreset.md) — V4f 結果: hv_gic_reset() は vCPU ごとの GIC の CPU インターフェイス（AP1R0・PMR）を戻さないと probe で確かめた。warm reset と CPU_ON で起動時の値に書き戻す修正（fd2b717〜89f9e3a）のあと、負荷ありのインストールは 5/5 で OOBE（warm reset 10 回、止まりなし）。warm reset のあとの止まりの原因と読む
