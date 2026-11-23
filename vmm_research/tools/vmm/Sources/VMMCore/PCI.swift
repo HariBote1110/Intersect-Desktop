@@ -191,6 +191,19 @@ public final class PCIHostBridge: @unchecked Sendable {
         let offset: UInt64
     }
 
+    /// A configuration space write that falls inside a capability body,
+    /// collected under the lock and forwarded after it is released. A function
+    /// may raise or lower its INTx line from `capabilityWrite`, which comes
+    /// back into `updateInterrupt`; forwarding under the lock would take the
+    /// same non-recursive lock twice on one thread.
+    private struct CapabilityAccess {
+        let device: PCIDevice
+        let capabilityIndex: Int
+        let offset: Int
+        let size: Int
+        let value: UInt32
+    }
+
     private struct DecodedAddress {
         let bus: Int
         let device: Int
@@ -281,8 +294,20 @@ public final class PCIHostBridge: @unchecked Sendable {
 
         lock.lock()
         if let decoded = decodeECAM(address) {
-            writeConfiguration(decoded, size: size, value: value)
+            var accesses: [CapabilityAccess] = []
+            writeConfiguration(decoded, size: size, value: value, accesses: &accesses)
             lock.unlock()
+            // The function sees the writes in the order the guest made them,
+            // and any INTx change it reports reaches `updateInterrupt` with
+            // the lock free.
+            for access in accesses {
+                access.device.capabilityWrite(
+                    capabilityIndex: access.capabilityIndex,
+                    offset: access.offset,
+                    size: access.size,
+                    value: access.value
+                )
+            }
             return true
         }
         guard let target = findBAR(address: address, size: size) else {
@@ -348,7 +373,10 @@ public final class PCIHostBridge: @unchecked Sendable {
         return value
     }
 
-    private func writeConfiguration(_ decoded: DecodedAddress, size: Int, value: UInt64) {
+    private func writeConfiguration(
+        _ decoded: DecodedAddress, size: Int, value: UInt64,
+        accesses: inout [CapabilityAccess]
+    ) {
         guard decoded.bus == 0, decoded.function == 0 else { return }
         guard decoded.device < slots.count, let slot = slots[decoded.device] else { return }
 
@@ -372,18 +400,19 @@ public final class PCIHostBridge: @unchecked Sendable {
             // as a single access, so the function sees the width it asked for.
             let remaining = size - index
             if let hit = capabilitySpan(slot, register: register, size: remaining) {
-                slot.device.capabilityWrite(
+                accesses.append(CapabilityAccess(
+                    device: slot.device,
                     capabilityIndex: hit.entry.index,
                     offset: hit.offset,
                     size: remaining,
                     value: UInt32(truncatingIfNeeded: value >> (8 * index))
-                )
+                ))
                 index += remaining
                 continue
             }
 
             let byte = UInt8(truncatingIfNeeded: value >> (8 * index))
-            writeConfigurationByte(slot, register: register, value: byte)
+            writeConfigurationByte(slot, register: register, value: byte, accesses: &accesses)
             index += 1
         }
     }
@@ -415,14 +444,18 @@ public final class PCIHostBridge: @unchecked Sendable {
         capabilitySpan(slot, register: register, size: 1)
     }
 
-    private func writeConfigurationByte(_ slot: Slot, register: Int, value: UInt8) {
+    private func writeConfigurationByte(
+        _ slot: Slot, register: Int, value: UInt8,
+        accesses: inout [CapabilityAccess]
+    ) {
         if let hit = capabilityByte(slot, register: register) {
-            slot.device.capabilityWrite(
+            accesses.append(CapabilityAccess(
+                device: slot.device,
                 capabilityIndex: hit.entry.index,
                 offset: hit.offset,
                 size: 1,
                 value: UInt32(value)
-            )
+            ))
             return
         }
 
