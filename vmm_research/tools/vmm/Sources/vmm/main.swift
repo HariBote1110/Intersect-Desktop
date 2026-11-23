@@ -2740,7 +2740,7 @@ private func main(options: Options) {
     // runs. Its frames come through a gate that closes before guest RAM is
     // unmapped at the end of the run.
     let displayFrames: DisplayFrameGate? = options.window
-        ? DisplayFrameGate(ramFB: devices.ramFB, isPaused: { control.isResetRequested })
+        ? DisplayFrameGate(ramFB: devices.ramFB, gpu: virtioGPUBackend, isPaused: { control.isResetRequested })
         : nil
     if let displayFrames {
         DispatchQueue.main.sync {

@@ -382,11 +382,14 @@ final class DisplayFrameGate: @unchecked Sendable {
     private let lock = NSLock()
     private var isClosed = false
     private let ramFB: RamFB?
+    private let gpu: VirtioGPU?
     private let isPaused: @Sendable () -> Bool
 
     /// `isPaused` is true while a warm reset puts the frame buffer back.
-    init(ramFB: RamFB?, isPaused: @escaping @Sendable () -> Bool) {
+    /// The virtio-gpu scanout, when set, is shown in preference to ramfb.
+    init(ramFB: RamFB?, gpu: VirtioGPU? = nil, isPaused: @escaping @Sendable () -> Bool) {
         self.ramFB = ramFB
+        self.gpu = gpu
         self.isPaused = isPaused
     }
 
@@ -394,6 +397,7 @@ final class DisplayFrameGate: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !isClosed, !isPaused() else { return nil }
+        if let frame = gpu?.snapshotRGBA() { return frame }
         return ramFB?.snapshotRGBA()
     }
 
