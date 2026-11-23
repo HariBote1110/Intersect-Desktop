@@ -1284,3 +1284,152 @@ private final class LockedCounter: @unchecked Sendable {
         return count
     }
 }
+
+// MARK: - Data-ready announcements
+
+/// Records each data-ready announcement and the thread it ran on.
+private final class NCMThreadRecorder: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var runThreads: [Thread] = []
+
+    var count: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return runThreads.count
+    }
+
+    var threads: [Thread] {
+        condition.lock()
+        defer { condition.unlock() }
+        return runThreads
+    }
+
+    func record() {
+        condition.lock()
+        runThreads.append(Thread.current)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Waits until `target` announcements have run, or the timeout expires.
+    func waitForCount(_ target: Int, timeout: TimeInterval = 2) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        condition.lock()
+        defer { condition.unlock() }
+        while runThreads.count < target {
+            if !condition.wait(until: deadline) { break }
+        }
+        return runThreads.count >= target
+    }
+}
+
+/// Queues the announcements a substituted `notificationExecutor` is handed, so
+/// a test decides when they run.
+private final class NCMDeferredExecutor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bodies: [@Sendable () -> Void] = []
+
+    var pending: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return bodies.count
+    }
+
+    func enqueue(_ body: @escaping @Sendable () -> Void) {
+        lock.lock()
+        bodies.append(body)
+        lock.unlock()
+    }
+
+    /// Runs every body queued so far, in the order it was queued.
+    func runAll() {
+        lock.lock()
+        let queued = bodies
+        bodies.removeAll()
+        lock.unlock()
+        for body in queued { body() }
+    }
+}
+
+@Suite("USB NCM data-ready announcements")
+struct USBNCMAnnouncementTests {
+    @Test("A queued frame's announcement leaves the caller's thread through the executor")
+    func receiveAnnouncesOffThread() {
+        let device = device()
+        let recorder = NCMThreadRecorder()
+        device.notificationExecutor = { body in DispatchQueue.global().async(execute: body) }
+        device.setDataReady { _ in recorder.record() }
+        defer { device.setDataReady(nil) }
+
+        device.receive(frame: frame(0xA1))
+        #expect(recorder.waitForCount(1))
+        #expect(recorder.threads.first !== Thread.current)
+    }
+
+    @Test("SET_INTERFACE with frames queued announces off the control transfer's thread")
+    func setInterfaceAnnouncesOffThread() {
+        // The controller calls controlTransfer with its own lock held, and an
+        // inline announcement would poll it again and deadlock. The
+        // announcement must therefore run on another thread, after the
+        // transfer has returned.
+        let device = device()
+        let recorder = NCMThreadRecorder()
+        device.notificationExecutor = { body in DispatchQueue.global().async(execute: body) }
+        device.setDataReady { _ in recorder.record() }
+        defer { device.setDataReady(nil) }
+
+        // Alternate 0 keeps the frame queued; its own announcement runs first.
+        device.receive(frame: frame(0xA2))
+        #expect(recorder.waitForCount(1))
+
+        let caller = Thread.current
+        _ = setDataInterface(device, alternate: 1)
+        #expect(recorder.waitForCount(2))
+        #expect(recorder.threads.last !== caller)
+    }
+
+    @Test("SET_INTERFACE hands its announcement to the executor instead of running it")
+    func setInterfaceUsesExecutor() {
+        let device = device()
+        let deferred = NCMDeferredExecutor()
+        let recorder = NCMThreadRecorder()
+        device.notificationExecutor = { body in deferred.enqueue(body) }
+        device.setDataReady { _ in recorder.record() }
+        defer { device.setDataReady(nil) }
+
+        device.receive(frame: frame(0xA3))
+        deferred.runAll()
+        #expect(recorder.count == 1)
+
+        _ = setDataInterface(device, alternate: 1)
+        #expect(recorder.count == 1)
+        #expect(deferred.pending == 1)
+
+        deferred.runAll()
+        #expect(recorder.count == 2)
+    }
+
+    @Test("An announcement queued before reset() is dropped and never reaches the controller")
+    func announcementAcrossResetIsDropped() {
+        let device = device()
+        let deferred = NCMDeferredExecutor()
+        let recorder = NCMThreadRecorder()
+        device.notificationExecutor = { body in deferred.enqueue(body) }
+        device.setDataReady { _ in recorder.record() }
+        defer { device.setDataReady(nil) }
+
+        device.receive(frame: frame(0xA4))
+        #expect(deferred.pending == 1)
+
+        // The reset discards the frame the announcement names.
+        device.reset()
+        deferred.runAll()
+        #expect(recorder.count == 0)
+
+        // A frame received after the reset is announced again.
+        device.receive(frame: frame(0xA5))
+        #expect(deferred.pending == 1)
+        deferred.runAll()
+        #expect(recorder.count == 1)
+    }
+}
