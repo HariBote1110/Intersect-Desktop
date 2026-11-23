@@ -285,9 +285,9 @@ struct VirtioGPUTests {
         #expect(u32(scanned, 0) == Response.okNoData)
         #expect(harness.gpu.snapshotRGBA() != nil)
 
-        // Transfer the 2 by 1 rectangle at (0, 1); the source offset of the
-        // resource is zero, so its bytes are 16..<24 of the backing.
-        let transferred = harness.sendControl(transferToHost(1, rect(0, 1, 2, 1), offset: 0))
+        // Transfer the 2 by 1 rectangle at (0, 1). As the driver sends it, the
+        // offset is the rectangle's origin in the backing: row 1, column 0, byte 16.
+        let transferred = harness.sendControl(transferToHost(1, rect(0, 1, 2, 1), offset: 16))
         #expect(u32(transferred, 0) == Response.okNoData)
 
         let flushed = harness.sendControl(flushResource(1, rect(0, 0, 4, 2)))
@@ -460,8 +460,9 @@ struct VirtioGPUTests {
         #expect(configRead(bridge, slot: 4, register: 0x02, size: 2) == 0x1050)
         // Revision 1, then the class code: base class 0x03 (display), subclass 0x80 (other).
         #expect(configRead(bridge, slot: 4, register: 0x08, size: 4) == 0x03_80_00_01)
-        // Subsystem vendor 0x1AF4 and the virtio-gpu device type as subsystem ID.
-        #expect(configRead(bridge, slot: 4, register: 0x2C, size: 4) == 0x0010_1AF4)
+        // The subsystem keeps the transport's 0x1100: edk2 binds the GPU only with it
+        // (run with 0x0010 got no commands at all).
+        #expect(configRead(bridge, slot: 4, register: 0x2C, size: 4) == 0x1100_1AF4)
     }
 
     @Test("A virtio-blk function keeps the mass storage class and its subsystem")
