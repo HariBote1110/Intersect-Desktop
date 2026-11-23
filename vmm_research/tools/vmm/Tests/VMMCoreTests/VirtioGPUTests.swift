@@ -442,6 +442,67 @@ struct VirtioGPUTests {
         #expect(u32(response, 0) == Response.errorInvalidResource)
     }
 
+    // MARK: - Scanout content
+
+    @Test("hasScanoutContent becomes true only after a transfer to the scanout resource")
+    func scanoutContentTracksTransfers() {
+        let harness = GPUHarness()
+        let backing: [UInt8] = Array(repeating: 0x7F, count: 32)
+        harness.ram.write(backing, at: 0x9000)
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        _ = harness.sendControl(createResource(2, format: formatB8G8R8X8, width: 4, height: 2))
+        _ = harness.sendControl(attachBacking(1, entries: [(harness.ram.address(0x9000), 32)]))
+        _ = harness.sendControl(attachBacking(2, entries: [(harness.ram.address(0x9000), 32)]))
+
+        // SET_SCANOUT alone is not content: the scanout still shows ramfb.
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
+        #expect(harness.gpu.hasScanoutContent == false)
+
+        // A transfer to another resource does not count.
+        _ = harness.sendControl(transferToHost(2, rect(0, 0, 4, 2), offset: 0))
+        #expect(harness.gpu.hasScanoutContent == false)
+
+        // A transfer to the scanout resource does.
+        _ = harness.sendControl(transferToHost(1, rect(0, 0, 4, 2), offset: 0))
+        #expect(harness.gpu.hasScanoutContent == true)
+
+        // A new SET_SCANOUT starts from no content again.
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 2))
+        #expect(harness.gpu.hasScanoutContent == false)
+        _ = harness.sendControl(transferToHost(2, rect(0, 0, 4, 2), offset: 0))
+        #expect(harness.gpu.hasScanoutContent == true)
+
+        // SET_SCANOUT with resource 0 disables the scanout and clears the flag.
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 0))
+        #expect(harness.gpu.hasScanoutContent == false)
+    }
+
+    @Test("A failed transfer to the scanout resource does not set hasScanoutContent")
+    func failedTransferKeepsFlagClear() {
+        let harness = GPUHarness()
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
+
+        // No backing is attached, so the transfer cannot gather its pixels.
+        let response = harness.sendControl(transferToHost(1, rect(0, 0, 4, 2), offset: 0))
+        #expect(u32(response, 0) == Response.errorUnspecified)
+        #expect(harness.gpu.hasScanoutContent == false)
+    }
+
+    @Test("reset() clears hasScanoutContent")
+    func resetClearsScanoutContent() {
+        let harness = GPUHarness()
+        harness.ram.write(Array(repeating: 0x7F, count: 32), at: 0x9000)
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        _ = harness.sendControl(attachBacking(1, entries: [(harness.ram.address(0x9000), 32)]))
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
+        _ = harness.sendControl(transferToHost(1, rect(0, 0, 4, 2), offset: 0))
+        #expect(harness.gpu.hasScanoutContent == true)
+
+        harness.gpu.reset()
+        #expect(harness.gpu.hasScanoutContent == false)
+    }
+
     // MARK: - PCI identity
 
     @Test("The virtio-gpu function reports the display class and the GPU subsystem in config space")
