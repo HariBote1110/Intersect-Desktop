@@ -181,7 +181,10 @@ public final class SlirpNetwork: @unchecked Sendable {
     /// cleanup, all on this one thread.
     private func run() {
         var config = SlirpConfig()
-        config.version = 4
+        // Version 6 adds the socket registration callbacks below. A version 4
+        // config makes libslirp call register_poll_fd instead, which this
+        // stack never sets: the first UDP flow then jumps through a null pointer.
+        config.version = 6
         config.restricted = 0
         config.in_enabled = true
         config.vnetwork = in_addr(s_addr: inet_addr("10.0.2.0"))
@@ -229,6 +232,10 @@ public final class SlirpNetwork: @unchecked Sendable {
             // The kick is for the application's I/O thread; the poll loop
             // here IS that thread, so there is nobody to wake.
         }
+        // Each round of the poll loop asks libslirp for its whole poll set
+        // (slirp_pollfds_fill_socket), so the sockets need no bookkeeping here.
+        callbacks.register_poll_socket = { _, _ in }
+        callbacks.unregister_poll_socket = { _, _ in }
 
         slirp = slirp_new(&config, &callbacks, Unmanaged.passUnretained(self).toOpaque())
         slirpCreated = slirp != nil
