@@ -312,10 +312,14 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
     }
 
     public func stringDescriptor(_ index: UInt8, language: UInt16) -> [UInt8]? {
+        // Index 0 is the LANGID table (USB 2.0 §9.6.7). It names no language,
+        // so its request carries wIndex 0, and it is answered for any wIndex:
+        // a host reads it before it knows which language to ask for.
+        if index == 0 {
+            return [0x04, 0x03, 0x09, 0x04]
+        }
         guard language == 0x0409 else { return nil }
         switch index {
-        case 0:
-            return [0x04, 0x03, 0x09, 0x04]
         case StringIndex.manufacturer:
             return Self.stringDescriptor("Intersect")
         case StringIndex.product:
