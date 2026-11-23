@@ -14,6 +14,18 @@ public protocol VirtioDeviceBackend: AnyObject {
     /// whether that warrants an interrupt.
     func processQueue(index: Int, queue: VirtQueue) -> Bool
     func reset()
+    /// PCI class code (base class, subclass, programming interface) of the function.
+    var pciClassCode: UInt32 { get }
+    /// PCI subsystem device ID of the function.
+    var pciSubsystemID: UInt16 { get }
+}
+
+extension VirtioDeviceBackend {
+    /// Mass storage, subclass 0x80 (other), as the transport has always reported.
+    public var pciClassCode: UInt32 { 0x01_80_00 }
+
+    /// The subsystem ID the transport has always reported.
+    public var pciSubsystemID: UInt16 { 0x1100 }
 }
 
 /// Modern virtio-pci transport (virtio 1.2, section 4.1) on a single 32-bit
@@ -139,9 +151,9 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     public var deviceID: UInt16 { UInt16(0x1040 &+ Int(backend.deviceType)) }
     public var revisionID: UInt8 { 1 }
     /// Base class 0x01 (mass storage), subclass 0x80, programming interface 0x00.
-    public var classCode: UInt32 { 0x01_80_00 }
+    public var classCode: UInt32 { backend.pciClassCode }
     public var subsystemVendorID: UInt16 { 0x1AF4 }
-    public var subsystemID: UInt16 { 0x1100 }
+    public var subsystemID: UInt16 { backend.pciSubsystemID }
     public var interruptPin: UInt8 { 1 }
 
     public var bars: [PCIBar?] {
