@@ -1228,6 +1228,20 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         let slot = slots[slotID - 1]
         let blockSetAddress = trb.control & (1 << 9) != 0
 
+        // xHCI 1.2 §4.6.5: Address Device is only valid from Enabled (BSR=1,
+        // moving the slot to Default) or from Enabled/Default (BSR=0, moving
+        // it to Addressed); any other state gets a Context State Error. In
+        // this model's numbering a freshly enabled slot reads `.disabled`
+        // (the specification's Enabled state) and `.enabled` stands for
+        // Default, as Reset Device uses it too.
+        let state = slot.context.state
+        let valid = blockSetAddress
+            ? state == .disabled
+            : (state == .disabled || state == .enabled)
+        guard valid else {
+            return XHCICompletionCode.contextStateError
+        }
+
         guard let input = readInputContextLocked(address: trb.parameter & ~UInt64(0xF)) else {
             return XHCICompletionCode.trbError
         }

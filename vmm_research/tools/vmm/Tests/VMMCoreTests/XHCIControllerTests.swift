@@ -1902,6 +1902,10 @@ struct XHCIControlEventDataTests {
         )
 
         // Point EP0 at the Setup TRB (the last slot of the segment) and ring.
+        // The slot is already Addressed, so the driver goes through Reset
+        // Device first: xHCI 1.2 §4.6.5 only allows Address Device from the
+        // Enabled or Default state.
+        #expect(fixture.simpleCommand(XHCITRBType.resetDevice, slot: slot) == 1)
         fixture.writeInputContext(
             port: 1, dequeuePointer: fixture.ram.address(wrapTrb) | 1
         )
