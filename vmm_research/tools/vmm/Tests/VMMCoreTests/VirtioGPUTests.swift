@@ -141,6 +141,24 @@ private final class GPUHarness {
     }
 }
 
+/// A block-type backend with nothing to serve: only its identity is under test.
+private final class IdentityOnlyBlockBackend: VirtioDeviceBackend, @unchecked Sendable {
+    var deviceType: UInt16 { 2 }
+    var deviceFeatures: UInt64 { 0 }
+    var queueCount: Int { 1 }
+    var maxQueueSize: UInt16 { 8 }
+    func readConfig(offset: Int, size: Int) -> UInt64 { 0 }
+    func writeConfig(offset: Int, size: Int, value: UInt64) {}
+    func processQueue(index: Int, queue: VirtQueue) -> Bool { false }
+    func reset() {}
+}
+
+/// Reads a configuration register of the function in `slot` through ECAM.
+private func configRead(_ bridge: PCIHostBridge, slot: Int, register: Int, size: Int) -> UInt64? {
+    let base: UInt64 = 0x3F00_0000
+    return bridge.mmioRead(address: base | (UInt64(slot) << 15) | UInt64(register), size: size)
+}
+
 // MARK: - Request builders (little endian, virtio 1.2 section 5.7.6)
 
 private func le32(_ value: UInt32) -> [UInt8] {
@@ -421,5 +439,44 @@ struct VirtioGPUTests {
         #expect(harness.gpu.snapshotRGBA() == nil)
         let response = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
         #expect(u32(response, 0) == Response.errorInvalidResource)
+    }
+
+    // MARK: - PCI identity
+
+    @Test("The virtio-gpu function reports the display class and the GPU subsystem in config space")
+    func pciIdentity() {
+        let ram = GPURAM()
+        let bridge = PCIHostBridge(
+            ecamBase: 0x3F00_0000,
+            busCount: 16,
+            mmioWindow: 0x1000_0000..<0x3F00_0000,
+            spiForSlotPin: { _, _ in 3 },
+            raiseSPI: { _, _ in }
+        )
+        let gpu = VirtioGPU(width: 1920, height: 1080, memory: ram.memory)
+        bridge.attach(VirtioPCIDevice(backend: gpu, memory: ram.memory), slot: 4)
+
+        #expect(configRead(bridge, slot: 4, register: 0x00, size: 2) == 0x1AF4)
+        #expect(configRead(bridge, slot: 4, register: 0x02, size: 2) == 0x1050)
+        // Revision 1, then the class code: base class 0x03 (display), subclass 0x80 (other).
+        #expect(configRead(bridge, slot: 4, register: 0x08, size: 4) == 0x03_80_00_01)
+        // Subsystem vendor 0x1AF4 and the virtio-gpu device type as subsystem ID.
+        #expect(configRead(bridge, slot: 4, register: 0x2C, size: 4) == 0x0010_1AF4)
+    }
+
+    @Test("A virtio-blk function keeps the mass storage class and its subsystem")
+    func blockIdentityUnchanged() {
+        let ram = GPURAM()
+        let bridge = PCIHostBridge(
+            ecamBase: 0x3F00_0000,
+            busCount: 16,
+            mmioWindow: 0x1000_0000..<0x3F00_0000,
+            spiForSlotPin: { _, _ in 3 },
+            raiseSPI: { _, _ in }
+        )
+        bridge.attach(VirtioPCIDevice(backend: IdentityOnlyBlockBackend(), memory: ram.memory), slot: 1)
+
+        #expect(configRead(bridge, slot: 1, register: 0x08, size: 4) == 0x01_80_00_01)
+        #expect(configRead(bridge, slot: 1, register: 0x2C, size: 4) == 0x1100_1AF4)
     }
 }
