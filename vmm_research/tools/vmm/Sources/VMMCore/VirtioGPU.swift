@@ -1,0 +1,688 @@
+import Foundation
+
+/// Backend for a virtio GPU device (virtio 1.2 specification, section 5.7) in its
+/// 2D form: one scanout, no 3D, no capsets and no EDID.
+///
+/// The device offers no feature bits beyond those the transport adds. Two queues
+/// are served: the control queue (0), which carries the 2D commands, and the cursor
+/// queue (1), whose commands are consumed and answered without rendering a cursor.
+///
+/// Each resource keeps a host copy of its pixels in the format the driver created
+/// it with. `TRANSFER_TO_HOST_2D` copies the rectangle from the guest pages named by
+/// the resource's backing entries, and `snapshotRGBA()` converts the scanout area
+/// to RGBA8 for the operator-facing frame and the screenshots.
+///
+/// The model is thread safe: the vCPU thread serves the queues while the screenshot
+/// path reads the frame from another thread. Every piece of state is guarded by a
+/// lock.
+public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
+    /// Queue indices (virtio 1.2, 5.7.2).
+    private enum Queue {
+        static let control = 0
+        static let cursor = 1
+    }
+
+    /// Control queue command types (virtio 1.2, 5.7.6.8).
+    private enum Command {
+        static let getDisplayInfo: UInt32 = 0x0100
+        static let resourceCreate2D: UInt32 = 0x0101
+        static let resourceUnref: UInt32 = 0x0102
+        static let setScanout: UInt32 = 0x0103
+        static let resourceFlush: UInt32 = 0x0104
+        static let transferToHost2D: UInt32 = 0x0105
+        static let resourceAttachBacking: UInt32 = 0x0106
+        static let resourceDetachBacking: UInt32 = 0x0107
+        static let updateCursor: UInt32 = 0x0300
+        static let moveCursor: UInt32 = 0x0301
+    }
+
+    /// Response types (virtio 1.2, 5.7.6.7).
+    private enum Response {
+        static let okNoData: UInt32 = 0x1100
+        static let okDisplayInfo: UInt32 = 0x1101
+        static let errorUnspecified: UInt32 = 0x1200
+        static let errorOutOfMemory: UInt32 = 0x1201
+        static let errorInvalidScanout: UInt32 = 0x1202
+        static let errorInvalidResource: UInt32 = 0x1203
+        static let errorInvalidParameter: UInt32 = 0x1205
+    }
+
+    /// Pixel formats (virtio 1.2, 5.7.6.8). Only the 32 bit formats are accepted.
+    private enum Format {
+        static let b8g8r8a8: UInt32 = 1
+        static let b8g8r8x8: UInt32 = 2
+        static let a8r8g8b8: UInt32 = 3
+        static let x8r8g8b8: UInt32 = 4
+        static let r8g8b8a8: UInt32 = 67
+        static let x8b8g8r8: UInt32 = 68
+        static let a8b8g8r8: UInt32 = 121
+        static let r8g8b8x8: UInt32 = 134
+    }
+
+    /// `VIRTIO_GPU_FLAG_FENCE`: the reply has to echo the fence.
+    private static let flagFence: UInt32 = 1
+
+    /// `VIRTIO_GPU_EVENT_DISPLAY`: the display configuration has changed.
+    private static let eventDisplay: UInt32 = 1
+
+    /// Size of `virtio_gpu_ctrl_hdr`.
+    private static let headerSize = 24
+
+    /// Size of `struct virtio_gpu_display_one`, one per scanout in the reply.
+    private static let displayOneSize = 24
+
+    /// Number of scanouts the device reports in `GET_DISPLAY_INFO`.
+    private static let scanoutLimit = 16
+
+    /// Largest request the device will copy out of guest memory. Every command is
+    /// far smaller; anything bigger is answered with an error.
+    private static let maximumRequestBytes = 1 << 20
+
+    /// Largest frame the device will allocate for one resource.
+    private static let maximumResourceBytes: UInt64 = 256 << 20
+
+    /// Largest number of backing entries accepted by one attach request.
+    private static let maximumBackingEntries: UInt32 = 16_384
+
+    /// One guest-physical range of a resource's backing store.
+    private struct BackingRange {
+        var address: UInt64
+        var length: Int
+    }
+
+    /// A 2D resource: its format, size, backing store and host pixel copy.
+    private struct Resource {
+        var format: UInt32
+        var width: Int
+        var height: Int
+        var backing: [BackingRange] = []
+        /// `width × height × 4` bytes in the resource's own format, stride `width × 4`.
+        var pixels: [UInt8]
+    }
+
+    /// The area of a resource that scanout 0 shows.
+    private struct Scanout {
+        var resourceID: UInt32
+        var x: Int
+        var y: Int
+        var width: Int
+        var height: Int
+    }
+
+    /// A rectangle as the commands carry it: x, y, width, height (virtio 1.2, 5.7.6.8).
+    private struct Rect {
+        var x: UInt32
+        var y: UInt32
+        var width: UInt32
+        var height: UInt32
+    }
+
+    private let memory: GuestMemory
+    private let preferredWidth: UInt32
+    private let preferredHeight: UInt32
+
+    /// Guards every mutable property below.
+    private let lock = NSLock()
+    private var resources: [UInt32: Resource] = [:]
+    private var scanout: Scanout?
+    /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource.
+    private var flushes = 0
+    /// Commands seen, by type, since the device was last reset.
+    private var commandCounts: [UInt32: Int] = [:]
+    /// `events_read`: bits raised by the device and cleared by the driver.
+    private var eventsRead: UInt32 = 0
+
+    /// Creates the device. `width` and `height` are the preferred size reported by
+    /// `GET_DISPLAY_INFO` for scanout 0.
+    public init(width: UInt32, height: UInt32, memory: GuestMemory) {
+        self.preferredWidth = width
+        self.preferredHeight = height
+        self.memory = memory
+    }
+
+    // MARK: - VirtioDeviceBackend
+
+    public var deviceType: UInt16 { 16 } // VIRTIO_ID_GPU
+
+    public var deviceFeatures: UInt64 { 0 }
+
+    public var queueCount: Int { 2 }
+
+    public var maxQueueSize: UInt16 { 256 }
+
+    /// Reads `struct virtio_gpu_config` (virtio 1.2, 5.7.4): `events_read`,
+    /// `events_clear`, `num_scanouts` and `num_capsets`. `events_clear` reads as zero.
+    public func readConfig(offset: Int, size: Int) -> UInt64 {
+        guard offset >= 0, size > 0, size <= 8 else { return 0 }
+        lock.lock()
+        let words: [UInt32] = [eventsRead, 0, 1, 0]
+        lock.unlock()
+
+        var value: UInt64 = 0
+        for index in 0..<size {
+            let byteOffset = offset + index
+            guard byteOffset < 16 else { break }
+            let shift = UInt32(byteOffset % 4) * 8
+            let byte = UInt8(truncatingIfNeeded: words[byteOffset / 4] >> shift)
+            value |= UInt64(byte) << (UInt64(index) * 8)
+        }
+        return value
+    }
+
+    /// Only `events_clear` is writable: each bit written as one clears that bit in
+    /// `events_read`. Writes elsewhere are ignored.
+    public func writeConfig(offset: Int, size: Int, value: UInt64) {
+        guard offset >= 0, size > 0, size <= 8 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for index in 0..<size {
+            let byteOffset = offset + index
+            guard byteOffset >= 4, byteOffset < 8 else { continue }
+            let clearByte = UInt32(truncatingIfNeeded: value >> (UInt64(index) * 8)) & 0xFF
+            eventsRead &= ~(clearByte << (UInt32(byteOffset - 4) * 8))
+        }
+    }
+
+    /// Serves every available chain on the queue and reports it in the used ring.
+    /// Returns true when at least one chain was placed in the used ring.
+    public func processQueue(index: Int, queue: VirtQueue) -> Bool {
+        guard index == Queue.control || index == Queue.cursor else { return false }
+        var served = false
+        while true {
+            let chain: DescriptorChain
+            do {
+                guard let next = try queue.popAvailable() else { break }
+                chain = next
+            } catch {
+                // A broken chain stops the queue until the driver resets it.
+                break
+            }
+            let writtenLength = index == Queue.control ? handleControl(chain) : handleCursor(chain)
+            do {
+                try queue.pushUsed(head: chain.head, writtenLength: writtenLength)
+            } catch {
+                break
+            }
+            served = true
+        }
+        return served
+    }
+
+    /// Drops every resource, disables the scanout and clears the counters and the
+    /// events, as a device reset does.
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        resources.removeAll()
+        scanout = nil
+        flushes = 0
+        commandCounts.removeAll()
+        eventsRead = 0
+    }
+
+    // MARK: - Frame access
+
+    /// The area scanout 0 shows, as RGBA8 with the top row first. Alpha is always 255.
+    ///
+    /// Returns `nil` while no scanout is set.
+    public func snapshotRGBA() -> (width: Int, height: Int, pixels: [UInt8])? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let scanout, let resource = resources[scanout.resourceID],
+              let order = Self.channelOrder(of: resource.format) else {
+            return nil
+        }
+
+        let stride = resource.width * 4
+        var pixels: [UInt8] = []
+        pixels.reserveCapacity(scanout.width * scanout.height * 4)
+        for row in 0..<scanout.height {
+            let rowStart = (scanout.y + row) * stride + scanout.x * 4
+            for column in 0..<scanout.width {
+                let source = rowStart + column * 4
+                pixels.append(resource.pixels[source + order.red])
+                pixels.append(resource.pixels[source + order.green])
+                pixels.append(resource.pixels[source + order.blue])
+                pixels.append(255)
+            }
+        }
+        return (width: scanout.width, height: scanout.height, pixels: pixels)
+    }
+
+    /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource since the
+    /// device was last reset.
+    public var frameCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return flushes
+    }
+
+    /// Raises bits in `events_read`, as the device does when the display changes.
+    func raiseEvent(_ bits: UInt32) {
+        lock.lock()
+        eventsRead |= bits
+        lock.unlock()
+    }
+
+    /// One line for the console: the command counts by type, the scanout size and
+    /// the number of frames flushed to it.
+    public func summary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let commands = commandCounts.sorted { $0.key < $1.key }
+            .map { "\(Self.commandName($0.key))=\($0.value)" }
+            .joined(separator: " ")
+        let size = scanout.map { "\($0.width)x\($0.height)" } ?? "none"
+        return "virtio-gpu: commands [\(commands.isEmpty ? "none" : commands)],"
+            + " scanout \(size), \(flushes) frame(s) flushed"
+    }
+
+    // MARK: - Control queue
+
+    /// Serves one control chain: reads the request from the device-readable buffers,
+    /// executes it and writes the reply into the device-writable buffers. Returns the
+    /// number of bytes written.
+    private func handleControl(_ chain: DescriptorChain) -> UInt32 {
+        let readable = chain.buffers.filter { !$0.deviceWritable }
+        let writable = chain.buffers.filter { $0.deviceWritable }
+
+        guard let request = readBytes(readable), request.count >= Self.headerSize,
+              let header = parseHeader(request) else {
+            // Without a readable header there is no fence to echo.
+            return copyOut(reply(type: Response.errorUnspecified, payload: [], to: nil), to: writable)
+        }
+
+        let (type, payload) = execute(request, header: header)
+        return copyOut(reply(type: type, payload: payload, to: header), to: writable)
+    }
+
+    /// Serves one cursor chain. `UPDATE_CURSOR` and `MOVE_CURSOR` are answered with
+    /// `OK_NODATA`; no cursor is rendered.
+    private func handleCursor(_ chain: DescriptorChain) -> UInt32 {
+        let readable = chain.buffers.filter { !$0.deviceWritable }
+        let writable = chain.buffers.filter { $0.deviceWritable }
+
+        guard let request = readBytes(readable), request.count >= Self.headerSize,
+              let header = parseHeader(request) else {
+            return copyOut(reply(type: Response.errorUnspecified, payload: [], to: nil), to: writable)
+        }
+
+        lock.lock()
+        commandCounts[header.type, default: 0] += 1
+        lock.unlock()
+
+        let type: UInt32
+        switch header.type {
+        case Command.updateCursor, Command.moveCursor:
+            type = Response.okNoData
+        default:
+            type = Response.errorUnspecified
+        }
+        return copyOut(reply(type: type, payload: [], to: header), to: writable)
+    }
+
+    /// The control header of a request, reduced to the fields the reply echoes.
+    private struct ControlHeader {
+        var type: UInt32
+        var flags: UInt32
+        var fence: UInt64
+        var context: UInt32
+        var ringIndex: UInt8
+    }
+
+    private func parseHeader(_ request: [UInt8]) -> ControlHeader? {
+        guard request.count >= Self.headerSize else { return nil }
+        return ControlHeader(
+            type: littleEndian32(request, at: 0),
+            flags: littleEndian32(request, at: 4),
+            fence: littleEndian64(request, at: 8),
+            context: littleEndian32(request, at: 16),
+            ringIndex: request[20]
+        )
+    }
+
+    /// Executes one command under the lock, counting it first. Returns the response
+    /// type and the payload that follows the reply header.
+    private func execute(_ request: [UInt8], header: ControlHeader) -> (UInt32, [UInt8]) {
+        lock.lock()
+        defer { lock.unlock() }
+        commandCounts[header.type, default: 0] += 1
+
+        switch header.type {
+        case Command.getDisplayInfo:
+            return (Response.okDisplayInfo, displayInfoPayload())
+
+        case Command.resourceCreate2D:
+            return (createResource(request), [])
+
+        case Command.resourceUnref:
+            return (unrefResource(request), [])
+
+        case Command.setScanout:
+            return (setScanout(request), [])
+
+        case Command.resourceFlush:
+            return (flushResource(request), [])
+
+        case Command.transferToHost2D:
+            return (transferToHost(request), [])
+
+        case Command.resourceAttachBacking:
+            return (attachBacking(request), [])
+
+        case Command.resourceDetachBacking:
+            return (detachBacking(request), [])
+
+        default:
+            // Capsets, EDID and the 3D commands are not offered.
+            return (Response.errorUnspecified, [])
+        }
+    }
+
+    /// The payload of `GET_DISPLAY_INFO`: `VIRTIO_GPU_MAX_SCANOUTS` entries, of which
+    /// only scanout 0 is enabled, at the preferred size.
+    private func displayInfoPayload() -> [UInt8] {
+        var payload: [UInt8] = []
+        payload.reserveCapacity(Self.scanoutLimit * Self.displayOneSize)
+        for index in 0..<Self.scanoutLimit {
+            let enabled = index == 0
+            let width = enabled ? preferredWidth : 0
+            let height = enabled ? preferredHeight : 0
+            payload += littleEndianBytes(UInt32(0)) + littleEndianBytes(UInt32(0))
+            payload += littleEndianBytes(width) + littleEndianBytes(height)
+            payload += littleEndianBytes(enabled ? UInt32(1) : UInt32(0))
+            payload += littleEndianBytes(UInt32(0))
+        }
+        return payload
+    }
+
+    // MARK: - Commands
+
+    /// `RESOURCE_CREATE_2D`: `resource_id`, `format`, `width`, `height` at offset 24.
+    private func createResource(_ request: [UInt8]) -> UInt32 {
+        guard request.count >= 40 else { return Response.errorUnspecified }
+        let id = littleEndian32(request, at: 24)
+        let format = littleEndian32(request, at: 28)
+        let width = littleEndian32(request, at: 32)
+        let height = littleEndian32(request, at: 36)
+
+        guard id != 0 else { return Response.errorInvalidResource }
+        guard resources[id] == nil else { return Response.errorUnspecified }
+        guard Self.channelOrder(of: format) != nil else { return Response.errorInvalidParameter }
+        guard width > 0, height > 0 else { return Response.errorInvalidParameter }
+
+        let byteCount = UInt64(width) * UInt64(height) * 4
+        guard byteCount <= Self.maximumResourceBytes else { return Response.errorOutOfMemory }
+
+        resources[id] = Resource(
+            format: format,
+            width: Int(width),
+            height: Int(height),
+            pixels: [UInt8](repeating: 0, count: Int(byteCount))
+        )
+        return Response.okNoData
+    }
+
+    /// `RESOURCE_UNREF`: `resource_id` at offset 24. A scanout showing the resource is
+    /// disabled with it.
+    private func unrefResource(_ request: [UInt8]) -> UInt32 {
+        guard request.count >= 32 else { return Response.errorUnspecified }
+        let id = littleEndian32(request, at: 24)
+        guard resources.removeValue(forKey: id) != nil else { return Response.errorInvalidResource }
+        if scanout?.resourceID == id {
+            scanout = nil
+        }
+        return Response.okNoData
+    }
+
+    /// `SET_SCANOUT`: rectangle at offset 24, `scanout_id` at 40, `resource_id` at 44.
+    /// Resource 0 disables the scanout.
+    private func setScanout(_ request: [UInt8]) -> UInt32 {
+        guard request.count >= 48 else { return Response.errorUnspecified }
+        let area = readRect(request, at: 24)
+        let scanoutID = littleEndian32(request, at: 40)
+        let id = littleEndian32(request, at: 44)
+
+        guard scanoutID == 0 else { return Response.errorInvalidScanout }
+        guard id != 0 else {
+            scanout = nil
+            return Response.okNoData
+        }
+        guard let resource = resources[id] else { return Response.errorInvalidResource }
+        guard fits(area, in: resource) else { return Response.errorInvalidParameter }
+
+        scanout = Scanout(
+            resourceID: id,
+            x: Int(area.x),
+            y: Int(area.y),
+            width: Int(area.width),
+            height: Int(area.height)
+        )
+        return Response.okNoData
+    }
+
+    /// `RESOURCE_FLUSH`: rectangle at offset 24, `resource_id` at 40. A flush of the
+    /// scanout resource counts as one frame.
+    private func flushResource(_ request: [UInt8]) -> UInt32 {
+        guard request.count >= 48 else { return Response.errorUnspecified }
+        let area = readRect(request, at: 24)
+        let id = littleEndian32(request, at: 40)
+
+        guard let resource = resources[id] else { return Response.errorInvalidResource }
+        guard fits(area, in: resource) else { return Response.errorInvalidParameter }
+        if scanout?.resourceID == id {
+            flushes += 1
+        }
+        return Response.okNoData
+    }
+
+    /// `TRANSFER_TO_HOST_2D`: rectangle at offset 24, backing `offset` (u64) at 40,
+    /// `resource_id` at 48. Each row of the rectangle is read from the backing store
+    /// at `offset + row × stride + x × 4`.
+    private func transferToHost(_ request: [UInt8]) -> UInt32 {
+        guard request.count >= 56 else { return Response.errorUnspecified }
+        let area = readRect(request, at: 24)
+        let offset = littleEndian64(request, at: 40)
+        let id = littleEndian32(request, at: 48)
+
+        guard var resource = resources[id] else { return Response.errorInvalidResource }
+        guard fits(area, in: resource) else { return Response.errorInvalidParameter }
+
+        let stride = resource.width * 4
+        let rowBytes = Int(area.width) * 4
+        let backing = resource.backing
+        for row in 0..<Int(area.height) {
+            let line = Int(area.y) + row
+            let source = offset + UInt64(line * stride + Int(area.x) * 4)
+            guard let bytes = gather(backing, from: source, count: rowBytes) else {
+                return Response.errorUnspecified
+            }
+            let destination = line * stride + Int(area.x) * 4
+            resource.pixels.replaceSubrange(destination..<(destination + rowBytes), with: bytes)
+        }
+        resources[id] = resource
+        return Response.okNoData
+    }
+
+    /// `RESOURCE_ATTACH_BACKING`: `resource_id` at 24, `nr_entries` at 28, then the
+    /// entries (`addr` u64, `length` u32, padding) from offset 32. Every entry must lie
+    /// in guest RAM. A new attach replaces the backing store.
+    private func attachBacking(_ request: [UInt8]) -> UInt32 {
+        guard request.count >= 32 else { return Response.errorUnspecified }
+        let id = littleEndian32(request, at: 24)
+        let count = littleEndian32(request, at: 28)
+
+        guard resources[id] != nil else { return Response.errorInvalidResource }
+        guard count <= Self.maximumBackingEntries,
+              request.count >= 32 + Int(count) * 16 else {
+            return Response.errorUnspecified
+        }
+
+        var backing: [BackingRange] = []
+        backing.reserveCapacity(Int(count))
+        for index in 0..<Int(count) {
+            let base = 32 + index * 16
+            let address = littleEndian64(request, at: base)
+            let length = Int(littleEndian32(request, at: base + 8))
+            guard memory.contains(address, length: length) else { return Response.errorUnspecified }
+            backing.append(BackingRange(address: address, length: length))
+        }
+        resources[id]?.backing = backing
+        return Response.okNoData
+    }
+
+    /// `RESOURCE_DETACH_BACKING`: `resource_id` at offset 24.
+    private func detachBacking(_ request: [UInt8]) -> UInt32 {
+        guard request.count >= 32 else { return Response.errorUnspecified }
+        let id = littleEndian32(request, at: 24)
+        guard resources[id] != nil else { return Response.errorInvalidResource }
+        resources[id]?.backing = []
+        return Response.okNoData
+    }
+
+    // MARK: - Backing store access
+
+    /// Copies `count` bytes starting `offset` bytes into the backing store, reading
+    /// them through guest memory. Returns `nil` when the backing store is too short
+    /// or a range does not resolve.
+    private func gather(_ backing: [BackingRange], from offset: UInt64, count: Int) -> [UInt8]? {
+        var result: [UInt8] = []
+        result.reserveCapacity(count)
+        var position = offset
+        var remaining = count
+        var entryStart: UInt64 = 0
+
+        for entry in backing where remaining > 0 {
+            let entryLength = UInt64(entry.length)
+            let entryEnd = entryStart + entryLength
+            if position < entryEnd {
+                let within = position - entryStart
+                let take = min(UInt64(remaining), entryLength - within)
+                guard let pointer = memory.pointer(at: entry.address + within, length: Int(take)) else {
+                    return nil
+                }
+                result.append(contentsOf: UnsafeRawBufferPointer(start: UnsafeRawPointer(pointer), count: Int(take)))
+                position += take
+                remaining -= Int(take)
+            }
+            entryStart = entryEnd
+        }
+        return remaining == 0 ? result : nil
+    }
+
+    // MARK: - Helpers
+
+    /// Whether a rectangle is non-empty and lies inside the resource.
+    private func fits(_ area: Rect, in resource: Resource) -> Bool {
+        guard area.width > 0, area.height > 0 else { return false }
+        return UInt64(area.x) + UInt64(area.width) <= UInt64(resource.width)
+            && UInt64(area.y) + UInt64(area.height) <= UInt64(resource.height)
+    }
+
+    private func readRect(_ request: [UInt8], at offset: Int) -> Rect {
+        Rect(
+            x: littleEndian32(request, at: offset),
+            y: littleEndian32(request, at: offset + 4),
+            width: littleEndian32(request, at: offset + 8),
+            height: littleEndian32(request, at: offset + 12)
+        )
+    }
+
+    /// Builds a reply: the control header (with the fence echoed when the request
+    /// carried one) followed by the payload.
+    private func reply(type: UInt32, payload: [UInt8], to request: ControlHeader?) -> [UInt8] {
+        var bytes = littleEndianBytes(type)
+        if let request, request.flags & Self.flagFence != 0 {
+            bytes += littleEndianBytes(Self.flagFence)
+            bytes += littleEndianBytes(request.fence)
+            bytes += littleEndianBytes(request.context)
+            bytes += [request.ringIndex, 0, 0, 0]
+        } else {
+            bytes += littleEndianBytes(UInt32(0))
+            bytes += littleEndianBytes(UInt64(0))
+            bytes += littleEndianBytes(request?.context ?? 0)
+            bytes += [0, 0, 0, 0]
+        }
+        return bytes + payload
+    }
+
+    /// Writes `bytes` into the device-writable buffers in order. Returns the number of
+    /// bytes written, which is what the used ring reports.
+    private func copyOut(_ bytes: [UInt8], to buffers: [VirtQueueBuffer]) -> UInt32 {
+        var written = 0
+        for buffer in buffers where written < bytes.count {
+            let count = min(Int(buffer.length), bytes.count - written)
+            guard count > 0, let destination = memory.pointer(at: buffer.address, length: count) else {
+                continue
+            }
+            bytes.withUnsafeBytes { source in
+                destination.copyMemory(from: source.baseAddress! + written, byteCount: count)
+            }
+            written += count
+        }
+        return UInt32(written)
+    }
+
+    /// Concatenates the device-readable buffers of a request. Returns `nil` when a
+    /// buffer does not resolve or the request is larger than the device accepts.
+    private func readBytes(_ buffers: [VirtQueueBuffer]) -> [UInt8]? {
+        let total = buffers.reduce(0) { $0 + Int($1.length) }
+        guard total <= Self.maximumRequestBytes else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(total)
+        for buffer in buffers where buffer.length > 0 {
+            guard let pointer = memory.pointer(at: buffer.address, length: Int(buffer.length)) else {
+                return nil
+            }
+            bytes.append(contentsOf: UnsafeRawBufferPointer(start: UnsafeRawPointer(pointer), count: Int(buffer.length)))
+        }
+        return bytes
+    }
+
+    /// Byte index of red, green and blue within one pixel of an accepted format. The
+    /// alpha or padding byte is ignored: the frame is opaque.
+    private static func channelOrder(of format: UInt32) -> (red: Int, green: Int, blue: Int)? {
+        switch format {
+        case Format.b8g8r8a8, Format.b8g8r8x8, Format.a8r8g8b8, Format.x8r8g8b8:
+            return (red: 2, green: 1, blue: 0)
+        case Format.r8g8b8a8, Format.x8b8g8r8, Format.a8b8g8r8, Format.r8g8b8x8:
+            return (red: 0, green: 1, blue: 2)
+        default:
+            return nil
+        }
+    }
+
+    private static func commandName(_ type: UInt32) -> String {
+        switch type {
+        case Command.getDisplayInfo: return "GET_DISPLAY_INFO"
+        case Command.resourceCreate2D: return "RESOURCE_CREATE_2D"
+        case Command.resourceUnref: return "RESOURCE_UNREF"
+        case Command.setScanout: return "SET_SCANOUT"
+        case Command.resourceFlush: return "RESOURCE_FLUSH"
+        case Command.transferToHost2D: return "TRANSFER_TO_HOST_2D"
+        case Command.resourceAttachBacking: return "RESOURCE_ATTACH_BACKING"
+        case Command.resourceDetachBacking: return "RESOURCE_DETACH_BACKING"
+        case Command.updateCursor: return "UPDATE_CURSOR"
+        case Command.moveCursor: return "MOVE_CURSOR"
+        default: return "0x" + String(type, radix: 16)
+        }
+    }
+}
+
+// MARK: - Little endian helpers
+
+private func littleEndian32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+    (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[offset + $1]) << (8 * UInt32($1)) }
+}
+
+private func littleEndian64(_ bytes: [UInt8], at offset: Int) -> UInt64 {
+    (0..<8).reduce(UInt64(0)) { $0 | UInt64(bytes[offset + $1]) << (8 * UInt64($1)) }
+}
+
+private func littleEndianBytes(_ value: UInt32) -> [UInt8] {
+    (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * UInt32($0))) }
+}
+
+private func littleEndianBytes(_ value: UInt64) -> [UInt8] {
+    (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) }
+}
