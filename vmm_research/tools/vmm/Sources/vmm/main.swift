@@ -2498,6 +2498,17 @@ private func main(options: Options) {
         }
     }
 
+    // Virtio-pci MSI-X messages. The guest writes the INTID into the table, so
+    // the data goes to the GIC unchanged, as for NVMe.
+    let virtioMSISink: (UInt64, UInt32) -> Void = { address, data in
+        let result = hv_gic_send_msi(address, data)
+        if result != 0 {
+            FileHandle.standardError.write(Data(("ERROR: hv_gic_send_msi(address "
+                + hex(address) + ", intid \(data)) failed with "
+                + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+        }
+    }
+
     var blockBackend: VirtioBlockBackend?
     /// V4e: the transport, so that a warm reset can return it to deviceStatus 0.
     var virtioPCIDevice: VirtioPCIDevice?
@@ -2647,6 +2658,7 @@ private func main(options: Options) {
                                                  readOnly: options.diskReadOnly,
                                                  memory: memory)
             let device = VirtioPCIDevice(backend: backend, memory: memory)
+            device.connectMSI(virtioMSISink)
             pciBridge.attach(device, slot: 1)
             blockBackend = backend
             virtioPCIDevice = device
@@ -2664,6 +2676,7 @@ private func main(options: Options) {
     if let size = options.virtioGPUSize {
         let backend = VirtioGPU(width: size.width, height: size.height, memory: memory)
         let device = VirtioPCIDevice(backend: backend, memory: memory)
+        device.connectMSI(virtioMSISink)
         pciBridge.attach(device, slot: 4)
         virtioGPUBackend = backend
         virtioGPUPCIDevice = device
