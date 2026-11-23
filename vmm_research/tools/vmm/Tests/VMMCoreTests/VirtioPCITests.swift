@@ -104,6 +104,30 @@ private final class LineRecorder: @unchecked Sendable {
     }
 }
 
+/// One MSI-X message as the transport hands it to the host.
+private struct MSIMessage: Equatable {
+    let address: UInt64
+    let data: UInt32
+}
+
+/// Records the MSI-X messages the transport sends.
+private final class MessageRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _messages: [MSIMessage] = []
+
+    var messages: [MSIMessage] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _messages
+    }
+
+    func record(address: UInt64, data: UInt32) {
+        lock.lock()
+        _messages.append(MSIMessage(address: address, data: data))
+        lock.unlock()
+    }
+}
+
 /// Owns the host allocation backing `GuestMemory`.
 private final class MemoryOwner {
     let pointer: UnsafeMutableRawPointer
@@ -126,18 +150,22 @@ private struct Harness {
 
     let backend: FakeBackend
     let recorder: LineRecorder
+    let messages: MessageRecorder
     let owner: MemoryOwner
     let device: VirtioPCIDevice
 
     init() {
         let backend = FakeBackend()
         let recorder = LineRecorder()
+        let messages = MessageRecorder()
         let owner = MemoryOwner(base: Self.ramBase, size: 0x1_0000)
         let device = VirtioPCIDevice(backend: backend, memory: owner.memory)
         device.connectInterrupt { recorder.record($0) }
+        device.connectMSI { address, data in messages.record(address: address, data: data) }
 
         self.backend = backend
         self.recorder = recorder
+        self.messages = messages
         self.owner = owner
         self.device = device
     }
@@ -198,6 +226,28 @@ private struct Harness {
         }
     }
 
+    /// Sets MSI-X Enable through the capability, as the guest does.
+    func enableMSIX(functionMask: Bool = false) {
+        device.capabilityWrite(
+            capabilityIndex: 4, offset: 0, size: 2,
+            value: functionMask ? 0xC000 : 0x8000
+        )
+    }
+
+    /// Writes one 16 byte MSI-X table entry.
+    func setMSIXEntry(vector: Int, address: UInt64, data: UInt32, masked: Bool) {
+        let base = Register.msixTable + UInt64(vector * 16)
+        device.barWrite(bar: 0, offset: base, size: 8, value: address)
+        device.barWrite(bar: 0, offset: base + 8, size: 4, value: UInt64(data))
+        device.barWrite(bar: 0, offset: base + 12, size: 4, value: masked ? 1 : 0)
+    }
+
+    /// Selects a queue and writes its `queue_msix_vector`.
+    func setQueueVector(queue: UInt16, vector: UInt64) {
+        device.barWrite(bar: 0, offset: Common.queueSelect, size: 2, value: UInt64(queue))
+        device.barWrite(bar: 0, offset: Common.queueMSIXVector, size: 2, value: vector)
+    }
+
     enum Common {
         static let deviceFeatureSelect: UInt64 = 0x00
         static let deviceFeature: UInt64 = 0x04
@@ -221,6 +271,8 @@ private struct Harness {
         static let isr: UInt64 = 0x1000
         static let deviceConfig: UInt64 = 0x2000
         static let notify: UInt64 = 0x3000
+        static let msixTable: UInt64 = 0x4000
+        static let msixPBA: UInt64 = 0x5000
     }
 }
 
@@ -242,13 +294,13 @@ struct VirtioPCITests {
         #expect(device.interruptPin == 1)
     }
 
-    @Test("BAR 0 is the only memory BAR and covers 16 KiB")
+    @Test("BAR 0 is the only memory BAR and covers 32 KiB")
     func barLayout() {
         let harness = Harness()
         let bars = harness.device.bars
 
         #expect(bars.count == 6)
-        #expect(bars[0]?.size == 0x4000)
+        #expect(bars[0]?.size == 0x8000)
         #expect(bars[1] == nil)
         #expect(bars[5] == nil)
     }
@@ -258,7 +310,7 @@ struct VirtioPCITests {
         let harness = Harness()
         let capabilities = harness.device.capabilities
 
-        #expect(capabilities.count == 4)
+        #expect(capabilities.count == 5)
         for capability in capabilities {
             #expect(capability.id == 0x09)
         }
@@ -725,6 +777,185 @@ struct VirtioPCITests {
         #expect(harness.backend.processedQueues == [0])
     }
 
+    // MARK: MSI-X
+
+    @Test("The MSI-X capability places a two vector table and its PBA in BAR 0")
+    func msixCapabilityLayout() {
+        let harness = Harness()
+        let capability = harness.device.capabilities[4]
+
+        #expect(capability.id == 0x11)
+        #expect(capability.body.count == 10)
+        // Table size minus one: one queue plus the configuration vector.
+        #expect(read16(capability.body, at: 0) == 1)
+        #expect(read32(capability.body, at: 2) == 0x4000)      // table, BIR 0
+        #expect(read32(capability.body, at: 6) == 0x5000)      // PBA, BIR 0
+        #expect(harness.device.bars[0]?.size == 0x8000)
+    }
+
+    @Test("The capability body reports the live Message Control word")
+    func msixCapabilityBodyIsLive() {
+        let harness = Harness()
+        harness.enableMSIX(functionMask: true)
+
+        let body = harness.device.capabilityBody(capabilityIndex: 4)
+        #expect(read16(body, at: 0) == 0xC001)
+    }
+
+    @Test("With MSI-X disabled the vector registers read NO_VECTOR and ignore writes")
+    func msixDisabledVectorRegisters() {
+        let harness = Harness()
+        let device = harness.device
+
+        device.barWrite(bar: 0, offset: Harness.Common.configMSIXVector, size: 2, value: 0)
+        harness.setQueueVector(queue: 0, vector: 1)
+
+        #expect(device.barRead(bar: 0, offset: Harness.Common.configMSIXVector, size: 2) == 0xFFFF)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueMSIXVector, size: 2) == 0xFFFF)
+    }
+
+    @Test("With MSI-X enabled the vectors are stored, and out of range values read NO_VECTOR")
+    func msixVectorRegisters() {
+        let harness = Harness()
+        let device = harness.device
+        harness.enableMSIX()
+
+        device.barWrite(bar: 0, offset: Harness.Common.configMSIXVector, size: 2, value: 0)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.configMSIXVector, size: 2) == 0)
+        device.barWrite(bar: 0, offset: Harness.Common.configMSIXVector, size: 2, value: 0x100)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.configMSIXVector, size: 2) == 0xFFFF)
+
+        harness.setQueueVector(queue: 0, vector: 1)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueMSIXVector, size: 2) == 1)
+        harness.setQueueVector(queue: 0, vector: 0x100)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueMSIXVector, size: 2) == 0xFFFF)
+
+        // Queue 1 does not exist, so its vector cannot be assigned.
+        harness.setQueueVector(queue: 1, vector: 1)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueMSIXVector, size: 2) == 0xFFFF)
+    }
+
+    @Test("A used buffer notification sends the queue's message and no INTx")
+    func msixQueueMessage() {
+        let harness = Harness()
+        harness.enableMSIX()
+        harness.setMSIXEntry(vector: 1, address: 0x0802_0000, data: 81, masked: false)
+        harness.setQueueVector(queue: 0, vector: 1)
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+
+        harness.device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+
+        #expect(harness.messages.messages == [MSIMessage(address: 0x0802_0000, data: 81)])
+        #expect(harness.recorder.states.isEmpty)
+        #expect(harness.device.barRead(bar: 0, offset: Harness.Register.isr, size: 1) == 0)
+    }
+
+    @Test("A queue whose vector is NO_VECTOR is processed without any interrupt")
+    func msixNoVectorIsSilent() {
+        let harness = Harness()
+        harness.enableMSIX()
+        harness.setMSIXEntry(vector: 0, address: 0x0802_0000, data: 80, masked: false)
+        harness.setMSIXEntry(vector: 1, address: 0x0802_0000, data: 81, masked: false)
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+
+        harness.device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+
+        #expect(harness.backend.processedQueues == [0])
+        #expect(harness.messages.messages.isEmpty)
+        #expect(harness.recorder.states.isEmpty)
+        #expect(harness.device.barRead(bar: 0, offset: Harness.Register.isr, size: 1) == 0)
+    }
+
+    @Test("A masked entry sets its PBA bit, and unmasking sends the held message")
+    func msixEntryMask() {
+        let harness = Harness()
+        let device = harness.device
+        harness.enableMSIX()
+        harness.setMSIXEntry(vector: 1, address: 0x0802_0000, data: 81, masked: true)
+        harness.setQueueVector(queue: 0, vector: 1)
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+
+        device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+        #expect(harness.messages.messages.isEmpty)
+        #expect(device.barRead(bar: 0, offset: Harness.Register.msixPBA, size: 4) == 0b10)
+
+        harness.setMSIXEntry(vector: 1, address: 0x0802_0000, data: 81, masked: false)
+
+        #expect(harness.messages.messages == [MSIMessage(address: 0x0802_0000, data: 81)])
+        #expect(device.barRead(bar: 0, offset: Harness.Register.msixPBA, size: 4) == 0)
+    }
+
+    @Test("The function mask holds messages until it is cleared")
+    func msixFunctionMask() {
+        let harness = Harness()
+        let device = harness.device
+        harness.enableMSIX(functionMask: true)
+        harness.setMSIXEntry(vector: 1, address: 0x0802_0000, data: 81, masked: false)
+        harness.setQueueVector(queue: 0, vector: 1)
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+
+        device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+        #expect(harness.messages.messages.isEmpty)
+        #expect(device.barRead(bar: 0, offset: Harness.Register.msixPBA, size: 4) == 0b10)
+
+        harness.enableMSIX(functionMask: false)
+
+        #expect(harness.messages.messages == [MSIMessage(address: 0x0802_0000, data: 81)])
+        #expect(device.barRead(bar: 0, offset: Harness.Register.msixPBA, size: 4) == 0)
+    }
+
+    @Test("A configuration change sends the configuration vector's message")
+    func msixConfigurationChange() {
+        let harness = Harness()
+        harness.enableMSIX()
+        harness.setMSIXEntry(vector: 0, address: 0x0802_0040, data: 90, masked: false)
+
+        // NO_VECTOR is the reset value, so nothing is sent yet.
+        harness.device.signalConfigurationChange()
+        #expect(harness.messages.messages.isEmpty)
+
+        harness.device.barWrite(bar: 0, offset: Harness.Common.configMSIXVector, size: 2, value: 0)
+        harness.device.signalConfigurationChange()
+
+        #expect(harness.messages.messages == [MSIMessage(address: 0x0802_0040, data: 90)])
+        #expect(harness.recorder.states.isEmpty)
+    }
+
+    @Test("A device reset returns the vectors to NO_VECTOR")
+    func msixResetClearsVectors() {
+        let harness = Harness()
+        let device = harness.device
+        harness.enableMSIX()
+        device.barWrite(bar: 0, offset: Harness.Common.configMSIXVector, size: 2, value: 0)
+        harness.setQueueVector(queue: 0, vector: 1)
+
+        harness.writeStatus(0)
+
+        #expect(device.barRead(bar: 0, offset: Harness.Common.configMSIXVector, size: 2) == 0xFFFF)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueSelect, size: 2) == 0)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueMSIXVector, size: 2) == 0xFFFF)
+    }
+
+    @Test("Disabling MSI-X hands queue interrupts back to INTx")
+    func msixDisableFallsBackToIntx() {
+        let harness = Harness()
+        harness.enableMSIX()
+        harness.setMSIXEntry(vector: 1, address: 0x0802_0000, data: 81, masked: false)
+        harness.setQueueVector(queue: 0, vector: 1)
+        harness.device.capabilityWrite(capabilityIndex: 4, offset: 0, size: 2, value: 0)
+
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+        harness.device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+
+        #expect(harness.messages.messages.isEmpty)
+        #expect(harness.recorder.states == [true])
+    }
+
     // MARK: Barriers
 
     @Test("Accesses outside BAR 0 are ignored")
@@ -736,6 +967,11 @@ struct VirtioPCITests {
         device.barWrite(bar: 1, offset: 0, size: 4, value: 0xFFFF)
         #expect(harness.owner.memory.read32(Harness.availableRing) == 0)
         #expect(harness.backend.configWrites.isEmpty)
+    }
+
+    private func read16(_ bytes: [UInt8], at offset: Int) -> UInt16 {
+        guard offset + 2 <= bytes.count else { return 0 }
+        return UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8
     }
 
     private func read32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
