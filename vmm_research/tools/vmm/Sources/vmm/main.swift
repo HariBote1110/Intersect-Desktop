@@ -37,6 +37,7 @@ import Darwin
 import Foundation
 import Hypervisor
 import VMMCore
+import VMMNet
 
 // MARK: - Machine layout (guest physical addresses)
 
@@ -771,6 +772,8 @@ private struct Options {
     /// `--control-fifo <path>`: a FIFO that takes one control command per line
     /// (key combinations, typed text, pointer moves and clicks). Needs `--usb-input`.
     var controlFIFOPath: String?
+    /// `--usb-net`: attach a USB CDC-NCM network adapter, NATed by libslirp.
+    var usbNet = false
     /// `--state-dump-dir <dir>`: where SIGUSR2 writes the vCPU state dumps.
     var stateDumpDirectory: String?
 }
@@ -783,7 +786,8 @@ private func printUsage() {
            v2 --firmware <code.fd> --vars <file> [--memory-mib <n>] [--no-acpi]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
-              [--usb-cdrom <iso>] [--usb-input] [--control-fifo <path>] [--no-reboot]
+              [--usb-cdrom <iso>] [--usb-input] [--usb-net] [--control-fifo <path>]
+              [--no-reboot]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -821,6 +825,9 @@ private func printUsage() {
                            when missing, one per line: key <combo> (e.g. alt+tab,
                            ctrl+alt+delete), type <text>, move <x> <y>, click [left|right]
                            [<x> <y>], dblclick [<x> <y>], hold <ms>; needs --usb-input
+      --usb-net            attach a USB CDC-NCM network adapter (MAC 52:54:00:12:34:56)
+                           to the same xHCI controller; libslirp gives the guest a
+                           user-mode NAT on 10.0.2.0/24 (gateway 10.0.2.2, DNS 10.0.2.3)
       --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
@@ -891,6 +898,8 @@ private func parseOptions() -> Options {
             options.usbInput = true
         case "--control-fifo":
             options.controlFIFOPath = value()
+        case "--usb-net":
+            options.usbNet = true
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -2433,7 +2442,9 @@ private func main() {
     var usbKeyboard: USBKeyboard?
     var usbTablet: USBTablet?
     var usbCDROMDescriptor: Int32 = -1
-    if options.usbCDROMPath != nil || options.usbInput {
+    // The host side of the USB network: libslirp, run on its own thread.
+    var usbNetwork: SlirpNetwork?
+    if options.usbCDROMPath != nil || options.usbInput || options.usbNet {
         let controller = XHCIController(memory: memory)
 
         // The guest picks the vector and INTID when it programs the MSI-X
@@ -2519,10 +2530,40 @@ private func main() {
                 print("[v2] usb-cdrom: \(isoPath) \(status.st_size / 1024) KiB"
                       + " (\(status.st_size / Int64(SCSICDROM.sectorSize)) sectors of"
                       + " \(SCSICDROM.sectorSize) bytes, read-only), port \(port)")
+                port += 1
             } catch {
                 close(descriptor)
                 fail("USB CD-ROM setup failed: \(error)")
             }
+        }
+        if options.usbNet {
+            // The adapter's own address is the one the guest reports; the host
+            // side is the libslirp gateway, which the NAT answers for itself.
+            let device = USBNCMDevice(guestMACAddress: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
+            // libslirp's replies come from its own thread: hand them to the
+            // device, which announces them through the executor below.
+            do {
+                let network = try SlirpNetwork(onFrame: { [weak device] frame in
+                    device?.receive(frame: frame)
+                })
+                device.onTransmit = { frame in network.send(frame: frame) }
+                usbNetwork = network
+            } catch {
+                fail("USB network setup failed: \(error)")
+            }
+            // The announcement runs off the thread that queued the frame, under
+            // `dataAbortLock`, the same rule the mass-storage device follows, so
+            // a poll never touches the controller while a warm reset is putting
+            // it back.
+            device.notificationExecutor = { body in
+                DispatchQueue.global().async {
+                    dataAbortLock.withLock { body() }
+                }
+            }
+            controller.attach(device, port: port)
+            port += 1
+            print("[v2] usb-net: USB CDC-NCM on port \(port - 1) (full speed),"
+                  + " guest MAC 52:54:00:12:34:56, libslirp NAT on 10.0.2.0/24")
         }
         usbController = controller
         print("[v2] xhci: PCI slot 3, one \(XHCIController.barSize) byte BAR,"
@@ -2745,6 +2786,7 @@ private func main() {
     if usbCDROMDescriptor >= 0 {
         close(usbCDROMDescriptor)
     }
+    usbNetwork?.stop()
 
     hv_vm_destroy()
     munmap(ramPointer, Int(ramSize))
