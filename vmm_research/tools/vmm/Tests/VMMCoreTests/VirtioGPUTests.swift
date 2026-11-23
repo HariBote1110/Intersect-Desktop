@@ -346,7 +346,8 @@ struct VirtioGPUTests {
         _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
         _ = harness.sendControl(attachBacking(1, entries: [(harness.ram.address(0x9FF0), 8)]))
         _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
-        let response = harness.sendControl(transferToHost(1, rect(0, 1, 2, 1), offset: 0))
+        // Row 1 starts at byte 16, which the 8 byte backing does not reach.
+        let response = harness.sendControl(transferToHost(1, rect(0, 1, 2, 1), offset: 16))
         #expect(u32(response, 0) == Response.errorUnspecified)
     }
 

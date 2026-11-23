@@ -484,8 +484,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// `TRANSFER_TO_HOST_2D`: rectangle at offset 24, backing `offset` (u64) at 40,
-    /// `resource_id` at 48. Each row of the rectangle is read from the backing store
-    /// at `offset + row × stride + x × 4`.
+    /// `resource_id` at 48. `offset` is the byte position of the rectangle's first
+    /// pixel in the backing store (the driver computes `y × stride + x × 4`), and each
+    /// following row is read `stride` bytes further on.
     private func transferToHost(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 56 else { return Response.errorUnspecified }
         let area = readRect(request, at: 24)
@@ -500,7 +501,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         let backing = resource.backing
         for row in 0..<Int(area.height) {
             let line = Int(area.y) + row
-            let source = offset + UInt64(line * stride + Int(area.x) * 4)
+            // The offset already names the rectangle's origin, so only the rows that
+            // follow it are stepped by the stride.
+            let source = offset + UInt64(row * stride)
             guard let bytes = gather(backing, from: source, count: rowBytes) else {
                 return Response.errorUnspecified
             }
