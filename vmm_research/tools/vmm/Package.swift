@@ -8,12 +8,21 @@ let package = Package(
     targets: [
         // Pure Swift parts (no Hypervisor.framework), testable with `swift test`.
         .target(name: "VMMCore", path: "Sources/VMMCore"),
+        // libslirp (user-space NAT), found through pkg-config.
+        .systemLibrary(
+            name: "CSlirp",
+            path: "Sources/CSlirp",
+            pkgConfig: "slirp",
+            providers: [.brew(["libslirp"])]
+        ),
+        .target(name: "VMMNet", dependencies: ["CSlirp", "VMMCore"], path: "Sources/VMMNet"),
         .executableTarget(
             name: "vmm",
-            dependencies: ["VMMCore"],
+            dependencies: ["VMMCore", "VMMNet"],
             path: "Sources/vmm",
             linkerSettings: [.linkedFramework("Hypervisor")]
         ),
-        .testTarget(name: "VMMCoreTests", dependencies: ["VMMCore"], path: "Tests/VMMCoreTests")
+        .testTarget(name: "VMMCoreTests", dependencies: ["VMMCore"], path: "Tests/VMMCoreTests"),
+        .testTarget(name: "VMMNetTests", dependencies: ["VMMNet"], path: "Tests/VMMNetTests")
     ]
 )
