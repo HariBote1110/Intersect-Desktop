@@ -150,10 +150,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// its vendor and device IDs, so the subclass only tells the bus what the function is.
     public var pciClassCode: UInt32 { 0x03_80_00 }
 
-    /// The virtio device type (16) as the subsystem ID, the convention of modern
-    /// virtio-pci devices. Not checked against the specification text: that was not
-    /// available offline.
-    public var pciSubsystemID: UInt16 { 0x0010 }
+    // The subsystem ID is left at the transport's 0x1100: edk2 binds the GPU only with
+    // that value (a run with 0x0010 got no commands at all).
 
     public var queueCount: Int { 2 }
 
