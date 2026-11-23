@@ -414,6 +414,20 @@ struct USBNCMDescriptorTests {
         #expect(device.stringDescriptor(9, language: 0x0409) == nil)
     }
 
+    @Test("GET_DESCRIPTOR(STRING 0) answers the LANGID table, whatever the request's wIndex")
+    func languageTableOnTheWire() {
+        let device = device()
+        // USB 2.0 §9.6.7: string index 0 names no language, so the request's
+        // wIndex is 0, and the device must answer with its LANGID table. A
+        // device that answers only for a supported LANGID stalls here, and
+        // Windows' UsbNcm then never reads the iMACAddress string.
+        let answer = device.controlTransfer(
+            setup: USBSetup(requestType: 0x80, request: 0x06, value: 0x0300, index: 0, length: 255),
+            dataOut: [],
+            dataInCapacity: 255)
+        #expect(answer == .dataIn([0x04, 0x03, 0x09, 0x04]))
+    }
+
     @Test("The device reports the MAC addresses it was built with")
     func macAddresses() {
         let device = device()
