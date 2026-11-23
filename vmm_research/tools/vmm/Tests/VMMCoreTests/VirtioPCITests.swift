@@ -331,6 +331,27 @@ struct VirtioPCITests {
         #expect(device.barRead(bar: 0, offset: Harness.Common.queueEnable, size: 2) == 1)
     }
 
+    @Test("Queue addresses written as two 32 bit halves keep the high half")
+    func queueAddressWrittenInHalves() {
+        // edk2 and the Windows drivers write each 64 bit queue address as two 32 bit
+        // accesses. A ring above 4 GiB then needs the high half, which must not be
+        // dropped: the device would otherwise walk a truncated address.
+        let harness = Harness()
+        let device = harness.device
+
+        device.barWrite(bar: 0, offset: Harness.Common.queueSelect, size: 2, value: 0)
+        device.barWrite(bar: 0, offset: Harness.Common.queueDescriptor, size: 4, value: 0x3ecc_7000)
+        device.barWrite(bar: 0, offset: Harness.Common.queueDescriptor + 4, size: 4, value: 0x0000_0001)
+        device.barWrite(bar: 0, offset: Harness.Common.queueDriver, size: 4, value: 0x3ecc_8000)
+        device.barWrite(bar: 0, offset: Harness.Common.queueDriver + 4, size: 4, value: 0x0000_0001)
+        device.barWrite(bar: 0, offset: Harness.Common.queueDevice, size: 4, value: 0x3ecc_9000)
+        device.barWrite(bar: 0, offset: Harness.Common.queueDevice + 4, size: 4, value: 0x0000_0001)
+
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueDescriptor, size: 8) == 0x1_3ecc_7000)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueDriver, size: 8) == 0x1_3ecc_8000)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueDevice, size: 8) == 0x1_3ecc_9000)
+    }
+
     @Test("Unselected or out of range queue fields read as inert values")
     func queueSelectOutOfRange() {
         let harness = Harness()
