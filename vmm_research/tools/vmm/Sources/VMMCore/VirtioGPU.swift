@@ -125,6 +125,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     private let lock = NSLock()
     private var resources: [UInt32: Resource] = [:]
     private var scanout: Scanout?
+    /// Whether the current scanout has received a transfer to its resource since it
+    /// was set. Until then the scanout holds nothing the guest drew, so a frame of it
+    /// would be blank.
+    private var scanoutHasContent = false
     /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource.
     private var flushes = 0
     /// Commands seen, by type, since the device was last reset.
@@ -222,12 +226,21 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         defer { lock.unlock() }
         resources.removeAll()
         scanout = nil
+        scanoutHasContent = false
         flushes = 0
         commandCounts.removeAll()
         eventsRead = 0
     }
 
     // MARK: - Frame access
+
+    /// Whether the scanout has been given pixels by a transfer to its resource since
+    /// it was set. `snapshotRGBA()` answers with the scanout whether or not this holds.
+    public var hasScanoutContent: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return scanoutHasContent
+    }
 
     /// The area scanout 0 shows, as RGBA8 with the top row first. Alpha is always 255.
     ///
@@ -453,6 +466,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         guard scanoutID == 0 else { return Response.errorInvalidScanout }
         guard id != 0 else {
             scanout = nil
+            scanoutHasContent = false
             return Response.okNoData
         }
         guard let resource = resources[id] else { return Response.errorInvalidResource }
@@ -465,6 +479,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             width: Int(area.width),
             height: Int(area.height)
         )
+        scanoutHasContent = false
         return Response.okNoData
     }
 
@@ -511,6 +526,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             resource.pixels.replaceSubrange(destination..<(destination + rowBytes), with: bytes)
         }
         resources[id] = resource
+        if scanout?.resourceID == id {
+            scanoutHasContent = true
+        }
         return Response.okNoData
     }
 
