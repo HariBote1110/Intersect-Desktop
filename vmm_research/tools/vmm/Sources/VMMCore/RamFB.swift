@@ -215,40 +215,12 @@ public final class RamFB: @unchecked Sendable {
         guard let frame = snapshotRGBA() else {
             throw config == nil ? RamFBError.notConfigured : RamFBError.outsideGuestRAM
         }
-
-        guard
-            let provider = CGDataProvider(data: Data(frame.pixels) as CFData),
-            let colourSpace = CGColorSpace(name: CGColorSpace.sRGB),
-            let image = CGImage(
-                width: frame.width,
-                height: frame.height,
-                bitsPerComponent: 8,
-                bitsPerPixel: 32,
-                bytesPerRow: frame.width * 4,
-                space: colourSpace,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: false,
-                intent: .defaultIntent
-            )
-        else {
+        do {
+            try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: url)
+        } catch PNGFileError.unusableImage {
             throw RamFBError.unusableImage
-        }
-
-        guard
-            let destination = CGImageDestinationCreateWithURL(
-                url as CFURL,
-                UTType.png.identifier as CFString,
-                1,
-                nil
-            )
-        else {
-            throw RamFBError.cannotWrite(url)
-        }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else {
-            throw RamFBError.cannotWrite(url)
+        } catch PNGFileError.cannotWrite(let target) {
+            throw RamFBError.cannotWrite(target)
         }
     }
 

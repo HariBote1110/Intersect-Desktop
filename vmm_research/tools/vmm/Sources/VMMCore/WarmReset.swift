@@ -23,6 +23,8 @@ public enum WarmResetStep: CaseIterable, Sendable {
     case ramFB
     case pciHost
     case virtioBlock
+    /// The virtio-gpu 2D device (V4f): its resources and scanout are dropped.
+    case virtioGPU
     case nvme
     /// The xHCI controller, which also resets the USB devices attached to it.
     case xhci
@@ -56,6 +58,7 @@ public enum WarmReset {
         .ramFB,
         .pciHost,
         .virtioBlock,
+        .virtioGPU,
         .nvme,
         .xhci,
         .varsFlash,

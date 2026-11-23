@@ -28,7 +28,7 @@ struct WarmResetTests {
         let gic = steps.firstIndex(of: .gic)
         #expect(gic == 0)
         for step in [WarmResetStep.pl011, .rtc, .fwCfg, .ramFB, .pciHost,
-                     .virtioBlock, .nvme, .xhci, .deviceTree] {
+                     .virtioBlock, .virtioGPU, .nvme, .xhci, .deviceTree] {
             let index = steps.firstIndex(of: step)
             #expect(index != nil)
             #expect(gic! < index!, "\(step) must follow the GIC reset")
@@ -40,7 +40,7 @@ struct WarmResetTests {
         let steps = WarmReset.steps
         let flash = steps.firstIndex(of: .varsFlash)!
         for step in [WarmResetStep.pl011, .rtc, .fwCfg, .ramFB, .pciHost,
-                     .virtioBlock, .nvme, .xhci] {
+                     .virtioBlock, .virtioGPU, .nvme, .xhci] {
             #expect(steps.firstIndex(of: step)! < flash, "\(step) must precede the flash reset")
         }
     }

@@ -779,6 +779,9 @@ private struct Options {
     /// `--window`: show the guest display in a window on the main thread, with
     /// the keyboard and mouse passed to the guest (needs --firmware).
     var window = false
+    /// `--virtio-gpu [WxH]`: attach a virtio-gpu 2D device on PCI slot 4, with this
+    /// preferred size (default 1920x1080).
+    var virtioGPUSize: (width: UInt32, height: UInt32)?
 }
 
 private func printUsage() {
@@ -790,7 +793,7 @@ private func printUsage() {
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
               [--usb-cdrom <iso>] [--usb-input] [--usb-net] [--control-fifo <path>]
-              [--window] [--no-reboot]
+              [--window] [--virtio-gpu [<WxH>]] [--no-reboot]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -834,12 +837,28 @@ private func printUsage() {
       --window             show the guest display in a window (firmware mode); the
                            keyboard and mouse go to the guest when --usb-input is
                            given; closing the window, or Cmd+Q, stops the VMM
+      --virtio-gpu [<WxH>] attach a virtio-gpu 2D device on PCI slot 4 with this preferred
+                           display size (default 1920x1080, each side 1...16384); the
+                           screenshots then show its scanout instead of ramfb
       --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
                            print the ten busiest when the VMM stops
     """
     FileHandle.standardError.write(Data((text + "\n").utf8))
+}
+
+/// Parses `WxH` for `--virtio-gpu`. Each side is 1...16384 and the frame may take at
+/// most 256 MiB, the limit the device applies to one resource.
+private func parseVirtioGPUSize(_ text: String) -> (width: UInt32, height: UInt32)? {
+    let parts = text.split(separator: "x", omittingEmptySubsequences: false)
+    guard parts.count == 2,
+          let width = UInt32(parts[0]), let height = UInt32(parts[1]),
+          (1...16_384).contains(width), (1...16_384).contains(height),
+          UInt64(width) * UInt64(height) * 4 <= 256 << 20 else {
+        return nil
+    }
+    return (width: width, height: height)
 }
 
 private func parseOptions() -> Options {
@@ -908,6 +927,19 @@ private func parseOptions() -> Options {
             options.usbNet = true
         case "--window":
             options.window = true
+        case "--virtio-gpu":
+            var size: (width: UInt32, height: UInt32) = (1920, 1080)
+            if let next = arguments.first, !next.hasPrefix("--") {
+                arguments.removeFirst()
+                guard let parsed = parseVirtioGPUSize(next) else {
+                    FileHandle.standardError.write(Data(("ERROR: --virtio-gpu expects WxH with each side"
+                        + " 1...16384, got \(next)\n").utf8))
+                    printUsage()
+                    exit(2)
+                }
+                size = parsed
+            }
+            options.virtioGPUSize = size
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -1192,6 +1224,7 @@ private func openVariableStore(_ path: String) -> (store: VariableStore, content
 private final class ScreenshotRequest: @unchecked Sendable {
     private let lock = NSLock()
     private var ramfbValue: RamFB?
+    private var gpuValue: VirtioGPU?
     private var pathValue: URL?
     private var writtenCount = 0
 
@@ -1202,17 +1235,32 @@ private final class ScreenshotRequest: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The virtio-gpu whose scanout is shown while it has one. Without it, or while
+    /// no scanout is set, the frame is the ramfb one.
+    func attach(gpu: VirtioGPU?) {
+        lock.lock()
+        gpuValue = gpu
+        lock.unlock()
+    }
+
     /// Writes one frame. Returns a short line for the console, or nil when
     /// there was nothing to do.
     @discardableResult
     func writeFrame(reason: String) -> String? {
         lock.lock()
         let ramfb = ramfbValue
+        let gpu = gpuValue
         let path = pathValue
         lock.unlock()
-        guard let ramfb, let path else { return nil }
+        guard let path else { return nil }
         do {
-            try ramfb.writePNG(to: path)
+            if let frame = gpu?.snapshotRGBA() {
+                try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: path)
+            } else if let ramfb {
+                try ramfb.writePNG(to: path)
+            } else {
+                return nil
+            }
             lock.lock()
             writtenCount += 1
             let number = writtenCount
@@ -1381,6 +1429,9 @@ private struct Devices: @unchecked Sendable {
     let ramFB: RamFB?
     let virtioPCI: VirtioPCIDevice?
     let nvme: NVMeController?
+    /// V4f. The virtio-gpu transport, so that a warm reset can return it to
+    /// deviceStatus 0 (the backend is reset with it).
+    let virtioGPUPCI: VirtioPCIDevice?
 }
 
 // MARK: - Register helpers
@@ -1768,6 +1819,9 @@ private func performWarmReset(devices: Devices, images: BootImages) {
 
         case .virtioBlock:
             devices.virtioPCI?.reset()
+
+        case .virtioGPU:
+            devices.virtioGPUPCI?.reset()
 
         case .nvme:
             devices.nvme?.reset()
@@ -2602,13 +2656,31 @@ private func main(options: Options) {
         }
     }
 
+    // -- 7b. virtio-gpu (V4f): a 2D display on PCI slot 4 -----------------
+    var virtioGPUBackend: VirtioGPU?
+    var virtioGPUPCIDevice: VirtioPCIDevice?
+    if let size = options.virtioGPUSize {
+        let backend = VirtioGPU(width: size.width, height: size.height, memory: memory)
+        let device = VirtioPCIDevice(backend: backend, memory: memory)
+        pciBridge.attach(device, slot: 4)
+        virtioGPUBackend = backend
+        virtioGPUPCIDevice = device
+        screenshot.attach(gpu: backend)
+        // Slot 4 shares the swizzle of slot 0, so pin A lands on SPI 3 (INTID 35), the
+        // same line the ACPI _PRT and the device tree name for it.
+        let spi = pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 4, pin: 1)
+        print("[v2] virtio-gpu: slot 4, preferred \(size.width)x\(size.height),"
+              + " INTx pin A -> SPI \(spi) (INTID \(32 + spi))")
+    }
+
     let devices = Devices(pl011: pl011, pci: pciBridge, blockBackend: blockBackend,
                           diskDescriptor: diskDescriptor, flash: flash,
                           variableStore: variableStore, rtc: rtc, fwCfg: fwCfg, memory: memory,
                           firmwareMode: firmwareMode,
                           usbController: usbController, usbKeyboard: usbKeyboard,
                           usbTablet: usbTablet,
-                          ramFB: ramFB, virtioPCI: virtioPCIDevice, nvme: nvmeController)
+                          ramFB: ramFB, virtioPCI: virtioPCIDevice, nvme: nvmeController,
+                          virtioGPUPCI: virtioGPUPCIDevice)
 
     // -- 8. Threads -------------------------------------------------------
     makeTerminalRaw()
@@ -2831,6 +2903,9 @@ private func main(options: Options) {
 
     if let summary = screenshot.summary() {
         print("[v2] screenshot: \(summary)")
+    }
+    if let virtioGPUBackend {
+        print("[v2] \(virtioGPUBackend.summary())")
     }
     if let varsFlashMapping {
         print("[v2] vars flash mapping: \(varsFlashMapping.summary())")
