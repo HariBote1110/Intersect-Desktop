@@ -300,6 +300,12 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        // The window keeps the size it was given: no state restoration from an
+        // earlier run and no frame autosave, and it never shrinks below 320 by 240.
+        window.isRestorable = false
+        window.setFrameAutosaveName("")
+        window.contentMinSize = NSSize(width: 320, height: 240)
+        UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
         window.acceptsMouseMovedEvents = true
         window.title = windowTitle(width: width, height: height)
 
@@ -312,11 +318,20 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
         window.delegate = controller
         window.contentView = view
         installMenu(target: controller)
-        window.center()
         window.makeFirstResponder(view)
         window.makeKeyAndOrderFront(nil)
+        // Set the size again once the window is on screen, then centre it, so
+        // that no later layout pass can keep a size from before it was shown.
+        window.setContentSize(contentSize)
+        window.center()
         view.refreshFrame()
         view.start()
+        print("[ui] window frame after open \(window.frame)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            MainActor.assumeIsolated {
+                print("[ui] window frame 1 s after open \(window.frame)")
+            }
+        }
     }
 
     /// A minimal menu: Quit (Cmd+Q) asks the VMM to stop, and Close (Cmd+W)
