@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [v4f-virtio-gpu.md](v4f-virtio-gpu.md) — V4f 結果: virtio-gpu・MSI-X・4 GiB 超の queue アドレスを実装。viogpudo は入るが、OS の present が約 60 秒に 1 回になり画面が固まる。VMM 側の仮説 7 件を棄却、ドライバー側の既知の問題の可能性。当面は ramfb
 - [v4f-idle-cpu.md](v4f-idle-cpu.md) — V4f 結果: 暇なときのホストの CPU は、ゲストの NCM での取得（約 2.3 GB、4〜56 MB/s）の負荷だった。VMM の欠陥は見つからず、取得の後のアイドルは約 7 %（release）。WFI の exit が 0 なのは HVF が内部で眠らせるため（未確認）。
 - [v4f-perf.md](v4f-perf.md) — V4f 結果: Windows デスクトップの性能の下見。起動 約 26 s、操作の体感は使える範囲。暇なときに 4 vCPU が 1.3〜2.3 コアを回し、wfi/wfe と vtimer の exit が 0、data abort が毎秒約 2,000
 - [v4f-net-display.md](v4f-net-display.md) — V4f 結果: Windows のネットワークが通った（LANGID の STALL、NCM のデータ IF の protocol 00h→01h、libslirp の設定の版 4 での NULL 呼び出しを直し、DHCP・ping・DNS・HTTP 200）。画面は edk2 の PlatformConfig で 1024×768 まで、それ以上は ramfb の一覧に無い
