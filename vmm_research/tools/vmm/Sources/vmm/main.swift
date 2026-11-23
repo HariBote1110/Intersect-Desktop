@@ -768,6 +768,9 @@ private struct Options {
     var usbCDROMPath: String?
     /// `--usb-input`: attach a USB keyboard and an absolute pointer tablet.
     var usbInput = false
+    /// `--control-fifo <path>`: a FIFO that takes one control command per line
+    /// (key combinations, typed text, pointer moves and clicks). Needs `--usb-input`.
+    var controlFIFOPath: String?
     /// `--state-dump-dir <dir>`: where SIGUSR2 writes the vCPU state dumps.
     var stateDumpDirectory: String?
 }
@@ -780,7 +783,7 @@ private func printUsage() {
            v2 --firmware <code.fd> --vars <file> [--memory-mib <n>] [--no-acpi]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
-              [--usb-cdrom <iso>] [--usb-input] [--no-reboot]
+              [--usb-cdrom <iso>] [--usb-input] [--control-fifo <path>] [--no-reboot]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -813,6 +816,11 @@ private func printUsage() {
       --usb-input          attach a USB boot keyboard and an absolute pointer
                            tablet to the same xHCI controller (terminal input
                            feeds the keyboard)
+      --control-fifo <path>
+                           read control commands from this FIFO, created with mkfifo
+                           when missing, one per line: key <combo> (e.g. alt+tab,
+                           ctrl+alt+delete), type <text>, move <x> <y>, click [left|right]
+                           [<x> <y>], dblclick [<x> <y>], hold <ms>; needs --usb-input
       --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
@@ -881,6 +889,8 @@ private func parseOptions() -> Options {
             options.usbCDROMPath = value()
         case "--usb-input":
             options.usbInput = true
+        case "--control-fifo":
+            options.controlFIFOPath = value()
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -2584,6 +2594,21 @@ private func main() {
     let stdinThreadID = startThread {
         readStandardInput(pl011: pl011, keyboard: devices.usbKeyboard)
     }
+    // `--control-fifo` needs the USB devices, so it only starts with `--usb-input`.
+    var controlThreadID: pthread_t?
+    if let path = options.controlFIFOPath {
+        if let keyboard = devices.usbKeyboard, let tablet = devices.usbTablet {
+            let descriptor = openControlFIFO(path: path)
+            let ramFB = devices.ramFB
+            controlThreadID = startThread {
+                readControlFIFO(descriptor: descriptor, keyboard: keyboard,
+                                tablet: tablet, ramFB: ramFB)
+            }
+            print("[ctl] control FIFO \(path)")
+        } else {
+            print("[ctl] --control-fifo needs --usb-input; ignored")
+        }
+    }
 
     // -- 9. Orchestrate ----------------------------------------------------
     //
@@ -2703,6 +2728,9 @@ private func main() {
         pthread_join(thread, nil)
     }
     pthread_join(stdinThreadID, nil)
+    if let controlThreadID {
+        pthread_join(controlThreadID, nil)
+    }
 
     // The last frame is written once the vCPUs have stopped, while guest RAM
     // is still mapped: the frame buffer lives in guest RAM, so this has to
@@ -2888,6 +2916,152 @@ private func pressOnKeyboard(_ key: USBKeymap.Key, keyboard: USBKeyboard) {
         }
     }
     usleep(20_000)
+}
+
+// MARK: - Control FIFO
+
+/// Opens `--control-fifo`, creating the FIFO with mkfifo when it is missing. It
+/// is opened O_RDWR, so a writer closing its end never makes the reader see
+/// end-of-file.
+private func openControlFIFO(path: String) -> Int32 {
+    var status = stat()
+    if stat(path, &status) == 0 {
+        guard (status.st_mode & S_IFMT) == S_IFIFO else {
+            fail("--control-fifo \(path) exists and is not a FIFO")
+        }
+    } else if mkfifo(path, 0o600) != 0 {
+        fail("cannot create control FIFO \(path): errno \(errno)")
+    }
+    let descriptor = open(path, O_RDWR)
+    guard descriptor >= 0 else {
+        fail("cannot open control FIFO \(path): errno \(errno)")
+    }
+    return descriptor
+}
+
+/// Reads control commands from the FIFO, one per line, until the VMM stops.
+///
+/// Like the stdin thread, it calls the keyboard and the tablet directly: both
+/// take their own locks, so no lock is held here across a command.
+private func readControlFIFO(descriptor: Int32, keyboard: USBKeyboard,
+                             tablet: USBTablet, ramFB: RamFB?) {
+    defer { close(descriptor) }
+    var buffer = [UInt8](repeating: 0, count: 256)
+    var pending: [UInt8] = []
+    /// The last pointer position sent, so a click without coordinates lands
+    /// where the pointer already is.
+    var pointer: (x: UInt16, y: UInt16) = (0, 0)
+    readLoop: while !control.shouldExit && signalReceived == 0 {
+        var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&pollDescriptor, 1, 100)
+        if ready < 0 {
+            if errno == EINTR { continue }
+            break readLoop
+        }
+        if ready == 0 { continue }
+
+        let count = read(descriptor, &buffer, buffer.count)
+        if count <= 0 { break readLoop }
+        pending.append(contentsOf: buffer[0..<count])
+        while let newline = pending.firstIndex(of: 0x0A) {
+            var line = String(decoding: pending[..<newline], as: UTF8.self)
+            pending.removeFirst(newline + 1)
+            if line.hasSuffix("\r") { line.removeLast() }
+            runControlLine(line, pointer: &pointer, keyboard: keyboard,
+                           tablet: tablet, ramFB: ramFB)
+            if control.shouldExit || signalReceived != 0 { break readLoop }
+        }
+    }
+}
+
+/// Runs one line of the control FIFO. Blank lines and comments are skipped; a
+/// malformed line prints `[ctl] ignored` and never stops the VMM.
+private func runControlLine(_ line: String, pointer: inout (x: UInt16, y: UInt16),
+                            keyboard: USBKeyboard, tablet: USBTablet, ramFB: RamFB?) {
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    if trimmed.isEmpty || trimmed.hasPrefix("#") { return }
+    guard let command = ControlCommand.parse(line) else {
+        print("[ctl] ignored: \(line)")
+        return
+    }
+    switch command {
+    case let .key(modifiers, usage):
+        // Each step is held for about 20 ms, so the guest collects every report.
+        for stroke in ControlCommand.keyStrokes(modifiers: modifiers, usage: usage) {
+            if stroke.down {
+                keyboard.keyDown(usage: stroke.usage)
+            } else {
+                keyboard.keyUp(usage: stroke.usage)
+            }
+            usleep(20_000)
+        }
+
+    case let .hold(milliseconds):
+        holdControl(milliseconds: milliseconds)
+
+    case let .type(text):
+        // Every byte must have a key, or nothing is typed at all.
+        let keys = text.utf8.map { USBKeymap.key(for: $0) }
+        guard keys.allSatisfy({ $0 != nil }) else {
+            print("[ctl] ignored: \(line)")
+            return
+        }
+        for key in keys.compactMap({ $0 }) {
+            pressOnKeyboard(key, keyboard: keyboard)
+        }
+
+    case let .move(position):
+        pointer = movePointer(to: position, tablet: tablet, ramFB: ramFB)
+
+    case let .click(button, position):
+        if let position {
+            pointer = movePointer(to: position, tablet: tablet, ramFB: ramFB)
+        }
+        clickPointer(button, at: pointer, tablet: tablet)
+
+    case let .doubleClick(position):
+        if let position {
+            pointer = movePointer(to: position, tablet: tablet, ramFB: ramFB)
+        }
+        clickPointer(.left, at: pointer, tablet: tablet)
+        usleep(50_000)
+        clickPointer(.left, at: pointer, tablet: tablet)
+    }
+}
+
+/// Waits `milliseconds`, in steps, so that a stop request is seen during a long
+/// hold.
+private func holdControl(milliseconds: Int) {
+    var remaining = milliseconds
+    while remaining > 0 && !control.shouldExit && signalReceived == 0 {
+        let step = min(remaining, 100)
+        usleep(useconds_t(step * 1000))
+        remaining -= step
+    }
+}
+
+/// Moves the tablet pointer to a frame pixel. The frame is the ramfb one, or
+/// 1024 by 768 when no frame is configured yet.
+private func movePointer(to position: PointerPosition, tablet: USBTablet,
+                         ramFB: RamFB?) -> (x: UInt16, y: UInt16) {
+    var width = ControlCommand.defaultFrameWidth
+    var height = ControlCommand.defaultFrameHeight
+    if let config = ramFB?.config {
+        width = Int(config.width)
+        height = Int(config.height)
+    }
+    let (x, y) = ControlCommand.scaled(x: position.x, y: position.y,
+                                       width: width, height: height)
+    tablet.pointerMove(x: x, y: y, buttons: 0, wheel: 0)
+    return (x, y)
+}
+
+/// Presses and releases one button at the pointer's position, about 30 ms apart.
+private func clickPointer(_ button: PointerButton, at pointer: (x: UInt16, y: UInt16),
+                          tablet: USBTablet) {
+    tablet.pointerMove(x: pointer.x, y: pointer.y, buttons: button.mask, wheel: 0)
+    usleep(30_000)
+    tablet.pointerMove(x: pointer.x, y: pointer.y, buttons: 0, wheel: 0)
 }
 
 // MARK: - vCPU thread
