@@ -380,13 +380,13 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         case Common.queueEnable:
             setQueueEnabledLocked(UInt16(truncatingIfNeeded: value) != 0)
 
-        case Common.queueDescriptor:
+        case Common.queueDescriptor..<(Common.queueDescriptor + 8):
             writeQueueAddressLocked(field: .descriptor, offset: offset, size: size, value: value)
 
-        case Common.queueDriver:
+        case Common.queueDriver..<(Common.queueDriver + 8):
             writeQueueAddressLocked(field: .driver, offset: offset, size: size, value: value)
 
-        case Common.queueDevice:
+        case Common.queueDevice..<(Common.queueDevice + 8):
             writeQueueAddressLocked(field: .device, offset: offset, size: size, value: value)
 
         default:
