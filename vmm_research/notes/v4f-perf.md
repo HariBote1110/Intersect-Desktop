@@ -34,6 +34,9 @@ Windows 11 arm64 のデスクトップが「まともに使える」速さか、
 - **一番の問題は暇なときの CPU。** 4 vCPU が 1.3〜2.3 コアを回し続ける。wfi/wfe と vtimer の exit が全期間で 0 で、vCPU が一度も眠っていない。data abort は毎秒約 2,000。
 - release の方が暇な CPU が高い。
 
+## 追記（H9）
+- 暇なときの CPU の高さは、ゲストが USB NCM 越しに約 2.3 GB を取得していた負荷だった（v4f-idle-cpu.md）。取得の後は release で約 7 %、`--usb-net` なしで約 0.7 %。WFI は HVF の中で眠るため exit に出ない。上の「一番の問題」は VMM の欠陥ではない。
+
 ## 次の一手
 - 暇なときの CPU の原因を調べる（WFI の exit が来ない理由、毎秒 2,000 の data abort の宛先）。
 - 単独の Win キー、外への接続の失敗は小さい課題として残す。
