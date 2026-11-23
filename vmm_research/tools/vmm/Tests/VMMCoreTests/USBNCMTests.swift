@@ -1035,10 +1035,13 @@ struct USBNCMBulkInTests {
     @Test("Queueing a frame announces data-ready")
     func dataReadyCallback() {
         let device = device()
-        let counter = LockedCounter()
-        device.setDataReady { _ in counter.increment() }
+        let counter = NCMThreadRecorder()
+        device.notificationExecutor = { body in announcementQueue.async(execute: body) }
+        device.setDataReady { _ in counter.record() }
         device.receive(frame: frame(0xA1))
-        #expect(counter.value == 1)
+        // The announcement leaves the caller's thread, so it is awaited.
+        #expect(counter.waitForCount(1))
+        #expect(counter.count == 1)
     }
 
     @Test("A large batch is split so that no NTB exceeds dwNtbInMaxSize")
@@ -1182,12 +1185,14 @@ struct USBNCMBulkInTests {
     @Test("Switching to alternate 1 two frames deep re-arms the queue without losing a frame")
     func alternateToggleRearmsQueue() throws {
         let device = device()
-        let counter = LockedCounter()
-        device.setDataReady { _ in counter.increment() }
+        let counter = NCMThreadRecorder()
+        device.notificationExecutor = { body in announcementQueue.async(execute: body) }
+        device.setDataReady { _ in counter.record() }
 
         device.receive(frame: frame(0xBA))
         _ = setDataInterface(device, alternate: 1)
-        #expect(counter.value >= 2)   // once on receive, once on the re-arm
+        // Once on receive, once on the re-arm; both leave the caller's thread.
+        #expect(counter.waitForCount(2))
 
         guard case .data(let bytes) = device.endpointIn(address: bulkIn) else {
             Issue.record("expected the queued frame")
@@ -1267,25 +1272,11 @@ struct USBNCMAlternateSettingTests {
     }
 }
 
-/// A tiny thread-safe counter for the data-ready callback.
-private final class LockedCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-
-    func increment() {
-        lock.lock()
-        count += 1
-        lock.unlock()
-    }
-
-    var value: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return count
-    }
-}
-
 // MARK: - Data-ready announcements
+
+/// Runs the announcements of the tests that wait for them. A queue of its own,
+/// because blocking tests can exhaust the global pool in the same process.
+private let announcementQueue = DispatchQueue(label: "vmm.tests.usb-ncm.announcements")
 
 /// Records each data-ready announcement and the thread it ran on.
 private final class NCMThreadRecorder: @unchecked Sendable {
@@ -1357,7 +1348,7 @@ struct USBNCMAnnouncementTests {
     func receiveAnnouncesOffThread() {
         let device = device()
         let recorder = NCMThreadRecorder()
-        device.notificationExecutor = { body in DispatchQueue.global().async(execute: body) }
+        device.notificationExecutor = { body in announcementQueue.async(execute: body) }
         device.setDataReady { _ in recorder.record() }
         defer { device.setDataReady(nil) }
 
@@ -1374,7 +1365,7 @@ struct USBNCMAnnouncementTests {
         // transfer has returned.
         let device = device()
         let recorder = NCMThreadRecorder()
-        device.notificationExecutor = { body in DispatchQueue.global().async(execute: body) }
+        device.notificationExecutor = { body in announcementQueue.async(execute: body) }
         device.setDataReady { _ in recorder.record() }
         defer { device.setDataReady(nil) }
 

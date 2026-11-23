@@ -194,6 +194,26 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
     private let lock = NSLock()
     private var dataReady: (@Sendable (USBDevice) -> Void)?
 
+    /// Bumped by every `reset()`. An announcement remembers the generation it
+    /// was made in; one that reaches its executor after a reset names data the
+    /// reset has already discarded, so it is dropped instead of polling the
+    /// controller for it (the rule USBMassStorageBOT follows).
+    private var generation: UInt64 = 0
+
+    /// Where an announcement is run.
+    ///
+    /// The contract matches `USBMassStorageBOT.notificationExecutor`: run
+    /// `body` asynchronously, never synchronously on the caller's thread.
+    /// `endpointOut` and the alternate-setting switch run under the
+    /// controller's lock, so an inline call would re-enter `pollDevice` and
+    /// deadlock. The VMM's executor takes `dataAbortLock` before running it,
+    /// so a poll can never touch the controller while a warm reset is putting
+    /// it back. It is a plain `var`: set it before the device is attached,
+    /// when nothing can be announcing yet.
+    public var notificationExecutor: @Sendable (@escaping @Sendable () -> Void) -> Void = { body in
+        DispatchQueue.global().async(execute: body)
+    }
+
     /// Alternate setting of the data interface: 0 = idle, 1 = data path open.
     private var altSetting: UInt8 = 0
     /// Pending interrupt-IN notifications, oldest first.
@@ -542,7 +562,7 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
     /// of §3.1: the sequence number restarts and every pending frame and
     /// notification is discarded.
     private func selectDataAlternate(_ alternate: UInt8) {
-        var callback: (@Sendable (USBDevice) -> Void)?
+        var shouldAnnounce = false
 
         lock.lock()
         // Re-selecting alternate 1 is a no-op, but alternate 0 always counts as
@@ -559,14 +579,14 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         if alternate == 1 {
             notifications = [Self.networkConnectionNotification(index: UInt16(Interface.communication)),
                              Self.connectionSpeedNotification(index: UInt16(Interface.communication))]
-            if !receiveQueue.isEmpty { callback = dataReady }
+            if !receiveQueue.isEmpty { shouldAnnounce = true }
         } else {
             notifications = []
             receiveQueue = []
         }
         lock.unlock()
 
-        callback?(self)
+        if shouldAnnounce { announceDataReady() }
     }
 
     // MARK: - Bulk OUT: guest to host
@@ -755,7 +775,7 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
     /// host's I/O thread. The queue keeps at most 256 frames and discards the
     /// oldest, which is what a drop-tail NIC does.
     public func receive(frame: [UInt8]) {
-        var callback: (@Sendable (USBDevice) -> Void)?
+        var shouldAnnounce = false
 
         lock.lock()
         let wasEmpty = receiveQueue.isEmpty
@@ -765,11 +785,12 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
             receiveQueue.removeFirst(excess)
             droppedFrameCount += excess
         }
-        if wasEmpty { callback = dataReady }
+        if wasEmpty { shouldAnnounce = true }
         lock.unlock()
 
-        // Outside the lock, so the controller may poll the device immediately.
-        callback?(self)
+        // Outside the lock: the announcement runs on the executor's thread,
+        // so the controller may poll the device without a lock re-entry.
+        if shouldAnnounce { announceDataReady() }
     }
 
     public func endpointIn(address: UInt8) -> USBInResult {
@@ -898,6 +919,7 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         sequence = 0
         inputSize = UInt32(Length.maximumNTB)
         filterValue = 0
+        generation &+= 1
         lock.unlock()
     }
 
@@ -905,6 +927,30 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         lock.lock()
         dataReady = callback
         lock.unlock()
+    }
+
+    /// Announce freshly queued guest-bound data. The controller installs one
+    /// shared closure that re-polls the device; the announcement always leaves
+    /// the caller's thread through `notificationExecutor`, because callers
+    /// such as `endpointOut` run under the controller's lock and an inline
+    /// call would re-enter `pollDevice` and deadlock.
+    ///
+    /// The generation is captured when the announcement is made and checked
+    /// again when it runs, so an announcement that a reset overtook is dropped.
+    private func announceDataReady() {
+        lock.lock()
+        let callback = dataReady
+        let announced = generation
+        lock.unlock()
+        guard let callback else { return }
+        notificationExecutor { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = self.generation
+            self.lock.unlock()
+            guard current == announced else { return }
+            callback(self)
+        }
     }
 
     // MARK: - Helpers
