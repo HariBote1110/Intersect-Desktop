@@ -1,5 +1,0 @@
-module CSlirp [system] {
-    header "CSlirp.h"
-    link "slirp"
-    export *
-}
