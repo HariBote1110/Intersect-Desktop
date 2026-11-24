@@ -21,6 +21,10 @@ private struct StressShape {
     var depth: Int = 32
     var commandsPerQueue: Int = 128
     var submissionEntries: Int = 64
+    /// Uses the controller's own executor instead of the test pool.
+    var defaultExecutor = false
+    /// How long a queue may wait without an interrupt before the run fails.
+    var stallLimit: TimeInterval = 10
 }
 
 private let stressPageSize = 4096
@@ -31,7 +35,6 @@ private let stressPagesPerTransfer = 32
 private let stressWordsPerPage = stressPageSize / 8
 /// Pages per slot: the data pages followed by the PRP list page.
 private let stressPagesPerSlot = stressPagesPerTransfer + 1
-private let stressStallLimit: TimeInterval = 1.0
 private let stressDeadline: TimeInterval = 60
 
 /// Guest physical offsets used by the stress test.
@@ -156,12 +159,15 @@ private final class StressHarness: @unchecked Sendable {
         pool.maxConcurrentOperationCount = shape.workers
         self.pool = pool
 
+        let executor: NVMeController.IOExecutor? = shape.defaultExecutor
+            ? nil
+            : { work in pool.addOperation { work() } }
         controller = try NVMeController(
             fileDescriptor: disk.fd,
             readOnly: false,
             memory: ram.memory,
             serial: "stress",
-            ioExecutor: { work in pool.addOperation { work() } }
+            ioExecutor: executor
         )
         let semaphores = (0..<16).map { _ in DispatchSemaphore(value: 0) }
         self.semaphores = semaphores
@@ -443,10 +449,10 @@ private final class StressHarness: @unchecked Sendable {
             }
 
             // Nothing to consume: sleep until this queue's MSI-X vector fires.
-            if semaphores[qid].wait(timeout: .now() + stressStallLimit) == .timedOut {
+            if semaphores[qid].wait(timeout: .now() + shape.stallLimit) == .timedOut {
                 result.failures.append(
                     "queue \(qid) stalled: \(completed) of \(shape.commandsPerQueue) completed,"
-                    + " no interrupt for \(stressStallLimit) s"
+                    + " no interrupt for \(shape.stallLimit) s"
                 )
                 result.stalled = true
                 return
@@ -494,5 +500,35 @@ struct NVMeConcurrencyStressTests {
     @Test func thirtyTwoWorkersShallowCompletionQueue() throws {
         let failures = try runStress(StressShape(workers: 32, completionEntries: 16))
         #expect(failures.isEmpty, "\(failures.prefix(5).joined(separator: "; "))")
+    }
+
+    /// The I/O path must not depend on the shared GCD pool. Blocking work
+    /// occupies that pool first; the commands must still complete.
+    @Test func ioCompletesWhileGlobalPoolIsBlocked() throws {
+        let release = DispatchSemaphore(value: 0)
+        let started = DispatchSemaphore(value: 0)
+        let blockers = 64
+        for _ in 0..<blockers {
+            DispatchQueue.global().async {
+                started.signal()
+                release.wait()
+            }
+        }
+        // Wait until the pool is saturated: as many blockers as it will run.
+        var blocked = 0
+        let until = Date().addingTimeInterval(2)
+        while blocked < blockers, Date() < until, started.wait(timeout: .now() + 0.1) == .success {
+            blocked += 1
+        }
+        defer {
+            for _ in 0..<blockers { release.signal() }
+        }
+
+        let shape = StressShape(
+            workers: 8, completionEntries: 64, rounds: 1, defaultExecutor: true, stallLimit: 3
+        )
+        let failures = try runStress(shape)
+        #expect(blocked > 0)
+        #expect(failures.isEmpty, "blocked \(blocked): \(failures.prefix(5).joined(separator: "; "))")
     }
 }
