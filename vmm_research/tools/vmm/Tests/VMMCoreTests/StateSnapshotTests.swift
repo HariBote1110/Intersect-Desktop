@@ -76,11 +76,15 @@ import Testing
     let round = StateSnapshotRound(vcpuCount: 1)
     let generation = round.request(park: true)
     let returned = Atomic(false)
+    // A dedicated thread, like a vCPU thread: the GCD pool may be saturated by
+    // other tests running in parallel.
     let workers = DispatchGroup()
-    DispatchQueue.global().async(group: workers) {
+    workers.enter()
+    Thread {
         round.report(index: 0, generation: generation, text: "vcpu 0\n")
         returned.store(true, ordering: .releasing)
-    }
+        workers.leave()
+    }.start()
 
     // The reporting thread must still be parked after the wait has arrived.
     #expect(round.wait(timeout: 2) == [0: "vcpu 0\n"])

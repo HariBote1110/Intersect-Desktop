@@ -130,14 +130,16 @@ private struct ReentryHarness {
     func writeMessageControlOnThread(slot: Int, value: UInt16) -> Bool {
         let finished = DispatchSemaphore(value: 0)
         let bridge = self.bridge
-        DispatchQueue.global().async {
+        // A dedicated thread, like a vCPU thread: the GCD pool may be saturated by
+        // other tests running in parallel.
+        Thread {
             _ = bridge.mmioWrite(
                 address: Self.configAddress(slot: slot, register: 0x42),
                 size: 2,
                 value: UInt64(value)
             )
             finished.signal()
-        }
+        }.start()
         return finished.wait(timeout: .now() + 2) == .success
     }
 }
