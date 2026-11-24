@@ -28,6 +28,9 @@
         "qwen-3.8-27b": {
           "name": "Qwen 3.8 27B (standard, tools)"
         },
+        "qwen-3.8-flash-next": {
+          "name": "Qwen 3.8 Flash Next (premium, tools)"
+        },
         "gemma-4-26b": {
           "name": "Gemma 4 26B (slow, careful, tools)"
         }
