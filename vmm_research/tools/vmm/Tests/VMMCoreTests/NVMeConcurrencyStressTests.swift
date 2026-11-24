@@ -486,6 +486,9 @@ private func runStress(_ shape: StressShape) throws -> [String] {
     return failures
 }
 
+/// The runs are timing sensitive (a queue must see an interrupt within the
+/// stall limit), so they never share the machine with each other.
+@Suite(.serialized)
 struct NVMeConcurrencyStressTests {
     @Test func eightWorkersDeepCompletionQueue() throws {
         let failures = try runStress(StressShape(workers: 8, completionEntries: 64))
