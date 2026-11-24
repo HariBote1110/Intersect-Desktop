@@ -35,7 +35,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private static let maximumQueueEntries = 256
     private static let maximumIOQueues = 15
     private static let msixVectorCount = 16
-    private static let maximumDataTransfer: UInt64 = 128 * 1024
+    private static let maximumDataTransfer: UInt64 = 512 * 1024
     /// Vectors accepted by one `preadv` or `pwritev` call (IOV_MAX on Darwin).
     private static let maximumIOVectors = 1024
     /// Zero bytes for Write Zeroes, one largest command long.
@@ -1178,7 +1178,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     }
 
     /// Writes `length` zero bytes at `offset` in the backing file. The largest
-    /// command is 128 KiB, so one `pwrite` of the zero block covers it.
+    /// command is 512 KiB, so one `pwrite` of the zero block covers it.
     private func fillZeroes(at offset: Int64, length: Int) -> Bool {
         let block = NVMeController.zeroBlock
         let chunkSize = block.count
@@ -1541,7 +1541,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         padWithSpaces(&bytes, at: 0x04, length: 20)
         padWithSpaces(&bytes, at: 0x18, length: 40)
         padWithSpaces(&bytes, at: 0x40, length: 8)
-        bytes[0x4D] = 5                                      // MDTS: 128 KiB
+        bytes[0x4D] = 7                                      // MDTS: 512 KiB
         store32(&bytes, at: 0x50, 0x0001_0400)               // VER
         bytes[0x200] = 0x66                                  // SQES: 64 bytes
         bytes[0x201] = 0x44                                  // CQES: 16 bytes
