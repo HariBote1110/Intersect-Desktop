@@ -23,6 +23,9 @@ let package = Package(
             linkerSettings: [.linkedFramework("Hypervisor")]
         ),
         .testTarget(name: "VMMCoreTests", dependencies: ["VMMCore"], path: "Tests/VMMCoreTests"),
-        .testTarget(name: "VMMNetTests", dependencies: ["VMMNet"], path: "Tests/VMMNetTests")
+        .testTarget(name: "VMMNetTests", dependencies: ["VMMNet"], path: "Tests/VMMNetTests"),
+        // User-mode NAT written in Swift, replacing libslirp (no external dependency).
+        .target(name: "SecantNAT", path: "Sources/SecantNAT"),
+        .testTarget(name: "SecantNATTests", dependencies: ["SecantNAT"], path: "Tests/SecantNATTests")
     ]
 )
