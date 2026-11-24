@@ -782,6 +782,9 @@ private struct Options {
     /// `--virtio-gpu [WxH]`: attach a virtio-gpu 2D device on PCI slot 4, with this
     /// preferred size (default 1920x1080).
     var virtioGPUSize: (width: UInt32, height: UInt32)?
+    /// `--clipboard`: a virtio console on PCI slot 6 whose port shares the text
+    /// clipboard with a guest agent. `VMM_CLIPBOARD_PASTEBOARD` names the pasteboard.
+    var clipboard = false
 }
 
 private func printUsage() {
@@ -793,7 +796,7 @@ private func printUsage() {
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
               [--usb-cdrom <iso>] [--usb-input] [--usb-net] [--control-fifo <path>]
-              [--window] [--virtio-gpu [<WxH>]] [--no-reboot]
+              [--window] [--virtio-gpu [<WxH>]] [--clipboard] [--no-reboot]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -840,6 +843,10 @@ private func printUsage() {
       --virtio-gpu [<WxH>] attach a virtio-gpu 2D device on PCI slot 4 with this preferred
                            display size (default 1920x1080, each side 1...16384); the
                            screenshots then show its scanout instead of ramfb
+      --clipboard          share the text clipboard with a guest agent through a virtio
+                           console on PCI slot 6 (port org.secant.clipboard); the
+                           VMM_CLIPBOARD_PASTEBOARD environment variable names a
+                           private pasteboard instead of the general one
       --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
@@ -940,6 +947,8 @@ private func parseOptions() -> Options {
                 size = parsed
             }
             options.virtioGPUSize = size
+        case "--clipboard":
+            options.clipboard = true
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -1432,6 +1441,8 @@ private struct Devices: @unchecked Sendable {
     /// V4f. The virtio-gpu transport, so that a warm reset can return it to
     /// deviceStatus 0 (the backend is reset with it).
     let virtioGPUPCI: VirtioPCIDevice?
+    /// V4f. The virtio console transport that carries the clipboard.
+    let virtioConsolePCI: VirtioPCIDevice?
 }
 
 // MARK: - Register helpers
@@ -1822,6 +1833,9 @@ private func performWarmReset(devices: Devices, images: BootImages) {
 
         case .virtioGPU:
             devices.virtioGPUPCI?.reset()
+
+        case .virtioConsole:
+            devices.virtioConsolePCI?.reset()
 
         case .nvme:
             devices.nvme?.reset()
@@ -2688,6 +2702,26 @@ private func main(options: Options) {
               + " INTx pin A -> SPI \(spi) (INTID \(32 + spi))")
     }
 
+    // -- 7c. virtio-console (V4f): the clipboard port on PCI slot 6 -------
+    var virtioConsoleBackend: VirtioConsole?
+    var virtioConsolePCIDevice: VirtioPCIDevice?
+    if options.clipboard {
+        let backend = VirtioConsole(memory: memory)
+        let device = VirtioPCIDevice(backend: backend, memory: memory)
+        device.connectMSI(virtioMSISink)
+        pciBridge.attach(device, slot: 6)
+        // The bridge answers `send` by asking the transport to service port 1's
+        // receive queue. The device is kept by `Devices`, so the weak capture holds.
+        backend.requestService = { [weak device] index in device?.serviceQueueFromHost(index: index) }
+        virtioConsoleBackend = backend
+        virtioConsolePCIDevice = device
+        // The bridge keeps itself alive through its timer and the console callback.
+        _ = ClipboardBridge(console: backend)
+        let spi = pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 6, pin: 1)
+        print("[v4f] virtio-console: clipboard port slot 6")
+        print("[v4f] virtio-console: INTx pin A -> SPI \(spi) (INTID \(32 + spi))")
+    }
+
     let devices = Devices(pl011: pl011, pci: pciBridge, blockBackend: blockBackend,
                           diskDescriptor: diskDescriptor, flash: flash,
                           variableStore: variableStore, rtc: rtc, fwCfg: fwCfg, memory: memory,
@@ -2695,7 +2729,8 @@ private func main(options: Options) {
                           usbController: usbController, usbKeyboard: usbKeyboard,
                           usbTablet: usbTablet,
                           ramFB: ramFB, virtioPCI: virtioPCIDevice, nvme: nvmeController,
-                          virtioGPUPCI: virtioGPUPCIDevice)
+                          virtioGPUPCI: virtioGPUPCIDevice,
+                          virtioConsolePCI: virtioConsolePCIDevice)
 
     // -- 8. Threads -------------------------------------------------------
     makeTerminalRaw()
@@ -2921,6 +2956,9 @@ private func main(options: Options) {
     }
     if let virtioGPUBackend {
         print("[v2] \(virtioGPUBackend.summary())")
+    }
+    if let virtioConsoleBackend {
+        print("[v4f] \(virtioConsoleBackend.summary())")
     }
     if let varsFlashMapping {
         print("[v2] vars flash mapping: \(varsFlashMapping.summary())")
