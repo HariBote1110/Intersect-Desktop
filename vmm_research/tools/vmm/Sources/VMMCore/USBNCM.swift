@@ -73,8 +73,8 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         static let maximumNTB = 16_384
         /// wNdpInAlignment / wNdpOutAlignment and the NDP divisor.
         static let alignment = 4
-        /// Frames the host side may queue before the oldest are discarded.
-        static let receiveQueueDepth = 256
+        /// Frames the host side may queue before new arrivals are discarded.
+        static let receiveQueueDepth = 1024
     }
 
     /// The bulk and interrupt endpoint addresses of the configuration.
@@ -777,18 +777,18 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
     // MARK: - Bulk IN: host to guest
 
     /// Queue one Ethernet frame for the guest. Thread-safe; called from the
-    /// host's I/O thread. The queue keeps at most 256 frames and discards the
-    /// oldest, which is what a drop-tail NIC does.
+    /// host's I/O thread. The queue keeps at most 1024 frames. When it is full
+    /// the arriving frame is discarded (tail drop), so frames already queued,
+    /// which may be in order and complete, are kept.
     public func receive(frame: [UInt8]) {
         var shouldAnnounce = false
 
         lock.lock()
         let wasEmpty = receiveQueue.isEmpty
-        receiveQueue.append(frame)
-        if receiveQueue.count > Length.receiveQueueDepth {
-            let excess = receiveQueue.count - Length.receiveQueueDepth
-            receiveQueue.removeFirst(excess)
-            droppedFrameCount += excess
+        if receiveQueue.count < Length.receiveQueueDepth {
+            receiveQueue.append(frame)
+        } else {
+            droppedFrameCount += 1
         }
         if wasEmpty { shouldAnnounce = true }
         lock.unlock()
