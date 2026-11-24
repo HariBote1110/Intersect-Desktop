@@ -28,6 +28,9 @@
         "qwen-3.8-27b": {
           "name": "Qwen 3.8 27B (standard, tools)"
         },
+        "openai/gpt-6-luna": {
+          "name": "GPT-6 Luna (premium, tools, vision)"
+        },
         "qwen-3.8-flash-next": {
           "name": "Qwen 3.8 Flash Next (premium, tools)"
         },
