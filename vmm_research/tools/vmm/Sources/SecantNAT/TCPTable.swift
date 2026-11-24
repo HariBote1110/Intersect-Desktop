@@ -125,6 +125,7 @@ public final class TCPTable {
 
     public func tick(now: Double) -> [TCPSegment] {
         var segments: [TCPSegment] = []
+        var closedKeys: [TCPConnectionKey] = []
         let keys = Array(connections.keys)
         for key in keys {
             guard let connection = connections[key] else { continue }
@@ -132,8 +133,11 @@ public final class TCPTable {
             segments.append(contentsOf: out)
             if shouldClose {
                 connections.removeValue(forKey: key)
-                onHostAction?(.close(key))
+                closedKeys.append(key)
             }
+        }
+        for key in closedKeys {
+            onHostAction?(.close(key))
         }
         return segments
     }
