@@ -156,6 +156,8 @@ public final class SecantNetwork: @unchecked Sendable {
 
         core.onOutbound = { [weak self] outbound in
             guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
             self.handleOutbound(
                 outbound,
                 core: core,

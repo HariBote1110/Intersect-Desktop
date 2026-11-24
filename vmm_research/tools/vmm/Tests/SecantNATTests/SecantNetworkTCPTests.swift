@@ -375,6 +375,7 @@ private func waitForAnyFrame(_ collector: TCPFrameCollector, timeout: TimeInterv
         window: 65_535,
         mss: 1400
     )))
+    Thread.sleep(forTimeInterval: 0.25)
 
     let reset = waitForFrame(collector, timeout: 2) { $0.flags.contains(.rst) }
     #expect(reset != nil, "a closed TCP port must reset the SYN")
