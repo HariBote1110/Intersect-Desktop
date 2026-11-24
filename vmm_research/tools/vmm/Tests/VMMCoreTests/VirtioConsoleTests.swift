@@ -447,6 +447,19 @@ struct VirtioConsoleTests {
         #expect(harness.ram.read(at: second, count: 6) == [0, 0, 0, 0, 0, 0])
     }
 
+    @Test("The traffic totals in the summary survive a device reset, which Windows also performs at shutdown")
+    func countersSurviveReset() {
+        let harness = ConsoleHarness()
+        harness.negotiate()
+        harness.configureQueues()
+        _ = harness.queues[ConsoleHarness.portRX].postWritable(length: 64)
+        harness.console.send(Data("hello".utf8), port: ConsoleHarness.clipboardPort)
+        #expect(harness.console.summary().contains("to guest 5 bytes"))
+
+        harness.device.reset()
+        #expect(harness.console.summary().contains("to guest 5 bytes"))
+    }
+
     @Test("A device reset clears the ports, the control state and the buffered host data")
     func resetClearsState() {
         let harness = ConsoleHarness()
