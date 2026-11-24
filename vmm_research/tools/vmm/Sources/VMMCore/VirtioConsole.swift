@@ -171,6 +171,9 @@ public final class VirtioConsole: VirtioDeviceBackend, @unchecked Sendable {
         return queues
     }
 
+    /// Forgets the guest's ports and the data waiting for it. The traffic totals
+    /// are kept: Windows resets its virtio devices as it shuts down, and the exit
+    /// summary should still say what the run carried.
     public func reset() {
         lock.lock()
         defer { lock.unlock() }
@@ -179,10 +182,6 @@ public final class VirtioConsole: VirtioDeviceBackend, @unchecked Sendable {
         pendingControl.removeAll()
         controlReceiveQueue = nil
         extraUsedQueues.removeAll()
-        bytesToGuest = 0
-        bytesFromGuest = 0
-        controlMessagesToGuest = 0
-        controlMessagesFromGuest = 0
     }
 
     // MARK: - Host side
