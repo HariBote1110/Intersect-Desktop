@@ -1276,10 +1276,12 @@ struct NVMeDataPathTests {
         #expect(deferred.jobs.count == 1)
 
         harness.controller.reset()
+        let settled = harness.lines.recorded
         deferred.run()
-        // The queue is gone, so the late completion must not be written.
+        // The queue is gone, so the late completion must not be written and
+        // must not raise the interrupt line.
         #expect(harness.completion(of: queue, at: 0).phase == false)
-        #expect(harness.lines.recorded.isEmpty)
+        #expect(harness.lines.recorded == settled)
     }
 
     // MARK: - Read

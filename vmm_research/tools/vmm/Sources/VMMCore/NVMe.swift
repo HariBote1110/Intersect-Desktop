@@ -20,7 +20,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     /// the executor and then returns; the closure it receives must be run
     /// exactly once, on any thread, and must not be run while the controller
     /// lock is held.
-    public typealias IOExecutor = (@escaping () -> Void) -> Void
+    public typealias IOExecutor = (@escaping @Sendable () -> Void) -> Void
 
     // MARK: - Constants
 
@@ -148,6 +148,17 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         var vector = 0
         /// Interrupts enabled for this completion queue.
         var interrupts = false
+        /// Changes whenever the queue is created or deleted, so that a command
+        /// still running on a worker is dropped if its queue has gone away.
+        var epoch: UInt64 = 0
+    }
+
+    /// A finished I/O command waiting for a free completion queue slot.
+    private struct PendingCompletion {
+        var submissionHead: Int
+        var commandID: UInt16
+        var status: UInt16
+        var value: UInt32
     }
 
     /// Interrupt work collected under the lock and performed after it is
@@ -155,6 +166,8 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private struct Effects {
         var line: Bool?
         var messages: [(address: UInt64, data: UInt32)] = []
+        /// I/O commands to hand to the executor once the lock is released.
+        var jobs: [@Sendable () -> Void] = []
     }
 
     /// One MSI-X table entry (NVMe uses the standard PCI MSI-X layout).
@@ -200,7 +213,21 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     /// transition is treated as a shutdown request (NVMe 1.4 §3.1.4).
     private var shutdownNotification: UInt32 = 0
     /// Runs the backing-file commands of the I/O queues; nil uses the pool.
-    private let ioExecutor: IOExecutor?
+    private let ioExecutor: IOExecutor
+    /// Finished I/O commands per queue, waiting for a completion ring slot.
+    private var pendingCompletions = [[PendingCompletion]](
+        repeating: [], count: NVMeController.msixVectorCount
+    )
+    private var epochCounter: UInt64 = 0
+
+    /// Default worker pool: at most eight backing-file commands run at once.
+    private static let ioPool: OperationQueue = {
+        let pool = OperationQueue()
+        pool.name = "vmm.nvme.io"
+        pool.maxConcurrentOperationCount = 8
+        pool.qualityOfService = .userInitiated
+        return pool
+    }()
 
     public init(
         fileDescriptor: Int32, readOnly: Bool, memory: GuestMemory, serial: String,
@@ -216,7 +243,9 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         self.memory = memory
         self.serial = Array(serial.utf8.prefix(20))
         self.capacity = UInt64(fileStatus.st_size) / UInt64(Self.blockSize)
-        self.ioExecutor = ioExecutor
+        self.ioExecutor = ioExecutor ?? { work in
+            NVMeController.ioPool.addOperation { work() }
+        }
     }
 
     /// Installs the MSI-X delivery callback; `data` is the INTID.
@@ -483,7 +512,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
 
     private func enableLocked() -> Effects {
         var effects = Effects()
-        queues = [Queue?](repeating: nil, count: Self.msixVectorCount)
+        clearQueuesLocked()
         pendingVectors = 0
         pendingEventRequests = 0
 
@@ -521,6 +550,17 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         return effects
     }
 
+    /// Deletes every queue and forgets the completions waiting for a slot.
+    private func clearQueuesLocked() {
+        queues = [Queue?](repeating: nil, count: Self.msixVectorCount)
+        pendingCompletions = [[PendingCompletion]](repeating: [], count: Self.msixVectorCount)
+    }
+
+    private func nextEpochLocked() -> UInt64 {
+        epochCounter &+= 1
+        return epochCounter
+    }
+
     // MARK: - Warm reset
 
     /// Returns the controller to the state it had before the driver touched it.
@@ -546,7 +586,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     }
 
     private func disableLocked() -> Effects {
-        queues = [Queue?](repeating: nil, count: Self.msixVectorCount)
+        clearQueuesLocked()
         pendingVectors = 0
         pendingEventRequests = 0
         // Clearing EN is a reset: RDY, CFS and SHST all return to zero
@@ -562,7 +602,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     /// NVMe 1.4 §3.1.4: the controller stops processing commands and deletes
     /// every I/O queue, then reports shutdown complete. EN is not touched.
     private func shutdownLocked() -> Effects {
-        queues = [Queue?](repeating: nil, count: Self.msixVectorCount)
+        clearQueuesLocked()
         pendingVectors = 0
         pendingEventRequests = 0
         status = 0b01 | 0b1000 // RDY = 1, SHST = 2 (complete)
@@ -595,10 +635,14 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         queue.completionHead = Int(value) % queue.completionEntries
         queues[queueIndex] = queue
 
-        // A freed slot lets the entries held back by a full ring complete now.
+        // A freed slot lets the completions held back by a full ring post now,
+        // and lets an admin command that was waiting for room run.
+        var effects = drainPendingCompletionsLocked(queueIndex)
         let resumed = processSubmissionQueueLocked(queueIndex)
-        var effects = Effects(messages: resumed.messages)
-        effects.line = updateLineLocked() ?? resumed.line
+        effects.messages.append(contentsOf: resumed.messages)
+        effects.jobs.append(contentsOf: resumed.jobs)
+        // The line is recomputed last; the transitions made above are kept.
+        effects.line = updateLineLocked() ?? resumed.line ?? effects.line
         return effects
     }
 
@@ -607,10 +651,13 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private func processSubmissionQueueLocked(_ queueIndex: Int) -> Effects {
         var effects = Effects()
         while let queue = queues[queueIndex], queue.submissionHead != queue.submissionTail {
-            // A completion ring is full when the next tail would catch the
-            // driver's head. The command stays in the submission queue and is
-            // retried when a head doorbell frees a slot (NVMe 1.4 §4.1).
-            guard hasCompletionRoom(queue) else { break }
+            // A full admin completion ring keeps the command in the submission
+            // queue until a head doorbell frees a slot (NVMe 1.4 §4.1). I/O
+            // commands are always fetched: their completions wait in
+            // `pendingCompletions` for room instead.
+            if queueIndex == 0 {
+                guard hasCompletionRoom(queue) else { break }
+            }
 
             let address = queue.submission + UInt64(queue.submissionHead * 64)
             guard memory.contains(address, length: 64) else {
@@ -623,7 +670,16 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             let nextHead = (queue.submissionHead + 1) % queue.submissionEntries
             queues[queueIndex]?.submissionHead = nextHead
 
-            let result = executeLocked(command: command, queueIndex: queueIndex)
+            if queueIndex != 0 {
+                // The backing-file access runs on a worker, outside the lock.
+                let epoch = queue.epoch
+                effects.jobs.append { [self] in
+                    runIOCommand(command, queueIndex: queueIndex, epoch: epoch, submissionHead: nextHead)
+                }
+                continue
+            }
+
+            let result = executeAdminLocked(command: command)
             guard !result.held else { continue }
             let completionEffects = completeLocked(
                 queueIndex: queueIndex,
@@ -676,11 +732,49 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         )
     }
 
-    private func executeLocked(command: SubmissionEntry, queueIndex: Int) -> CommandResult {
-        if queueIndex == 0 {
-            return executeAdminLocked(command: command)
+    /// Runs one I/O command on a worker thread and posts its completion.
+    private func runIOCommand(
+        _ command: SubmissionEntry, queueIndex: Int, epoch: UInt64, submissionHead: Int
+    ) {
+        // Without the lock: this reads only the backing file descriptor, the
+        // capacity and the read-only flag, which never change, and guest memory.
+        let result = executeIOCommand(command: command)
+
+        lock.lock()
+        guard queues[queueIndex]?.epoch == epoch else {
+            // The queue was deleted, recreated or reset meanwhile, so the guest
+            // no longer expects this completion.
+            lock.unlock()
+            return
         }
-        return executeIOCommandLocked(command: command)
+        pendingCompletions[queueIndex].append(PendingCompletion(
+            submissionHead: submissionHead,
+            commandID: command.identifier,
+            status: result.status,
+            value: result.value
+        ))
+        let effects = drainPendingCompletionsLocked(queueIndex)
+        lock.unlock()
+        apply(effects)
+    }
+
+    /// Posts pending completions of one queue while its ring has room.
+    private func drainPendingCompletionsLocked(_ queueIndex: Int) -> Effects {
+        var effects = Effects()
+        while let queue = queues[queueIndex], hasCompletionRoom(queue),
+              !pendingCompletions[queueIndex].isEmpty {
+            let item = pendingCompletions[queueIndex].removeFirst()
+            let completed = completeLocked(
+                queueIndex: queueIndex,
+                submissionHead: item.submissionHead,
+                commandID: item.commandID,
+                status: item.status,
+                result: item.value
+            )
+            effects.messages.append(contentsOf: completed.messages)
+            effects.line = completed.line ?? effects.line
+        }
+        return effects
     }
 
     // MARK: - Admin commands
@@ -787,6 +881,8 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         queue.phase = true
         queue.vector = vector
         queue.interrupts = interrupts
+        queue.epoch = nextEpochLocked()
+        pendingCompletions[identifier].removeAll()
         queues[identifier] = queue
         return CommandResult(status: Status.success)
     }
@@ -825,6 +921,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         queue.submission = command.prp1
         queue.submissionHead = 0
         queue.submissionTail = 0
+        queue.epoch = nextEpochLocked()
         queues[identifier] = queue
         return CommandResult(status: Status.success)
     }
@@ -838,6 +935,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         queue.submission = 0
         queue.submissionHead = 0
         queue.submissionTail = 0
+        queue.epoch = nextEpochLocked()
         if queue.completion == 0 {
             queues[identifier] = nil
         } else {
@@ -855,6 +953,8 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         queue.completion = 0
         queue.completionHead = 0
         queue.completionTail = 0
+        queue.epoch = nextEpochLocked()
+        pendingCompletions[identifier].removeAll()
         if queue.submission == 0 {
             queues[identifier] = nil
         } else {
@@ -960,7 +1060,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
 
     // MARK: - I/O commands
 
-    private func executeIOCommandLocked(command: SubmissionEntry) -> CommandResult {
+    private func executeIOCommand(command: SubmissionEntry) -> CommandResult {
         if command.opcode == IOOpcode.flush {
             guard fsync(fileDescriptor) == 0 else {
                 return CommandResult(status: Status.dataTransferError)
@@ -1437,6 +1537,9 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         }
         if let line = effects.line {
             interruptHandler?(line)
+        }
+        for job in effects.jobs {
+            ioExecutor(job)
         }
     }
 
