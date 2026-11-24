@@ -18,13 +18,26 @@ public final class NATCore {
     private var nextIdentification: UInt16 = 0
     private let dnsServers: [IPv4Address]
 
+    public let tcp: TCPTable
+    public var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
+
     public private(set) var guestMAC: MACAddress?
     public private(set) var droppedFrames: Int = 0
 
-    public var onOutbound: ((NATOutbound) -> Void)?
+    public var onOutbound: ((NATOutbound) -> Void)? {
+        didSet {
+            tcp.onHostAction = { [weak self] action in
+                self?.onOutbound?(.tcp(action))
+            }
+        }
+    }
 
-    public init(dnsServers: [IPv4Address] = []) {
+    public init(dnsServers: [IPv4Address] = [], initialSequence: @escaping () -> UInt32 = { UInt32.random(in: .min ... .max) }) {
         self.dnsServers = dnsServers
+        self.tcp = TCPTable(initialSequence: initialSequence)
+        self.tcp.onHostAction = { [weak self] action in
+            self?.onOutbound?(.tcp(action))
+        }
     }
 
     public convenience init() {
@@ -132,6 +145,36 @@ public final class NATCore {
         return frame
     }
 
+    /// Converts TCP segments from the table into Ethernet frames for the guest.
+    public func tcpFrames(_ segments: [TCPSegment], key: TCPConnectionKey) -> [[UInt8]] {
+        guard let guestMAC = guestMAC else {
+            return []
+        }
+        var frames: [[UInt8]] = []
+        frames.reserveCapacity(segments.count)
+        for segment in segments {
+            let tcpBytes = segment.serialise(source: key.visibleAddress, destination: Self.guestIP)
+            let ipPacket = buildIPv4(
+                source: key.visibleAddress,
+                destination: Self.guestIP,
+                protocolNumber: 6,
+                identification: allocateIdentification(),
+                payload: tcpBytes
+            )
+            guard ipPacket.count <= 1500 else {
+                continue
+            }
+            let frame = buildEthernet(
+                destination: guestMAC,
+                source: Self.gatewayMAC,
+                etherType: 0x0800,
+                payload: ipPacket
+            )
+            frames.append(frame)
+        }
+        return frames
+    }
+
     private func handleARP(frame: [UInt8]) -> [[UInt8]] {
         let payloadOffset = EthernetHeader.size
         guard frame.count >= payloadOffset + ARPPacket.size else {
@@ -217,6 +260,8 @@ public final class NATCore {
         switch ipHeader.protocolNumber {
         case 17:
             return handleUDP(ipHeader: ipHeader, transport: transportSlice)
+        case 6:
+            return handleTCP(ipHeader: ipHeader, transport: transportSlice)
         case 1:
             return handleICMP(ipHeader: ipHeader, transport: transportSlice)
         default:
@@ -318,6 +363,85 @@ public final class NATCore {
         )
         onOutbound?(.udp(key, address: destination, port: udp.destinationPort, payload: payload))
         return []
+    }
+
+    private func handleTCP(ipHeader: IPv4Header, transport: ArraySlice<UInt8>) -> [[UInt8]] {
+        guard let segment = TCPSegment(bytes: transport, source: ipHeader.source, destination: ipHeader.destination) else {
+            droppedFrames += 1
+            return []
+        }
+
+        guard ipHeader.source == Self.guestIP else {
+            droppedFrames += 1
+            return []
+        }
+
+        let destination = ipHeader.destination
+        let key = TCPConnectionKey(
+            guestPort: segment.sourcePort,
+            visibleAddress: destination,
+            visiblePort: segment.destinationPort
+        )
+
+        if destination == Self.broadcastIP || isMulticast(destination) {
+            return tcpFrames([rstReply(for: segment, key: key)], key: key)
+        }
+
+        let onNetwork = (destination.value & Self.networkMask) == Self.networkPrefix
+        let hostAddress: IPv4Address
+        let hostPort: UInt16
+
+        if onNetwork {
+            if destination == Self.gatewayIP {
+                hostAddress = IPv4Address(127, 0, 0, 1)
+                hostPort = segment.destinationPort
+            } else if destination == Self.dnsIP && segment.destinationPort == 53 {
+                guard !dnsServers.isEmpty else {
+                    return tcpFrames([rstReply(for: segment, key: key)], key: key)
+                }
+                hostAddress = dnsServers[0]
+                hostPort = 53
+            } else {
+                return tcpFrames([rstReply(for: segment, key: key)], key: key)
+            }
+        } else {
+            hostAddress = destination
+            hostPort = segment.destinationPort
+        }
+
+        let replySegments = tcp.handleGuestSegment(
+            segment,
+            key: key,
+            hostAddress: hostAddress,
+            hostPort: hostPort,
+            now: now()
+        )
+        return tcpFrames(replySegments, key: key)
+    }
+
+    private func rstReply(for segment: TCPSegment, key: TCPConnectionKey) -> TCPSegment {
+        let sequence: UInt32
+        let acknowledgement: UInt32
+        var flags: TCPFlags = [.rst, .ack]
+        if segment.flags.contains(.ack) {
+            sequence = segment.acknowledgement
+            acknowledgement = 0
+            flags = [.rst]
+        } else {
+            var ackValue = segment.sequence &+ UInt32(segment.payload.count)
+            if segment.flags.contains(.syn) { ackValue &+= 1 }
+            if segment.flags.contains(.fin) { ackValue &+= 1 }
+            sequence = 0
+            acknowledgement = ackValue
+        }
+        return TCPSegment(
+            sourcePort: key.visiblePort,
+            destinationPort: key.guestPort,
+            sequence: sequence,
+            acknowledgement: acknowledgement,
+            flags: flags,
+            window: 0
+        )
     }
 
     private func handleICMP(ipHeader: IPv4Header, transport: ArraySlice<UInt8>) -> [[UInt8]] {

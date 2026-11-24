@@ -18,4 +18,5 @@ public enum NATOutbound: Equatable, Sendable {
     case udp(UDPFlowKey, address: IPv4Address, port: UInt16, payload: [UInt8])
     /// Send an ICMP echo request to `address` (host side) with this id, sequence and data.
     case icmpEcho(visibleAddress: IPv4Address, address: IPv4Address, identifier: UInt16, sequence: UInt16, data: [UInt8])
+    case tcp(TCPHostAction)
 }

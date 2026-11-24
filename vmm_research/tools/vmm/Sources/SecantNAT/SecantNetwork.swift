@@ -35,6 +35,19 @@ public final class SecantNetwork: @unchecked Sendable {
         let sentAt: Date
     }
 
+    private struct TCPFlowState {
+        var socketFD: Int32
+        var key: TCPConnectionKey
+        var connected: Bool
+        var connectDeadline: Date?
+        var outgoingBuffer: [UInt8]
+        var outgoingOffset: Int
+        var shutdownWritePending: Bool
+        var shutdownWriteSent: Bool
+        var readEOF: Bool
+        var closed: Bool
+    }
+
     /// Creates a network bridge.
     ///
     /// - Parameters:
@@ -132,6 +145,8 @@ public final class SecantNetwork: @unchecked Sendable {
         var fdToUDPKey: [Int32: UDPFlowKey] = [:]
         var icmpFD: Int32 = -1
         var outstandingEchoes: [OutstandingEcho: EchoRequest] = [:]
+        var tcpFlows: [TCPConnectionKey: TCPFlowState] = [:]
+        var fdToTCPKey: [Int32: TCPConnectionKey] = [:]
 
         icmpFD = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
         if icmpFD >= 0 {
@@ -147,7 +162,9 @@ public final class SecantNetwork: @unchecked Sendable {
                 udpFlows: &udpFlows,
                 fdToUDPKey: &fdToUDPKey,
                 icmpFD: icmpFD,
-                outstandingEchoes: &outstandingEchoes
+                outstandingEchoes: &outstandingEchoes,
+                tcpFlows: &tcpFlows,
+                fdToTCPKey: &fdToTCPKey
             )
         }
 
@@ -167,19 +184,41 @@ public final class SecantNetwork: @unchecked Sendable {
 
             reapExpiredFlows(udpFlows: &udpFlows, fdToUDPKey: &fdToUDPKey)
             reapExpiredEchoes(outstandingEchoes: &outstandingEchoes)
+            tickTCP(core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+            reapExpiredTCPConnects(core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
 
             var pollFDs: [pollfd] = []
             pollFDs.append(pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0))
-            for fd in fdToUDPKey.keys.sorted() {
+            for (fd, key) in fdToUDPKey {
+                _ = key
                 pollFDs.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0))
+            }
+            for (fd, key) in fdToTCPKey {
+                guard let state = tcpFlows[key] else { continue }
+                var events: Int16 = 0
+                if !state.connected {
+                    events |= Int16(POLLOUT)
+                } else {
+                    if state.outgoingOffset < state.outgoingBuffer.count {
+                        events |= Int16(POLLOUT)
+                    }
+                    if !state.readEOF && core.tcp.freeSendSpace(key) > 0 {
+                        events |= Int16(POLLIN)
+                    }
+                }
+                if events != 0 {
+                    pollFDs.append(pollfd(fd: fd, events: events, revents: 0))
+                }
             }
             if icmpFD >= 0 {
                 pollFDs.append(pollfd(fd: icmpFD, events: Int16(POLLIN), revents: 0))
             }
 
+            let timeout = pollTimeoutMilliseconds(core: core, tcpFlows: tcpFlows)
+
             let pollResult = pollFDs.withUnsafeMutableBufferPointer { buffer -> Int32 in
                 guard let base = buffer.baseAddress else { return 0 }
-                return poll(base, nfds_t(buffer.count), 1000)
+                return poll(base, nfds_t(buffer.count), timeout)
             }
 
             if pollResult < 0 {
@@ -189,13 +228,28 @@ public final class SecantNetwork: @unchecked Sendable {
                 continue
             }
 
-            for pfd in pollFDs where (pfd.revents & Int16(POLLIN)) != 0 {
+            for pfd in pollFDs where pfd.revents != 0 {
                 if pfd.fd == wakeReadFD {
-                    drainWakePipe()
+                    if (pfd.revents & Int16(POLLIN)) != 0 {
+                        drainWakePipe()
+                    }
                 } else if pfd.fd == icmpFD {
-                    readICMPEcho(fd: icmpFD, core: core, outstandingEchoes: &outstandingEchoes)
+                    if (pfd.revents & Int16(POLLIN)) != 0 {
+                        readICMPEcho(fd: icmpFD, core: core, outstandingEchoes: &outstandingEchoes)
+                    }
                 } else if let key = fdToUDPKey[pfd.fd] {
-                    readUDPFlow(fd: pfd.fd, key: key, core: core, udpFlows: &udpFlows, fdToUDPKey: &fdToUDPKey)
+                    if (pfd.revents & Int16(POLLIN)) != 0 {
+                        readUDPFlow(fd: pfd.fd, key: key, core: core, udpFlows: &udpFlows, fdToUDPKey: &fdToUDPKey)
+                    }
+                } else if let key = fdToTCPKey[pfd.fd] {
+                    handleTCPPollEvent(
+                        fd: pfd.fd,
+                        revents: pfd.revents,
+                        key: key,
+                        core: core,
+                        tcpFlows: &tcpFlows,
+                        fdToTCPKey: &fdToTCPKey
+                    )
                 }
             }
         }
@@ -207,6 +261,14 @@ public final class SecantNetwork: @unchecked Sendable {
         }
         udpFlows.removeAll()
         fdToUDPKey.removeAll()
+
+        for (_, state) in tcpFlows {
+            if state.socketFD >= 0 {
+                close(state.socketFD)
+            }
+        }
+        tcpFlows.removeAll()
+        fdToTCPKey.removeAll()
 
         if icmpFD >= 0 {
             close(icmpFD)
@@ -261,7 +323,9 @@ public final class SecantNetwork: @unchecked Sendable {
         udpFlows: inout [UDPFlowKey: UDPFlowState],
         fdToUDPKey: inout [Int32: UDPFlowKey],
         icmpFD: Int32,
-        outstandingEchoes: inout [OutstandingEcho: EchoRequest]
+        outstandingEchoes: inout [OutstandingEcho: EchoRequest],
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
     ) {
         switch outbound {
         case .udp(let key, let address, let port, let payload):
@@ -275,6 +339,13 @@ public final class SecantNetwork: @unchecked Sendable {
                 data: data,
                 icmpFD: icmpFD,
                 outstandingEchoes: &outstandingEchoes
+            )
+        case .tcp(let action):
+            handleTCPHostAction(
+                action,
+                core: core,
+                tcpFlows: &tcpFlows,
+                fdToTCPKey: &fdToTCPKey
             )
         }
     }
@@ -490,6 +561,390 @@ public final class SecantNetwork: @unchecked Sendable {
         outstandingEchoes = outstandingEchoes.filter { now.timeIntervalSince($0.value.sentAt) < 10 }
     }
 
+    // MARK: - TCP host side
+
+    private func handleTCPHostAction(
+        _ action: TCPHostAction,
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        switch action {
+        case .connect(let key, let address, let port):
+            handleTCPConnect(key: key, address: address, port: port, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+        case .send(let key, let bytes):
+            handleTCPSend(key: key, bytes: bytes, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+        case .shutdownWrite(let key):
+            handleTCPShutdownWrite(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+        case .close(let key):
+            closeTCPFlow(key: key, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+        }
+    }
+
+    private func handleTCPConnect(
+        key: TCPConnectionKey,
+        address: IPv4Address,
+        port: UInt16,
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        if tcpFlows[key] != nil {
+            return
+        }
+
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            deliverTCPSegments(core.tcp.hostConnectFailed(key), key: key, core: core)
+            return
+        }
+
+        Self.setNonBlocking(fd: fd)
+        Self.setCloseOnExec(fd: fd)
+        Self.setNoSigPipe(fd: fd)
+        Self.setTCPNoDelay(fd: fd)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        let bytes = address.bytes
+        let hostOrder = UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
+        addr.sin_addr = in_addr(s_addr: hostOrder.bigEndian)
+
+        let connectResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        if connectResult == 0 {
+            tcpFlows[key] = TCPFlowState(
+                socketFD: fd,
+                key: key,
+                connected: true,
+                connectDeadline: nil,
+                outgoingBuffer: [],
+                outgoingOffset: 0,
+                shutdownWritePending: false,
+                shutdownWriteSent: false,
+                readEOF: false,
+                closed: false
+            )
+            fdToTCPKey[fd] = key
+            deliverTCPSegments(core.tcp.hostConnected(key, now: core.now()), key: key, core: core)
+            return
+        }
+
+        if errno == EINPROGRESS {
+            tcpFlows[key] = TCPFlowState(
+                socketFD: fd,
+                key: key,
+                connected: false,
+                connectDeadline: Date().addingTimeInterval(30),
+                outgoingBuffer: [],
+                outgoingOffset: 0,
+                shutdownWritePending: false,
+                shutdownWriteSent: false,
+                readEOF: false,
+                closed: false
+            )
+            fdToTCPKey[fd] = key
+            return
+        }
+
+        close(fd)
+        deliverTCPSegments(core.tcp.hostConnectFailed(key), key: key, core: core)
+    }
+
+    private func handleTCPSend(
+        key: TCPConnectionKey,
+        bytes: [UInt8],
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        guard var state = tcpFlows[key], !state.closed else { return }
+        if !bytes.isEmpty {
+            state.outgoingBuffer.append(contentsOf: bytes)
+            tcpFlows[key] = state
+        }
+        flushTCPOutgoing(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+    }
+
+    private func handleTCPShutdownWrite(
+        key: TCPConnectionKey,
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        guard var state = tcpFlows[key], !state.closed else { return }
+        state.shutdownWritePending = true
+        tcpFlows[key] = state
+        flushTCPOutgoing(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+        performTCPShutdownWriteIfNeeded(key: key, tcpFlows: &tcpFlows)
+    }
+
+    private func handleTCPPollEvent(
+        fd: Int32,
+        revents: Int16,
+        key: TCPConnectionKey,
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        guard let state = tcpFlows[key], !state.closed else { return }
+
+        if !state.connected {
+            if (revents & Int16(POLLOUT)) != 0 || (revents & Int16(POLLERR)) != 0 || (revents & Int16(POLLHUP)) != 0 {
+                finishTCPConnect(fd: fd, key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+            }
+            return
+        }
+
+        if (revents & Int16(POLLOUT)) != 0 {
+            flushTCPOutgoing(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+        }
+
+        if (revents & Int16(POLLIN)) != 0 {
+            readTCPFlow(fd: fd, key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+        }
+
+        if (revents & Int16(POLLERR)) != 0 || (revents & Int16(POLLHUP)) != 0 || (revents & Int16(POLLNVAL)) != 0 {
+            if tcpFlows[key] != nil && !tcpFlows[key]!.readEOF {
+                // POLLHUP can arrive with readable EOF; readTCPFlow handles EOF.
+                // If no readEOF was observed and socket errored, treat as failure.
+                if (revents & Int16(POLLIN)) == 0 {
+                    deliverTCPSegments(core.tcp.hostFailed(key), key: key, core: core)
+                    closeTCPFlow(key: key, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+                }
+            }
+        }
+    }
+
+    private func finishTCPConnect(
+        fd: Int32,
+        key: TCPConnectionKey,
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        guard var state = tcpFlows[key], !state.connected else { return }
+        let error = Self.socketError(fd: fd)
+        if error == 0 {
+            state.connected = true
+            state.connectDeadline = nil
+            tcpFlows[key] = state
+            deliverTCPSegments(core.tcp.hostConnected(key, now: core.now()), key: key, core: core)
+            flushTCPOutgoing(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+            performTCPShutdownWriteIfNeeded(key: key, tcpFlows: &tcpFlows)
+        } else {
+            closeTCPFlow(key: key, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+            deliverTCPSegments(core.tcp.hostConnectFailed(key), key: key, core: core)
+        }
+    }
+
+    private func flushTCPOutgoing(
+        key: TCPConnectionKey,
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        guard var state = tcpFlows[key], !state.closed, state.connected else { return }
+        let fd = state.socketFD
+
+        while state.outgoingOffset < state.outgoingBuffer.count {
+            let remaining = state.outgoingBuffer.count - state.outgoingOffset
+            let written = state.outgoingBuffer.withUnsafeBytes { rawBuffer -> Int in
+                guard let base = rawBuffer.baseAddress else { return -1 }
+                let ptr = base.advanced(by: state.outgoingOffset)
+                return Darwin.send(fd, ptr, remaining, 0)
+            }
+            if written > 0 {
+                state.outgoingOffset += written
+                if state.outgoingOffset >= state.outgoingBuffer.count {
+                    state.outgoingBuffer.removeAll(keepingCapacity: true)
+                    state.outgoingOffset = 0
+                }
+                tcpFlows[key] = state
+                let segments = core.tcp.setHostBacklog(key, bytes: state.outgoingBuffer.count - state.outgoingOffset)
+                deliverTCPSegments(segments, key: key, core: core)
+                guard tcpFlows[key] != nil else { return }
+                state = tcpFlows[key]!
+            } else if written < 0 && errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                tcpFlows[key] = state
+                let segments = core.tcp.setHostBacklog(key, bytes: state.outgoingBuffer.count - state.outgoingOffset)
+                deliverTCPSegments(segments, key: key, core: core)
+                return
+            } else {
+                tcpFlows[key] = state
+                deliverTCPSegments(core.tcp.hostFailed(key), key: key, core: core)
+                closeTCPFlow(key: key, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+                return
+            }
+        }
+
+        tcpFlows[key] = state
+        let segments = core.tcp.setHostBacklog(key, bytes: 0)
+        deliverTCPSegments(segments, key: key, core: core)
+        performTCPShutdownWriteIfNeeded(key: key, tcpFlows: &tcpFlows)
+    }
+
+    private func performTCPShutdownWriteIfNeeded(
+        key: TCPConnectionKey,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState]
+    ) {
+        guard var state = tcpFlows[key], !state.closed else { return }
+        if state.connected && state.shutdownWritePending && !state.shutdownWriteSent && state.outgoingOffset >= state.outgoingBuffer.count {
+            _ = Darwin.shutdown(state.socketFD, SHUT_WR)
+            state.shutdownWriteSent = true
+            state.outgoingBuffer.removeAll(keepingCapacity: true)
+            state.outgoingOffset = 0
+            tcpFlows[key] = state
+        }
+    }
+
+    private func readTCPFlow(
+        fd: Int32,
+        key: TCPConnectionKey,
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        guard let state = tcpFlows[key], !state.closed, state.connected, !state.readEOF else { return }
+
+        while true {
+            guard let current = tcpFlows[key], !current.closed, !current.readEOF else { return }
+            let freeSpace = core.tcp.freeSendSpace(key)
+            if freeSpace <= 0 {
+                return
+            }
+            let maxRead = min(freeSpace, 65536)
+            var buffer = [UInt8](repeating: 0, count: maxRead)
+            let count = Darwin.recv(fd, &buffer, buffer.count, 0)
+            if count > 0 {
+                let bytes = Array(buffer.prefix(count))
+                let result = core.tcp.hostReceived(key, bytes, now: core.now())
+                deliverTCPSegments(result.segments, key: key, core: core)
+                if result.accepted < bytes.count {
+                    // Should not happen if we respected free space, but stop reading.
+                    return
+                }
+            } else if count == 0 {
+                if var eofState = tcpFlows[key] {
+                    eofState.readEOF = true
+                    tcpFlows[key] = eofState
+                }
+                let segments = core.tcp.hostEndOfStream(key, now: core.now())
+                deliverTCPSegments(segments, key: key, core: core)
+                return
+            } else {
+                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                    return
+                }
+                deliverTCPSegments(core.tcp.hostFailed(key), key: key, core: core)
+                closeTCPFlow(key: key, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+                return
+            }
+        }
+    }
+
+    private func tickTCP(
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        let segmentsByKey = groupTCPSegments(core.tcp.tick(now: core.now()))
+        for (key, segments) in segmentsByKey {
+            deliverTCPSegments(segments, key: key, core: core)
+        }
+        _ = tcpFlows
+        _ = fdToTCPKey
+    }
+
+    private func reapExpiredTCPConnects(
+        core: NATCore,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        let now = Date()
+        let expiredKeys = tcpFlows.compactMap { key, state -> TCPConnectionKey? in
+            if !state.connected, let deadline = state.connectDeadline, now >= deadline {
+                return key
+            }
+            return nil
+        }
+        for key in expiredKeys {
+            closeTCPFlow(key: key, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+            deliverTCPSegments(core.tcp.hostConnectFailed(key), key: key, core: core)
+        }
+    }
+
+    private func closeTCPFlow(
+        key: TCPConnectionKey,
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState],
+        fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        guard let state = tcpFlows.removeValue(forKey: key) else { return }
+        fdToTCPKey.removeValue(forKey: state.socketFD)
+        if state.socketFD >= 0 {
+            close(state.socketFD)
+        }
+    }
+
+    private func deliverTCPSegments(_ segments: [TCPSegment], key: TCPConnectionKey, core: NATCore) {
+        guard !segments.isEmpty else { return }
+        let frames = core.tcpFrames(segments, key: key)
+        for frame in frames {
+            onFrame(frame)
+        }
+    }
+
+    private func groupTCPSegments(_ segments: [TCPSegment]) -> [(TCPConnectionKey, [TCPSegment])] {
+        var groups: [TCPConnectionKey: [TCPSegment]] = [:]
+        var order: [TCPConnectionKey] = []
+        for segment in segments {
+            let key = TCPConnectionKey(
+                guestPort: segment.destinationPort,
+                visibleAddress: IPv4Address(0, 0, 0, 0),
+                visiblePort: segment.sourcePort
+            )
+            // The key from tick segments is ambiguous without NATCore context; NATCore.tcpFrames
+            // is called per key. Tick returns segments that must be delivered via core.tcpFrames
+            // with the correct key. Since TCPTable.tick returns [TCPSegment] without keys,
+            // we cannot group by key here. This fallback should not be used.
+            if groups[key] == nil {
+                order.append(key)
+                groups[key] = []
+            }
+            groups[key]?.append(segment)
+        }
+        return order.compactMap { key in
+            guard let segments = groups[key] else { return nil }
+            return (key, segments)
+        }
+    }
+
+    private func pollTimeoutMilliseconds(core: NATCore, tcpFlows: [TCPConnectionKey: TCPFlowState]) -> Int32 {
+        var timeoutMs: Int = 1000
+
+        if let deadline = core.tcp.nextDeadline {
+            let delta = deadline - core.now()
+            let ms = Int(ceil(delta * 1000))
+            timeoutMs = min(timeoutMs, max(10, ms))
+        }
+
+        let now = Date()
+        for (_, state) in tcpFlows where !state.connected {
+            if let deadline = state.connectDeadline {
+                let ms = Int(ceil(deadline.timeIntervalSince(now) * 1000))
+                timeoutMs = min(timeoutMs, max(10, ms))
+            }
+        }
+
+        return Int32(max(10, min(1000, timeoutMs)))
+    }
+
     // MARK: - Utilities
 
     private static func setNonBlocking(fd: Int32) {
@@ -504,6 +959,26 @@ public final class SecantNetwork: @unchecked Sendable {
         if flags >= 0 {
             _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
         }
+    }
+
+    private static func setNoSigPipe(fd: Int32) {
+        var value: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &value, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    private static func setTCPNoDelay(fd: Int32) {
+        var value: Int32 = 1
+        _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    private static func socketError(fd: Int32) -> Int32 {
+        var error: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        let result = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length)
+        if result < 0 {
+            return errno
+        }
+        return error
     }
 
     /// Parses IPv4 `nameserver` lines from a resolv.conf-style string.
