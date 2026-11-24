@@ -7,10 +7,10 @@ import Testing
 // Host side stress test for the NVMe I/O path. It drives the controller the way
 // a Windows guest does: four I/O queue pairs, one MSI-X vector per pair, up to
 // 32 outstanding 128 KiB transfers per queue on scattered PRP pages, and the
-// real operation queue as the executor. Each driver thread waits for the MSI-X
-// callback of its own vector, consumes completion entries by phase bit and
-// writes the completion head doorbell. A queue that makes no progress for one
-// second fails the run instead of hanging it.
+// controller's own executor or a test pool. Each driver thread waits for the
+// MSI-X callback of its own vector, consumes completion entries by phase bit
+// and writes the completion head doorbell. A queue that makes no progress for
+// the stall limit fails the run instead of hanging it.
 
 /// Shape of one stress run.
 private struct StressShape {
@@ -25,16 +25,15 @@ private struct StressShape {
     var defaultExecutor = false
     /// How long a queue may wait without an interrupt before the run fails.
     var stallLimit: TimeInterval = 10
+    /// Pages per transfer: PRP1 plus a PRP list. 32 is 128 KiB, 128 is 512 KiB.
+    var pagesPerTransfer: Int = 32
+    /// Status every completion must carry; 0 means success with data checked.
+    var expectedStatus: UInt32 = 0
 }
 
 private let stressPageSize = 4096
 private let stressBlockSize = 512
-/// 128 KiB: 256 blocks of 512 bytes, 32 pages, PRP1 plus a 31 entry PRP list.
-private let stressTransferBlocks: UInt32 = 256
-private let stressPagesPerTransfer = 32
 private let stressWordsPerPage = stressPageSize / 8
-/// Pages per slot: the data pages followed by the PRP list page.
-private let stressPagesPerSlot = stressPagesPerTransfer + 1
 private let stressDeadline: TimeInterval = 60
 
 /// Guest physical offsets used by the stress test.
@@ -43,6 +42,8 @@ private enum StressLayout {
     static let adminCompletion = 0x2000
     /// Per queue: submission ring page, then completion ring page.
     static let queueRegions = 0x3000
+    /// Identify Controller data (one page), clear of the queue regions.
+    static let identifyBuffer = 0xC000
     static let dataRegion = 0x10_0000
 }
 
@@ -92,6 +93,10 @@ private final class StressRAM: @unchecked Sendable {
     func load64(at address: UInt64) -> UInt64 {
         UInt64(littleEndian: pointer.load(fromByteOffset: offset(address), as: UInt64.self))
     }
+
+    func load8(at address: UInt64) -> UInt8 {
+        pointer.load(fromByteOffset: offset(address), as: UInt8.self)
+    }
 }
 
 /// A sparse backing file of the requested size, removed when the run ends.
@@ -127,6 +132,14 @@ private func patternWord(seed: UInt64, index: Int) -> UInt64 {
     return value ^ (value >> 31)
 }
 
+/// The driver side ring positions of one queue pair.
+private final class QueueCursor: @unchecked Sendable {
+    var sqTail = 0
+    var sqHeadKnown = 0
+    var cqHead = 0
+    var phase = true
+}
+
 /// Owns the controller, the guest memory and the driver side layout.
 private final class StressHarness: @unchecked Sendable {
     let shape: StressShape
@@ -144,15 +157,22 @@ private final class StressHarness: @unchecked Sendable {
     private var adminTail = 0
     private var adminHead = 0
     private var adminPhase = true
+    private let cursors: [QueueCursor]
 
     private var totalCommands: Int { shape.queues * shape.commandsPerQueue }
+    /// Blocks per transfer: 512 bytes each, so a page is eight blocks.
+    private var transferBlocks: UInt32 { UInt32(shape.pagesPerTransfer * stressPageSize / stressBlockSize) }
+    /// Pages per slot: the data pages followed by the PRP list page.
+    private var pagesPerSlot: Int { shape.pagesPerTransfer + 1 }
 
     init(shape: StressShape) throws {
         self.shape = shape
         let slots = shape.queues * shape.depth
-        let totalPages = slots * stressPagesPerSlot
+        let totalPages = slots * (shape.pagesPerTransfer + 1)
         ram = StressRAM(size: StressLayout.dataRegion + totalPages * stressPageSize)
-        disk = try StressDisk(bytes: shape.queues * shape.commandsPerQueue * Int(stressTransferBlocks) * stressBlockSize)
+        disk = try StressDisk(
+            bytes: shape.queues * shape.commandsPerQueue * shape.pagesPerTransfer * stressPageSize
+        )
 
         let pool = OperationQueue()
         pool.name = "vmm.nvme.stress"
@@ -171,6 +191,7 @@ private final class StressHarness: @unchecked Sendable {
         )
         let semaphores = (0..<16).map { _ in DispatchSemaphore(value: 0) }
         self.semaphores = semaphores
+        cursors = (0..<shape.queues).map { _ in QueueCursor() }
         controller.connectMSI { _, data in
             let vector = Int(data) - 0x40
             guard (0..<16).contains(vector) else { return }
@@ -179,6 +200,7 @@ private final class StressHarness: @unchecked Sendable {
 
         // Scatter the pages: a seeded shuffle of the data region, so that the
         // PRP entries of one transfer are not contiguous in guest memory.
+        let perSlot = shape.pagesPerTransfer + 1
         var order = Array(0..<totalPages)
         var state: UInt64 = 0x1234_5678_9ABC_DEF0
         for index in stride(from: totalPages - 1, to: 0, by: -1) {
@@ -187,14 +209,14 @@ private final class StressHarness: @unchecked Sendable {
             order.swapAt(index, other)
         }
         for slot in 0..<slots {
-            let pages = (0..<stressPagesPerSlot).map { position in
+            let pages = (0..<perSlot).map { position in
                 StressRAM.base + UInt64(StressLayout.dataRegion)
-                    + UInt64(order[slot * stressPagesPerSlot + position] * stressPageSize)
+                    + UInt64(order[slot * perSlot + position] * stressPageSize)
             }
-            slotPages.append(Array(pages.prefix(stressPagesPerTransfer)))
-            slotLists.append(pages[stressPagesPerTransfer])
-            for index in 1..<stressPagesPerTransfer {
-                ram.store64(pages[index], at: pages[stressPagesPerTransfer] + UInt64((index - 1) * 8))
+            slotPages.append(Array(pages.prefix(shape.pagesPerTransfer)))
+            slotLists.append(pages[shape.pagesPerTransfer])
+            for index in 1..<shape.pagesPerTransfer {
+                ram.store64(pages[index], at: pages[shape.pagesPerTransfer] + UInt64((index - 1) * 8))
             }
         }
     }
@@ -276,6 +298,20 @@ private final class StressHarness: @unchecked Sendable {
         case adminFailed(opcode: UInt8, status: UInt32)
     }
 
+    /// Reads the Identify Controller data (CNS 1) and returns its MDTS byte.
+    func identifyMDTS() throws -> UInt8 {
+        let buffer = StressRAM.base + UInt64(StressLayout.identifyBuffer)
+        let status = try adminCommand([
+            0x06 | (3 << 16), 0, 0, 0, 0, 0,
+            UInt32(buffer & 0xFFFF_FFFF), UInt32(buffer >> 32),
+            0, 0, 1,
+        ])
+        guard status == 0 else {
+            throw StressSetupError.adminFailed(opcode: 0x06, status: status)
+        }
+        return ram.load8(at: buffer + 0x4D)
+    }
+
     /// Submits one admin command, waits for its completion (the controller
     /// posts admin completions inside the doorbell write) and acknowledges it.
     private func adminCommand(_ words: [UInt32]) throws -> UInt32 {
@@ -350,10 +386,18 @@ private final class StressHarness: @unchecked Sendable {
         let cqEntries = shape.completionEntries
         let deadline = Date().addingTimeInterval(stressDeadline)
 
-        var sqTail = 0
-        var sqHeadKnown = 0
-        var cqHead = 0
-        var phase = true
+        // The ring positions outlive the phase: the controller keeps its own.
+        let cursor = cursors[queue]
+        var sqTail = cursor.sqTail
+        var sqHeadKnown = cursor.sqHeadKnown
+        var cqHead = cursor.cqHead
+        var phase = cursor.phase
+        defer {
+            cursor.sqTail = sqTail
+            cursor.sqHeadKnown = sqHeadKnown
+            cursor.cqHead = cqHead
+            cursor.phase = phase
+        }
         var freeSlots = Array(0..<shape.depth)
         // Local command index in flight under each slot identifier, or -1.
         var slotCommand = [Int](repeating: -1, count: shape.depth)
@@ -381,7 +425,7 @@ private final class StressHarness: @unchecked Sendable {
                     fill(slot: global, seed: seed)
                 }
 
-                let blockOffset = UInt64(queue * shape.commandsPerQueue + local) * UInt64(stressTransferBlocks)
+                let blockOffset = UInt64(queue * shape.commandsPerQueue + local) * UInt64(transferBlocks)
                 var words = [UInt32](repeating: 0, count: 16)
                 words[0] = (write ? 0x01 : 0x02) | (UInt32(slot) << 16)
                 words[1] = 1
@@ -393,7 +437,7 @@ private final class StressHarness: @unchecked Sendable {
                 words[9] = UInt32(list >> 32)
                 words[10] = UInt32(truncatingIfNeeded: blockOffset)
                 words[11] = UInt32(blockOffset >> 32)
-                words[12] = stressTransferBlocks - 1
+                words[12] = transferBlocks - 1
                 writeWords(words, at: sqBase + UInt64(sqTail * 64))
 
                 sqTail = (sqTail + 1) % sqEntries
@@ -432,10 +476,12 @@ private final class StressHarness: @unchecked Sendable {
                 if completionQueue != qid {
                     result.failures.append("queue \(qid): completion names queue \(completionQueue)")
                 }
-                if status != 0 {
-                    result.failures.append("queue \(qid): command \(local) status \(status)")
+                if status != shape.expectedStatus {
+                    result.failures.append(
+                        "queue \(qid): command \(local) status \(status), expected \(shape.expectedStatus)"
+                    )
                 }
-                if !write {
+                if !write, status == 0, shape.expectedStatus == 0 {
                     let global = queue * shape.depth + commandID
                     let command = round * totalCommands + queue * shape.commandsPerQueue + local
                     if let mismatch = firstMismatch(slot: global, seed: UInt64(command + 1)) {
@@ -486,6 +532,18 @@ private func runStress(_ shape: StressShape) throws -> [String] {
     return failures
 }
 
+/// One queue, a few commands, and transfers of the given size.
+private func singleQueueShape(pagesPerTransfer: Int, expectedStatus: UInt32 = 0) -> StressShape {
+    var shape = StressShape(workers: 8, completionEntries: 64)
+    shape.queues = 1
+    shape.depth = 4
+    shape.commandsPerQueue = 8
+    shape.rounds = 1
+    shape.pagesPerTransfer = pagesPerTransfer
+    shape.expectedStatus = expectedStatus
+    return shape
+}
+
 /// The runs are timing sensitive (a queue must see an interrupt within the
 /// stall limit), so they never share the machine with each other.
 @Suite(.serialized)
@@ -533,5 +591,26 @@ struct NVMeConcurrencyStressTests {
         let failures = try runStress(shape)
         #expect(blocked > 0)
         #expect(failures.isEmpty, "blocked \(blocked): \(failures.prefix(5).joined(separator: "; "))")
+    }
+
+    /// Identify Controller reports the largest transfer as 2^MDTS pages.
+    @Test func identifyReportsMaximumTransferOf512KiB() throws {
+        let harness = try StressHarness(shape: singleQueueShape(pagesPerTransfer: 32))
+        try harness.bringUp()
+        let mdts = try harness.identifyMDTS()
+        #expect(mdts == 7, "MDTS is \(mdts), expected 7 (512 KiB)")
+    }
+
+    /// A 512 KiB transfer on scattered pages, through a PRP list, round trips.
+    @Test func transferOf512KiBRoundTrips() throws {
+        let failures = try runStress(singleQueueShape(pagesPerTransfer: 128))
+        #expect(failures.isEmpty, "\(failures.prefix(5).joined(separator: "; "))")
+    }
+
+    /// Above 512 KiB the controller still refuses the transfer.
+    @Test func transferAbove512KiBIsRejected() throws {
+        let shape = singleQueueShape(pagesPerTransfer: 160, expectedStatus: 0x0002)
+        let failures = try runStress(shape)
+        #expect(failures.isEmpty, "\(failures.prefix(5).joined(separator: "; "))")
     }
 }

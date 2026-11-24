@@ -731,7 +731,7 @@ struct NVMeTests {
         #expect(string(from: bytes[4..<24]) == "test-serial")
         #expect(string(from: bytes[0x18..<0x40]) == "Intersect NVMe")
         #expect(string(from: bytes[0x40..<0x48]) == "0.1")
-        #expect(bytes[0x4D] == 5)
+        #expect(bytes[0x4D] == 7)
 
         func word(_ offset: Int) -> UInt32 {
             UInt32(bytes[offset])
