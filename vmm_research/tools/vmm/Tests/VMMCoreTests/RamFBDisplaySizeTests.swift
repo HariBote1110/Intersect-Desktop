@@ -22,14 +22,27 @@ struct RamFBDisplaySizeTests {
         #expect(RamFBDisplaySize.parse("1920x") == nil)
         #expect(RamFBDisplaySize.parse("x1080") == nil)
         #expect(RamFBDisplaySize.parse("-1x1080") == nil)
-        #expect(RamFBDisplaySize.parse("0x1080") == nil)
         #expect(RamFBDisplaySize.parse("abcx1080") == nil)
     }
 
-    @Test("A size whose frame would exceed 256 MiB is rejected")
-    func rejectsHugeFrames() {
+    @Test("Width must be a multiple of 8")
+    func rejectsWidthNotMultipleOf8() {
+        #expect(RamFBDisplaySize.parse("1366x768") == nil)
+        #expect(RamFBDisplaySize.parse("1361x768") == nil)
+        #expect(RamFBDisplaySize.parse("1920x1080") != nil)
+        #expect(RamFBDisplaySize.parse("1368x768") != nil)
+    }
+
+    @Test("Width is 320...7680 and height is 240...4320")
+    func rejectsSizesOutsideBounds() {
+        #expect(RamFBDisplaySize.parse("312x240") == nil)
+        #expect(RamFBDisplaySize.parse("320x240") != nil)
+        #expect(RamFBDisplaySize.parse("7680x4320") != nil)
+        #expect(RamFBDisplaySize.parse("7688x4320") == nil)
+        #expect(RamFBDisplaySize.parse("320x239") == nil)
+        #expect(RamFBDisplaySize.parse("320x4328") == nil)
         #expect(RamFBDisplaySize.parse("16384x16384") == nil)
-        #expect(RamFBDisplaySize.parse("8192x8192") != nil)
+        #expect(RamFBDisplaySize.parse("8192x8192") == nil)
     }
 
     @Test("The fw_cfg item holds the size as ASCII WxH without a terminator")
