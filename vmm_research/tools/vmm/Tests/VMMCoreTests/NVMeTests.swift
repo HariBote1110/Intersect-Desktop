@@ -234,7 +234,10 @@ private final class NVMeHarness {
     /// Next completion queue slot the driver will read.
     private var adminCompletionIndex = 0
 
-    init(content: [UInt8], readOnly: Bool = false, serial: String = "intersect-nvme") throws {
+    init(
+        content: [UInt8], readOnly: Bool = false, serial: String = "intersect-nvme",
+        ioExecutor: NVMeController.IOExecutor? = nil
+    ) throws {
         ram = GuestRAM()
         disk = try TempDisk(content: content, readOnly: readOnly)
         lines = LineRecorder()
@@ -253,7 +256,10 @@ private final class NVMeHarness {
             fileDescriptor: disk.fd,
             readOnly: readOnly,
             memory: ram.memory,
-            serial: serial
+            serial: serial,
+            // Inline by default: the backing-file command finishes inside the
+            // doorbell write, as the existing tests expect.
+            ioExecutor: ioExecutor ?? { $0() }
         )
         controller.connectInterrupt { lines.record($0) }
         controller.connectMSI { address, data in msi.record(address, data) }
@@ -375,6 +381,19 @@ private final class NVMeHarness {
     }
 
     /// Publishes a completion queue head pointer, acknowledging entries.
+    /// Writes several submission entries, then rings the doorbell once.
+    func submitBatch(_ commands: [[UInt32]], to queue: inout QueueDriver) {
+        for words in commands {
+            let slot = queue.submissionHead
+            let base = Int(queue.submission - ram.base) + slot * 64
+            for index in 0..<16 {
+                ram.writeWord(index < words.count ? words[index] : 0, at: base + index * 4)
+            }
+            queue.submissionHead = (slot + 1) % queue.size
+        }
+        write(QueueOffset.doorbells + queue.index * 8, UInt64(queue.submissionHead))
+    }
+
     func ringCompletionHead(_ head: Int, on queue: QueueDriver) {
         write(QueueOffset.doorbells + queue.index * 8 + 4, UInt64(head))
     }
@@ -1170,6 +1189,97 @@ struct NVMeDataPathTests {
         #expect(queues.completion.succeeded)
         #expect(queues.submissionCompletion.succeeded)
         return (harness, queues.submission)
+    }
+
+    /// Keeps the backing-file work handed to the executor until a test runs it.
+    private final class DeferredIO: @unchecked Sendable {
+        private(set) var jobs: [() -> Void] = []
+
+        var executor: NVMeController.IOExecutor {
+            { [self] job in jobs.append(job) }
+        }
+
+        /// Runs every job collected so far, in the given order.
+        func run(reversed: Bool = false) {
+            let pending = jobs
+            jobs = []
+            for job in reversed ? pending.reversed() : pending {
+                job()
+            }
+        }
+    }
+
+    @Test("An I/O doorbell hands its commands to the executor and returns before they run")
+    func ioDoorbellReturnsBeforeIOCompletes() throws {
+        let deferred = DeferredIO()
+        let harness = try NVMeHarness(content: [UInt8](repeating: 0, count: 4096), ioExecutor: deferred.executor)
+        harness.bringUp()
+        let created = harness.createIOQueues(entries: 8)
+        #expect(created.completion.succeeded && created.submissionCompletion.succeeded)
+        var queue = created.submission
+
+        let commands = (1...4).map {
+            harness.writeZeroes(commandID: UInt32($0), block: UInt64($0 - 1), count: 1)
+        }
+        harness.submitBatch(commands, to: &queue)
+        // The doorbell has returned, but no backing-file command has run yet.
+        #expect(deferred.jobs.count == 4)
+        #expect(harness.completion(of: queue, at: 0).phase == false)
+
+        // Completions may arrive out of order: run the last command first.
+        deferred.run(reversed: true)
+        #expect(harness.completion(of: queue, at: 0).commandID == 4)
+        #expect(harness.completion(of: queue, at: 3).commandID == 1)
+        for index in 0..<4 {
+            #expect(harness.completion(of: queue, at: index).succeeded)
+        }
+    }
+
+    @Test("A full completion queue holds finished I/O until the head moves")
+    func asyncFullCompletionQueue() throws {
+        let deferred = DeferredIO()
+        let harness = try NVMeHarness(content: [UInt8](repeating: 0, count: 8 * 512), ioExecutor: deferred.executor)
+        harness.bringUp()
+        let created = harness.createIOQueues(entries: 8)
+        var queue = created.submission
+
+        // Seven commands fill the seven usable slots of the completion ring.
+        let batch = (1...7).map {
+            harness.writeZeroes(commandID: UInt32($0), block: UInt64($0 - 1), count: 1)
+        }
+        harness.submitBatch(batch, to: &queue)
+        #expect(deferred.jobs.count == 7)
+        deferred.run()
+        #expect(harness.completion(of: queue, at: 6).commandID == 7)
+        #expect(harness.completion(of: queue, at: 7).phase == false)
+
+        // The eighth command is still executed, but its completion is held.
+        harness.submit(harness.writeZeroes(commandID: 8, block: 7, count: 1), to: &queue)
+        #expect(deferred.jobs.count == 1)
+        deferred.run()
+        #expect(harness.completion(of: queue, at: 7).phase == false)
+
+        harness.ringCompletionHead(1, on: queue)
+        #expect(harness.completion(of: queue, at: 7).commandID == 8)
+        #expect(harness.completion(of: queue, at: 7).succeeded)
+    }
+
+    @Test("Resetting the controller drops I/O that was still in flight")
+    func resetDropsInFlightIO() throws {
+        let deferred = DeferredIO()
+        let harness = try NVMeHarness(content: [UInt8](repeating: 0, count: 4096), ioExecutor: deferred.executor)
+        harness.bringUp()
+        let created = harness.createIOQueues(entries: 8)
+        var queue = created.submission
+
+        harness.submit(harness.writeZeroes(commandID: 1, block: 0, count: 1), to: &queue)
+        #expect(deferred.jobs.count == 1)
+
+        harness.controller.reset()
+        deferred.run()
+        // The queue is gone, so the late completion must not be written.
+        #expect(harness.completion(of: queue, at: 0).phase == false)
+        #expect(harness.lines.recorded.isEmpty)
     }
 
     // MARK: - Read

@@ -16,6 +16,12 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         case fileStatusFailed
     }
 
+    /// Runs one backing-file command. The controller hands each I/O command to
+    /// the executor and then returns; the closure it receives must be run
+    /// exactly once, on any thread, and must not be run while the controller
+    /// lock is held.
+    public typealias IOExecutor = (@escaping () -> Void) -> Void
+
     // MARK: - Constants
 
     /// Size of the BAR exposed by the controller.
@@ -193,8 +199,13 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     /// `CC.SHN` as written by the host, so that only a 0b00 → non-zero
     /// transition is treated as a shutdown request (NVMe 1.4 §3.1.4).
     private var shutdownNotification: UInt32 = 0
+    /// Runs the backing-file commands of the I/O queues; nil uses the pool.
+    private let ioExecutor: IOExecutor?
 
-    public init(fileDescriptor: Int32, readOnly: Bool, memory: GuestMemory, serial: String) throws {
+    public init(
+        fileDescriptor: Int32, readOnly: Bool, memory: GuestMemory, serial: String,
+        ioExecutor: IOExecutor? = nil
+    ) throws {
         var fileStatus = stat()
         guard fstat(fileDescriptor, &fileStatus) == 0, fileStatus.st_size >= 0 else {
             throw StartError.fileStatusFailed
@@ -205,6 +216,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         self.memory = memory
         self.serial = Array(serial.utf8.prefix(20))
         self.capacity = UInt64(fileStatus.st_size) / UInt64(Self.blockSize)
+        self.ioExecutor = ioExecutor
     }
 
     /// Installs the MSI-X delivery callback; `data` is the INTID.
