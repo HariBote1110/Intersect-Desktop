@@ -1412,6 +1412,107 @@ struct NVMeDataPathTests {
                 == Array(original[(blockSize * 3)..<(blockSize * 4)]))
     }
 
+    /// A guest data buffer whose pages are far apart in guest RAM. `prp1` and
+    /// `prp2` describe it as a command would; `runs` lists the guest bytes in
+    /// buffer order.
+    private struct ScatteredBuffer {
+        let prp1: UInt64
+        let prp2: UInt64
+        let runs: [(address: UInt64, length: Int)]
+    }
+
+    /// Lays `length` bytes over pages that are not adjacent in guest RAM, with
+    /// the first page starting `firstOffset` bytes in, and writes the PRP list
+    /// that the buffer needs.
+    private func scatter(_ ram: GuestRAM, pageBase: Int, firstOffset: Int, length: Int) -> ScatteredBuffer {
+        func page(_ index: Int) -> UInt64 {
+            ram.address(pageBase + index * 0x2000)
+        }
+
+        var runs: [(address: UInt64, length: Int)] = []
+        let firstLength = min(length, 4096 - firstOffset)
+        runs.append((page(0) + UInt64(firstOffset), firstLength))
+
+        var remaining = length - firstLength
+        var entries: [UInt64] = []
+        while remaining > 0 {
+            let count = min(remaining, 4096)
+            let address = page(entries.count + 1)
+            entries.append(address)
+            runs.append((address, count))
+            remaining -= count
+        }
+        for (index, entry) in entries.enumerated() {
+            ram.pointer.storeBytes(
+                of: entry.littleEndian,
+                toByteOffset: NVMeHarness.Layout.prpList + index * 8,
+                as: UInt64.self
+            )
+        }
+
+        let prp2: UInt64
+        switch entries.count {
+        case 0: prp2 = 0
+        case 1: prp2 = entries[0]
+        default: prp2 = ram.address(NVMeHarness.Layout.prpList)
+        }
+        return ScatteredBuffer(prp1: page(0) + UInt64(firstOffset), prp2: prp2, runs: runs)
+    }
+
+    private func fill(_ ram: GuestRAM, _ buffer: ScatteredBuffer, with bytes: [UInt8]) {
+        var cursor = 0
+        for run in buffer.runs {
+            ram.writeBytes(
+                Array(bytes[cursor..<(cursor + run.length)]),
+                at: Int(run.address - ram.base)
+            )
+            cursor += run.length
+        }
+    }
+
+    private func gather(_ ram: GuestRAM, _ buffer: ScatteredBuffer) -> [UInt8] {
+        buffer.runs.flatMap { run in
+            ram.readBytes(at: Int(run.address - ram.base), count: run.length)
+        }
+    }
+
+    @Test("A 128 KiB write from scattered pages reaches the file in one system call")
+    func writeScatteredInOneCall() throws {
+        let (harness, base) = try ready(content: [UInt8](repeating: 0, count: 256 * 1024))
+        var queue = base
+        let length = 128 * 1024
+        let data = makePattern(count: length, seed: 41)
+        let buffer = scatter(harness.ram, pageBase: 0x10_0000, firstOffset: 0x200, length: length)
+        fill(harness.ram, buffer, with: data)
+
+        let before = harness.controller.backingFileCallCount
+        let completion = harness.submitIO(
+            harness.writeBlocks(commandID: 1, block: 0, count: 256, prp1: buffer.prp1, prp2: buffer.prp2),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(completion.succeeded)
+        #expect(harness.controller.backingFileCallCount - before == 1)
+        #expect(Array(harness.disk.contents()[0..<length]) == data)
+    }
+
+    @Test("A 128 KiB read into scattered pages returns the file bytes in order in one system call")
+    func readScatteredInOneCall() throws {
+        let content = makePattern(count: 256 * 1024, seed: 13)
+        let (harness, base) = try ready(content: content)
+        var queue = base
+        let length = 128 * 1024
+        let buffer = scatter(harness.ram, pageBase: 0x18_0000, firstOffset: 0x200, length: length)
+
+        let before = harness.controller.backingFileCallCount
+        let completion = harness.submitIO(
+            harness.readBlocks(commandID: 1, block: 16, count: 256, prp1: buffer.prp1, prp2: buffer.prp2),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(completion.succeeded)
+        #expect(harness.controller.backingFileCallCount - before == 1)
+        #expect(gather(harness.ram, buffer) == Array(content[(16 * blockSize)..<(16 * blockSize + length)]))
+    }
+
     @Test("Write to a read-only disk fails with Write to Read Only Range")
     func writeToReadOnlyDisk() throws {
         let original = makePattern(count: blockSize * 2)

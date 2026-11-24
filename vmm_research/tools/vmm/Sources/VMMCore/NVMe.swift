@@ -219,6 +219,9 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         repeating: [], count: NVMeController.msixVectorCount
     )
     private var epochCounter: UInt64 = 0
+    /// Guards `backingFileCalls`, which the worker threads update.
+    private let backingFileCallLock = NSLock()
+    private var backingFileCalls = 0
 
     /// Default worker pool: at most eight backing-file commands run at once.
     private static let ioPool: OperationQueue = {
@@ -1434,6 +1437,21 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         }
     }
 
+    /// Number of `pread`, `pwrite` and related calls made on the backing file.
+    /// The tests use it to count the system calls a command needs; the
+    /// controller does not depend on it.
+    internal var backingFileCallCount: Int {
+        backingFileCallLock.lock()
+        defer { backingFileCallLock.unlock() }
+        return backingFileCalls
+    }
+
+    private func countBackingFileCall() {
+        backingFileCallLock.lock()
+        backingFileCalls += 1
+        backingFileCallLock.unlock()
+    }
+
     private func read(chunks: [(UInt64, Int)], at offset: Int64) -> Bool {
         var position = offset
         for chunk in chunks where chunk.1 > 0 {
@@ -1443,6 +1461,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             var remaining = chunk.1
             var target = destination
             while remaining > 0 {
+                countBackingFileCall()
                 let result = pread(fileDescriptor, target, remaining, off_t(position))
                 if result < 0 {
                     if errno == EINTR { continue }
@@ -1466,6 +1485,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             var remaining = chunk.1
             var target = UnsafeRawPointer(source)
             while remaining > 0 {
+                countBackingFileCall()
                 let result = pwrite(fileDescriptor, target, remaining, off_t(position))
                 if result < 0 {
                     if errno == EINTR { continue }
