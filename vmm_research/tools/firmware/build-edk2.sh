@@ -8,9 +8,12 @@
 #          vmm_research/firmware/BUILD-INFO.txt
 #          vmm_research/firmware/licenses/ (licence texts of the modules)
 #
-# Toolchain: Apple clang for compiling, rust-lld (ELF linker) and rust-objcopy
-# from the Rust 1.95.0 toolchain for linking and objcopy, and the llvm-ar shim
-# in shims/. Nothing is downloaded.
+# Toolchain: Apple clang (compiler), and Homebrew tools for the rest:
+#   iasl         (acpica)  RamDiskDxe compiles RamDisk.asl with it
+#   ld.lld       (lld)     ELF linker for CLANGDWARF
+#   llvm-ar, llvm-objcopy, llvm-nm (llvm)  archiver, objcopy, bitcode symbols
+# Nothing here downloads anything; a missing tool stops the build with the
+# formula to install.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -20,21 +23,24 @@ WORK="$VMM/external/edk2-build/edk2"
 SHIM="$VMM/external/edk2-build/shims"
 OUT="$VMM/firmware"
 BUILD_TARGET="${BUILD_TARGET:-RELEASE}"
-RUST_BIN="${RUST_BIN:-$HOME/.rustup/toolchains/1.95.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin}"
+LLVM_BIN="${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
 
-for tool in clang make python3 "$RUST_BIN/rust-lld" "$RUST_BIN/rust-objcopy"; do
-    if [ ! -x "$tool" ] && ! command -v "$tool" >/dev/null; then
-        echo "build-edk2: required tool not found: $tool" >&2
+need() {
+    local path="$1" formula="$2"
+    if [ ! -x "$path" ]; then
+        echo "build-edk2: $path not found; install it with: brew install $formula" >&2
         exit 1
     fi
+}
+need /opt/homebrew/bin/iasl acpica
+need /opt/homebrew/bin/ld.lld lld
+need "$LLVM_BIN/llvm-ar" llvm
+need "$LLVM_BIN/llvm-objcopy" llvm
+need "$LLVM_BIN/llvm-nm" llvm
+for tool in clang make python3; do
+    command -v "$tool" >/dev/null || { echo "build-edk2: $tool not found" >&2; exit 1; }
 done
-# RamDiskDxe compiles its RamDisk.asl with iasl (ACPICA); without it the image
-# cannot be built. Nothing here downloads it.
-if ! command -v iasl >/dev/null; then
-    echo "build-edk2: iasl (ACPICA) is not installed; RamDiskDxe needs it for RamDisk.asl" >&2
-    exit 1
-fi
 [ -d "$SRC" ] || { echo "build-edk2: edk2 source not found: $SRC" >&2; exit 1; }
 
 # 1. Work copy (APFS clone, so it costs almost no disk space).
@@ -50,27 +56,20 @@ for patch in "$HERE"/patches/*.patch; do
 done
 shopt -u nullglob
 
-# 3. Toolchain shims. CLANGDWARF_BIN must end with a slash.
+# 3. Tool directory. CLANGDWARF_BIN must end with a slash.
 rm -rf "$SHIM"
 mkdir -p "$SHIM"
 ln -s "$(command -v clang)" "$SHIM/clang"
-cat > "$SHIM/ld.lld" <<EOF
-#!/bin/sh
-exec "$RUST_BIN/rust-lld" -flavor gnu "\$@"
-EOF
-cat > "$SHIM/llvm-objcopy" <<EOF
-#!/bin/sh
-exec "$RUST_BIN/rust-objcopy" "\$@"
-EOF
-cp "$HERE/shims/llvm-ar" "$SHIM/llvm-ar"
-chmod +x "$SHIM/ld.lld" "$SHIM/llvm-objcopy" "$SHIM/llvm-ar"
+ln -s "$LLVM_BIN/llvm-ar" "$SHIM/llvm-ar"
+ln -s "$LLVM_BIN/llvm-objcopy" "$SHIM/llvm-objcopy"
+ln -s /opt/homebrew/bin/ld.lld "$SHIM/ld.lld"
 
 export WORKSPACE="$WORK"
 export PACKAGES_PATH="$WORK"
 export EDK_TOOLS_PATH="$WORK/BaseTools"
 export CONF_PATH="$WORK/Conf"
 export CLANGDWARF_BIN="$SHIM/"
-export PATH="$SHIM:$PATH"
+export PATH="$SHIM:/opt/homebrew/bin:$PATH"
 export PYTHON_COMMAND=python3
 
 # 4. BaseTools.
@@ -106,7 +105,9 @@ SUM="$(shasum -a 256 "$OUT/SECANT_EFI.fd" | cut -d' ' -f1)"
     done
     echo "toolchain:"
     echo "  $(clang --version | head -1)"
-    echo "  $("$RUST_BIN/rust-lld" -flavor gnu --version | head -2 | tr '\n' ' ')"
+    echo "  $(/opt/homebrew/bin/ld.lld --version | head -1)"
+    echo "  $(iasl -v 2>&1 | head -2 | tail -1)"
+    echo "  $("$LLVM_BIN/llvm-ar" --version | head -2 | tail -1)"
     echo "  $(python3 --version 2>&1)"
     echo "  $(make --version | head -1)"
     echo "  llvm-ar: shims/llvm-ar (GNU archive writer, see tools/firmware/shims)"
