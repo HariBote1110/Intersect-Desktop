@@ -844,7 +844,7 @@ private func printUsage() {
                            ctrl+alt+delete), type <text>, move <x> <y>, click [left|right]
                            [<x> <y>], dblclick [<x> <y>], hold <ms>; needs --usb-input
       --usb-net            attach a USB CDC-NCM network adapter (MAC 52:54:00:12:34:56)
-                           to the same xHCI controller; libslirp gives the guest a
+                           to the same xHCI controller; SecantNAT gives the guest a
                            user-mode NAT on 10.0.2.0/24 (gateway 10.0.2.2, DNS 10.0.2.3)
       --window             show the guest display in a window (firmware mode); the
                            keyboard and mouse go to the guest when --usb-input is
