@@ -1,0 +1,204 @@
+diff --git a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
+index e8644a2..5feb399 100644
+--- a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
++++ b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
+@@ -16,6 +16,7 @@
+ #include <Library/DevicePathLib.h>
+ #include <Library/FrameBufferBltLib.h>
+ #include <Library/MemoryAllocationLib.h>
++#include <Library/PcdLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/QemuFwCfgLib.h>
+ 
+@@ -24,6 +25,12 @@
+ #define RAMFB_FORMAT  0x34325258 /* DRM_FORMAT_XRGB8888 */
+ #define RAMFB_BPP     4
+ 
++//
++// fw_cfg item written by the VMM (--display-size WxH): the ASCII size of the
++// frame wanted first, with no terminator.
++//
++#define RAMFB_RESOLUTION_ITEM  "opt/org.secant/ramfb-resolution"
++
+ #pragma pack (1)
+ typedef struct RAMFB_CONFIG {
+   UINT64    Address;
+@@ -262,6 +269,98 @@ STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  mQemuRamfbGraphicsOutput = {
+   &mQemuRamfbMode,
+ };
+ 
++/**
++  Parses a decimal number at *Position in Text and moves *Position past it.
++
++  @retval TRUE   A number of at least one digit was read and fits in UINT32.
++  @retval FALSE  Otherwise.
++**/
++STATIC
++BOOLEAN
++QemuRamfbParseNumber (
++  IN      CONST CHAR8  *Text,
++  IN  OUT UINTN        *Position,
++  OUT     UINT32       *Value
++  )
++{
++  UINTN   Start;
++  UINT64  Result;
++
++  Start  = *Position;
++  Result = 0;
++  while ((Text[*Position] >= '0') && (Text[*Position] <= '9')) {
++    Result = Result * 10 + (Text[*Position] - '0');
++    if (Result > MAX_UINT32) {
++      return FALSE;
++    }
++
++    (*Position)++;
++  }
++
++  if (*Position == Start) {
++    return FALSE;
++  }
++
++  *Value = (UINT32)Result;
++  return TRUE;
++}
++
++/**
++  Looks up the mode the VMM asked for in fw_cfg item RAMFB_RESOLUTION_ITEM.
++
++  @param[out] ModeNumber  The mode with that size, when one is found.
++
++  @retval TRUE   ModeNumber holds a mode number of mQemuRamfbModeInfo.
++  @retval FALSE  The item is absent or malformed, or names no mode in the list.
++**/
++STATIC
++BOOLEAN
++QemuRamfbRequestedMode (
++  OUT UINTN  *ModeNumber
++  )
++{
++  FIRMWARE_CONFIG_ITEM  Item;
++  UINTN                 Size;
++  CHAR8                 Text[32];
++  UINTN                 Position;
++  UINT32                Width;
++  UINT32                Height;
++  UINTN                 Index;
++
++  if (EFI_ERROR (QemuFwCfgFindFile (RAMFB_RESOLUTION_ITEM, &Item, &Size))) {
++    return FALSE;
++  }
++
++  if ((Size == 0) || (Size >= sizeof (Text))) {
++    return FALSE;
++  }
++
++  QemuFwCfgSelectItem (Item);
++  QemuFwCfgReadBytes (Size, Text);
++  Text[Size] = '\0';
++
++  Position = 0;
++  if (!QemuRamfbParseNumber (Text, &Position, &Width) || (Text[Position] != 'x')) {
++    return FALSE;
++  }
++
++  Position++;
++  if (!QemuRamfbParseNumber (Text, &Position, &Height) || (Position != Size)) {
++    return FALSE;
++  }
++
++  for (Index = 0; Index < ARRAY_SIZE (mQemuRamfbModeInfo); Index++) {
++    if ((mQemuRamfbModeInfo[Index].HorizontalResolution == Width) &&
++        (mQemuRamfbModeInfo[Index].VerticalResolution == Height))
++    {
++      *ModeNumber = Index;
++      return TRUE;
++    }
++  }
++
++  return FALSE;
++}
++
+ EFI_STATUS
+ EFIAPI
+ InitializeQemuRamfb (
+@@ -275,10 +374,12 @@ InitializeQemuRamfb (
+   VENDOR_DEVICE_PATH        VendorDeviceNode;
+   ACPI_ADR_DEVICE_PATH      AcpiDeviceNode;
+   EFI_STATUS                Status;
++  RETURN_STATUS             PcdStatus;
+   EFI_PHYSICAL_ADDRESS      FbBase;
+   UINTN                     FbSize, MaxFbSize, Pages;
+   UINTN                     FwCfgSize;
+   UINTN                     Index;
++  UINTN                     InitialMode;
+ 
+   if (!QemuFwCfgIsAvailable ()) {
+     DEBUG ((DEBUG_INFO, "Ramfb: no FwCfg\n"));
+@@ -342,9 +443,42 @@ InitializeQemuRamfb (
+   mQemuRamfbMode.FrameBufferBase = FbBase;
+ 
+   //
+-  // 800 x 600
++  // 800 x 600, or the size the VMM asked for. The console (GraphicsConsoleDxe)
++  // takes its size from the PCDs, so they follow the mode chosen here.
+   //
+-  QemuRamfbGraphicsOutputSetMode (&mQemuRamfbGraphicsOutput, 1);
++  InitialMode = 1;
++  if (QemuRamfbRequestedMode (&InitialMode)) {
++    DEBUG ((
++      DEBUG_INFO,
++      "Ramfb: initial mode %lu (%ux%u) from %a\n",
++      (UINT64)InitialMode,
++      mQemuRamfbModeInfo[InitialMode].HorizontalResolution,
++      mQemuRamfbModeInfo[InitialMode].VerticalResolution,
++      RAMFB_RESOLUTION_ITEM
++      ));
++    PcdStatus = PcdSet32S (
++                  PcdVideoHorizontalResolution,
++                  mQemuRamfbModeInfo[InitialMode].HorizontalResolution
++                  );
++    ASSERT_RETURN_ERROR (PcdStatus);
++    PcdStatus = PcdSet32S (
++                  PcdSetupVideoHorizontalResolution,
++                  mQemuRamfbModeInfo[InitialMode].HorizontalResolution
++                  );
++    ASSERT_RETURN_ERROR (PcdStatus);
++    PcdStatus = PcdSet32S (
++                  PcdVideoVerticalResolution,
++                  mQemuRamfbModeInfo[InitialMode].VerticalResolution
++                  );
++    ASSERT_RETURN_ERROR (PcdStatus);
++    PcdStatus = PcdSet32S (
++                  PcdSetupVideoVerticalResolution,
++                  mQemuRamfbModeInfo[InitialMode].VerticalResolution
++                  );
++    ASSERT_RETURN_ERROR (PcdStatus);
++  }
++
++  QemuRamfbGraphicsOutputSetMode (&mQemuRamfbGraphicsOutput, InitialMode);
+ 
+   //
+   // ramfb vendor devpath
+diff --git a/OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf b/OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+index e3890b8..6898a8d 100644
+--- a/OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
++++ b/OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+@@ -32,10 +32,17 @@
+   DevicePathLib
+   FrameBufferBltLib
+   MemoryAllocationLib
++  PcdLib
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
+   QemuFwCfgLib
+ 
++[Pcd]
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoVerticalResolution
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoHorizontalResolution
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoVerticalResolution
++
+ [Protocols]
+   gEfiGraphicsOutputProtocolGuid                ## PRODUCES
+ 

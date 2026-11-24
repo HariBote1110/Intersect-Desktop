@@ -1,0 +1,65 @@
+diff --git a/OvmfPkg/PlatformDxe/Platform.c b/OvmfPkg/PlatformDxe/Platform.c
+index aee5a39..6730e1f 100644
+--- a/OvmfPkg/PlatformDxe/Platform.c
++++ b/OvmfPkg/PlatformDxe/Platform.c
+@@ -17,6 +17,7 @@
+ #include <Library/MemDebugLogLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PrintLib.h>
++#include <Library/QemuFwCfgLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiHiiServicesLib.h>
+ #include <Protocol/DevicePath.h>
+@@ -814,6 +815,29 @@ FreeOpCodeBuffer:
+   return Status;
+ }
+ 
++/**
++  Tells whether the VMM passed an initial ramfb frame size through fw_cfg
++  (`opt/org.secant/ramfb-resolution`, --display-size).
++
++  The VMM's size wins over the PlatformConfig variable: QemuRamfbDxe sets the
++  console PCDs from it, and this driver leaves them alone.
++
++  @retval TRUE   The fw_cfg item is present.
++  @retval FALSE  It is absent, or fw_cfg is not available.
++**/
++STATIC
++BOOLEAN
++RamfbResolutionFromVmm (
++  VOID
++  )
++{
++  FIRMWARE_CONFIG_ITEM  Item;
++  UINTN                 Size;
++
++  return QemuFwCfgIsAvailable () &&
++         !EFI_ERROR (QemuFwCfgFindFile ("opt/org.secant/ramfb-resolution", &Item, &Size));
++}
++
+ /**
+   Load and execute the platform configuration.
+ 
+@@ -843,7 +867,9 @@ ExecutePlatformConfig (
+     return Status;
+   }
+ 
+-  if (OptionalElements & PLATFORM_CONFIG_F_GRAPHICS_RESOLUTION) {
++  if ((OptionalElements & PLATFORM_CONFIG_F_GRAPHICS_RESOLUTION) &&
++      !RamfbResolutionFromVmm ())
++  {
+     //
+     // Pass the preferred resolution to GraphicsConsoleDxe via dynamic PCDs.
+     //
+diff --git a/OvmfPkg/PlatformDxe/Platform.inf b/OvmfPkg/PlatformDxe/Platform.inf
+index 4b5a255..986d197 100644
+--- a/OvmfPkg/PlatformDxe/Platform.inf
++++ b/OvmfPkg/PlatformDxe/Platform.inf
+@@ -44,6 +44,7 @@
+   UefiLib
+   UefiRuntimeServicesTableLib
+   UefiDriverEntryPoint
++  QemuFwCfgLib
+ 
+ [Pcd]
+   gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution
