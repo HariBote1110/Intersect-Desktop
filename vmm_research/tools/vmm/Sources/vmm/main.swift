@@ -782,6 +782,9 @@ private struct Options {
     /// `--virtio-gpu [WxH]`: attach a virtio-gpu 2D device on PCI slot 4, with this
     /// preferred size (default 1920x1080).
     var virtioGPUSize: (width: UInt32, height: UInt32)?
+    /// `--display-size WxH`: the initial ramfb frame size, handed to the firmware
+    /// through fw_cfg (`opt/org.secant/ramfb-resolution`).
+    var displaySize: (width: UInt32, height: UInt32)?
     /// `--clipboard`: a virtio console on PCI slot 6 whose port shares the text
     /// clipboard with a guest agent. `VMM_CLIPBOARD_PASTEBOARD` names the pasteboard.
     var clipboard = false
@@ -802,7 +805,7 @@ private func printUsage() {
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
               [--usb-cdrom <iso>] [--usb-input] [--usb-net] [--control-fifo <path>]
               [--window] [--virtio-gpu [<WxH>]] [--clipboard] [--share <dir>]
-              [--share-readonly] [--no-reboot]
+              [--share-readonly] [--display-size <WxH>] [--no-reboot]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -849,6 +852,9 @@ private func printUsage() {
       --virtio-gpu [<WxH>] attach a virtio-gpu 2D device on PCI slot 4 with this preferred
                            display size (default 1920x1080, each side 1...16384); the
                            screenshots then show its scanout instead of ramfb
+      --display-size <WxH> initial frame size of ramfb (firmware mode), each side 1...16384;
+                           the firmware uses it when it offers that mode, so the guest
+                           starts at this size instead of 1024x768
       --clipboard          share the text clipboard with a guest agent through a virtio
                            console on PCI slot 6 (port org.secant.clipboard); the
                            VMM_CLIPBOARD_PASTEBOARD environment variable names a
@@ -957,6 +963,15 @@ private func parseOptions() -> Options {
                 size = parsed
             }
             options.virtioGPUSize = size
+        case "--display-size":
+            let text = value()
+            guard let size = RamFBDisplaySize.parse(text) else {
+                FileHandle.standardError.write(Data(("ERROR: --display-size expects WxH with each side"
+                    + " 1...16384, got \(text)\n").utf8))
+                printUsage()
+                exit(2)
+            }
+            options.displaySize = size
         case "--clipboard":
             options.clipboard = true
         case "--share":
@@ -2467,6 +2482,11 @@ private func main(options: Options) {
                            ramfb.configure(contents)
                        })
         print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
+        if let size = options.displaySize {
+            device.addFile(RamFBDisplaySize.fwCfgName,
+                           contents: RamFBDisplaySize.fwCfgContents(of: size))
+            print("[v2] fw_cfg: \(RamFBDisplaySize.fwCfgName) \(size.width)x\(size.height)")
+        }
         ramFB = ramfb
         screenshot.configure(ramfb: ramFB, path: options.screenshotPath)
         fwCfg = device

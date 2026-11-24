@@ -235,3 +235,32 @@ public final class RamFB: @unchecked Sendable {
         handler?(message)
     }
 }
+
+/// The initial frame size asked for with `--display-size WxH`.
+///
+/// The VMM publishes it to fw_cfg as `opt/org.secant/ramfb-resolution`, an ASCII
+/// `WxH` string with no terminator. The patched QemuRamfbDxe reads it at start
+/// and uses that mode, when the mode is one it offers.
+public enum RamFBDisplaySize {
+    /// The fw_cfg item name that carries the size.
+    public static let fwCfgName = "opt/org.secant/ramfb-resolution"
+
+    /// Parses `WxH`, both sides in 1...16384 and a frame of at most 256 MiB.
+    ///
+    /// Returns `nil` for anything else, including signs, spaces and upper case `X`.
+    public static func parse(_ text: String) -> (width: UInt32, height: UInt32)? {
+        let parts = text.split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let width = UInt32(parts[0]), let height = UInt32(parts[1]),
+              (1...16_384).contains(width), (1...16_384).contains(height),
+              UInt64(width) * UInt64(height) * 4 <= 256 << 20 else {
+            return nil
+        }
+        return (width: width, height: height)
+    }
+
+    /// The fw_cfg contents for a size: `WxH` in ASCII.
+    public static func fwCfgContents(of size: (width: UInt32, height: UInt32)) -> [UInt8] {
+        Array("\(size.width)x\(size.height)".utf8)
+    }
+}
