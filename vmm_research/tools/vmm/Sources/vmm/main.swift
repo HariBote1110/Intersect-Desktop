@@ -785,6 +785,11 @@ private struct Options {
     /// `--clipboard`: a virtio console on PCI slot 6 whose port shares the text
     /// clipboard with a guest agent. `VMM_CLIPBOARD_PASTEBOARD` names the pasteboard.
     var clipboard = false
+    /// `--share <dir>`: share this host directory with the guest as the virtio-fs
+    /// tag `share`, on PCI slot 5.
+    var sharePath: String?
+    /// `--share-readonly`: every write to the share fails with EROFS.
+    var shareReadOnly = false
 }
 
 private func printUsage() {
@@ -796,7 +801,8 @@ private func printUsage() {
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
               [--usb-cdrom <iso>] [--usb-input] [--usb-net] [--control-fifo <path>]
-              [--window] [--virtio-gpu [<WxH>]] [--clipboard] [--no-reboot]
+              [--window] [--virtio-gpu [<WxH>]] [--clipboard] [--share <dir>]
+              [--share-readonly] [--no-reboot]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -847,6 +853,10 @@ private func printUsage() {
                            console on PCI slot 6 (port org.secant.clipboard); the
                            VMM_CLIPBOARD_PASTEBOARD environment variable names a
                            private pasteboard instead of the general one
+      --share <dir>        share a host directory with the guest as a virtio-fs device
+                           (tag "share", PCI slot 5); the guest mounts it with the
+                           virtio-fs driver and WinFsp (Windows) or the FUSE client (Linux)
+      --share-readonly     refuse every write to the share with EROFS
       --trace-fw-cfg       log every fw_cfg select, data access and DMA request with
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
@@ -949,6 +959,10 @@ private func parseOptions() -> Options {
             options.virtioGPUSize = size
         case "--clipboard":
             options.clipboard = true
+        case "--share":
+            options.sharePath = value()
+        case "--share-readonly":
+            options.shareReadOnly = true
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -1443,6 +1457,8 @@ private struct Devices: @unchecked Sendable {
     let virtioGPUPCI: VirtioPCIDevice?
     /// V4f. The virtio console transport that carries the clipboard.
     let virtioConsolePCI: VirtioPCIDevice?
+    /// `--share`. The virtio-fs transport, returned to deviceStatus 0 by a warm reset.
+    let virtioFSPCI: VirtioPCIDevice?
 }
 
 // MARK: - Register helpers
@@ -1836,6 +1852,8 @@ private func performWarmReset(devices: Devices, images: BootImages) {
 
         case .virtioConsole:
             devices.virtioConsolePCI?.reset()
+        case .virtioFS:
+            devices.virtioFSPCI?.reset()
 
         case .nvme:
             devices.nvme?.reset()
@@ -2721,6 +2739,29 @@ private func main(options: Options) {
         print("[v4f] virtio-console: clipboard port slot 6")
         print("[v4f] virtio-console: INTx pin A -> SPI \(spi) (INTID \(32 + spi))")
     }
+    // -- 7c. virtio-fs (V4f): a host directory on PCI slot 5 --------------
+    var virtioFSBackend: VirtioFS?
+    var virtioFSPCIDevice: VirtioPCIDevice?
+    if let sharePath = options.sharePath {
+        do {
+            let backend = try VirtioFS(shareRoot: sharePath, readOnly: options.shareReadOnly, memory: memory)
+            let device = VirtioPCIDevice(backend: backend, memory: memory)
+            device.connectMSI(virtioMSISink)
+            pciBridge.attach(device, slot: 5)
+            virtioFSBackend = backend
+            virtioFSPCIDevice = device
+        } catch {
+            fail("virtio-fs: cannot open the shared directory \(sharePath): \(error)")
+        }
+        // Slot 5 has the swizzle of slot 1 (the same four-slot cycle), so pin A
+        // shares SPI \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 5, pin: 1)) with
+        // virtio-blk; the _PRT and the interrupt map cover slot 5 the same way.
+        print("[v4f] virtio-fs: \(sharePath) tag=share slot 5"
+              + (options.shareReadOnly ? " read-only" : "")
+              + " INTx pin A -> SPI \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 5, pin: 1))")
+    } else if options.shareReadOnly {
+        fail("--share-readonly needs --share <dir>")
+    }
 
     let devices = Devices(pl011: pl011, pci: pciBridge, blockBackend: blockBackend,
                           diskDescriptor: diskDescriptor, flash: flash,
@@ -2730,7 +2771,8 @@ private func main(options: Options) {
                           usbTablet: usbTablet,
                           ramFB: ramFB, virtioPCI: virtioPCIDevice, nvme: nvmeController,
                           virtioGPUPCI: virtioGPUPCIDevice,
-                          virtioConsolePCI: virtioConsolePCIDevice)
+                          virtioConsolePCI: virtioConsolePCIDevice,
+                          virtioFSPCI: virtioFSPCIDevice)
 
     // -- 8. Threads -------------------------------------------------------
     makeTerminalRaw()
@@ -2959,6 +3001,9 @@ private func main(options: Options) {
     }
     if let virtioConsoleBackend {
         print("[v4f] \(virtioConsoleBackend.summary())")
+    }
+    if let virtioFSBackend {
+        print("[v4f] \(virtioFSBackend.summary())")
     }
     if let varsFlashMapping {
         print("[v2] vars flash mapping: \(varsFlashMapping.summary())")
