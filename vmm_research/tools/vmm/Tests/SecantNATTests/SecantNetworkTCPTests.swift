@@ -378,5 +378,17 @@ private func waitForAnyFrame(_ collector: TCPFrameCollector, timeout: TimeInterv
 
     let reset = waitForFrame(collector, timeout: 2) { $0.flags.contains(.rst) }
     #expect(reset != nil, "a closed TCP port must reset the SYN")
-    Thread.sleep(forTimeInterval: 1.5)
+    let deadline = Date().addingTimeInterval(1.5)
+    while Date() < deadline {
+        network.send(frame: makeGuestFrame(TCPSegment(
+            sourcePort: 41_001,
+            destinationPort: closedPort,
+            sequence: 123_457,
+            acknowledgement: 0,
+            flags: [.syn],
+            window: 65_535,
+            mss: 1400
+        )))
+        Thread.sleep(forTimeInterval: 0.05)
+    }
 }
