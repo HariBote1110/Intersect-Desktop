@@ -419,7 +419,7 @@ struct NATCoreTests {
         #expect(udp.destinationPort == 68)
 
         // Verify UDP checksum
-        var udpBytes = Array(ip.payload.prefix(Int(udp.length)))
+        let udpBytes = Array(ip.payload.prefix(Int(udp.length)))
         var pseudo: [UInt8] = []
         pseudo.append(contentsOf: ip.source)
         pseudo.append(contentsOf: ip.destination)
@@ -613,9 +613,11 @@ struct NATCoreTests {
         #expect(verifyChecksum(icmpReply))
     }
 
-    @Test("ICMP echo request to 8.8.8.8 yields nothing and increments droppedFrames")
+    @Test("ICMP echo request to 8.8.8.8 yields no frame but one outbound echo, and is not dropped")
     func icmpEchoToInternet() {
         let core = NATCore()
+        var outbound: [NATOutbound] = []
+        core.onOutbound = { outbound.append($0) }
         let icmp = buildICMPEchoRequest(identifier: 0x0001, sequence: 1, data: [0x01, 0x02])
         let ip = buildIPv4(
             source: ipv4Bytes(10, 0, 2, 15),
@@ -627,7 +629,9 @@ struct NATCoreTests {
         let frame = buildEthernet(destination: gatewayMAC, source: guestMAC, etherType: 0x0800, payload: ip)
         let replies = core.handleGuestFrame(frame)
         #expect(replies.isEmpty)
-        #expect(core.droppedFrames == 1)
+        #expect(core.droppedFrames == 0)
+        #expect(outbound == [.icmpEcho(visibleAddress: IPv4Address(8, 8, 8, 8), address: IPv4Address(8, 8, 8, 8),
+                                       identifier: 0x0001, sequence: 1, data: [0x01, 0x02])])
     }
 
     // MARK: - IPv6 and fragment tests
