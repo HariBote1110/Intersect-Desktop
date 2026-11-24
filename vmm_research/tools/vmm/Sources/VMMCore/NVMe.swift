@@ -36,6 +36,10 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private static let maximumIOQueues = 15
     private static let msixVectorCount = 16
     private static let maximumDataTransfer: UInt64 = 128 * 1024
+    /// Vectors accepted by one `preadv` or `pwritev` call (IOV_MAX on Darwin).
+    private static let maximumIOVectors = 1024
+    /// Zero bytes for Write Zeroes, one largest command long.
+    private static let zeroBlock = [UInt8](repeating: 0, count: Int(maximumDataTransfer))
     private static let maximumEventRequests = 4
 
     private enum Region {
@@ -1175,10 +1179,11 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         }
     }
 
-    /// Writes `length` zero bytes at `offset` in the backing file.
+    /// Writes `length` zero bytes at `offset` in the backing file. The largest
+    /// command is 128 KiB, so one `pwrite` of the zero block covers it.
     private func fillZeroes(at offset: Int64, length: Int) -> Bool {
-        let chunkSize = 4096
-        let block = [UInt8](repeating: 0, count: chunkSize)
+        let block = NVMeController.zeroBlock
+        let chunkSize = block.count
         var position = offset
         var remaining = length
         while remaining > 0 {
@@ -1186,6 +1191,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
             let written: Int = block.withUnsafeBytes { buffer in
                 var done = 0
                 while done < count {
+                    countBackingFileCall()
                     let result = pwrite(
                         fileDescriptor,
                         buffer.baseAddress!.advanced(by: done),
@@ -1452,49 +1458,72 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         backingFileCallLock.unlock()
     }
 
+    /// Reads the backing file at `offset` into the guest pages in `chunks`
+    /// with a single `preadv`, so a command costs one system call however many
+    /// pages it spans.
     private func read(chunks: [(UInt64, Int)], at offset: Int64) -> Bool {
-        var position = offset
-        for chunk in chunks where chunk.1 > 0 {
-            guard let destination = memory.pointer(at: chunk.0, length: chunk.1) else {
-                return false
-            }
-            var remaining = chunk.1
-            var target = destination
-            while remaining > 0 {
-                countBackingFileCall()
-                let result = pread(fileDescriptor, target, remaining, off_t(position))
-                if result < 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                if result == 0 { return false }
-                remaining -= result
-                target = target.advanced(by: result)
-                position += Int64(result)
-            }
-        }
-        return true
+        guard var vectors = iovecs(for: chunks) else { return false }
+        return transfer(&vectors, at: offset, writing: false)
     }
 
+    /// Writes the guest pages in `chunks` to the backing file at `offset` with
+    /// a single `pwritev`.
     private func write(chunks: [(UInt64, Int)], at offset: Int64) -> Bool {
-        var position = offset
+        guard var vectors = iovecs(for: chunks) else { return false }
+        return transfer(&vectors, at: offset, writing: true)
+    }
+
+    /// Turns guest memory chunks into iovecs, merging neighbours that are
+    /// adjacent in host memory. Returns nil when a chunk is outside guest RAM.
+    private func iovecs(for chunks: [(UInt64, Int)]) -> [iovec]? {
+        var vectors: [iovec] = []
         for chunk in chunks where chunk.1 > 0 {
-            guard let source = memory.pointer(at: chunk.0, length: chunk.1) else {
+            guard let base = memory.pointer(at: chunk.0, length: chunk.1) else {
+                return nil
+            }
+            if let last = vectors.last, last.iov_base! + last.iov_len == base {
+                vectors[vectors.count - 1].iov_len += chunk.1
+            } else {
+                vectors.append(iovec(iov_base: base, iov_len: chunk.1))
+            }
+        }
+        return vectors
+    }
+
+    /// Moves the bytes described by `vectors` to or from the backing file,
+    /// starting at `offset`. Each call covers up to `maximumIOVectors` vectors.
+    /// A short transfer resumes where it stopped, and `EINTR` is retried.
+    private func transfer(_ vectors: inout [iovec], at offset: Int64, writing: Bool) -> Bool {
+        var position = offset
+        var first = 0
+        while first < vectors.count {
+            let batch = min(vectors.count - first, Self.maximumIOVectors)
+            countBackingFileCall()
+            let result: Int = vectors.withUnsafeMutableBufferPointer { buffer in
+                let start = buffer.baseAddress! + first
+                return writing
+                    ? pwritev(fileDescriptor, start, Int32(batch), off_t(position))
+                    : preadv(fileDescriptor, start, Int32(batch), off_t(position))
+            }
+            if result < 0 {
+                if errno == EINTR { continue }
                 return false
             }
-            var remaining = chunk.1
-            var target = UnsafeRawPointer(source)
-            while remaining > 0 {
-                countBackingFileCall()
-                let result = pwrite(fileDescriptor, target, remaining, off_t(position))
-                if result < 0 {
-                    if errno == EINTR { continue }
-                    return false
+            if result == 0 { return false }
+            position += Int64(result)
+
+            // Retire the vectors that were fully moved. A partly moved vector
+            // keeps its unmoved tail for the next call.
+            var moved = result
+            while moved > 0 {
+                let length = vectors[first].iov_len
+                if moved < length {
+                    vectors[first].iov_base = vectors[first].iov_base!.advanced(by: moved)
+                    vectors[first].iov_len = length - moved
+                    break
                 }
-                if result == 0 { return false }
-                remaining -= result
-                target = target.advanced(by: result)
-                position += Int64(result)
+                moved -= length
+                first += 1
             }
         }
         return true
