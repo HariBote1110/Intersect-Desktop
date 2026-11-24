@@ -48,6 +48,10 @@ public final class SecantNetwork: @unchecked Sendable {
         var closed: Bool
     }
 
+    private final class PendingOutbound {
+        var actions: [NATOutbound] = []
+    }
+
     /// Creates a network bridge.
     ///
     /// - Parameters:
@@ -147,6 +151,7 @@ public final class SecantNetwork: @unchecked Sendable {
         var outstandingEchoes: [OutstandingEcho: EchoRequest] = [:]
         var tcpFlows: [TCPConnectionKey: TCPFlowState] = [:]
         var fdToTCPKey: [Int32: TCPConnectionKey] = [:]
+        let pendingOutbound = PendingOutbound()
 
         icmpFD = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
         if icmpFD >= 0 {
@@ -154,20 +159,8 @@ public final class SecantNetwork: @unchecked Sendable {
             Self.setCloseOnExec(fd: icmpFD)
         }
 
-        core.onOutbound = { [weak self] outbound in
-            guard let self else { return }
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            self.handleOutbound(
-                outbound,
-                core: core,
-                udpFlows: &udpFlows,
-                fdToUDPKey: &fdToUDPKey,
-                icmpFD: icmpFD,
-                outstandingEchoes: &outstandingEchoes,
-                tcpFlows: &tcpFlows,
-                fdToTCPKey: &fdToTCPKey
-            )
+        core.onOutbound = { outbound in
+            pendingOutbound.actions.append(outbound)
         }
 
         while true {
@@ -179,6 +172,9 @@ public final class SecantNetwork: @unchecked Sendable {
             let frames = dequeueFrames()
             for frame in frames {
                 let responses = core.handleGuestFrame(frame)
+                drainOutbound(pendingOutbound, core: core, icmpFD: icmpFD, udpFlows: &udpFlows,
+                              fdToUDPKey: &fdToUDPKey, outstandingEchoes: &outstandingEchoes,
+                              tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
                 for response in responses {
                     onFrame(response)
                 }
@@ -187,7 +183,13 @@ public final class SecantNetwork: @unchecked Sendable {
             reapExpiredFlows(udpFlows: &udpFlows, fdToUDPKey: &fdToUDPKey)
             reapExpiredEchoes(outstandingEchoes: &outstandingEchoes)
             tickTCP(core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+            drainOutbound(pendingOutbound, core: core, icmpFD: icmpFD, udpFlows: &udpFlows,
+                          fdToUDPKey: &fdToUDPKey, outstandingEchoes: &outstandingEchoes,
+                          tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
             reapExpiredTCPConnects(core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+            drainOutbound(pendingOutbound, core: core, icmpFD: icmpFD, udpFlows: &udpFlows,
+                          fdToUDPKey: &fdToUDPKey, outstandingEchoes: &outstandingEchoes,
+                          tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
 
             var pollFDs: [pollfd] = []
             pollFDs.append(pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0))
@@ -253,6 +255,9 @@ public final class SecantNetwork: @unchecked Sendable {
                         fdToTCPKey: &fdToTCPKey
                     )
                 }
+                drainOutbound(pendingOutbound, core: core, icmpFD: icmpFD, udpFlows: &udpFlows,
+                              fdToUDPKey: &fdToUDPKey, outstandingEchoes: &outstandingEchoes,
+                              tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
             }
         }
 
@@ -277,6 +282,23 @@ public final class SecantNetwork: @unchecked Sendable {
         }
 
         closeWakePipe()
+    }
+
+    private func drainOutbound(
+        _ pending: PendingOutbound, core: NATCore, icmpFD: Int32,
+        udpFlows: inout [UDPFlowKey: UDPFlowState], fdToUDPKey: inout [Int32: UDPFlowKey],
+        outstandingEchoes: inout [OutstandingEcho: EchoRequest],
+        tcpFlows: inout [TCPConnectionKey: TCPFlowState], fdToTCPKey: inout [Int32: TCPConnectionKey]
+    ) {
+        while !pending.actions.isEmpty {
+            let actions = pending.actions
+            pending.actions.removeAll(keepingCapacity: true)
+            for action in actions {
+                handleOutbound(action, core: core, udpFlows: &udpFlows, fdToUDPKey: &fdToUDPKey,
+                               icmpFD: icmpFD, outstandingEchoes: &outstandingEchoes,
+                               tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+            }
+        }
     }
 
     private func isStopped() -> Bool {
