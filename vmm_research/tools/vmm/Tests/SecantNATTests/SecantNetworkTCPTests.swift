@@ -458,14 +458,18 @@ private final class SimulatedTCPReceiver {
     let guestPort: UInt16
     let serverPort: UInt16
     let guestISN: UInt32 = 700_000
+    /// The bytes the server is expected to send, in order.
+    private let expected: [UInt8]
     private(set) var guestAck: UInt32 = 0
     private(set) var established = false
     private(set) var received = 0
-    private(set) var checksum: UInt64 = 0
+    /// False once any delivered byte differs from `expected`.
+    private(set) var intact = true
 
-    init(guestPort: UInt16, serverPort: UInt16) {
+    init(guestPort: UInt16, serverPort: UInt16, expected: [UInt8]) {
         self.guestPort = guestPort
         self.serverPort = serverPort
+        self.expected = expected
     }
 
     /// Consumes one frame and returns the ACK frames the guest sends back.
@@ -481,8 +485,15 @@ private final class SimulatedTCPReceiver {
         let length = UInt32(segment.payload.count)
         if length > 0, segment.sequence == guestAck {
             guestAck = guestAck &+ length
+            // memcmp, not a per-byte loop: a debug test build would spend more time
+            // on the comparison than the network does.
+            let same = segment.payload.withUnsafeBufferPointer { sent in
+                expected.withUnsafeBufferPointer { reference in
+                    memcmp(sent.baseAddress!, reference.baseAddress!.advanced(by: received), sent.count) == 0
+                }
+            }
+            if !same { intact = false }
             received += segment.payload.count
-            for byte in segment.payload { checksum &+= UInt64(byte) }
         }
         if segment.flags.contains(.fin), segment.sequence &+ length == guestAck {
             guestAck = guestAck &+ 1
@@ -525,7 +536,6 @@ private final class SimulatedTCPReceiver {
     var data: [UInt8] = []
     data.reserveCapacity(total)
     for _ in 0..<blocks { data.append(contentsOf: block) }
-    let expectedChecksum = block.reduce(UInt64(0)) { $0 &+ UInt64($1) } &* UInt64(blocks)
 
     let server = TCPEchoServer(sourceData: data)
     try server.start()
@@ -549,7 +559,7 @@ private final class SimulatedTCPReceiver {
         payload: arpRequest
     ))
 
-    let receiver = SimulatedTCPReceiver(guestPort: 42_000, serverPort: server.port)
+    let receiver = SimulatedTCPReceiver(guestPort: 42_000, serverPort: server.port, expected: data)
     network.send(frame: receiver.syn())
 
     let handshakeDeadline = Date().addingTimeInterval(2)
@@ -581,6 +591,6 @@ private final class SimulatedTCPReceiver {
     print("Host to guest end-to-end: \(receiver.received) of \(total) bytes in \(String(format: "%.2f", elapsed))s, \(String(format: "%.1f", mbPerSecond)) MB/s, NCM queue discarded \(queue.discardedCount) frames")
 
     #expect(receiver.received == total)
-    #expect(receiver.checksum == expectedChecksum)
+    #expect(receiver.intact)
     #expect(elapsed < 10)
 }

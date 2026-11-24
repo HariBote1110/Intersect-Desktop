@@ -456,19 +456,34 @@ struct TCPTableTests {
         #expect(ack.acknowledgement == guestISN &+ 1 &+ 64) // wraps around 2^32
     }
 
+    @Test("Host data offered before the guest completes the handshake is kept and sent after it")
+    func hostDataBeforeHandshakeIsKept() {
+        let (table, _) = makeTable()
+        let key = makeKey()
+        _ = table.handleGuestSegment(synSegment(seq: 5000), key: key, hostAddress: host, hostPort: 80, now: 0)
+        _ = table.hostConnected(key, now: 0.01)
+        let payload = [UInt8](repeating: 0x42, count: 3000)
+        let offer = table.hostReceived(key, payload, now: 0.02)
+        #expect(offer.accepted == payload.count)
+        let reply = table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001), key: key, hostAddress: host, hostPort: 80, now: 0.03)
+        #expect(reply.reduce(0) { $0 + $1.payload.count } == payload.count)
+    }
+
     // MARK: - Host to guest stream
 
     /// Result of pushing a host stream through a table with a prompt-ACKing guest.
     struct HostStreamResult {
         var received: Int
-        var checksum: UInt64
+        var intact: Bool
         var maxInFlight: Int
         var elapsed: Double
     }
 
     /// Streams `blocks` copies of `block` from the host to a guest that ACKs every
-    /// segment as soon as the table has produced it. Tracks the bytes sent but not
-    /// yet acknowledged, which is what the guest has to absorb.
+    /// segment as soon as it arrives, as a stack without delayed ACKs does. Tracks
+    /// the bytes sent but not yet acknowledged, which the guest has to absorb. The
+    /// bytes are compared with memcmp: a per-byte loop in a debug test build costs
+    /// more than the table itself and would be measured as if it were the NAT.
     private func streamHostToGuest(table: TCPTable, key: TCPConnectionKey, block: [UInt8], blocks: Int) -> HostStreamResult {
         let guestSeq: UInt32 = 5001
         var data: [UInt8] = []
@@ -476,26 +491,33 @@ struct TCPTableTests {
         for _ in 0..<blocks { data.append(contentsOf: block) }
         let total = data.count
 
-        var result = HostStreamResult(received: 0, checksum: 0, maxInFlight: 0, elapsed: 0)
+        var result = HostStreamResult(received: 0, intact: true, maxInFlight: 0, elapsed: 0)
         var sentEnd: UInt32 = 1001 // NAT's first data sequence number
         var ackedEnd: UInt32 = 1001
+        var outstanding: [TCPSegment] = [] // produced by the table, not yet ACKed by the guest
 
         func absorb(_ segments: [TCPSegment]) {
             for segment in segments where !segment.payload.isEmpty {
+                let same = segment.payload.withUnsafeBufferPointer { sent in
+                    data.withUnsafeBufferPointer { expected in
+                        memcmp(sent.baseAddress!, expected.baseAddress!.advanced(by: result.received), sent.count) == 0
+                    }
+                }
+                if !same { result.intact = false }
+                result.received += segment.payload.count
                 sentEnd = segment.sequence &+ UInt32(segment.payload.count)
                 result.maxInFlight = max(result.maxInFlight, Int(sentEnd &- ackedEnd))
-                result.received += segment.payload.count
-                for byte in segment.payload { result.checksum &+= UInt64(byte) }
+                outstanding.append(segment)
             }
         }
 
         let start = ProcessInfo.processInfo.systemUptime
         var offered = 0
         var stalls = 0
-        while result.received < total {
+        while offered < total || !outstanding.isEmpty {
             var progressed = false
-            // Fill the table's send buffer before the guest ACKs anything.
-            while offered < total {
+            // Fill the table's send buffer before the guest takes anything.
+            while offered < total && table.freeSendSpace(key) > 0 {
                 let end = min(offered + block.count, total)
                 let offer = table.hostReceived(key, Array(data[offered..<end]), now: 0)
                 offered += offer.accepted
@@ -503,11 +525,11 @@ struct TCPTableTests {
                 if offer.accepted == 0 { break }
                 progressed = true
             }
-            if sentEnd != ackedEnd {
-                let ackValue = sentEnd
-                ackedEnd = ackValue
+            if !outstanding.isEmpty {
+                let segment = outstanding.removeFirst()
+                ackedEnd = segment.sequence &+ UInt32(segment.payload.count)
                 let reply = table.handleGuestSegment(
-                    ackSegment(seq: guestSeq, ack: ackValue, window: 65_535),
+                    ackSegment(seq: guestSeq, ack: ackedEnd, window: 65_535),
                     key: key,
                     hostAddress: host,
                     hostPort: 80,
@@ -525,7 +547,7 @@ struct TCPTableTests {
         return result
     }
 
-    @Test("64 MiB host stream reaches a prompt-ACKing guest intact in under 2 s")
+    @Test("64 MiB host stream reaches a prompt-ACKing guest intact in under 0.6 s")
     func largeHostStreamThroughput() {
         let (table, _) = makeTable()
         let key = makeKey()
@@ -533,12 +555,11 @@ struct TCPTableTests {
         let block = (0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }
         let blocks = 1024
         let result = streamHostToGuest(table: table, key: key, block: block, blocks: blocks)
-        let expectedChecksum = block.reduce(UInt64(0)) { $0 &+ UInt64($1) } &* UInt64(blocks)
         let mbPerSecond = Double(result.received) / result.elapsed / 1_000_000
         print("Host to guest TCPTable: \(result.received) bytes in \(String(format: "%.2f", result.elapsed))s, \(String(format: "%.1f", mbPerSecond)) MB/s, max in flight \(result.maxInFlight)")
         #expect(result.received == block.count * blocks)
-        #expect(result.checksum == expectedChecksum)
-        #expect(result.elapsed < 2)
+        #expect(result.intact)
+        #expect(result.elapsed < 0.6)
     }
 
     @Test("Bytes in flight to the guest never exceed 256 KiB")
@@ -549,6 +570,7 @@ struct TCPTableTests {
         let block = (0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }
         let result = streamHostToGuest(table: table, key: key, block: block, blocks: 256)
         #expect(result.received == block.count * 256)
+        #expect(result.intact)
         #expect(result.maxInFlight <= 256 * 1024)
     }
 }
