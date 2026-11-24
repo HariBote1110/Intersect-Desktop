@@ -88,9 +88,12 @@ build -a AARCH64 -t CLANGDWARF -b "$BUILD_TARGET" \
 FD="$WORK/Build/ArmVirtQemu-AARCH64/${BUILD_TARGET}_CLANGDWARF/FV/QEMU_EFI.fd"
 [ -f "$FD" ] || { echo "build-edk2: image not produced: $FD" >&2; exit 1; }
 
-# 6. Place the image and its build record.
+# 6. Place the image, its licence texts and its build record.
 mkdir -p "$OUT/licenses"
 cp "$FD" "$OUT/SECANT_EFI.fd"
+cp "$SRC/License.txt" "$OUT/licenses/edk2-License.txt"
+cp "$SRC/CryptoPkg/Library/OpensslLib/openssl/LICENSE.txt" "$OUT/licenses/openssl-LICENSE.txt"
+cp "$SRC/MdePkg/Library/BaseFdtLib/libfdt/BSD-2-Clause" "$OUT/licenses/libfdt-BSD-2-Clause.txt"
 SUM="$(shasum -a 256 "$OUT/SECANT_EFI.fd" | cut -d' ' -f1)"
 {
     echo "Secant firmware build record"

@@ -1,0 +1,33 @@
+Secant firmware build record
+generated: 2026-11-24T11:10:18Z
+edk2 tag: edk2-stable202608
+edk2 commit: 2970e5699ba6267f3384ffab20f96647578aebc8
+submodules:
+   e230f474b87134e8c6c85b630084c612057f253e BaseTools/Source/C/BrotliCompress/brotli (e230f47)
+   0bebf8b8c7f07abe3571ded48a11aa907a1ffb20 CryptoPkg/Library/MbedTlsLib/mbedtls (0bebf8b)
+   8cf17aaeb4599f8af87fefd810b5b5fee90fe69e CryptoPkg/Library/OpensslLib/openssl (8cf17aa)
+   e230f474b87134e8c6c85b630084c612057f253e MdeModulePkg/Library/BrotliCustomDecompressLib/brotli (e230f47)
+   4ef89209a239c1aea328cf13c05a2807e5c146d1 MdeModulePkg/Universal/RegularExpressionDxe/oniguruma (4ef8920)
+   cfff805481bdea27f900c32698171286542b8d3c MdePkg/Library/BaseFdtLib/libfdt (cfff805)
+   370b5944c046bab043dd8b133727b2135af7747a MdePkg/Library/MipiSysTLib/mipisyst (370b594)
+   e9ebfa7e77a6bee77df44e096b100e7131044059 RedfishPkg/Library/JsonLib/jansson (e9ebfa7)
+   f55cf6d48ec69b4ac60a63903e9c6a2cb0fd155d SecurityPkg/DeviceSecurity/SpdmLib/libspdm (f55cf6d)
+   bc29a21d44b01396223c152a4834e52318591770 TcgTpmPkg/Library/TpmLib/TPM (bc29a21)
+   1cc9cde3448cdd2e000886a26acf1caac2db7cf1 UnitTestFrameworkPkg/Library/CmockaLib/cmocka (1cc9cde)
+   86add13493e5c881d7e4ba77fb91c1f57752b3a4 UnitTestFrameworkPkg/Library/GoogleTestLib/googletest (86add13)
+   83d4e1ebef3588fae48b69a7352cc21801cb70bc UnitTestFrameworkPkg/Library/SubhookLib/subhook (heads/main)
+patches:
+  0001-QemuRamfbDxe-more-modes.patch 1cae02c228161ac0c2a5ac16dab45e3509f9c28e6d5d5c69324ff5835cb52e2a
+  0002-QemuRamfbDxe-initial-mode-from-fw_cfg.patch 276dfa2c4e638ea8fb47f72bf808a2505ce0b7c5c2054bc34396846713600df8
+  0003-PlatformDxe-keep-VMM-resolution.patch e69809f60c355c4eddeffb518bf9185226cc74fb467fba014279c9b2dbbbc4c8
+toolchain:
+  Apple clang version 21.0.0 (clang-2100.1.1.101)
+  Homebrew LLD 23.1.6 (compatible with GNU linkers)
+  Intel ACPI Component Architecture
+    Optimized build.
+  Python 3.15.2
+  GNU Make 3.81
+build: build -a AARCH64 -t CLANGDWARF -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=FALSE
+image: firmware/SECANT_EFI.fd
+size: 3145728 bytes
+sha256: 992765f5e10be2c914e9ac49eae9230a9b5d4b5f8705e453c489fbfbc5775fe2
