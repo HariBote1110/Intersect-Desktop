@@ -673,8 +673,21 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
     // MARK: - Operations: nodes
 
     private func lookup(parent: UInt64, body: [UInt8]) throws -> Outcome {
-        let name = try checkName(cString(body, from: 0))
+        let bytes = try cString(body, from: 0)
         let directoryPath = try path(of: parent)
+        // The Windows driver looks up "." (and "..") as real entries. They name the
+        // directory and its parent, taken from the node's path, which never holds "..",
+        // so they stay inside the share. Mutating operations still refuse these names.
+        if bytes == [0x2E] || bytes == [0x2E, 0x2E] {
+            let target = bytes.count == 1 ? directoryPath : Self.parentPath(of: directoryPath)
+            let directory = try openDirectory(target)
+            defer { close(directory) }
+            let status = try statNode(directory: directory, leaf: ".")
+            let node = nodeID(for: target)
+            lookupCounts[node, default: 0] += 1
+            return .reply(entryOut(node: node, status: status))
+        }
+        let name = try checkName(bytes)
         let directory = try openDirectory(directoryPath)
         defer { close(directory) }
         let status = try statNode(directory: directory, leaf: name)
