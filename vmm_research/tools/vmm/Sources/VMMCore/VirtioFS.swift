@@ -165,6 +165,8 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
     private var nextNodeID: UInt64 = 2
     private var handles: [UInt64: Handle] = [:]
     private var nextHandle: UInt64 = 1
+    /// How many OPEN requests have been logged; the first few are printed for diagnosis.
+    private var openLogCount = 0
 
     private var requestCount: UInt64 = 0
     private var errorCount: UInt64 = 0
@@ -318,7 +320,11 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
         }
     }
 
-    /// Darwin open flags for the Linux `open` flags a guest sends. Unknown bits are ignored.
+    /// Darwin open flags for the Linux `open` flags a guest sends. Only the access mode,
+    /// O_CREAT, O_EXCL, O_TRUNC, O_APPEND and O_NONBLOCK are acted on, and those have the
+    /// same values on arm64 and x86. O_DIRECTORY, O_NOFOLLOW and O_LARGEFILE differ
+    /// between the two (and overlap), so they are ignored: directories go through
+    /// OPENDIR, and the host always adds O_NOFOLLOW_ANY.
     static func hostOpenFlags(linux: UInt32) -> Int32 {
         var flags: Int32
         switch linux & 3 {
@@ -331,8 +337,6 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
         if linux & 0o1000 != 0 { flags |= O_TRUNC }
         if linux & 0o2000 != 0 { flags |= O_APPEND }
         if linux & 0o4000 != 0 { flags |= O_NONBLOCK }
-        if linux & 0o200000 != 0 { flags |= O_DIRECTORY }
-        if linux & 0o400000 != 0 { flags |= O_NOFOLLOW }
         return flags
     }
 
@@ -864,6 +868,10 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
 
     private func openFile(node: UInt64, body: [UInt8]) throws -> Outcome {
         let flags = try u32(body, 0)
+        if openLogCount < 8 {
+            openLogCount += 1
+            print("[v4f] virtio-fs: OPEN node=\(node) raw flags=0o\(String(flags, radix: 8))")
+        }
         let writes = flags & 3 != 0 || flags & (0o1000 | 0o100 | 0o2000) != 0
         if readOnly, writes { throw FuseFailure(errno: LinuxErrno.roFS) }
 
