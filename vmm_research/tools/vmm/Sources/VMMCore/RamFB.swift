@@ -245,15 +245,17 @@ public enum RamFBDisplaySize {
     /// The fw_cfg item name that carries the size.
     public static let fwCfgName = "opt/org.secant/ramfb-resolution"
 
-    /// Parses `WxH`, both sides in 1...16384 and a frame of at most 256 MiB.
+    /// Parses `WxH`. Width is 320...7680 and a multiple of 8, height is 240...4320.
+    /// These are the bounds the firmware (QemuRamfbDxe) accepts too; any other size
+    /// is refused here, so the firmware never sees it.
     ///
     /// Returns `nil` for anything else, including signs, spaces and upper case `X`.
     public static func parse(_ text: String) -> (width: UInt32, height: UInt32)? {
         let parts = text.split(separator: "x", omittingEmptySubsequences: false)
         guard parts.count == 2,
               let width = UInt32(parts[0]), let height = UInt32(parts[1]),
-              (1...16_384).contains(width), (1...16_384).contains(height),
-              UInt64(width) * UInt64(height) * 4 <= 256 << 20 else {
+              (320...7_680).contains(width), width % 8 == 0,
+              (240...4_320).contains(height) else {
             return nil
         }
         return (width: width, height: height)

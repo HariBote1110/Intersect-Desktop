@@ -852,9 +852,8 @@ private func printUsage() {
       --virtio-gpu [<WxH>] attach a virtio-gpu 2D device on PCI slot 4 with this preferred
                            display size (default 1920x1080, each side 1...16384); the
                            screenshots then show its scanout instead of ramfb
-      --display-size <WxH> initial frame size of ramfb (firmware mode), each side 1...16384;
-                           the firmware uses it when it offers that mode, so the guest
-                           starts at this size instead of 1024x768
+      --display-size <WxH> the only frame size ramfb offers (firmware mode): width 320...7680
+                           and a multiple of 8, height 240...4320; the firmware starts at it
       --clipboard          share the text clipboard with a guest agent through a virtio
                            console on PCI slot 6 (port org.secant.clipboard); the
                            VMM_CLIPBOARD_PASTEBOARD environment variable names a
@@ -966,8 +965,8 @@ private func parseOptions() -> Options {
         case "--display-size":
             let text = value()
             guard let size = RamFBDisplaySize.parse(text) else {
-                FileHandle.standardError.write(Data(("ERROR: --display-size expects WxH with each side"
-                    + " 1...16384, got \(text)\n").utf8))
+                FileHandle.standardError.write(Data(("ERROR: --display-size expects WxH with width"
+                    + " 320...7680 (a multiple of 8) and height 240...4320, got \(text)\n").utf8))
                 printUsage()
                 exit(2)
             }
