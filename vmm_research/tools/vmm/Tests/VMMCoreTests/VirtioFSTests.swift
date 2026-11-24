@@ -451,8 +451,26 @@ struct VirtioFSTests {
         #expect(VirtioFS.hostOpenFlags(linux: 0x201) == (O_WRONLY | O_TRUNC))
         #expect(VirtioFS.hostOpenFlags(linux: 0o2002) == (O_RDWR | O_APPEND))
         #expect(VirtioFS.hostOpenFlags(linux: 0o302) == (O_RDWR | O_CREAT | O_EXCL))
-        #expect(VirtioFS.hostOpenFlags(linux: 0o200000) == O_DIRECTORY)
-        #expect(VirtioFS.hostOpenFlags(linux: 0o400000) == O_NOFOLLOW)
+        // The arm64 and x86 values of O_DIRECTORY, O_NOFOLLOW and O_LARGEFILE differ and
+        // overlap, so those bits are ignored: the host always adds O_NOFOLLOW_ANY.
+        for bits: UInt32 in [0o40000, 0o100000, 0o200000, 0o400000] {
+            #expect(VirtioFS.hostOpenFlags(linux: bits) == O_RDONLY)
+            #expect(VirtioFS.hostOpenFlags(linux: bits | 0o1) == O_WRONLY)
+        }
+    }
+
+    @Test("OPEN of a regular file succeeds whatever arm64 or x86 O_DIRECTORY, O_NOFOLLOW or O_LARGEFILE bits are set")
+    func openIgnoresArchitectureSpecificBits() throws {
+        let sandbox = try ShareSandbox()
+        try sandbox.put("hello fuse", at: sandbox.share.appendingPathComponent("hello.txt"))
+        let harness = try FuseHarness(share: sandbox.share)
+        let node = harness.entry(harness.call(Op.lookup, cstr("hello.txt")))
+        for bits: UInt32 in [0o40000, 0o100000, 0o200000, 0o400000] {
+            let open = harness.call(Op.open, node: node, le32(bits) + le32(0))
+            #expect(open.error == 0, "flags \(String(bits, radix: 8))")
+            let read = harness.call(Op.read, node: node, readIn(fh: harness.entry(open), offset: 0, size: 5))
+            #expect(read.body == Array("hello".utf8))
+        }
     }
 
     // MARK: - Directories
