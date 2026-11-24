@@ -227,14 +227,12 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private let backingFileCallLock = NSLock()
     private var backingFileCalls = 0
 
-    /// Default worker pool: at most eight backing-file commands run at once.
-    private static let ioPool: OperationQueue = {
-        let pool = OperationQueue()
-        pool.name = "vmm.nvme.io"
-        pool.maxConcurrentOperationCount = 8
-        pool.qualityOfService = .userInitiated
-        return pool
-    }()
+    /// Threads that run the backing-file commands: at most eight at once. They
+    /// are dedicated threads, not GCD workers, so that a blocked `pread` or
+    /// `pwrite` cannot take a worker away from the rest of the VMM.
+    private static let ioThreadCount = 8
+    /// Owns the I/O threads; they stop when the controller is freed.
+    private let workerPool: NVMeWorkerPool
 
     public init(
         fileDescriptor: Int32, readOnly: Bool, memory: GuestMemory, serial: String,
@@ -250,9 +248,9 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         self.memory = memory
         self.serial = Array(serial.utf8.prefix(20))
         self.capacity = UInt64(fileStatus.st_size) / UInt64(Self.blockSize)
-        self.ioExecutor = ioExecutor ?? { work in
-            NVMeController.ioPool.addOperation { work() }
-        }
+        let workers = NVMeWorkerPool(threadCount: Self.ioThreadCount)
+        self.workerPool = workers
+        self.ioExecutor = ioExecutor ?? { work in workers.submit(work) }
     }
 
     /// Installs the MSI-X delivery callback; `data` is the INTID.
