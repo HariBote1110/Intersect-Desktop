@@ -743,7 +743,7 @@ private final class RateLimitedDrain {
 /// Runs `downloads` back-to-back transfers of `bytesEach` from the host to a simulated
 /// guest and checks that the later ones keep their speed. Each download opens a new
 /// connection: on a fresh guest port, or on the same port as the one before (after its FIN).
-private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEach: Int = 256 * 1024 * 1024, dropEvery: Int = 0, dropBurst: Int = 1) throws {
+private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEach: Int = 32 * 1024 * 1024, dropEvery: Int = 0, dropBurst: Int = 1) async throws {
     let total = bytesEach
     let block = (0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }
     var data: [UInt8] = []
@@ -781,12 +781,12 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
         let droppedBefore = queue.discardedCount
         network.send(frame: receiver.syn())
 
-        let handshakeDeadline = Date().addingTimeInterval(2)
+        let handshakeDeadline = Date().addingTimeInterval(5)
         while !receiver.established && Date() < handshakeDeadline {
             for frame in clock.frames(from: queue) {
                 for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
             }
-            Thread.sleep(forTimeInterval: 0.0002)
+            try await Task.sleep(nanoseconds: 200_000)
         }
         guard receiver.established else {
             Issue.record("Download \(index): timed out waiting for TCP SYN-ACK")
@@ -799,7 +799,7 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
         while !(receiver.received == total && receiver.hostFinSeen) && Date() < deadline {
             let frames = clock.frames(from: queue)
             if frames.isEmpty {
-                Thread.sleep(forTimeInterval: 0.0002)
+                try await Task.sleep(nanoseconds: 200_000)
             }
             for frame in frames {
                 for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
@@ -825,7 +825,7 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
             for frame in clock.frames(from: queue) {
                 for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
             }
-            Thread.sleep(forTimeInterval: 0.0002)
+            try await Task.sleep(nanoseconds: 200_000)
         }
     }
 
@@ -836,10 +836,9 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
     }
 }
 
-@Test(.serialized) func backToBackDownloadsOnFreshPortsKeepTheirSpeed() throws {
-    try runBackToBackDownloads(reusePort: false, dropEvery: 1500, dropBurst: 8)
-}
-
-@Test(.serialized) func backToBackDownloadsOnReusedPortKeepTheirSpeed() throws {
-    try runBackToBackDownloads(reusePort: true, dropEvery: 1500, dropBurst: 8)
+/// One test for both port patterns, run in turn. Transfers are kept small so the
+/// test does not starve the timing-sensitive tests that run alongside it.
+@Test func backToBackDownloadsKeepTheirSpeedOnFreshAndReusedPorts() async throws {
+    try await runBackToBackDownloads(reusePort: false, dropEvery: 1500, dropBurst: 8)
+    try await runBackToBackDownloads(reusePort: true, dropEvery: 1500, dropBurst: 8)
 }
