@@ -128,13 +128,21 @@ public final class TCPTable {
     }
 
     public func tick(now: Double) -> [TCPSegment] {
-        var segments: [TCPSegment] = []
+        tickByConnection(now: now).flatMap { $0.segments }
+    }
+
+    /// The segments due at `now`, grouped by the connection that sends them. A
+    /// retransmission must leave from its own connection's address and port.
+    public func tickByConnection(now: Double) -> [(key: TCPConnectionKey, segments: [TCPSegment])] {
+        var groups: [(key: TCPConnectionKey, segments: [TCPSegment])] = []
         var closedKeys: [TCPConnectionKey] = []
         let keys = Array(connections.keys)
         for key in keys {
             guard let connection = connections[key] else { continue }
             let (out, shouldClose) = connection.tick(now: now)
-            segments.append(contentsOf: out)
+            if !out.isEmpty {
+                groups.append((key: key, segments: out))
+            }
             if shouldClose {
                 connections.removeValue(forKey: key)
                 closedKeys.append(key)
@@ -143,7 +151,7 @@ public final class TCPTable {
         for key in closedKeys {
             onHostAction?(.close(key))
         }
-        return segments
+        return groups
     }
 
     // MARK: - Internal
@@ -308,6 +316,10 @@ private final class TCPConnection {
     var retransmitDeadline: Double? = nil
     var retransmitCount: Int = 0
     var duplicateAckCount: Int = 0
+    /// Set while loss recovery runs: the send position when it started. Until an ACK
+    /// reaches it, every partial ACK reveals a further lost segment, which is resent
+    /// at once.
+    var recoveryPoint: UInt32? = nil
     var lastAcked: UInt32 = 0
 
     // Persist (zero window probe)
@@ -494,6 +506,17 @@ private final class TCPConnection {
         guestWindow = UInt32(segment.window) << scale
     }
 
+    /// Counts a duplicate ACK. The third one starts loss recovery with a fast
+    /// retransmit. Later duplicates do not resend: the partial ACKs that follow
+    /// drive the rest of the recovery.
+    private func noteDuplicateAck(now: Double, out: inout [TCPSegment]) {
+        duplicateAckCount += 1
+        if duplicateAckCount == 3 && recoveryPoint == nil {
+            recoveryPoint = sndNxt
+            out.append(contentsOf: retransmitFromUna(now: now))
+        }
+    }
+
     func handleAck(_ segment: TCPSegment, now: Double, out: inout [TCPSegment]) {
         let ackNum = segment.acknowledgement
         if seqLessThanOrEqual(ackNum, sndUna) {
@@ -501,11 +524,7 @@ private final class TCPConnection {
             if ackNum == sndUna && !segment.payload.isEmpty == false && !segment.flags.contains(.syn) && !segment.flags.contains(.fin) {
                 // pure ACK duplicate
                 if sndUna != sndNxt {
-                    duplicateAckCount += 1
-                    if duplicateAckCount == 3 {
-                        // Fast retransmit
-                        out.append(contentsOf: retransmitFromUna(now: now))
-                    }
+                    noteDuplicateAck(now: now, out: &out)
                 }
             } else if ackNum == sndUna {
                 // Could be duplicate ACK
@@ -514,10 +533,7 @@ private final class TCPConnection {
                 let hasSyn = segment.flags.contains(.syn)
                 if !hasData && !hasFin && !hasSyn {
                     if sndUna != sndNxt || (finSent && !finAcked) {
-                        duplicateAckCount += 1
-                        if duplicateAckCount == 3 {
-                            out.append(contentsOf: retransmitFromUna(now: now))
-                        }
+                        noteDuplicateAck(now: now, out: &out)
                     }
                 }
             }
@@ -545,6 +561,16 @@ private final class TCPConnection {
             sendBufferBase = sndUna
         } else if sendBuffer.isEmpty {
             sendBufferBase = sndUna
+        }
+
+        // A partial ACK during recovery means the next segment is lost too: resend it
+        // now, instead of waiting for three more duplicate ACKs or a timeout.
+        if let point = recoveryPoint {
+            if seqLessThan(ackNum, point) {
+                out.append(contentsOf: retransmitFromUna(now: now))
+            } else {
+                recoveryPoint = nil
+            }
         }
 
         // Check FIN ack
@@ -818,6 +844,8 @@ private final class TCPConnection {
                     return ([seg], true)
                 }
                 rto = min(rto * 2.0, 3.0)
+                // A timeout ends fast recovery; duplicate ACKs may start it again.
+                recoveryPoint = nil
                 out.append(contentsOf: retransmitFromUna(now: now))
             } else {
                 retransmitDeadline = nil

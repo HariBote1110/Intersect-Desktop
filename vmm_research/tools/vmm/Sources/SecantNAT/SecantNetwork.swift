@@ -878,8 +878,7 @@ public final class SecantNetwork: @unchecked Sendable {
         tcpFlows: inout [TCPConnectionKey: TCPFlowState],
         fdToTCPKey: inout [Int32: TCPConnectionKey]
     ) {
-        let segmentsByKey = groupTCPSegments(core.tcp.tick(now: core.now()))
-        for (key, segments) in segmentsByKey {
+        for (key, segments) in core.tcp.tickByConnection(now: core.now()) {
             deliverTCPSegments(segments, key: key, core: core)
         }
         _ = tcpFlows
@@ -921,31 +920,6 @@ public final class SecantNetwork: @unchecked Sendable {
         let frames = core.tcpFrames(segments, key: key)
         for frame in frames {
             onFrame(frame)
-        }
-    }
-
-    private func groupTCPSegments(_ segments: [TCPSegment]) -> [(TCPConnectionKey, [TCPSegment])] {
-        var groups: [TCPConnectionKey: [TCPSegment]] = [:]
-        var order: [TCPConnectionKey] = []
-        for segment in segments {
-            let key = TCPConnectionKey(
-                guestPort: segment.destinationPort,
-                visibleAddress: IPv4Address(0, 0, 0, 0),
-                visiblePort: segment.sourcePort
-            )
-            // The key from tick segments is ambiguous without NATCore context; NATCore.tcpFrames
-            // is called per key. Tick returns segments that must be delivered via core.tcpFrames
-            // with the correct key. Since TCPTable.tick returns [TCPSegment] without keys,
-            // we cannot group by key here. This fallback should not be used.
-            if groups[key] == nil {
-                order.append(key)
-                groups[key] = []
-            }
-            groups[key]?.append(segment)
-        }
-        return order.compactMap { key in
-            guard let segments = groups[key] else { return nil }
-            return (key, segments)
         }
     }
 
