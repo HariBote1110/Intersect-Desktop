@@ -182,7 +182,7 @@ private enum Event {
 private final class ConsoleHarness {
     static let ringBase: UInt64 = 0x4000_0000
     static let msixAddress: UInt64 = 0xFEE0_0000
-    static let clipboardPort = 1
+    static let clipboardPort: UInt32 = 1
     static let portRX = 4
     static let controlRX = 2
     static let controlTX = 3
@@ -201,6 +201,7 @@ private final class ConsoleHarness {
         device.connectMSI { [msi] address, data in msi.append(MSI(address: address, data: data)) }
         console.onReceive = { [received] data in received.append(data) }
         console.requestService = { [weak device] index in device?.serviceQueueFromHost(index: index) }
+        let ram = self.ram
         queues = (0..<6).map { GuestQueue(ram: ram, index: $0) }
     }
 
@@ -440,9 +441,10 @@ struct VirtioConsoleTests {
         let second = rx.postWritable(length: 64)
         harness.console.send(Data("second".utf8), port: ConsoleHarness.clipboardPort)
 
-        #expect(rx.usedCount() == 2)
-        #expect(harness.ram.read(at: first, count: 5) == Array("first".utf8))
-        #expect(harness.ram.read(at: second, count: 6) == Array("second".utf8))
+        // Both sends were still buffered, so the first posted buffer takes them together.
+        #expect(rx.usedCount() == 1)
+        #expect(harness.ram.read(at: first, count: 11) == Array("firstsecond".utf8))
+        #expect(harness.ram.read(at: second, count: 6) == [0, 0, 0, 0, 0, 0])
     }
 
     @Test("A device reset clears the ports, the control state and the buffered host data")

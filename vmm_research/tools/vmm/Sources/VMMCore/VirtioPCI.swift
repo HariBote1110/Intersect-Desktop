@@ -18,6 +18,10 @@ public protocol VirtioDeviceBackend: AnyObject {
     var pciClassCode: UInt32 { get }
     /// PCI subsystem device ID of the function.
     var pciSubsystemID: UInt16 { get }
+    /// Returns, and forgets, the queues other than the one just processed whose
+    /// used rings the backend filled during that call. The transport signals
+    /// them as well. Called with the transport lock held.
+    func takeExtraUsedQueues() -> [Int]
 }
 
 extension VirtioDeviceBackend {
@@ -26,6 +30,9 @@ extension VirtioDeviceBackend {
 
     /// The subsystem ID the transport has always reported.
     public var pciSubsystemID: UInt16 { 0x1100 }
+
+    /// Most backends use only the queue that was notified.
+    public func takeExtraUsedQueues() -> [Int] { [] }
 }
 
 /// Modern virtio-pci transport (virtio 1.2, section 4.1) on a single 32-bit
@@ -99,6 +106,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     }
 
     private enum Status {
+        static let driverOK: UInt8 = 1 << 2
         static let featuresOK: UInt8 = 1 << 3
     }
 
@@ -136,6 +144,14 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         /// New state of the INTx line, when it changes.
         var line: Bool?
         var messages: [(address: UInt64, data: UInt32)] = []
+
+        /// Adds the work of `other`; a line change takes the later value.
+        mutating func merge(_ other: Effects) {
+            messages += other.messages
+            if let line = other.line {
+                self.line = line
+            }
+        }
     }
 
     /// One MSI-X table entry in the standard PCI layout.
@@ -668,10 +684,28 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         guard queues.indices.contains(index), queues[index].enabled, let queue = queues[index].queue else {
             return Effects()
         }
+        return serviceLocked(index: index, queue: queue)
+    }
 
-        guard backend.processQueue(index: index, queue: queue) else { return Effects() }
-        guard queue.shouldInterrupt() else { return Effects() }
+    /// Lets the backend process `index` and signals every queue whose used ring
+    /// it filled, the notified one included.
+    private func serviceLocked(index: Int, queue: VirtQueue) -> Effects {
+        var candidates: [Int] = backend.processQueue(index: index, queue: queue) ? [index] : []
+        candidates += backend.takeExtraUsedQueues()
 
+        var effects = Effects()
+        for candidate in candidates where queues.indices.contains(candidate) {
+            guard queues[candidate].enabled, let used = queues[candidate].queue, used.shouldInterrupt() else {
+                continue
+            }
+            effects.merge(interruptLocked(queue: candidate))
+        }
+        return effects
+    }
+
+    /// Raises the interrupt of `queue`: its MSI-X message while MSI-X is enabled,
+    /// otherwise INTx with the ISR bit.
+    private func interruptLocked(queue index: Int) -> Effects {
         if msixEnabled {
             // NO_VECTOR means no interrupt at all, so neither INTx nor the ISR
             // is touched.
@@ -684,6 +718,24 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         guard !interruptLineActive else { return Effects() }
         interruptLineActive = true
         return Effects(line: true)
+    }
+
+    /// Lets the backend push data to the guest: the host side of a device calls
+    /// this after it has queued bytes for a receive queue. The queue is processed
+    /// as a notification would process it, but only once the driver is OK and the
+    /// queue is enabled; otherwise nothing happens and the data stays with the
+    /// backend. Must not be called from inside the backend's own callbacks.
+    public func serviceQueueFromHost(index: Int) {
+        lock.lock()
+        var effects = Effects()
+        if deviceStatus & Status.driverOK != 0,
+           queues.indices.contains(index),
+           queues[index].enabled,
+           let queue = queues[index].queue {
+            effects = serviceLocked(index: index, queue: queue)
+        }
+        lock.unlock()
+        apply(effects)
     }
 
     // MARK: - MSI-X
