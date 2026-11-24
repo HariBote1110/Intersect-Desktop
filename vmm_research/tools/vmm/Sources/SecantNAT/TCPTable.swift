@@ -30,6 +30,10 @@ public final class TCPTable {
     public static let maxConnections = 1024
     public static let receiveWindowBytes = 1 << 20
     public static let maxSendBuffer = 1 << 20
+    /// Most data sent to the guest that it has not yet acknowledged. The guest's
+    /// NIC queue is finite, so a fast host source must not put the whole send
+    /// buffer in flight at once.
+    public static let maxGuestInFlight = 256 * 1024
 
     public var onHostAction: ((TCPHostAction) -> Void)?
 
@@ -226,6 +230,40 @@ private func tcpLength(_ segment: TCPSegment) -> UInt32 {
 
 // MARK: - Connection
 
+/// A byte FIFO whose front can be dropped without moving the rest. Dropping the
+/// front only advances `head`; the dead prefix is released once it is at least
+/// half of the storage, which keeps removal amortised O(1) per byte.
+private struct ByteQueue {
+    private var storage: [UInt8] = []
+    private var head = 0
+
+    var count: Int { storage.count - head }
+    var isEmpty: Bool { count == 0 }
+
+    mutating func append<S: Sequence>(contentsOf bytes: S) where S.Element == UInt8 {
+        storage.append(contentsOf: bytes)
+    }
+
+    mutating func removeFirst(_ n: Int) {
+        head += n
+        if head == storage.count {
+            storage.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= 64 * 1024 && head * 2 >= storage.count {
+            storage.removeFirst(head)
+            head = 0
+        }
+    }
+
+    subscript(index: Int) -> UInt8 {
+        storage[head + index]
+    }
+
+    subscript(range: Range<Int>) -> ArraySlice<UInt8> {
+        storage[(head + range.lowerBound)..<(head + range.upperBound)]
+    }
+}
+
 private final class TCPConnection {
     enum State {
         case connecting
@@ -255,7 +293,7 @@ private final class TCPConnection {
     var sndUna: UInt32 = 0
     var sndNxt: UInt32 = 0
     var ourISN: UInt32 = 0
-    var sendBuffer: [UInt8] = [] // unsent + unacknowledged data
+    var sendBuffer = ByteQueue() // unsent + unacknowledged data
     var sendBufferBase: UInt32 = 0 // sequence of sendBuffer[0] (== sndUna when buffer not empty)
     var finSeq: UInt32? = nil
     var finSent = false
@@ -599,12 +637,14 @@ private final class TCPConnection {
     }
 
     func hostReceived(_ bytes: [UInt8], now: Double) -> (accepted: Int, segments: [TCPSegment]) {
-        guard state == .established || state == .finWaitGuest else { return (0, []) }
+        // Data may arrive before the guest has completed the handshake (a host that
+        // speaks first). It is kept in the send buffer; nothing is sent until the
+        // connection is established.
+        guard state == .synReceived || state == .established || state == .finWaitGuest else { return (0, []) }
         let space = freeSendSpace
         let acceptCount = min(bytes.count, space)
         guard acceptCount > 0 else { return (0, []) }
-        let accepted = Array(bytes.prefix(acceptCount))
-        sendBuffer.append(contentsOf: accepted)
+        sendBuffer.append(contentsOf: bytes.prefix(acceptCount))
         let segments = sendMore(now: now)
         return (acceptCount, segments)
     }
@@ -660,7 +700,7 @@ private final class TCPConnection {
         let unsentData = sendBuffer.count - unsentOffset
 
         let effectiveWindow = Int(guestWindow)
-        let availableWindow = max(0, effectiveWindow - inFlight)
+        let availableWindow = max(0, min(effectiveWindow, TCPTable.maxGuestInFlight) - inFlight)
 
         if unsentData > 0 {
             if effectiveWindow == 0 {
@@ -711,7 +751,7 @@ private final class TCPConnection {
         if shouldSendFinNow() {
             let inFlight = Int(sndNxt &- sndUna)
             let effectiveWindow = Int(guestWindow)
-            let availableWindow = max(0, effectiveWindow - inFlight)
+            let availableWindow = max(0, min(effectiveWindow, TCPTable.maxGuestInFlight) - inFlight)
             let allDataSent = (Int(sndNxt &- sendBufferBase) >= sendBuffer.count)
             if allDataSent && availableWindow >= 0 && !finSent {
                 let finSequence = seqAdd(sendBufferBase, UInt32(sendBuffer.count))
