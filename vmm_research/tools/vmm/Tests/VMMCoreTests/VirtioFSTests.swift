@@ -204,7 +204,8 @@ private struct Reply {
     init(raw: [UInt8]) {
         let declared = raw.count >= 16 ? Int(u32(raw, 0)) : 0
         length = declared
-        error = raw.count >= 8 ? Int32(bitPattern: u32(raw, 4)) : 0
+        // The wire carries the negative errno; the tests compare positive Linux values.
+        error = raw.count >= 8 ? -Int32(bitPattern: u32(raw, 4)) : 0
         body = declared >= 16 ? Array(raw[16..<min(declared, raw.count)]) : []
     }
 }
@@ -259,8 +260,9 @@ private final class FuseHarness {
         return u32(ram.read(at: 0x6000 + 4 + slot * 8 + 4, count: 4), 0)
     }
 
+    /// The node of a LOOKUP, CREATE or MKDIR reply; zero when the reply is an error.
     func entry(_ reply: Reply) -> UInt64 {
-        u64(reply.body, 0)
+        reply.body.count >= 8 ? u64(reply.body, 0) : 0
     }
 }
 
@@ -448,7 +450,7 @@ struct VirtioFSTests {
 
         #expect(VirtioFS.hostOpenFlags(linux: 0x201) == (O_WRONLY | O_TRUNC))
         #expect(VirtioFS.hostOpenFlags(linux: 0o2002) == (O_RDWR | O_APPEND))
-        #expect(VirtioFS.hostOpenFlags(linux: 0o300) == (O_RDWR | O_CREAT | O_EXCL))
+        #expect(VirtioFS.hostOpenFlags(linux: 0o302) == (O_RDWR | O_CREAT | O_EXCL))
         #expect(VirtioFS.hostOpenFlags(linux: 0o200000) == O_DIRECTORY)
         #expect(VirtioFS.hostOpenFlags(linux: 0o400000) == O_NOFOLLOW)
     }
