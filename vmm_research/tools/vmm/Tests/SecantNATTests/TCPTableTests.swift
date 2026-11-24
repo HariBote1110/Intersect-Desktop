@@ -285,6 +285,38 @@ struct TCPTableTests {
         #expect(retransmitted[0].payload.count == 1000)
     }
 
+    @Test("A partial ACK during fast recovery resends the next lost segment at once, and later duplicates resend nothing")
+    func partialAckResendsNextHole() {
+        let (table, _) = makeTable()
+        let key = makeKey()
+        let syn = synSegment(seq: 5000, mss: 1000, windowScale: nil)
+        _ = table.handleGuestSegment(syn, key: key, hostAddress: host, hostPort: 80, now: 0)
+        _ = table.hostConnected(key, now: 0.01)
+        _ = table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001), key: key, hostAddress: host, hostPort: 80, now: 0.02)
+
+        // Three segments: 1001..2000, 2001..3000, 3001..4000. The first two are lost.
+        _ = table.hostReceived(key, [UInt8](repeating: 0xFF, count: 3000), now: 1.0)
+
+        // The guest keeps the third segment and acknowledges the first gap each time.
+        var resent: [TCPSegment] = []
+        for i in 0..<3 {
+            let dup = ackSegment(seq: 5001, ack: 1001)
+            let reply = table.handleGuestSegment(dup, key: key, hostAddress: host, hostPort: 80, now: 1.01 + Double(i) * 0.01)
+            resent.append(contentsOf: reply.filter { !$0.payload.isEmpty })
+        }
+        #expect(resent.count == 1)
+        #expect(resent.first?.sequence == 1001)
+
+        // The resent 1001..2000 arrives. The guest still lacks 2001, so the NAT must resend
+        // it straight away rather than wait for three more duplicate ACKs or a timeout.
+        let partial = table.handleGuestSegment(ackSegment(seq: 5001, ack: 2001), key: key, hostAddress: host, hostPort: 80, now: 1.05)
+        #expect(partial.contains { $0.sequence == 2001 && !$0.payload.isEmpty })
+
+        // A further duplicate ACK inside the same recovery sends no data.
+        let later = table.handleGuestSegment(ackSegment(seq: 5001, ack: 2001), key: key, hostAddress: host, hostPort: 80, now: 1.06)
+        #expect(later.allSatisfy { $0.payload.isEmpty })
+    }
+
     // MARK: - Close
 
     @Test("Guest FIN emits .shutdownWrite")

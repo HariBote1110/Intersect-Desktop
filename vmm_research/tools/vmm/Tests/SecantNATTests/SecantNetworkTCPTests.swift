@@ -29,22 +29,28 @@ private final class TailDropFrameQueue: @unchecked Sendable {
     private let depth: Int
     private var frames: [[UInt8]] = []
     private var discarded = 0
-    /// Lose every `dropEvery`-th data frame on the wire, in addition to tail drop.
+    /// Lose a burst of `dropBurst` consecutive data frames out of every `dropEvery`
+    /// data frames on the wire, in addition to tail drop. Zero disables it.
     private let dropEvery: Int
-    private var offered = 0
+    private let dropBurst: Int
+    private var dataFrames = 0
 
-    init(depth: Int, dropEvery: Int = 0) {
+    init(depth: Int, dropEvery: Int = 0, dropBurst: Int = 1) {
         self.depth = depth
         self.dropEvery = dropEvery
+        self.dropBurst = dropBurst
     }
 
     func offer(_ frame: [UInt8]) {
         lock.lock()
         defer { lock.unlock() }
-        offered += 1
-        if dropEvery > 0, offered % dropEvery == 0, let segment = parseTCPFrame(frame), !segment.payload.isEmpty {
-            discarded += 1
-            return
+        if dropEvery > 0, let segment = parseTCPFrame(frame), !segment.payload.isEmpty {
+            let position = dataFrames % dropEvery
+            dataFrames += 1
+            if position < dropBurst {
+                discarded += 1
+                return
+            }
         }
         if frames.count >= depth {
             discarded += 1
@@ -488,32 +494,44 @@ private func waitForAnyFrame(_ collector: TCPFrameCollector, timeout: TimeInterv
     }
 }
 
-/// A guest that accepts only in-order data and ACKs every frame it takes from
-/// the NCM queue, like a TCP stack without delayed ACKs.
+/// A guest that acknowledges cumulatively. Like a real TCP stack, it keeps
+/// out-of-order data within its window until the gap before it is filled, so one
+/// ACK can cover everything that arrived behind a lost segment.
 private final class SimulatedTCPReceiver {
     let guestPort: UInt16
     let serverPort: UInt16
     let guestISN: UInt32
     /// The bytes the server is expected to send, in order.
     private let expected: [UInt8]
-    private(set) var guestAck: UInt32 = 0
+    /// Sequence number of the server's first data byte (its SYN-ACK's sequence + 1).
+    private var hostBase: UInt32 = 0
     private(set) var established = false
+    /// Bytes delivered in order so far.
     private(set) var received = 0
     /// False once any delivered byte differs from `expected`.
     private(set) var intact = true
-    /// Data segments that repeat bytes already received (the NAT's retransmissions).
+    /// Data segments whose bytes are all already received (the NAT's retransmissions).
     private(set) var duplicateSegments = 0
-    /// Data segments that arrive beyond the next expected byte (a hole ahead of them).
+    /// Data segments that start beyond the next expected byte (a hole ahead of them).
     private(set) var outOfOrderSegments = 0
     private(set) var hostFinSeen = false
     /// Segments whose IP source is not the gateway the guest connected to.
     private(set) var wrongSourceFrames = 0
+    /// Out-of-order data, keyed by its offset in the stream.
+    private var buffered: [Int: [UInt8]] = [:]
+    /// Stream offset just past the host's FIN, once seen.
+    private var finOffset: Int?
 
     init(guestPort: UInt16, serverPort: UInt16, expected: [UInt8], guestISN: UInt32 = 700_000) {
         self.guestPort = guestPort
         self.serverPort = serverPort
         self.expected = expected
         self.guestISN = guestISN
+    }
+
+    /// The next byte the guest needs, as an acknowledgement number.
+    var guestAck: UInt32 {
+        hostBase &+ UInt32(received) &+ (hostFinSeen ? 1 : 0)
     }
 
     /// Consumes one frame and returns the ACK frames the guest sends back.
@@ -527,38 +545,75 @@ private final class SimulatedTCPReceiver {
         }
         if segment.flags.contains(.syn) && segment.flags.contains(.ack) {
             established = true
-            guestAck = segment.sequence &+ 1
+            hostBase = segment.sequence &+ 1
             return [ack()]
         }
         guard established else { return [] }
 
-        let length = UInt32(segment.payload.count)
-        if length > 0, segment.sequence == guestAck {
-            guestAck = guestAck &+ length
-            // memcmp, not a per-byte loop: a debug test build would spend more time
-            // on the comparison than the network does.
-            let same = segment.payload.withUnsafeBufferPointer { sent in
-                expected.withUnsafeBufferPointer { reference in
-                    memcmp(sent.baseAddress!, reference.baseAddress!.advanced(by: received), sent.count) == 0
-                }
-            }
-            if !same { intact = false }
-            received += segment.payload.count
-        } else if length > 0 {
-            if Int32(bitPattern: segment.sequence &- guestAck) < 0 {
-                duplicateSegments += 1
-            } else {
-                outOfOrderSegments += 1
-            }
+        let length = segment.payload.count
+        let offset = Int(Int32(bitPattern: segment.sequence &- hostBase))
+        if length > 0 {
+            accept(offset: offset, bytes: segment.payload)
         }
-        if segment.flags.contains(.fin), segment.sequence &+ length == guestAck {
-            guestAck = guestAck &+ 1
+        if segment.flags.contains(.fin) {
+            finOffset = offset + length
+        }
+        if let fin = finOffset, fin == received {
             hostFinSeen = true
         }
         if length > 0 || segment.flags.contains(.fin) {
             return [ack()]
         }
         return []
+    }
+
+    private func accept(offset: Int, bytes: [UInt8]) {
+        let end = offset + bytes.count
+        if end <= received {
+            duplicateSegments += 1
+        } else if offset > received {
+            outOfOrderSegments += 1
+            if (buffered[offset]?.count ?? 0) < bytes.count {
+                buffered[offset] = bytes
+            }
+        } else {
+            appendInOrder(bytes, from: received - offset)
+            absorbBuffered()
+        }
+    }
+
+    /// Moves buffered data that now continues the stream into `received`.
+    private func absorbBuffered() {
+        var progressed = true
+        while progressed && !buffered.isEmpty {
+            progressed = false
+            for (offset, bytes) in buffered where offset <= received {
+                buffered.removeValue(forKey: offset)
+                if offset + bytes.count > received {
+                    appendInOrder(bytes, from: received - offset)
+                }
+                progressed = true
+            }
+        }
+    }
+
+    /// Appends `bytes[start...]`, which begins exactly at `received`.
+    private func appendInOrder(_ bytes: [UInt8], from start: Int) {
+        let count = bytes.count - start
+        guard received + count <= expected.count else {
+            intact = false
+            received += count
+            return
+        }
+        // memcmp, not a per-byte loop: a debug test build would spend more time
+        // on the comparison than the network does.
+        let same = bytes.withUnsafeBufferPointer { sent in
+            expected.withUnsafeBufferPointer { reference in
+                memcmp(sent.baseAddress!.advanced(by: start), reference.baseAddress!.advanced(by: received), count) == 0
+            }
+        }
+        if !same { intact = false }
+        received += count
     }
 
     private func ack() -> [UInt8] {
@@ -688,7 +743,7 @@ private final class RateLimitedDrain {
 /// Runs `downloads` back-to-back transfers of `bytesEach` from the host to a simulated
 /// guest and checks that the later ones keep their speed. Each download opens a new
 /// connection: on a fresh guest port, or on the same port as the one before (after its FIN).
-private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEach: Int = 256 * 1024 * 1024, dropEvery: Int = 0) throws {
+private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEach: Int = 256 * 1024 * 1024, dropEvery: Int = 0, dropBurst: Int = 1) throws {
     let total = bytesEach
     let block = (0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }
     var data: [UInt8] = []
@@ -699,7 +754,7 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
     try server.start()
     defer { server.stop() }
 
-    let queue = TailDropFrameQueue(depth: 1024, dropEvery: dropEvery)
+    let queue = TailDropFrameQueue(depth: 1024, dropEvery: dropEvery, dropBurst: dropBurst)
     let network = try SecantNetwork(onFrame: { queue.offer($0) }, dnsServers: [])
     defer { network.stop() }
 
@@ -782,9 +837,9 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
 }
 
 @Test(.serialized) func backToBackDownloadsOnFreshPortsKeepTheirSpeed() throws {
-    try runBackToBackDownloads(reusePort: false, dropEvery: 1500)
+    try runBackToBackDownloads(reusePort: false, dropEvery: 1500, dropBurst: 8)
 }
 
 @Test(.serialized) func backToBackDownloadsOnReusedPortKeepTheirSpeed() throws {
-    try runBackToBackDownloads(reusePort: true, dropEvery: 1500)
+    try runBackToBackDownloads(reusePort: true, dropEvery: 1500, dropBurst: 8)
 }
