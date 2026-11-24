@@ -1,5 +1,5 @@
 diff --git a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
-index e8644a2..5feb399 100644
+index 5a1044f..fdb49b6 100644
 --- a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
 +++ b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
 @@ -16,6 +16,7 @@
@@ -10,20 +10,21 @@ index e8644a2..5feb399 100644
  #include <Library/UefiBootServicesTableLib.h>
  #include <Library/QemuFwCfgLib.h>
  
-@@ -24,6 +25,12 @@
+@@ -24,6 +25,13 @@
  #define RAMFB_FORMAT  0x34325258 /* DRM_FORMAT_XRGB8888 */
  #define RAMFB_BPP     4
  
 +//
-+// fw_cfg item written by the VMM (--display-size WxH): the ASCII size of the
-+// frame wanted first, with no terminator.
++// fw_cfg item written by the VMM (--display-size WxH): the frame size wanted,
++// as ASCII "WxH" with no terminator. When it is present and valid, the only
++// mode offered is that size.
 +//
 +#define RAMFB_RESOLUTION_ITEM  "opt/org.secant/ramfb-resolution"
 +
  #pragma pack (1)
  typedef struct RAMFB_CONFIG {
    UINT64    Address;
-@@ -262,6 +269,98 @@ STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  mQemuRamfbGraphicsOutput = {
+@@ -234,6 +242,101 @@ STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  mQemuRamfbGraphicsOutput = {
    &mQemuRamfbMode,
  };
  
@@ -64,26 +65,30 @@ index e8644a2..5feb399 100644
 +}
 +
 +/**
-+  Looks up the mode the VMM asked for in fw_cfg item RAMFB_RESOLUTION_ITEM.
++  Reads the frame size the VMM asked for, from fw_cfg item RAMFB_RESOLUTION_ITEM.
 +
-+  @param[out] ModeNumber  The mode with that size, when one is found.
++  The size must be "WxH" with 320 <= W <= 7680, 240 <= H <= 4320 and W a
++  multiple of 8. Anything else is ignored.
 +
-+  @retval TRUE   ModeNumber holds a mode number of mQemuRamfbModeInfo.
-+  @retval FALSE  The item is absent or malformed, or names no mode in the list.
++  @param[out] Width   The width, when the item is valid.
++  @param[out] Height  The height, when the item is valid.
++
++  @retval TRUE   Width and Height hold a size to offer.
++  @retval FALSE  The item is absent, malformed or out of bounds.
 +**/
 +STATIC
 +BOOLEAN
-+QemuRamfbRequestedMode (
-+  OUT UINTN  *ModeNumber
++QemuRamfbRequestedSize (
++  OUT UINT32  *Width,
++  OUT UINT32  *Height
 +  )
 +{
 +  FIRMWARE_CONFIG_ITEM  Item;
 +  UINTN                 Size;
 +  CHAR8                 Text[32];
 +  UINTN                 Position;
-+  UINT32                Width;
-+  UINT32                Height;
-+  UINTN                 Index;
++  UINT32                RequestedWidth;
++  UINT32                RequestedHeight;
 +
 +  if (EFI_ERROR (QemuFwCfgFindFile (RAMFB_RESOLUTION_ITEM, &Item, &Size))) {
 +    return FALSE;
@@ -98,31 +103,30 @@ index e8644a2..5feb399 100644
 +  Text[Size] = '\0';
 +
 +  Position = 0;
-+  if (!QemuRamfbParseNumber (Text, &Position, &Width) || (Text[Position] != 'x')) {
++  if (!QemuRamfbParseNumber (Text, &Position, &RequestedWidth) || (Text[Position] != 'x')) {
 +    return FALSE;
 +  }
 +
 +  Position++;
-+  if (!QemuRamfbParseNumber (Text, &Position, &Height) || (Position != Size)) {
++  if (!QemuRamfbParseNumber (Text, &Position, &RequestedHeight) || (Position != Size)) {
 +    return FALSE;
 +  }
 +
-+  for (Index = 0; Index < ARRAY_SIZE (mQemuRamfbModeInfo); Index++) {
-+    if ((mQemuRamfbModeInfo[Index].HorizontalResolution == Width) &&
-+        (mQemuRamfbModeInfo[Index].VerticalResolution == Height))
-+    {
-+      *ModeNumber = Index;
-+      return TRUE;
-+    }
++  if ((RequestedWidth < 320) || (RequestedWidth > 7680) || ((RequestedWidth % 8) != 0) ||
++      (RequestedHeight < 240) || (RequestedHeight > 4320))
++  {
++    return FALSE;
 +  }
 +
-+  return FALSE;
++  *Width  = RequestedWidth;
++  *Height = RequestedHeight;
++  return TRUE;
 +}
 +
  EFI_STATUS
  EFIAPI
  InitializeQemuRamfb (
-@@ -275,10 +374,12 @@ InitializeQemuRamfb (
+@@ -247,10 +350,15 @@ InitializeQemuRamfb (
    VENDOR_DEVICE_PATH        VendorDeviceNode;
    ACPI_ADR_DEVICE_PATH      AcpiDeviceNode;
    EFI_STATUS                Status;
@@ -132,50 +136,62 @@ index e8644a2..5feb399 100644
    UINTN                     FwCfgSize;
    UINTN                     Index;
 +  UINTN                     InitialMode;
++  UINT32                    RequestedWidth;
++  UINT32                    RequestedHeight;
++  BOOLEAN                   Requested;
  
    if (!QemuFwCfgIsAvailable ()) {
      DEBUG ((DEBUG_INFO, "Ramfb: no FwCfg\n"));
-@@ -342,9 +443,42 @@ InitializeQemuRamfb (
+@@ -272,8 +380,21 @@ InitializeQemuRamfb (
+     return EFI_PROTOCOL_ERROR;
+   }
+ 
++  //
++  // The VMM's size, when given, replaces the list with one mode.
++  //
++  Requested = QemuRamfbRequestedSize (&RequestedWidth, &RequestedHeight);
++  if (Requested) {
++    mQemuRamfbModeInfo[0].HorizontalResolution = RequestedWidth;
++    mQemuRamfbModeInfo[0].VerticalResolution   = RequestedHeight;
++    mQemuRamfbMode.MaxMode                     = 1;
++    InitialMode                                = 0;
++  } else {
++    InitialMode = 1;
++  }
++
+   MaxFbSize = 0;
+-  for (Index = 0; Index < ARRAY_SIZE (mQemuRamfbModeInfo); Index++) {
++  for (Index = 0; Index < mQemuRamfbMode.MaxMode; Index++) {
+     mQemuRamfbModeInfo[Index].PixelsPerScanLine =
+       mQemuRamfbModeInfo[Index].HorizontalResolution;
+     mQemuRamfbModeInfo[Index].PixelFormat =
+@@ -313,10 +434,28 @@ InitializeQemuRamfb (
+   mQemuRamfbMode.FrameBufferSize = MaxFbSize;
    mQemuRamfbMode.FrameBufferBase = FbBase;
  
-   //
--  // 800 x 600
-+  // 800 x 600, or the size the VMM asked for. The console (GraphicsConsoleDxe)
-+  // takes its size from the PCDs, so they follow the mode chosen here.
-   //
--  QemuRamfbGraphicsOutputSetMode (&mQemuRamfbGraphicsOutput, 1);
-+  InitialMode = 1;
-+  if (QemuRamfbRequestedMode (&InitialMode)) {
++  if (Requested) {
 +    DEBUG ((
 +      DEBUG_INFO,
-+      "Ramfb: initial mode %lu (%ux%u) from %a\n",
-+      (UINT64)InitialMode,
-+      mQemuRamfbModeInfo[InitialMode].HorizontalResolution,
-+      mQemuRamfbModeInfo[InitialMode].VerticalResolution,
++      "Ramfb: the only mode is %ux%u, from %a\n",
++      RequestedWidth,
++      RequestedHeight,
 +      RAMFB_RESOLUTION_ITEM
 +      ));
-+    PcdStatus = PcdSet32S (
-+                  PcdVideoHorizontalResolution,
-+                  mQemuRamfbModeInfo[InitialMode].HorizontalResolution
-+                  );
++    PcdStatus = PcdSet32S (PcdVideoHorizontalResolution, RequestedWidth);
 +    ASSERT_RETURN_ERROR (PcdStatus);
-+    PcdStatus = PcdSet32S (
-+                  PcdSetupVideoHorizontalResolution,
-+                  mQemuRamfbModeInfo[InitialMode].HorizontalResolution
-+                  );
++    PcdStatus = PcdSet32S (PcdSetupVideoHorizontalResolution, RequestedWidth);
 +    ASSERT_RETURN_ERROR (PcdStatus);
-+    PcdStatus = PcdSet32S (
-+                  PcdVideoVerticalResolution,
-+                  mQemuRamfbModeInfo[InitialMode].VerticalResolution
-+                  );
++    PcdStatus = PcdSet32S (PcdVideoVerticalResolution, RequestedHeight);
 +    ASSERT_RETURN_ERROR (PcdStatus);
-+    PcdStatus = PcdSet32S (
-+                  PcdSetupVideoVerticalResolution,
-+                  mQemuRamfbModeInfo[InitialMode].VerticalResolution
-+                  );
++    PcdStatus = PcdSet32S (PcdSetupVideoVerticalResolution, RequestedHeight);
 +    ASSERT_RETURN_ERROR (PcdStatus);
 +  }
 +
+   //
+-  // 800 x 600
++  // 800 x 600, or the only mode the VMM asked for.
+   //
+-  QemuRamfbGraphicsOutputSetMode (&mQemuRamfbGraphicsOutput, 1);
 +  QemuRamfbGraphicsOutputSetMode (&mQemuRamfbGraphicsOutput, InitialMode);
  
    //
