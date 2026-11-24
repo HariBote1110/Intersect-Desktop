@@ -11,14 +11,25 @@ public final class NATCore {
     private static let broadcastIP = IPv4Address(255, 255, 255, 255)
     private static let networkMask: UInt32 = 0xffff_ff00
     private static let networkPrefix: UInt32 = IPv4Address(10, 0, 2, 0).value
+    private static let multicastPrefix: UInt32 = 0xe000_0000
+    private static let multicastMask: UInt32 = 0xf000_0000
 
     private var dhcpServer = DHCPServer()
     private var nextIdentification: UInt16 = 0
+    private let dnsServers: [IPv4Address]
 
     public private(set) var guestMAC: MACAddress?
     public private(set) var droppedFrames: Int = 0
 
-    public init() {}
+    public var onOutbound: ((NATOutbound) -> Void)?
+
+    public init(dnsServers: [IPv4Address] = []) {
+        self.dnsServers = dnsServers
+    }
+
+    public convenience init() {
+        self.init(dnsServers: [])
+    }
 
     /// Handles a single Ethernet frame from the guest and returns any frames to
     /// send back.
@@ -39,6 +50,86 @@ public final class NATCore {
             droppedFrames += 1
             return []
         }
+    }
+
+    /// Delivers a UDP payload received on the host side back to the guest.
+    ///
+    /// Returns the Ethernet frame to send to the guest, or `nil` when the guest
+    /// MAC is unknown or the resulting IPv4 packet would exceed the MTU of 1500.
+    public func deliverUDP(_ key: UDPFlowKey, payload: [UInt8]) -> [UInt8]? {
+        guard let guestMAC = guestMAC else {
+            return nil
+        }
+
+        let udpDatagram = buildUDP(
+            source: key.visibleAddress,
+            sourcePort: key.visiblePort,
+            destination: Self.guestIP,
+            destinationPort: key.guestPort,
+            payload: payload
+        )
+        let ipPacket = buildIPv4(
+            source: key.visibleAddress,
+            destination: Self.guestIP,
+            protocolNumber: 17,
+            identification: allocateIdentification(),
+            payload: udpDatagram
+        )
+
+        guard ipPacket.count <= 1500 else {
+            return nil
+        }
+
+        let frame = buildEthernet(
+            destination: guestMAC,
+            source: Self.gatewayMAC,
+            etherType: 0x0800,
+            payload: ipPacket
+        )
+        return frame
+    }
+
+    /// Delivers an ICMP echo reply received on the host side back to the guest.
+    ///
+    /// Returns the Ethernet frame to send to the guest, or `nil` when the guest
+    /// MAC is unknown.
+    public func deliverEchoReply(from visibleAddress: IPv4Address, identifier: UInt16, sequence: UInt16, data: [UInt8]) -> [UInt8]? {
+        guard let guestMAC = guestMAC else {
+            return nil
+        }
+
+        var icmpPayload: [UInt8] = [UInt8](repeating: 0, count: 8 + data.count)
+        // Type 0: echo reply, code 0.
+        icmpPayload[0] = 0
+        icmpPayload[1] = 0
+        icmpPayload[2] = 0
+        icmpPayload[3] = 0
+        icmpPayload[4] = UInt8((identifier >> 8) & 0xff)
+        icmpPayload[5] = UInt8(identifier & 0xff)
+        icmpPayload[6] = UInt8((sequence >> 8) & 0xff)
+        icmpPayload[7] = UInt8(sequence & 0xff)
+        if !data.isEmpty {
+            icmpPayload.replaceSubrange(8..<(8 + data.count), with: data)
+        }
+
+        let checksum = internetChecksum(icmpPayload[...])
+        icmpPayload[2] = UInt8((checksum >> 8) & 0xff)
+        icmpPayload[3] = UInt8(checksum & 0xff)
+
+        let ipPacket = buildIPv4(
+            source: visibleAddress,
+            destination: Self.guestIP,
+            protocolNumber: 1,
+            identification: allocateIdentification(),
+            payload: icmpPayload
+        )
+        let frame = buildEthernet(
+            destination: guestMAC,
+            source: Self.gatewayMAC,
+            etherType: 0x0800,
+            payload: ipPacket
+        )
+        return frame
     }
 
     private func handleARP(frame: [UInt8]) -> [[UInt8]] {
@@ -140,11 +231,6 @@ public final class NATCore {
             return []
         }
 
-        guard udp.destinationPort == 67 else {
-            droppedFrames += 1
-            return []
-        }
-
         let payloadStart = transport.startIndex + UDPHeader.size
         let payloadEnd = transport.startIndex + Int(udp.length)
         guard payloadEnd <= transport.endIndex else {
@@ -152,32 +238,86 @@ public final class NATCore {
             return []
         }
 
-        let dhcpPayload = transport[payloadStart..<payloadEnd]
-        guard let replyPayload = dhcpServer.handle(dhcpPayload) else {
+        let payload = Array(transport[payloadStart..<payloadEnd])
+
+        if udp.destinationPort == 67 {
+            guard let replyPayload = dhcpServer.handle(payload[...]) else {
+                return []
+            }
+
+            let udpDatagram = buildUDP(
+                source: Self.gatewayIP,
+                sourcePort: 67,
+                destination: Self.broadcastIP,
+                destinationPort: 68,
+                payload: replyPayload
+            )
+            let ipPacket = buildIPv4(
+                source: Self.gatewayIP,
+                destination: Self.broadcastIP,
+                protocolNumber: 17,
+                identification: allocateIdentification(),
+                payload: udpDatagram
+            )
+            let frame = buildEthernet(
+                destination: MACAddress.broadcast,
+                source: Self.gatewayMAC,
+                etherType: 0x0800,
+                payload: ipPacket
+            )
+            return [frame]
+        }
+
+        guard ipHeader.source == Self.guestIP else {
+            droppedFrames += 1
             return []
         }
 
-        let udpDatagram = buildUDP(
-            source: Self.gatewayIP,
-            sourcePort: 67,
-            destination: Self.broadcastIP,
-            destinationPort: 68,
-            payload: replyPayload
+        let destination = ipHeader.destination
+
+        if destination == Self.broadcastIP || isMulticast(destination) {
+            droppedFrames += 1
+            return []
+        }
+
+        let onNetwork = (destination.value & Self.networkMask) == Self.networkPrefix
+        if onNetwork {
+            if destination == Self.dnsIP && udp.destinationPort == 53 {
+                guard !dnsServers.isEmpty else {
+                    droppedFrames += 1
+                    return []
+                }
+                let key = UDPFlowKey(
+                    guestPort: udp.sourcePort,
+                    visibleAddress: destination,
+                    visiblePort: udp.destinationPort
+                )
+                onOutbound?(.udp(key, address: dnsServers[0], port: 53, payload: payload))
+                return []
+            }
+
+            if destination == Self.gatewayIP {
+                let key = UDPFlowKey(
+                    guestPort: udp.sourcePort,
+                    visibleAddress: destination,
+                    visiblePort: udp.destinationPort
+                )
+                let loopback = IPv4Address(127, 0, 0, 1)
+                onOutbound?(.udp(key, address: loopback, port: udp.destinationPort, payload: payload))
+                return []
+            }
+
+            droppedFrames += 1
+            return []
+        }
+
+        let key = UDPFlowKey(
+            guestPort: udp.sourcePort,
+            visibleAddress: destination,
+            visiblePort: udp.destinationPort
         )
-        let ipPacket = buildIPv4(
-            source: Self.gatewayIP,
-            destination: Self.broadcastIP,
-            protocolNumber: 17,
-            identification: allocateIdentification(),
-            payload: udpDatagram
-        )
-        let frame = buildEthernet(
-            destination: MACAddress.broadcast,
-            source: Self.gatewayMAC,
-            etherType: 0x0800,
-            payload: ipPacket
-        )
-        return [frame]
+        onOutbound?(.udp(key, address: destination, port: udp.destinationPort, payload: payload))
+        return []
     }
 
     private func handleICMP(ipHeader: IPv4Header, transport: ArraySlice<UInt8>) -> [[UInt8]] {
@@ -193,40 +333,67 @@ public final class NATCore {
         }
 
         let destination = ipHeader.destination
-        guard destination == Self.gatewayIP || destination == Self.dnsIP else {
+
+        if destination == Self.gatewayIP || destination == Self.dnsIP {
+            guard let guestMAC = guestMAC else {
+                droppedFrames += 1
+                return []
+            }
+
+            var icmpPayload = Array(transport)
+            // Convert echo request to echo reply: type 0, code preserved.
+            icmpPayload[0] = 0
+            // Zero the checksum field before recomputing.
+            icmpPayload[2] = 0
+            icmpPayload[3] = 0
+            let checksum = internetChecksum(icmpPayload[...])
+            icmpPayload[2] = UInt8((checksum >> 8) & 0xff)
+            icmpPayload[3] = UInt8(checksum & 0xff)
+
+            let ipPacket = buildIPv4(
+                source: destination,
+                destination: ipHeader.source,
+                protocolNumber: 1,
+                identification: allocateIdentification(),
+                payload: icmpPayload
+            )
+            let frame = buildEthernet(
+                destination: guestMAC,
+                source: Self.gatewayMAC,
+                etherType: 0x0800,
+                payload: ipPacket
+            )
+            return [frame]
+        }
+
+        if destination == Self.broadcastIP || isMulticast(destination) || isOnNetwork(destination) {
             droppedFrames += 1
             return []
         }
 
-        guard let guestMAC = guestMAC else {
-            droppedFrames += 1
-            return []
-        }
+        let identifier = (UInt16(transport[transport.startIndex + 4]) << 8)
+            | UInt16(transport[transport.startIndex + 5])
+        let sequence = (UInt16(transport[transport.startIndex + 6]) << 8)
+            | UInt16(transport[transport.startIndex + 7])
+        let dataStart = transport.startIndex + 8
+        let data = Array(transport[dataStart..<transport.endIndex])
 
-        var icmpPayload = Array(transport)
-        // Convert echo request to echo reply: type 0, code preserved.
-        icmpPayload[0] = 0
-        // Zero the checksum field before recomputing.
-        icmpPayload[2] = 0
-        icmpPayload[3] = 0
-        let checksum = internetChecksum(icmpPayload[...])
-        icmpPayload[2] = UInt8((checksum >> 8) & 0xff)
-        icmpPayload[3] = UInt8(checksum & 0xff)
+        onOutbound?(.icmpEcho(
+            visibleAddress: destination,
+            address: destination,
+            identifier: identifier,
+            sequence: sequence,
+            data: data
+        ))
+        return []
+    }
 
-        let ipPacket = buildIPv4(
-            source: destination,
-            destination: ipHeader.source,
-            protocolNumber: 1,
-            identification: allocateIdentification(),
-            payload: icmpPayload
-        )
-        let frame = buildEthernet(
-            destination: guestMAC,
-            source: Self.gatewayMAC,
-            etherType: 0x0800,
-            payload: ipPacket
-        )
-        return [frame]
+    private func isOnNetwork(_ address: IPv4Address) -> Bool {
+        (address.value & Self.networkMask) == Self.networkPrefix
+    }
+
+    private func isMulticast(_ address: IPv4Address) -> Bool {
+        (address.value & Self.multicastMask) == Self.multicastPrefix
     }
 
     private func allocateIdentification() -> UInt16 {
