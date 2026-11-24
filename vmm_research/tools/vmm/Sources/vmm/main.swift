@@ -37,7 +37,7 @@ import Darwin
 import Foundation
 import Hypervisor
 import VMMCore
-import VMMNet
+import SecantNAT
 
 // MARK: - Machine layout (guest physical addresses)
 
@@ -772,7 +772,7 @@ private struct Options {
     /// `--control-fifo <path>`: a FIFO that takes one control command per line
     /// (key combinations, typed text, pointer moves and clicks). Needs `--usb-input`.
     var controlFIFOPath: String?
-    /// `--usb-net`: attach a USB CDC-NCM network adapter, NATed by libslirp.
+    /// `--usb-net`: attach a USB CDC-NCM network adapter, NATed by SecantNAT.
     var usbNet = false
     /// `--state-dump-dir <dir>`: where SIGUSR2 writes the vCPU state dumps.
     var stateDumpDirectory: String?
@@ -2567,8 +2567,8 @@ private func main(options: Options) {
     var usbKeyboard: USBKeyboard?
     var usbTablet: USBTablet?
     var usbCDROMDescriptor: Int32 = -1
-    // The host side of the USB network: libslirp, run on its own thread.
-    var usbNetwork: SlirpNetwork?
+    // The host side of the USB network: SecantNAT, run on its own thread.
+    var usbNetwork: SecantNetwork?
     if options.usbCDROMPath != nil || options.usbInput || options.usbNet {
         let controller = XHCIController(memory: memory)
 
@@ -2663,12 +2663,12 @@ private func main(options: Options) {
         }
         if options.usbNet {
             // The adapter's own address is the one the guest reports; the host
-            // side is the libslirp gateway, which the NAT answers for itself.
+            // side is the SecantNAT gateway, which the NAT answers for itself.
             let device = USBNCMDevice(guestMACAddress: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
-            // libslirp's replies come from its own thread: hand them to the
+            // SecantNAT's replies come from its own thread: hand them to the
             // device, which announces them through the executor below.
             do {
-                let network = try SlirpNetwork(onFrame: { [weak device] frame in
+                let network = try SecantNetwork(onFrame: { [weak device] frame in
                     device?.receive(frame: frame)
                 })
                 device.onTransmit = { frame in network.send(frame: frame) }
@@ -2688,7 +2688,7 @@ private func main(options: Options) {
             controller.attach(device, port: port)
             port += 1
             print("[v2] usb-net: USB CDC-NCM on port \(port - 1) (full speed),"
-                  + " guest MAC 52:54:00:12:34:56, libslirp NAT on 10.0.2.0/24")
+                  + " guest MAC 52:54:00:12:34:56, SecantNAT on 10.0.2.0/24")
         }
         usbController = controller
         print("[v2] xhci: PCI slot 3, one \(XHCIController.barSize) byte BAR,"
