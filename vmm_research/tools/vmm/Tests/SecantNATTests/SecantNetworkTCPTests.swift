@@ -29,19 +29,28 @@ private final class TailDropFrameQueue: @unchecked Sendable {
     private let depth: Int
     private var frames: [[UInt8]] = []
     private var discarded = 0
+    /// Lose every `dropEvery`-th data frame on the wire, in addition to tail drop.
+    private let dropEvery: Int
+    private var offered = 0
 
-    init(depth: Int) {
+    init(depth: Int, dropEvery: Int = 0) {
         self.depth = depth
+        self.dropEvery = dropEvery
     }
 
     func offer(_ frame: [UInt8]) {
         lock.lock()
+        defer { lock.unlock() }
+        offered += 1
+        if dropEvery > 0, offered % dropEvery == 0, let segment = parseTCPFrame(frame), !segment.payload.isEmpty {
+            discarded += 1
+            return
+        }
         if frames.count >= depth {
             discarded += 1
         } else {
             frames.append(frame)
         }
-        lock.unlock()
     }
 
     func drain() -> [[UInt8]] {
@@ -50,6 +59,21 @@ private final class TailDropFrameQueue: @unchecked Sendable {
         let drained = frames
         frames.removeAll(keepingCapacity: true)
         return drained
+    }
+
+    /// Hands over the oldest frames that fit in `budget` bytes, leaving the rest queued.
+    func take(budget: inout Double) -> [[UInt8]] {
+        lock.lock()
+        defer { lock.unlock() }
+        var index = 0
+        var taken: [[UInt8]] = []
+        while index < frames.count, budget >= Double(frames[index].count) {
+            budget -= Double(frames[index].count)
+            taken.append(frames[index])
+            index += 1
+        }
+        frames.removeFirst(index)
+        return taken
     }
 
     var discardedCount: Int {
@@ -145,6 +169,9 @@ private final class TCPEchoServer: @unchecked Sendable {
         while true {
             let client = accept(listener, nil, nil)
             guard client >= 0 else { return }
+            // A reset connection must fail the write, not kill the test process.
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
             if let sourceData {
                 sourceData.withUnsafeBytes { raw in
@@ -204,6 +231,15 @@ private func makeGuestFrame(_ segment: TCPSegment) -> [UInt8] {
         payload: tcp
     )
     return buildEthernet(destination: tcpGatewayMAC, source: tcpGuestMAC, etherType: 0x0800, payload: ip)
+}
+
+private func frameSourceAddress(_ frame: [UInt8]) -> IPv4Address? {
+    guard EthernetHeader(frame: frame) != nil,
+          let ip = IPv4Header(packet: frame.dropFirst(EthernetHeader.size))
+    else {
+        return nil
+    }
+    return ip.source
 }
 
 private func parseTCPFrame(_ frame: [UInt8]) -> TCPSegment? {
@@ -457,7 +493,7 @@ private func waitForAnyFrame(_ collector: TCPFrameCollector, timeout: TimeInterv
 private final class SimulatedTCPReceiver {
     let guestPort: UInt16
     let serverPort: UInt16
-    let guestISN: UInt32 = 700_000
+    let guestISN: UInt32
     /// The bytes the server is expected to send, in order.
     private let expected: [UInt8]
     private(set) var guestAck: UInt32 = 0
@@ -465,16 +501,30 @@ private final class SimulatedTCPReceiver {
     private(set) var received = 0
     /// False once any delivered byte differs from `expected`.
     private(set) var intact = true
+    /// Data segments that repeat bytes already received (the NAT's retransmissions).
+    private(set) var duplicateSegments = 0
+    /// Data segments that arrive beyond the next expected byte (a hole ahead of them).
+    private(set) var outOfOrderSegments = 0
+    private(set) var hostFinSeen = false
+    /// Segments whose IP source is not the gateway the guest connected to.
+    private(set) var wrongSourceFrames = 0
 
-    init(guestPort: UInt16, serverPort: UInt16, expected: [UInt8]) {
+    init(guestPort: UInt16, serverPort: UInt16, expected: [UInt8], guestISN: UInt32 = 700_000) {
         self.guestPort = guestPort
         self.serverPort = serverPort
         self.expected = expected
+        self.guestISN = guestISN
     }
 
     /// Consumes one frame and returns the ACK frames the guest sends back.
     func consume(_ frame: [UInt8]) -> [[UInt8]] {
         guard let segment = parseTCPFrame(frame), !segment.flags.contains(.rst) else { return [] }
+        guard segment.destinationPort == guestPort, segment.sourcePort == serverPort else { return [] }
+        // A guest only accepts segments from the address it connected to.
+        guard frameSourceAddress(frame) == tcpGatewayIP else {
+            wrongSourceFrames += 1
+            return []
+        }
         if segment.flags.contains(.syn) && segment.flags.contains(.ack) {
             established = true
             guestAck = segment.sequence &+ 1
@@ -494,9 +544,16 @@ private final class SimulatedTCPReceiver {
             }
             if !same { intact = false }
             received += segment.payload.count
+        } else if length > 0 {
+            if Int32(bitPattern: segment.sequence &- guestAck) < 0 {
+                duplicateSegments += 1
+            } else {
+                outOfOrderSegments += 1
+            }
         }
         if segment.flags.contains(.fin), segment.sequence &+ length == guestAck {
             guestAck = guestAck &+ 1
+            hostFinSeen = true
         }
         if length > 0 || segment.flags.contains(.fin) {
             return [ack()]
@@ -511,6 +568,18 @@ private final class SimulatedTCPReceiver {
             sequence: guestISN &+ 1,
             acknowledgement: guestAck,
             flags: [.ack],
+            window: 65_535
+        ))
+    }
+
+    /// The guest's own FIN, sent once it has the host's FIN, so the NAT retires the connection.
+    func finFrame() -> [UInt8] {
+        makeGuestFrame(TCPSegment(
+            sourcePort: guestPort,
+            destinationPort: serverPort,
+            sequence: guestISN &+ 1,
+            acknowledgement: guestAck,
+            flags: [.fin, .ack],
             window: 65_535
         ))
     }
@@ -593,4 +662,129 @@ private final class SimulatedTCPReceiver {
     #expect(receiver.received == total)
     #expect(receiver.intact)
     #expect(elapsed < 10)
+}
+
+/// Hands frames from the NCM-model queue to the guest at a fixed byte rate, as a
+/// USB device that the guest drains no faster than `bytesPerSecond`.
+private final class RateLimitedDrain {
+    private let bytesPerSecond: Double
+    private let maxBurst: Double
+    private var budget: Double = 0
+    private var last = Date()
+
+    init(bytesPerSecond: Double, maxBurst: Double = 1024 * 1024) {
+        self.bytesPerSecond = bytesPerSecond
+        self.maxBurst = maxBurst
+    }
+
+    func frames(from queue: TailDropFrameQueue) -> [[UInt8]] {
+        let now = Date()
+        budget = min(budget + now.timeIntervalSince(last) * bytesPerSecond, maxBurst)
+        last = now
+        return queue.take(budget: &budget)
+    }
+}
+
+/// Runs `downloads` back-to-back transfers of `bytesEach` from the host to a simulated
+/// guest and checks that the later ones keep their speed. Each download opens a new
+/// connection: on a fresh guest port, or on the same port as the one before (after its FIN).
+private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEach: Int = 256 * 1024 * 1024, dropEvery: Int = 0) throws {
+    let total = bytesEach
+    let block = (0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }
+    var data: [UInt8] = []
+    data.reserveCapacity(total)
+    for _ in 0..<(total / block.count) { data.append(contentsOf: block) }
+
+    let server = TCPEchoServer(sourceData: data)
+    try server.start()
+    defer { server.stop() }
+
+    let queue = TailDropFrameQueue(depth: 1024, dropEvery: dropEvery)
+    let network = try SecantNetwork(onFrame: { queue.offer($0) }, dnsServers: [])
+    defer { network.stop() }
+
+    let arpRequest: [UInt8] = [
+        0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01,
+        0x52, 0x54, 0x00, 0x12, 0x34, 0x56,
+        10, 0, 2, 15,
+        0, 0, 0, 0, 0, 0,
+        10, 0, 2, 2
+    ]
+    network.send(frame: buildEthernet(destination: .broadcast, source: tcpGuestMAC, etherType: 0x0806, payload: arpRequest))
+
+    let clock = RateLimitedDrain(bytesPerSecond: 300_000_000)
+    var throughputs: [Double] = []
+
+    for index in 0..<downloads {
+        let guestPort: UInt16 = reusePort ? 42_000 : UInt16(42_000 + index)
+        let receiver = SimulatedTCPReceiver(
+            guestPort: guestPort,
+            serverPort: server.port,
+            expected: data,
+            guestISN: UInt32(700_000 + index * 1_000_000)
+        )
+        let droppedBefore = queue.discardedCount
+        network.send(frame: receiver.syn())
+
+        let handshakeDeadline = Date().addingTimeInterval(2)
+        while !receiver.established && Date() < handshakeDeadline {
+            for frame in clock.frames(from: queue) {
+                for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
+            }
+            Thread.sleep(forTimeInterval: 0.0002)
+        }
+        guard receiver.established else {
+            Issue.record("Download \(index): timed out waiting for TCP SYN-ACK")
+            return
+        }
+
+        let start = Date()
+        let deadline = start.addingTimeInterval(30)
+        var completedAt: Date?
+        while !(receiver.received == total && receiver.hostFinSeen) && Date() < deadline {
+            let frames = clock.frames(from: queue)
+            if frames.isEmpty {
+                Thread.sleep(forTimeInterval: 0.0002)
+            }
+            for frame in frames {
+                for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
+            }
+            if completedAt == nil && receiver.received == total {
+                completedAt = Date()
+            }
+        }
+        let elapsed = (completedAt ?? Date()).timeIntervalSince(start)
+        let mbPerSecond = Double(receiver.received) / elapsed / 1_000_000
+        throughputs.append(mbPerSecond)
+        print("Download \(index) (port \(guestPort)): \(receiver.received) of \(total) bytes in \(String(format: "%.2f", elapsed))s, \(String(format: "%.1f", mbPerSecond)) MB/s, duplicate segments \(receiver.duplicateSegments), out-of-order segments \(receiver.outOfOrderSegments), wrong-source segments \(receiver.wrongSourceFrames), NCM queue discarded \(queue.discardedCount - droppedBefore) frames")
+
+        #expect(receiver.received == total, "download \(index) stopped short")
+        #expect(receiver.intact, "download \(index) delivered altered bytes")
+        #expect(receiver.wrongSourceFrames == 0, "download \(index) sent \(receiver.wrongSourceFrames) segments from an address the guest did not connect to")
+        guard receiver.received == total, receiver.hostFinSeen else { return }
+
+        // Close the guest side so the NAT retires the connection before the next download.
+        network.send(frame: receiver.finFrame())
+        let closeDeadline = Date().addingTimeInterval(0.3)
+        while Date() < closeDeadline {
+            for frame in clock.frames(from: queue) {
+                for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
+            }
+            Thread.sleep(forTimeInterval: 0.0002)
+        }
+    }
+
+    if let first = throughputs.first {
+        for (index, speed) in throughputs.enumerated().dropFirst() {
+            #expect(speed >= first * 0.5, "download \(index) ran at \(String(format: "%.1f", speed)) MB/s, under half of the first \(String(format: "%.1f", first)) MB/s")
+        }
+    }
+}
+
+@Test(.serialized) func backToBackDownloadsOnFreshPortsKeepTheirSpeed() throws {
+    try runBackToBackDownloads(reusePort: false, dropEvery: 1500)
+}
+
+@Test(.serialized) func backToBackDownloadsOnReusedPortKeepTheirSpeed() throws {
+    try runBackToBackDownloads(reusePort: true, dropEvery: 1500)
 }
