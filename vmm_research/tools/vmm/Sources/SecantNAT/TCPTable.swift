@@ -1,0 +1,828 @@
+// Sources/SecantNAT/TCPTable.swift
+// Pure TCP state machine for guest-initiated connections.
+
+import Foundation
+
+public struct TCPConnectionKey: Hashable, Sendable {
+    public let guestPort: UInt16
+    public let visibleAddress: IPv4Address
+    public let visiblePort: UInt16
+
+    public init(guestPort: UInt16, visibleAddress: IPv4Address, visiblePort: UInt16) {
+        self.guestPort = guestPort
+        self.visibleAddress = visibleAddress
+        self.visiblePort = visiblePort
+    }
+}
+
+public enum TCPHostAction: Equatable, Sendable {
+    case connect(TCPConnectionKey, address: IPv4Address, port: UInt16)
+    case send(TCPConnectionKey, [UInt8])
+    case shutdownWrite(TCPConnectionKey)
+    case close(TCPConnectionKey)
+}
+
+public final class TCPTable {
+    public init(initialSequence: @escaping () -> UInt32 = { UInt32.random(in: .min ... .max) }) {
+        self.initialSequence = initialSequence
+    }
+
+    public static let maxConnections = 1024
+    public static let receiveWindowBytes = 1 << 20
+    public static let maxSendBuffer = 1 << 20
+
+    public var onHostAction: ((TCPHostAction) -> Void)?
+
+    public var connectionCount: Int {
+        connections.count
+    }
+
+    public var nextDeadline: Double? {
+        var earliest: Double? = nil
+        for connection in connections.values {
+            if let deadline = connection.nextDeadline {
+                if earliest == nil || deadline < earliest! {
+                    earliest = deadline
+                }
+            }
+        }
+        return earliest
+    }
+
+    public func handleGuestSegment(
+        _ segment: TCPSegment,
+        key: TCPConnectionKey,
+        hostAddress: IPv4Address,
+        hostPort: UInt16,
+        now: Double
+    ) -> [TCPSegment] {
+        if let connection = connections[key] {
+            return connection.handleGuestSegment(segment, hostAddress: hostAddress, hostPort: hostPort, now: now)
+        }
+
+        if segment.flags.contains(.rst) {
+            return []
+        }
+
+        if segment.flags.contains(.syn) && !segment.flags.contains(.ack) {
+            if connections.count >= TCPTable.maxConnections {
+                return [rstReply(for: segment, key: key)]
+            }
+            let connection = TCPConnection(
+                key: key,
+                guestISN: segment.sequence,
+                guestMSS: segment.mss ?? 536,
+                guestWindowScale: segment.windowScale,
+                initialSequence: initialSequence,
+                table: self
+            )
+            connections[key] = connection
+            onHostAction?(.connect(key, address: hostAddress, port: hostPort))
+            return []
+        }
+
+        return [rstForUnknown(segment: segment, key: key)]
+    }
+
+    public func hostConnected(_ key: TCPConnectionKey, now: Double) -> [TCPSegment] {
+        guard let connection = connections[key] else { return [] }
+        return connection.hostConnected(now: now)
+    }
+
+    public func hostConnectFailed(_ key: TCPConnectionKey) -> [TCPSegment] {
+        guard let connection = connections[key] else { return [] }
+        let segments = connection.hostConnectFailed()
+        connections.removeValue(forKey: key)
+        return segments
+    }
+
+    public func hostReceived(_ key: TCPConnectionKey, _ bytes: [UInt8], now: Double) -> (accepted: Int, segments: [TCPSegment]) {
+        guard let connection = connections[key] else { return (0, []) }
+        return connection.hostReceived(bytes, now: now)
+    }
+
+    public func freeSendSpace(_ key: TCPConnectionKey) -> Int {
+        guard let connection = connections[key] else { return 0 }
+        return connection.freeSendSpace
+    }
+
+    public func hostEndOfStream(_ key: TCPConnectionKey, now: Double) -> [TCPSegment] {
+        guard let connection = connections[key] else { return [] }
+        return connection.hostEndOfStream(now: now)
+    }
+
+    public func hostFailed(_ key: TCPConnectionKey) -> [TCPSegment] {
+        guard let connection = connections[key] else { return [] }
+        let segments = connection.hostFailed()
+        connections.removeValue(forKey: key)
+        return segments
+    }
+
+    public func setHostBacklog(_ key: TCPConnectionKey, bytes: Int) -> [TCPSegment] {
+        guard let connection = connections[key] else { return [] }
+        return connection.setHostBacklog(bytes: bytes)
+    }
+
+    public func tick(now: Double) -> [TCPSegment] {
+        var segments: [TCPSegment] = []
+        let keys = Array(connections.keys)
+        for key in keys {
+            guard let connection = connections[key] else { continue }
+            let (out, shouldClose) = connection.tick(now: now)
+            segments.append(contentsOf: out)
+            if shouldClose {
+                connections.removeValue(forKey: key)
+                onHostAction?(.close(key))
+            }
+        }
+        return segments
+    }
+
+    // MARK: - Internal
+
+    fileprivate func removeConnection(_ key: TCPConnectionKey) {
+        connections.removeValue(forKey: key)
+    }
+
+    fileprivate func emit(_ action: TCPHostAction) {
+        onHostAction?(action)
+    }
+
+    // MARK: - Private
+
+    private let initialSequence: () -> UInt32
+    private var connections: [TCPConnectionKey: TCPConnection] = [:]
+
+    private func rstReply(for segment: TCPSegment, key: TCPConnectionKey) -> TCPSegment {
+        let ack = seqAdd(segment.sequence, tcpLength(segment))
+        return TCPSegment(
+            sourcePort: key.visiblePort,
+            destinationPort: key.guestPort,
+            sequence: 0,
+            acknowledgement: ack,
+            flags: [.rst, .ack],
+            window: 0
+        )
+    }
+
+    private func rstForUnknown(segment: TCPSegment, key: TCPConnectionKey) -> TCPSegment {
+        if segment.flags.contains(.ack) {
+            return TCPSegment(
+                sourcePort: key.visiblePort,
+                destinationPort: key.guestPort,
+                sequence: segment.acknowledgement,
+                acknowledgement: 0,
+                flags: [.rst],
+                window: 0
+            )
+        } else {
+            let ack = seqAdd(segment.sequence, tcpLength(segment))
+            return TCPSegment(
+                sourcePort: key.visiblePort,
+                destinationPort: key.guestPort,
+                sequence: 0,
+                acknowledgement: ack,
+                flags: [.rst, .ack],
+                window: 0
+            )
+        }
+    }
+}
+
+// MARK: - Sequence arithmetic
+
+@inline(__always) private func seqAdd(_ a: UInt32, _ b: UInt32) -> UInt32 {
+    a &+ b
+}
+
+@inline(__always) private func seqLessThan(_ a: UInt32, _ b: UInt32) -> Bool {
+    // Signed comparison modulo 2^32.
+    let diff = Int32(bitPattern: a &- b)
+    return diff < 0
+}
+
+@inline(__always) private func seqLessThanOrEqual(_ a: UInt32, _ b: UInt32) -> Bool {
+    a == b || seqLessThan(a, b)
+}
+
+@inline(__always) private func seqGreaterThan(_ a: UInt32, _ b: UInt32) -> Bool {
+    seqLessThan(b, a)
+}
+
+@inline(__always) private func seqGreaterThanOrEqual(_ a: UInt32, _ b: UInt32) -> Bool {
+    a == b || seqGreaterThan(a, b)
+}
+
+private func tcpLength(_ segment: TCPSegment) -> UInt32 {
+    var length = UInt32(segment.payload.count)
+    if segment.flags.contains(.syn) { length &+= 1 }
+    if segment.flags.contains(.fin) { length &+= 1 }
+    return length
+}
+
+// MARK: - Connection
+
+private final class TCPConnection {
+    enum State {
+        case connecting
+        case synReceived
+        case established
+        case finWaitGuest // guest sent FIN, waiting for host to finish
+        case closeWait    // host EOF received, waiting for guest FIN
+        case lastAck      // sent FIN after guest FIN, waiting for ACK
+        case closing      // both sides FINed, waiting for ACKs
+    }
+
+    let key: TCPConnectionKey
+    let guestISN: UInt32
+    let guestMSS: Int
+    let guestWindowScale: UInt8?
+    let ourWindowScale: UInt8
+    let mss: Int
+
+    var state: State = .connecting
+
+    // Receive side (from guest)
+    var rcvNext: UInt32
+    var guestFinReceived = false
+    var guestFinAckedByUs = false // we have acked guest FIN
+
+    // Send side (to guest)
+    var sndUna: UInt32 = 0
+    var sndNxt: UInt32 = 0
+    var ourISN: UInt32 = 0
+    var sendBuffer: [UInt8] = [] // unsent + unacknowledged data
+    var sendBufferBase: UInt32 = 0 // sequence of sendBuffer[0] (== sndUna when buffer not empty)
+    var finSeq: UInt32? = nil
+    var finSent = false
+    var finAcked = false
+    var hostEof = false
+
+    // Guest window
+    var guestWindow: UInt32 = 65535
+
+    // Retransmission
+    var rto: Double = 0.2
+    var retransmitDeadline: Double? = nil
+    var retransmitCount: Int = 0
+    var duplicateAckCount: Int = 0
+    var lastAcked: UInt32 = 0
+
+    // Persist (zero window probe)
+    var persistDeadline: Double? = nil
+
+    // Host backlog / advertised window
+    var hostBacklog: Int = 0
+    var lastAdvertisedWindow: Int = TCPTable.receiveWindowBytes
+
+    weak var table: TCPTable?
+    let initialSequence: () -> UInt32
+
+    init(
+        key: TCPConnectionKey,
+        guestISN: UInt32,
+        guestMSS: UInt16,
+        guestWindowScale: UInt8?,
+        initialSequence: @escaping () -> UInt32,
+        table: TCPTable
+    ) {
+        self.key = key
+        self.guestISN = guestISN
+        self.guestMSS = max(1, Int(guestMSS))
+        self.guestWindowScale = guestWindowScale
+        self.ourWindowScale = guestWindowScale != nil ? 7 : 0
+        self.mss = min(self.guestMSS, 1460)
+        self.rcvNext = seqAdd(guestISN, 1)
+        self.initialSequence = initialSequence
+        self.table = table
+    }
+
+    var nextDeadline: Double? {
+        var d = retransmitDeadline
+        if let p = persistDeadline {
+            if d == nil || p < d! { d = p }
+        }
+        return d
+    }
+
+    var freeSendSpace: Int {
+        max(0, TCPTable.maxSendBuffer - sendBuffer.count)
+    }
+
+    func advertisedWindow() -> Int {
+        max(0, TCPTable.receiveWindowBytes - hostBacklog)
+    }
+
+    func windowField() -> UInt16 {
+        let w = advertisedWindow()
+        // The guest only knows the window it was last sent, so remember it here:
+        // setHostBacklog compares against it to decide whether an update is due.
+        lastAdvertisedWindow = w
+        let shifted = w >> Int(ourWindowScale)
+        return UInt16(min(shifted, 65535))
+    }
+
+    func makeSegment(flags: TCPFlags, seq: UInt32, ack: UInt32? = nil, payload: [UInt8] = [], mss: UInt16? = nil, windowScale: UInt8? = nil) -> TCPSegment {
+        TCPSegment(
+            sourcePort: key.visiblePort,
+            destinationPort: key.guestPort,
+            sequence: seq,
+            acknowledgement: ack ?? rcvNext,
+            flags: flags,
+            window: windowField(),
+            mss: mss,
+            windowScale: windowScale,
+            payload: payload
+        )
+    }
+
+    func makeAck() -> TCPSegment {
+        makeSegment(flags: [.ack], seq: sndNxt)
+    }
+
+    func handleGuestSegment(_ segment: TCPSegment, hostAddress: IPv4Address, hostPort: UInt16, now: Double) -> [TCPSegment] {
+        if segment.flags.contains(.rst) {
+            table?.removeConnection(key)
+            table?.emit(.close(key))
+            return []
+        }
+
+        switch state {
+        case .connecting:
+            if segment.flags.contains(.syn) && !segment.flags.contains(.ack) {
+                // Repeated SYN while connecting → nothing.
+                return []
+            }
+            return []
+
+        case .synReceived:
+            if segment.flags.contains(.ack) {
+                if seqGreaterThanOrEqual(segment.acknowledgement, seqAdd(ourISN, 1)) {
+                    sndUna = seqAdd(ourISN, 1)
+                    sndNxt = sndUna
+                    sendBufferBase = sndUna
+                    state = .established
+                    retransmitDeadline = nil
+                    retransmitCount = 0
+                    rto = 0.2
+                    lastAcked = sndUna
+                    duplicateAckCount = 0
+                    updateGuestWindow(segment)
+                    var out: [TCPSegment] = []
+                    out.append(contentsOf: processEstablishedSegment(segment, now: now))
+                    return out
+                }
+            }
+            if segment.flags.contains(.syn) && !segment.flags.contains(.ack) {
+                // retransmitted SYN from guest? ignore
+                return []
+            }
+            return []
+
+        case .established, .finWaitGuest, .closeWait, .lastAck, .closing:
+            return processEstablishedSegment(segment, now: now)
+        }
+    }
+
+    func processEstablishedSegment(_ segment: TCPSegment, now: Double) -> [TCPSegment] {
+        var out: [TCPSegment] = []
+
+        // Update guest window from any ACK-bearing segment.
+        if segment.flags.contains(.ack) {
+            updateGuestWindow(segment)
+            handleAck(segment, now: now, out: &out)
+        }
+
+        // Data handling
+        let payload = segment.payload
+        if !payload.isEmpty {
+            out.append(contentsOf: handleData(payload, seq: segment.sequence))
+        }
+
+        // FIN handling
+        if segment.flags.contains(.fin) {
+            let finSeqNum = seqAdd(segment.sequence, UInt32(payload.count))
+            if seqLessThanOrEqual(finSeqNum, rcvNext) && seqGreaterThanOrEqual(seqAdd(finSeqNum, 1), rcvNext) {
+                if !guestFinReceived {
+                    guestFinReceived = true
+                    rcvNext = seqAdd(finSeqNum, 1)
+                    guestFinAckedByUs = true
+                    table?.emit(.shutdownWrite(key))
+                    out.append(makeAck())
+                    if state == .established {
+                        state = .finWaitGuest
+                    } else if state == .closeWait {
+                        state = .closing
+                    }
+                } else {
+                    // duplicate FIN
+                    out.append(makeAck())
+                }
+            } else if payload.isEmpty {
+                // FIN not in order but maybe duplicate ack needed
+                out.append(makeAck())
+            }
+        }
+
+        // If our FIN was acked and guest FIN acked, close
+        if finAcked && guestFinReceived {
+            table?.removeConnection(key)
+            table?.emit(.close(key))
+            return out
+        }
+
+        // After ACK processing, try to send more data
+        if state == .established || state == .finWaitGuest || state == .closeWait || state == .closing || state == .lastAck {
+            out.append(contentsOf: sendMore(now: now))
+        }
+
+        // If FIN sent and acked in lastAck
+        if state == .lastAck && finAcked {
+            if guestFinReceived {
+                table?.removeConnection(key)
+                table?.emit(.close(key))
+            }
+        }
+
+        return out
+    }
+
+    func updateGuestWindow(_ segment: TCPSegment) {
+        let scale = Int(guestWindowScale ?? 0)
+        guestWindow = UInt32(segment.window) << scale
+    }
+
+    func handleAck(_ segment: TCPSegment, now: Double, out: inout [TCPSegment]) {
+        let ackNum = segment.acknowledgement
+        if seqLessThanOrEqual(ackNum, sndUna) {
+            // Duplicate or old ACK
+            if ackNum == sndUna && !segment.payload.isEmpty == false && !segment.flags.contains(.syn) && !segment.flags.contains(.fin) {
+                // pure ACK duplicate
+                if sndUna != sndNxt {
+                    duplicateAckCount += 1
+                    if duplicateAckCount == 3 {
+                        // Fast retransmit
+                        out.append(contentsOf: retransmitFromUna(now: now))
+                    }
+                }
+            } else if ackNum == sndUna {
+                // Could be duplicate ACK
+                let hasData = !segment.payload.isEmpty
+                let hasFin = segment.flags.contains(.fin)
+                let hasSyn = segment.flags.contains(.syn)
+                if !hasData && !hasFin && !hasSyn {
+                    if sndUna != sndNxt || (finSent && !finAcked) {
+                        duplicateAckCount += 1
+                        if duplicateAckCount == 3 {
+                            out.append(contentsOf: retransmitFromUna(now: now))
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if seqGreaterThan(ackNum, sndNxt) {
+            // ACK beyond what we sent - ignore
+            return
+        }
+
+        // New ACK
+        let ackedBytes = ackNum &- sndUna
+        sndUna = ackNum
+        duplicateAckCount = 0
+        lastAcked = ackNum
+        retransmitCount = 0
+        rto = 0.2
+
+        // Remove acknowledged data from send buffer
+        let ackedInt = Int(ackedBytes)
+        if ackedInt > 0 && !sendBuffer.isEmpty {
+            let remove = min(ackedInt, sendBuffer.count)
+            sendBuffer.removeFirst(remove)
+            sendBufferBase = sndUna
+        } else if sendBuffer.isEmpty {
+            sendBufferBase = sndUna
+        }
+
+        // Check FIN ack
+        if let fs = finSeq, !finAcked, seqGreaterThanOrEqual(sndUna, seqAdd(fs, 1)) {
+            finAcked = true
+            if state == .lastAck {
+                if guestFinReceived {
+                    table?.removeConnection(key)
+                    table?.emit(.close(key))
+                }
+            } else if state == .closing {
+                if guestFinReceived {
+                    table?.removeConnection(key)
+                    table?.emit(.close(key))
+                }
+            }
+        }
+
+        // Update retransmit timer
+        let hasUnacked = !sendBuffer.isEmpty || (finSent && !finAcked)
+        if hasUnacked {
+            retransmitDeadline = now + rto
+        } else {
+            retransmitDeadline = nil
+        }
+
+        // Persist: if window opened, clear persist
+        if guestWindow > 0 {
+            persistDeadline = nil
+        }
+    }
+
+    func handleData(_ payload: [UInt8], seq: UInt32) -> [TCPSegment] {
+        // Only accept in-order data
+        if seq != rcvNext {
+            // Out-of-order or duplicate → duplicate ACK
+            return [makeAck()]
+        }
+
+        let window = advertisedWindow()
+        let acceptCount = min(payload.count, window)
+        if acceptCount <= 0 {
+            return [makeAck()]
+        }
+
+        let accepted = Array(payload.prefix(acceptCount))
+        rcvNext = seqAdd(rcvNext, UInt32(accepted.count))
+        table?.emit(.send(key, accepted))
+        return [makeAck()]
+    }
+
+    func hostConnected(now: Double) -> [TCPSegment] {
+        guard state == .connecting else { return [] }
+        ourISN = initialSequence()
+        sndUna = ourISN
+        sndNxt = seqAdd(ourISN, 1)
+        sendBufferBase = sndNxt
+        lastAcked = ourISN
+        state = .synReceived
+
+        let flags: TCPFlags = [.syn, .ack]
+        let mssOpt: UInt16? = 1460
+        let wscaleOpt: UInt8? = guestWindowScale != nil ? ourWindowScale : nil
+        let seg = TCPSegment(
+            sourcePort: key.visiblePort,
+            destinationPort: key.guestPort,
+            sequence: ourISN,
+            acknowledgement: rcvNext,
+            flags: flags,
+            window: windowField(),
+            mss: mssOpt,
+            windowScale: wscaleOpt,
+            payload: []
+        )
+        retransmitDeadline = now + rto
+        retransmitCount = 0
+        return [seg]
+    }
+
+    func hostConnectFailed() -> [TCPSegment] {
+        let seg = TCPSegment(
+            sourcePort: key.visiblePort,
+            destinationPort: key.guestPort,
+            sequence: 0,
+            acknowledgement: rcvNext,
+            flags: [.rst, .ack],
+            window: 0
+        )
+        return [seg]
+    }
+
+    func hostReceived(_ bytes: [UInt8], now: Double) -> (accepted: Int, segments: [TCPSegment]) {
+        guard state == .established || state == .finWaitGuest else { return (0, []) }
+        let space = freeSendSpace
+        let acceptCount = min(bytes.count, space)
+        guard acceptCount > 0 else { return (0, []) }
+        let accepted = Array(bytes.prefix(acceptCount))
+        sendBuffer.append(contentsOf: accepted)
+        let segments = sendMore(now: now)
+        return (acceptCount, segments)
+    }
+
+    func hostEndOfStream(now: Double) -> [TCPSegment] {
+        guard !hostEof else { return [] }
+        hostEof = true
+        if state == .established {
+            state = .closeWait
+        } else if state == .finWaitGuest {
+            state = .closing
+        }
+        return sendMore(now: now)
+    }
+
+    func hostFailed() -> [TCPSegment] {
+        let seg = TCPSegment(
+            sourcePort: key.visiblePort,
+            destinationPort: key.guestPort,
+            sequence: sndNxt,
+            acknowledgement: rcvNext,
+            flags: [.rst, .ack],
+            window: 0
+        )
+        return [seg]
+    }
+
+    func setHostBacklog(bytes: Int) -> [TCPSegment] {
+        hostBacklog = max(0, bytes)
+        let newWindow = advertisedWindow()
+        let old = lastAdvertisedWindow
+        let grew = newWindow - old
+        if (grew >= 65536) || (old == 0 && newWindow > 0) {
+            lastAdvertisedWindow = newWindow
+            // Send window update ACK if in a state where we can
+            if state == .established || state == .finWaitGuest || state == .closeWait || state == .closing || state == .lastAck {
+                return [makeAck()]
+            }
+        }
+        return []
+    }
+
+    func sendMore(now: Double) -> [TCPSegment] {
+        var out: [TCPSegment] = []
+        guard state == .established || state == .finWaitGuest || state == .closeWait || state == .closing || state == .lastAck else {
+            return out
+        }
+
+        // How much data is already in flight (sent but not acked)?
+        let inFlight = Int(sndNxt &- sndUna)
+        let bufferInFlight = min(inFlight, sendBuffer.count)
+        let unsentOffset = bufferInFlight
+        let unsentData = sendBuffer.count - unsentOffset
+
+        let effectiveWindow = Int(guestWindow)
+        let availableWindow = max(0, effectiveWindow - inFlight)
+
+        if unsentData > 0 {
+            if effectiveWindow == 0 {
+                // Zero window: start persist timer if not running
+                if persistDeadline == nil {
+                    persistDeadline = now + rto
+                }
+                return out
+            }
+
+            var offset = unsentOffset
+            var remainingWindow = availableWindow
+            var segmentsToSend: [(data: [UInt8], seq: UInt32)] = []
+
+            while offset < sendBuffer.count && remainingWindow > 0 {
+                let chunkSize = min(mss, sendBuffer.count - offset, remainingWindow)
+                if chunkSize <= 0 { break }
+                let chunk = Array(sendBuffer[offset..<(offset + chunkSize)])
+                let seq = seqAdd(sendBufferBase, UInt32(offset))
+                segmentsToSend.append((chunk, seq))
+                offset += chunkSize
+                remainingWindow -= chunkSize
+            }
+
+            for (i, seg) in segmentsToSend.enumerated() {
+                let isLast = (i == segmentsToSend.count - 1) && (offset >= sendBuffer.count) && !shouldSendFinNow()
+                var flags: TCPFlags = [.ack]
+                if isLast || i == segmentsToSend.count - 1 {
+                    flags.insert(.psh)
+                }
+                let segment = makeSegment(flags: flags, seq: seg.seq, payload: seg.data)
+                out.append(segment)
+                let segEnd = seqAdd(seg.seq, UInt32(seg.data.count))
+                if seqGreaterThan(segEnd, sndNxt) {
+                    sndNxt = segEnd
+                }
+            }
+
+            if !out.isEmpty {
+                if retransmitDeadline == nil {
+                    retransmitDeadline = now + rto
+                }
+                persistDeadline = nil
+            }
+        }
+
+        // Send FIN if appropriate
+        if shouldSendFinNow() {
+            let inFlight = Int(sndNxt &- sndUna)
+            let effectiveWindow = Int(guestWindow)
+            let availableWindow = max(0, effectiveWindow - inFlight)
+            let allDataSent = (Int(sndNxt &- sendBufferBase) >= sendBuffer.count)
+            if allDataSent && availableWindow >= 0 && !finSent {
+                let finSequence = seqAdd(sendBufferBase, UInt32(sendBuffer.count))
+                finSeq = finSequence
+                finSent = true
+                let seg = makeSegment(flags: [.ack, .fin], seq: finSequence)
+                out.append(seg)
+                let finEnd = seqAdd(finSequence, 1)
+                if seqGreaterThan(finEnd, sndNxt) {
+                    sndNxt = finEnd
+                }
+                if retransmitDeadline == nil {
+                    retransmitDeadline = now + rto
+                }
+                if state == .closeWait && guestFinReceived {
+                    state = .lastAck
+                } else if state == .closeWait {
+                    // stay closeWait, FIN sent
+                } else if state == .closing {
+                    // FIN sent in closing
+                }
+            }
+        }
+
+        return out
+    }
+
+    func shouldSendFinNow() -> Bool {
+        return hostEof && !finSent
+    }
+
+    func retransmitFromUna(now: Double) -> [TCPSegment] {
+        var out: [TCPSegment] = []
+        let inFlightData = sendBuffer.count
+        if inFlightData > 0 {
+            let offset = 0 // retransmit from sndUna = sendBufferBase
+            let chunkSize = min(mss, sendBuffer.count)
+            let chunk = Array(sendBuffer[offset..<(offset + chunkSize)])
+            let seg = makeSegment(flags: [.ack, .psh], seq: sndUna, payload: chunk)
+            out.append(seg)
+            let segEnd = seqAdd(sndUna, UInt32(chunk.count))
+            if seqGreaterThan(segEnd, sndNxt) {
+                sndNxt = segEnd
+            }
+        } else if finSent && !finAcked, let fs = finSeq {
+            let seg = makeSegment(flags: [.ack, .fin], seq: fs)
+            out.append(seg)
+        }
+        retransmitDeadline = now + rto
+        return out
+    }
+
+    func tick(now: Double) -> (segments: [TCPSegment], shouldClose: Bool) {
+        var out: [TCPSegment] = []
+
+        // Check retransmit timer
+        if let deadline = retransmitDeadline, now >= deadline {
+            let hasUnacked = !sendBuffer.isEmpty || (finSent && !finAcked)
+            if hasUnacked {
+                retransmitCount += 1
+                if retransmitCount > 12 {
+                    // Give up
+                    let seg = makeSegment(flags: [.rst, .ack], seq: sndNxt)
+                    return ([seg], true)
+                }
+                rto = min(rto * 2.0, 3.0)
+                out.append(contentsOf: retransmitFromUna(now: now))
+            } else {
+                retransmitDeadline = nil
+            }
+        }
+
+        // Check persist timer
+        if let pDeadline = persistDeadline, now >= pDeadline {
+            if guestWindow == 0 {
+                let hasUnacked = !sendBuffer.isEmpty || (finSent && !finAcked)
+                if hasUnacked {
+                    // Probe with 1 byte
+                    let inFlight = Int(sndNxt &- sndUna)
+                    let probeOffset = inFlight
+                    if probeOffset < sendBuffer.count {
+                        let byte = [sendBuffer[probeOffset]]
+                        let seq = seqAdd(sendBufferBase, UInt32(probeOffset))
+                        let seg = makeSegment(flags: [.ack], seq: seq, payload: byte)
+                        out.append(seg)
+                        let segEnd = seqAdd(seq, 1)
+                        if seqGreaterThan(segEnd, sndNxt) {
+                            sndNxt = segEnd
+                        }
+                    } else if finSent && !finAcked, let fs = finSeq {
+                        let seg = makeSegment(flags: [.ack, .fin], seq: fs)
+                        out.append(seg)
+                    }
+                    retransmitCount += 1
+                    if retransmitCount > 12 {
+                        let seg = makeSegment(flags: [.rst, .ack], seq: sndNxt)
+                        return ([seg], true)
+                    }
+                    rto = min(rto * 2.0, 3.0)
+                    persistDeadline = now + rto
+                } else {
+                    persistDeadline = nil
+                }
+            } else {
+                persistDeadline = nil
+                // Window opened, send more
+                out.append(contentsOf: sendMore(now: now))
+            }
+        }
+
+        // SYN-ACK retransmit in synReceived
+        if state == .synReceived, let deadline = retransmitDeadline, now >= deadline {
+            // Already handled above if we had unacked data, but SYN-ACK is special
+        }
+
+        return (out, false)
+    }
+}
