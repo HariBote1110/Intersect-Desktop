@@ -1027,14 +1027,14 @@ struct USBNCMBulkInTests {
         #expect(entryCount == frames.count)
     }
 
-    @Test("The receive queue keeps the newest 256 frames and counts the dropped ones")
+    @Test("The receive queue keeps the oldest 1024 frames (tail drop) and counts the discarded ones")
     func queueLimit() throws {
         let device = device()
         activate(device)
-        for index in 0..<300 {
+        for index in 0..<1324 {
             device.receive(frame: frame(UInt8(truncatingIfNeeded: index), count: 20))
         }
-        #expect(device.droppedReceiveFrames == 44)
+        #expect(device.droppedReceiveFrames == 300)
 
         var delivered: [[UInt8]] = []
         while case .data(let bytes) = device.endpointIn(address: bulkIn) {
@@ -1042,9 +1042,9 @@ struct USBNCMBulkInTests {
             delivered.append(contentsOf: decoded.frames)
         }
 
-        #expect(delivered.count == 256)
-        #expect(delivered.first == frame(44, count: 20))
-        #expect(delivered.last == frame(UInt8(truncatingIfNeeded: 299), count: 20))
+        #expect(delivered.count == 1024)
+        #expect(delivered.first == frame(0, count: 20))
+        #expect(delivered.last == frame(UInt8(truncatingIfNeeded: 1023), count: 20))
     }
 
     @Test("Queueing a frame announces data-ready")

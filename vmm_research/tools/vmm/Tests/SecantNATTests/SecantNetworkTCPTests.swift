@@ -22,8 +22,52 @@ private final class TCPFrameCollector: @unchecked Sendable {
     }
 }
 
-private final class TCPEchoServer: @unchecked Sendable {
+/// A FIFO of frames with the NIC's tail-drop policy: once `depth` frames wait,
+/// the newest arrival is discarded, as the USB NCM receive queue does.
+private final class TailDropFrameQueue: @unchecked Sendable {
     private let lock = NSLock()
+    private let depth: Int
+    private var frames: [[UInt8]] = []
+    private var discarded = 0
+
+    init(depth: Int) {
+        self.depth = depth
+    }
+
+    func offer(_ frame: [UInt8]) {
+        lock.lock()
+        if frames.count >= depth {
+            discarded += 1
+        } else {
+            frames.append(frame)
+        }
+        lock.unlock()
+    }
+
+    func drain() -> [[UInt8]] {
+        lock.lock()
+        defer { lock.unlock() }
+        let drained = frames
+        frames.removeAll(keepingCapacity: true)
+        return drained
+    }
+
+    var discardedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return discarded
+    }
+}
+
+private final class TCPEchoServer: @unchecked Sendable {
+    /// When set, each accepted connection is sent these bytes instead of echoing.
+    private let sourceData: [UInt8]?
+    private let lock = NSLock()
+
+    init(sourceData: [UInt8]? = nil) {
+        self.sourceData = sourceData
+    }
+
     private var listeningSocket: Int32 = -1
     private var worker: Thread?
     private var storedPort: UInt16 = 0
@@ -101,6 +145,20 @@ private final class TCPEchoServer: @unchecked Sendable {
         while true {
             let client = accept(listener, nil, nil)
             guard client >= 0 else { return }
+
+            if let sourceData {
+                sourceData.withUnsafeBytes { raw in
+                    var sent = 0
+                    while sent < raw.count {
+                        let result = write(client, raw.baseAddress!.advanced(by: sent), raw.count - sent)
+                        if result <= 0 { break }
+                        sent += result
+                    }
+                }
+                shutdown(client, SHUT_RDWR)
+                close(client)
+                continue
+            }
 
             var buffer = [UInt8](repeating: 0, count: 16_384)
             while true {
@@ -392,4 +450,137 @@ private func waitForAnyFrame(_ collector: TCPFrameCollector, timeout: TimeInterv
         )))
         Thread.sleep(forTimeInterval: 0.05)
     }
+}
+
+/// A guest that accepts only in-order data and ACKs every frame it takes from
+/// the NCM queue, like a TCP stack without delayed ACKs.
+private final class SimulatedTCPReceiver {
+    let guestPort: UInt16
+    let serverPort: UInt16
+    let guestISN: UInt32 = 700_000
+    private(set) var guestAck: UInt32 = 0
+    private(set) var established = false
+    private(set) var received = 0
+    private(set) var checksum: UInt64 = 0
+
+    init(guestPort: UInt16, serverPort: UInt16) {
+        self.guestPort = guestPort
+        self.serverPort = serverPort
+    }
+
+    /// Consumes one frame and returns the ACK frames the guest sends back.
+    func consume(_ frame: [UInt8]) -> [[UInt8]] {
+        guard let segment = parseTCPFrame(frame), !segment.flags.contains(.rst) else { return [] }
+        if segment.flags.contains(.syn) && segment.flags.contains(.ack) {
+            established = true
+            guestAck = segment.sequence &+ 1
+            return [ack()]
+        }
+        guard established else { return [] }
+
+        let length = UInt32(segment.payload.count)
+        if length > 0, segment.sequence == guestAck {
+            guestAck = guestAck &+ length
+            received += segment.payload.count
+            for byte in segment.payload { checksum &+= UInt64(byte) }
+        }
+        if segment.flags.contains(.fin), segment.sequence &+ length == guestAck {
+            guestAck = guestAck &+ 1
+        }
+        if length > 0 || segment.flags.contains(.fin) {
+            return [ack()]
+        }
+        return []
+    }
+
+    private func ack() -> [UInt8] {
+        makeGuestFrame(TCPSegment(
+            sourcePort: guestPort,
+            destinationPort: serverPort,
+            sequence: guestISN &+ 1,
+            acknowledgement: guestAck,
+            flags: [.ack],
+            window: 65_535
+        ))
+    }
+
+    func syn() -> [UInt8] {
+        makeGuestFrame(TCPSegment(
+            sourcePort: guestPort,
+            destinationPort: serverPort,
+            sequence: guestISN,
+            acknowledgement: 0,
+            flags: [.syn],
+            window: 65_535,
+            mss: 1400,
+            windowScale: 7
+        ))
+    }
+}
+
+@Test func fastHostStreamReachesGuestIntactThroughNCMQueue() throws {
+    let total = 128 * 1024 * 1024
+    let block = (0..<65_536).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) }
+    let blocks = total / block.count
+    var data: [UInt8] = []
+    data.reserveCapacity(total)
+    for _ in 0..<blocks { data.append(contentsOf: block) }
+    let expectedChecksum = block.reduce(UInt64(0)) { $0 &+ UInt64($1) } &* UInt64(blocks)
+
+    let server = TCPEchoServer(sourceData: data)
+    try server.start()
+    defer { server.stop() }
+
+    let queue = TailDropFrameQueue(depth: 1024)
+    let network = try SecantNetwork(onFrame: { queue.offer($0) }, dnsServers: [])
+    defer { network.stop() }
+
+    let arpRequest: [UInt8] = [
+        0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01,
+        0x52, 0x54, 0x00, 0x12, 0x34, 0x56,
+        10, 0, 2, 15,
+        0, 0, 0, 0, 0, 0,
+        10, 0, 2, 2
+    ]
+    network.send(frame: buildEthernet(
+        destination: .broadcast,
+        source: tcpGuestMAC,
+        etherType: 0x0806,
+        payload: arpRequest
+    ))
+
+    let receiver = SimulatedTCPReceiver(guestPort: 42_000, serverPort: server.port)
+    network.send(frame: receiver.syn())
+
+    let handshakeDeadline = Date().addingTimeInterval(2)
+    while !receiver.established && Date() < handshakeDeadline {
+        for frame in queue.drain() {
+            for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
+        }
+        Thread.sleep(forTimeInterval: 0.001)
+    }
+    guard receiver.established else {
+        Issue.record("Timed out waiting for TCP SYN-ACK")
+        return
+    }
+
+    let start = Date()
+    let deadline = start.addingTimeInterval(10)
+    while receiver.received < total && Date() < deadline {
+        let frames = queue.drain()
+        if frames.isEmpty {
+            Thread.sleep(forTimeInterval: 0.0002)
+            continue
+        }
+        for frame in frames {
+            for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
+        }
+    }
+    let elapsed = Date().timeIntervalSince(start)
+    let mbPerSecond = Double(receiver.received) / elapsed / 1_000_000
+    print("Host to guest end-to-end: \(receiver.received) of \(total) bytes in \(String(format: "%.2f", elapsed))s, \(String(format: "%.1f", mbPerSecond)) MB/s, NCM queue discarded \(queue.discardedCount) frames")
+
+    #expect(receiver.received == total)
+    #expect(receiver.checksum == expectedChecksum)
+    #expect(elapsed < 10)
 }
