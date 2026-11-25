@@ -1001,7 +1001,7 @@ private final class UploadServer: @unchecked Sendable {
     #expect(fastRetransmissions == 0, "guest needed \(fastRetransmissions) fast retransmissions")
     #expect(timeoutRetransmissions == 0, "guest needed \(timeoutRetransmissions) timeout recovery rounds")
     if performanceRun {
-        #expect(speed >= 7.0, "host-only guest upload fell below the measured stable range")
+        #expect(speed >= 18.28, "host-only upload must reach twice the 9.14 MB/s baseline")
     }
 }
 
