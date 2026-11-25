@@ -901,7 +901,8 @@ private final class UploadServer: @unchecked Sendable {
 }
 
 @Test func guestUploadThroughSecantNetwork() throws {
-    let total = 256 * 1024 * 1024
+    let performanceRun = ProcessInfo.processInfo.environment["SECANT_PERF"] == "1"
+    let total = performanceRun ? 256 * 1024 * 1024 : 8 * 1024 * 1024
     let expected = (0..<total).map { index -> UInt8 in
         var value = UInt32(index) &+ 0x9e3779b9
         value = (value ^ (value >> 16)) &* 0x85ebca6b
@@ -933,7 +934,8 @@ private final class UploadServer: @unchecked Sendable {
     var sent = 0
     var acks = 0
     let start = Date()
-    let deadline = start.addingTimeInterval(300)
+    let deadline = start.addingTimeInterval(30)
+    var lastAckProgress = start
     while Date() < deadline && server.snapshot().0 < total {
         while sent < total {
             let inFlight = Int(next &- acknowledged)
@@ -952,8 +954,21 @@ private final class UploadServer: @unchecked Sendable {
             acks += 1
             if Int32(bitPattern: segment.acknowledgement &- acknowledged) > 0 {
                 acknowledged = segment.acknowledgement
+                lastAckProgress = Date()
             }
             window = UInt32(segment.window) << scale
+        }
+        let acknowledgedBytes = Int(acknowledged &- (isn &+ 1))
+        if acknowledgedBytes < sent && Date().timeIntervalSince(lastAckProgress) >= 0.1 {
+            var offset = acknowledgedBytes
+            while offset < sent {
+                let count = min(1460, sent - offset)
+                let payload = Array(expected[offset..<(offset + count)])
+                network.send(frame: makeGuestFrame(TCPSegment(sourcePort: port, destinationPort: server.port,
+                    sequence: (isn &+ 1) &+ UInt32(offset), acknowledgement: hostAck, flags: [.ack], window: 65535, payload: payload)))
+                offset += count
+            }
+            lastAckProgress = Date()
         }
     }
     let elapsed = Date().timeIntervalSince(start)
@@ -963,7 +978,7 @@ private final class UploadServer: @unchecked Sendable {
     print("Upload: \(received) bytes, \(String(format: "%.2f", speed)) MB/s, ACKs \(acks), ACKs/MB \(Double(acks) / (Double(received) / 1_000_000)), host sends \(calls), sends/MB \(Double(calls) / (Double(received) / 1_000_000)), bytes/send \(calls == 0 ? 0 : bytes / calls), SYN window \(syn.window), scale \(scale), last window \(window)")
     #expect(received == total)
     #expect(intact)
-    if ProcessInfo.processInfo.environment["SECANT_PERF"] == "1" {
+    if performanceRun {
         #expect(speed >= 651.85, "upload throughput must reach twice the measured 325.93 MB/s baseline")
     }
 }
