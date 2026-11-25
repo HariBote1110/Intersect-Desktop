@@ -376,7 +376,7 @@ private final class TCPConnection {
     }
 
     func advertisedWindow() -> Int {
-        max(0, TCPTable.receiveWindowBytes - hostBacklog)
+        max(0, TCPTable.receiveWindowBytes - hostBacklog - outOfOrderData.values.reduce(0, { $0 + $1.count }))
     }
 
     func windowField(syn: Bool = false) -> UInt16 {
@@ -619,6 +619,9 @@ private final class TCPConnection {
     func handleData(_ payload: [UInt8], seq: UInt32) -> [TCPSegment] {
         var data = payload
         var sequence = seq
+        if ProcessInfo.processInfo.environment["SECANT_TRACE"] == "1", !payload.isEmpty {
+            print("TCP_IN seq=\(seq) rcvNext=\(rcvNext) payload=\(payload.count) backlog=\(hostBacklog) pending=\(outOfOrderData.values.reduce(0, { $0 + $1.count })) credit=\(advertisedEnd &- rcvNext)")
+        }
         let segmentEnd = seqAdd(sequence, UInt32(data.count))
         if seqLessThan(sequence, rcvNext) {
             if seqLessThanOrEqual(segmentEnd, rcvNext) { return [makeAck()] }
@@ -632,39 +635,24 @@ private final class TCPConnection {
             guard withinForwardWindow,
                   outOfOrderData[sequence] == nil,
                   outOfOrderData.values.reduce(0, { $0 + $1.count }) + data.count <= TCPTable.receiveWindowBytes
-            else {
-                if ProcessInfo.processInfo.environment["SECANT_TRACE"] == "1" {
-                    let reason = !withinForwardWindow ? "out-of-window" : (outOfOrderData[sequence] != nil ? "duplicate-key" : "buffer-full")
-                    print("TCP_DROP seq=\(sequence) rcvNext=\(rcvNext) advertisedEnd=\(advertisedEnd) bytes=\(data.count) reason=\(reason)")
-                }
-                return [makeAck()]
-            }
+            else { return [makeAck()] }
             outOfOrderData[sequence] = data
             hostBacklog += data.count
-            if ProcessInfo.processInfo.environment["SECANT_TRACE"] == "1" {
-                print("TCP_BUFFER_OOO seq=\(sequence) rcvNext=\(rcvNext) gap=\(sequence &- rcvNext) bytes=\(data.count)")
-            }
             return [makeAck()]
         }
 
         let window = max(0, Int(Int32(bitPattern: advertisedEnd &- rcvNext)))
         let acceptCount = min(data.count, window)
-        if acceptCount <= 0 {
-            if ProcessInfo.processInfo.environment["SECANT_TRACE"] == "1" {
-                print("TCP_DROP seq=\(sequence) rcvNext=\(rcvNext) advertisedEnd=\(advertisedEnd) bytes=\(data.count) reason=no-credit")
-            }
+        if acceptCount != data.count {
             return [makeAck()]
         }
 
-        var accepted = acceptCount == data.count ? data : Array(data.prefix(acceptCount))
+        var accepted = data
         hostBacklog += acceptCount
         rcvNext = seqAdd(rcvNext, UInt32(accepted.count))
         while let next = outOfOrderData.removeValue(forKey: rcvNext) {
             accepted.append(contentsOf: next)
             rcvNext = seqAdd(rcvNext, UInt32(next.count))
-        }
-        if ProcessInfo.processInfo.environment["SECANT_TRACE"] == "1" && !outOfOrderData.isEmpty {
-            print("TCP_OOO rcvNext=\(rcvNext) pending=\(outOfOrderData.count) bytes=\(outOfOrderData.values.reduce(0, { $0 + $1.count }))")
         }
         table?.emit(.send(key, accepted))
         return [makeAck()]
