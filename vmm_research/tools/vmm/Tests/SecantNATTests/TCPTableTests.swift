@@ -471,6 +471,27 @@ struct TCPTableTests {
         #expect(reopened.window == 1)
     }
 
+    @Test("Out-of-order guest TCP data is buffered and delivered once the gap arrives")
+    func guestOutOfOrderDataReassembles() throws {
+        let (table, actions) = makeTable()
+        let key = makeKey()
+        _ = performHandshake(table: table, key: key)
+        actions.removeAll()
+        let first = [UInt8](repeating: 0x41, count: 100)
+        let second = [UInt8](repeating: 0x42, count: 100)
+        let outOfOrder = ackSegment(seq: 5101, ack: 1001, payload: second)
+        let duplicateAck = try #require(table.handleGuestSegment(outOfOrder, key: key, hostAddress: host,
+                                                                  hostPort: 80, now: 0.1).first)
+        #expect(duplicateAck.acknowledgement == 5001)
+        #expect(actions.items.isEmpty)
+
+        let inOrder = ackSegment(seq: 5001, ack: 1001, payload: first)
+        let ack = try #require(table.handleGuestSegment(inOrder, key: key, hostAddress: host,
+                                                         hostPort: 80, now: 0.2).first)
+        #expect(ack.acknowledgement == 5201)
+        #expect(actions.items == [.send(key, first + second)])
+    }
+
     // MARK: - Sequence wrap
 
     @Test("Sequence wrap: guest ISN 0xFFFF_FFF0 with 64 bytes of data works")
