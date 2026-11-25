@@ -41,6 +41,27 @@ struct ChecksumAndPacketsTests {
         #expect(result == expected)
     }
 
+    @Test("Checksum handles large and unaligned slices with an initial sum")
+    func largeSlicesAndInitialSum() {
+        let bytes = (0..<140_003).map { UInt8(truncatingIfNeeded: $0 &* 73 &+ ($0 >> 8)) }
+        for start in 0...3 {
+            for length in [0, 1, 2, 1459, 1460, 65535, 140_000] {
+                for initial: UInt32 in [0, 1, 0xffff, 0xffff_ffff] {
+                    var sum = UInt64(initial)
+                    var index = start
+                    let end = start + length
+                    while index + 1 < end {
+                        sum += UInt64(bytes[index]) << 8 | UInt64(bytes[index + 1])
+                        index += 2
+                    }
+                    if index < end { sum += UInt64(bytes[index]) << 8 }
+                    while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
+                    #expect(internetChecksum(bytes[start..<end], initial: initial) == ~UInt16(sum))
+                }
+            }
+        }
+    }
+
     @Test("Buffer with its own checksum inserted sums to zero")
     func selfChecksumSumsToZero() {
         // Build a minimal IPv4 header with checksum field zeroed, compute checksum, insert it,
