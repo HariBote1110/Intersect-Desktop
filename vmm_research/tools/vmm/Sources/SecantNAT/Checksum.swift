@@ -9,28 +9,18 @@
 /// - Returns: The ones' complement of the folded 16-bit sum.
 public func internetChecksum(_ bytes: ArraySlice<UInt8>, initial: UInt32 = 0) -> UInt16 {
     var sum: UInt64 = UInt64(initial)
-    var sum1: UInt64 = 0
-    var sum2: UInt64 = 0
-    var sum3: UInt64 = 0
-    var index = bytes.startIndex
-    let end = bytes.endIndex
-
-    while end - index >= 8 {
-        sum += UInt64(bytes[index]) << 8 | UInt64(bytes[index + 1])
-        sum1 += UInt64(bytes[index + 2]) << 8 | UInt64(bytes[index + 3])
-        sum2 += UInt64(bytes[index + 4]) << 8 | UInt64(bytes[index + 5])
-        sum3 += UInt64(bytes[index + 6]) << 8 | UInt64(bytes[index + 7])
-        index += 8
-    }
-    sum += sum1 + sum2 + sum3
-    while index + 1 < end {
-        sum += UInt64(bytes[index]) << 8 | UInt64(bytes[index + 1])
-        index += 2
-    }
-
-    if index < end {
-        // Odd final byte: padded on the right with a zero.
-        sum += UInt64(bytes[index]) << 8
+    bytes.withUnsafeBufferPointer { buffer in
+        var index = 0
+        while buffer.count - index >= 8 {
+            let word = UInt64(bigEndian: UnsafeRawPointer(buffer.baseAddress!).loadUnaligned(fromByteOffset: index, as: UInt64.self))
+            sum += (word >> 48) + ((word >> 32) & 0xffff) + ((word >> 16) & 0xffff) + (word & 0xffff)
+            index += 8
+        }
+        while index + 1 < buffer.count {
+            sum += UInt64(buffer[index]) << 8 | UInt64(buffer[index + 1])
+            index += 2
+        }
+        if index < buffer.count { sum += UInt64(buffer[index]) << 8 }
     }
 
     while sum > 0xFFFF {
