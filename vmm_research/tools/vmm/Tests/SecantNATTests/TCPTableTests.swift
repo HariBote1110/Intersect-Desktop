@@ -102,6 +102,7 @@ struct TCPTableTests {
         #expect(seg.acknowledgement == 5001)
         #expect(seg.mss == 1460)
         #expect(seg.windowScale == 7)
+        #expect(seg.window == UInt16.max)
     }
 
     @Test("hostConnected without guest wscale omits wscale option")
@@ -423,30 +424,51 @@ struct TCPTableTests {
 
     // MARK: - Window / backlog
 
-    @Test("setHostBacklog reduces advertised window and sends window update when it reopens")
-    func hostBacklogWindowUpdate() {
-        let (table, _) = makeTable()
+    @Test("In-flight upload data keeps its advertised credit while the host socket is blocked")
+    func uploadUsesAdvertisedWindow() throws {
+        let (table, actions) = makeTable()
         let key = makeKey()
         _ = performHandshake(table: table, key: key)
+        let first = ackSegment(seq: 5001, ack: 1001, payload: [0x41])
+        let initialAck = try #require(table.handleGuestSegment(first, key: key, hostAddress: host,
+                                                              hostPort: 80, now: 0.1).first)
+        let advertisedBytes = Int(initialAck.window) << 7
+        #expect(advertisedBytes == TCPTable.receiveWindowBytes - 128)
+        var sequence = initialAck.acknowledgement
 
-        // Reduce window significantly (more than 64 KiB reduction from what was advertised)
-        let backlog = TCPTable.receiveWindowBytes - 100
-        _ = table.setHostBacklog(key, bytes: backlog)
-        // The guest learns the small window from the next ACK we send: here, the ACK of a little data.
-        let smallAck = table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001, payload: [0x41]),
-                                                key: key, hostAddress: host, hostPort: 80, now: 0.1)
-        #expect(smallAck.contains { $0.flags.contains(.ack) && Int($0.window) << 7 < 65536 })
-
-        // Reopen: set backlog to 0, window grows by >= 64 KiB from last advertised
-        let update2 = table.setHostBacklog(key, bytes: 0)
-        // Should produce a window update ACK when window reopens by >= 64 KiB
-        let hasWindowUpdate = update2.contains { $0.flags.contains(.ack) && !$0.flags.contains(.syn) && !$0.flags.contains(.fin) && !$0.flags.contains(.rst) && $0.payload.isEmpty }
-        #expect(hasWindowUpdate)
-
-        // The window in the update should be large (receiveWindowBytes worth, possibly scaled)
-        if let upd = update2.first(where: { $0.flags.contains(.ack) && $0.payload.isEmpty }) {
-            #expect(upd.window > 0)
+        // The entire original window may already be in flight when a smaller
+        // window field arrives. Exercise both a pending batch and a blocked send.
+        var accepted = 0
+        while accepted < advertisedBytes {
+            let count = min(1460, advertisedBytes - accepted)
+            let payload = [UInt8](repeating: 0x42, count: count)
+            let segment = ackSegment(seq: sequence, ack: 1001, payload: payload)
+            actions.removeAll()
+            let reply = try #require(table.handleGuestSegment(segment, key: key, hostAddress: host,
+                                                             hostPort: 80, now: 0.2).first)
+            sequence &+= UInt32(count)
+            accepted += count
+            #expect(actions.items == [.send(key, payload)])
+            #expect(reply.acknowledgement == sequence)
+            if accepted == 1460 * 16 {
+                #expect(table.setHostBacklog(key, bytes: 1 + accepted).isEmpty)
+            }
+            if accepted == advertisedBytes { #expect(reply.window == 0) }
         }
+
+        actions.removeAll()
+        let probe = ackSegment(seq: sequence, ack: 1001, payload: [0x43])
+        let closed = try #require(table.handleGuestSegment(probe, key: key, hostAddress: host,
+                                                          hostPort: 80, now: 0.3).first)
+        #expect(actions.isEmpty)
+        #expect(closed.acknowledgement == sequence)
+        #expect(closed.window == 0)
+
+        // Even one byte drained reopens the wire window once it permits a whole
+        // scaling unit. The peer cannot see the 127 free bytes before this point.
+        let reopened = try #require(table.setHostBacklog(key, bytes: accepted).first)
+        #expect(reopened.acknowledgement == sequence)
+        #expect(reopened.window == 1)
     }
 
     // MARK: - Sequence wrap
