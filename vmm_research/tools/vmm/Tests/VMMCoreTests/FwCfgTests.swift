@@ -18,9 +18,14 @@ private enum Reg {
 private enum Item {
     static let signature: UInt16 = 0x0000
     static let features: UInt16 = 0x0001
+    /// edk2's QemuFwCfgItemBootMenu: 1 means the boot menu is enabled.
+    static let bootMenu: UInt16 = 0x000e
     static let fileDirectory: UInt16 = 0x0019
     static let firstFile: UInt16 = 0x0020
 }
+
+/// Name of the file edk2 reads the boot menu wait (milliseconds) from.
+private let bootMenuWaitFile = "etc/boot-menu-wait"
 
 /// Bit 0 of the feature bitmap is the traditional interface, bit 1 is DMA.
 private enum Feature {
@@ -126,6 +131,11 @@ private struct Harness {
 
     func addWritableFile(_ name: String, _ contents: [UInt8]) {
         fwcfg.addFile(name, contents: contents, writable: true, onWrite: { writes.record($0) })
+    }
+
+    /// Sets a numbered item (a selector below the file range).
+    func setItem(_ selector: UInt16, _ contents: [UInt8]) {
+        fwcfg.setItem(selector, contents: contents)
     }
 
     // MARK: - Reading the file directory like edk2's QemuFwCfgFindFile
@@ -880,5 +890,95 @@ struct FwCfgTests {
 
         #expect(control == 0)
         #expect(harness.fwcfg.fileContents("etc/ramfb") == payload)
+    }
+
+    // MARK: - Numbered items (setItem)
+
+    @Test("A numbered item is read back through the data register byte by byte")
+    func setItemReadByByte() {
+        let harness = Harness()
+        harness.setItem(0x000E, [0x01, 0x00])
+
+        #expect(harness.readItem(selector: 0x000E, length: 2, width: 1) == [0x01, 0x00])
+    }
+
+    @Test("A numbered item is read back little endian through a word access")
+    func setItemReadByWord() {
+        let harness = Harness()
+        harness.setItem(0x000E, [0x01, 0x00])
+
+        harness.select(0x000E)
+        #expect(harness.readData(size: 2) == 0x0001)
+    }
+
+    @Test("A numbered item is read by DMA SELECT and READ")
+    func setItemDMARead() {
+        let harness = Harness()
+        harness.setItem(0x000E, [0x01, 0x00])
+
+        let control = harness.runDMA(
+            control: DMAControl.select | DMAControl.read | DMAControl.selector(0x000E),
+            length: 2,
+            address: Harness.buffer
+        )
+
+        #expect(control == 0)
+        #expect(harness.bytes(at: Harness.buffer, count: 2) == [0x01, 0x00])
+    }
+
+    @Test("A selector that was never set still returns nothing")
+    func unsetSelectorReturnsNothing() {
+        let harness = Harness()
+        harness.setItem(0x0010, [0xAA])
+
+        // Selecting 0x000E without setting it reads zeros, as before.
+        harness.select(0x000E)
+        #expect(harness.readData(size: 2) == 0)
+    }
+
+    @Test("setItem accepts selectors in 0x0002...0x0018 and rejects the rest")
+    func setItemBounds() {
+        let harness = Harness()
+
+        #expect(harness.setItem(0x0002, [0xAA]))
+        #expect(harness.setItem(0x000E, [0x01, 0x00]))
+        #expect(harness.setItem(0x0018, [0xBB]))
+
+        // The devices own signature, feature and directory selectors cannot be
+        // overwritten, nor can the file range below it.
+        #expect(!harness.setItem(0x0000, [0xAA]))
+        #expect(!harness.setItem(0x0001, [0xAA]))
+        #expect(!harness.setItem(0x0019, [0xAA]))
+        #expect(!harness.setItem(0x0020, [0xAA]))
+    }
+
+    @Test("The boot menu wait file serves the timeout and sits in the directory")
+    func bootMenuWaitFile() throws {
+        let harness = Harness()
+        harness.setItem(0x000E, [0x01, 0x00])
+        // 5000 ms, little endian.
+        harness.addFile(bootMenuWaitFile, [0x88, 0x13])
+        harness.addFile("etc/acpi/rsdp", sampleBytes(4))
+
+        let entry = try #require(harness.findFile(bootMenuWaitFile))
+        #expect(entry.size == 2)
+        #expect(harness.readItem(selector: entry.selector, length: 2) == [0x88, 0x13])
+
+        // The menu enable flag on 0x000e and the timeout agree through DMA.
+        let enableControl = harness.runDMA(
+            control: DMAControl.select | DMAControl.read | DMAControl.selector(0x000E),
+            length: 2,
+            address: Harness.buffer
+        )
+        #expect(enableControl == 0)
+        #expect(harness.bytes(at: Harness.buffer, count: 2) == [0x01, 0x00])
+
+        let waitControl = harness.runDMA(
+            control: DMAControl.select | DMAControl.read | DMAControl.selector(entry.selector),
+            length: 2,
+            address: Harness.buffer
+        )
+        #expect(waitControl == 0)
+        #expect(harness.bytes(at: Harness.buffer, count: 2) == [0x88, 0x13])
     }
 }
