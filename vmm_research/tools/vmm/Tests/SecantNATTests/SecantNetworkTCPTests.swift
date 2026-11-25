@@ -850,7 +850,7 @@ private final class UploadServer: @unchecked Sendable {
     private var receivedBytes = 0
     private var valid = true
 
-    init() throws {
+    init(expected: [UInt8]) throws {
         let listener = socket(AF_INET, SOCK_STREAM, 0)
         guard listener >= 0 else { throw POSIXError(.EIO) }
         var address = sockaddr_in()
@@ -879,7 +879,7 @@ private final class UploadServer: @unchecked Sendable {
             while true {
                 let count = read(fd, &buffer, buffer.count)
                 if count <= 0 { break }
-                for index in 0..<count where buffer[index] != UInt8(truncatingIfNeeded: (position + index) &* 37 &+ 11) {
+                if position + count > expected.count || !buffer[0..<count].elementsEqual(expected[position..<(position + count)]) {
                     intact = false
                 }
                 position += count
@@ -902,10 +902,18 @@ private final class UploadServer: @unchecked Sendable {
 
 @Test func guestUploadThroughSecantNetwork() throws {
     let total = 256 * 1024 * 1024
-    let server = try UploadServer()
+    let expected = (0..<total).map { index -> UInt8 in
+        var value = UInt32(index) &+ 0x9e3779b9
+        value = (value ^ (value >> 16)) &* 0x85ebca6b
+        value = (value ^ (value >> 13)) &* 0xc2b2ae35
+        return UInt8(truncatingIfNeeded: value ^ (value >> 16))
+    }
+    let server = try UploadServer(expected: expected)
     defer { server.stop() }
     let collector = TCPFrameCollector()
-    let network = try SecantNetwork(onFrame: { collector.append($0) }, dnsServers: [])
+    let sends = UploadSendCounter()
+    let network = try SecantNetwork(onFrame: { collector.append($0) }, dnsServers: [], dnsPort: 53,
+                                    onTCPSend: { sends.record($0) })
     defer { network.stop() }
     let port: UInt16 = 43_000
     let isn: UInt32 = 800_000
@@ -922,9 +930,6 @@ private final class UploadServer: @unchecked Sendable {
     let hostAck = syn.sequence &+ 1
     network.send(frame: makeGuestFrame(TCPSegment(sourcePort: port, destinationPort: server.port,
         sequence: next, acknowledgement: hostAck, flags: [.ack], window: 65535)))
-    let payloads = (0..<256).map { offset in
-        (0..<1460).map { UInt8(truncatingIfNeeded: (offset + $0) &* 37 &+ 11) }
-    }
     var sent = 0
     var acks = 0
     let start = Date()
@@ -934,7 +939,7 @@ private final class UploadServer: @unchecked Sendable {
             let inFlight = Int(next &- acknowledged)
             let count = min(1460, total - sent, Int(window) - inFlight)
             if count <= 0 { break }
-            let payload = Array(payloads[sent & 255].prefix(count))
+            let payload = Array(expected[sent..<(sent + count)])
             network.send(frame: makeGuestFrame(TCPSegment(sourcePort: port, destinationPort: server.port,
                 sequence: next, acknowledgement: hostAck, flags: [.ack], window: 65535, payload: payload)))
             sent += count
@@ -954,8 +959,28 @@ private final class UploadServer: @unchecked Sendable {
     let elapsed = Date().timeIntervalSince(start)
     let (received, intact) = server.snapshot()
     let speed = Double(received) / elapsed / 1_000_000
-    print("Upload: \(received) bytes, \(String(format: "%.2f", speed)) MB/s, ACKs \(acks), ACKs/MB \(Double(acks) / (Double(received) / 1_000_000)), SYN window \(syn.window), scale \(scale), last window \(window); host send calls not instrumented")
+    let (calls, bytes) = sends.snapshot()
+    print("Upload: \(received) bytes, \(String(format: "%.2f", speed)) MB/s, ACKs \(acks), ACKs/MB \(Double(acks) / (Double(received) / 1_000_000)), host sends \(calls), sends/MB \(Double(calls) / (Double(received) / 1_000_000)), bytes/send \(calls == 0 ? 0 : bytes / calls), SYN window \(syn.window), scale \(scale), last window \(window)")
     #expect(received == total)
     #expect(intact)
     #expect(speed >= 654.7, "upload throughput must reach twice the measured 327.35 MB/s baseline")
+}
+
+private final class UploadSendCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    private var bytes = 0
+
+    func record(_ written: Int) {
+        lock.lock()
+        calls += 1
+        bytes += max(written, 0)
+        lock.unlock()
+    }
+
+    func snapshot() -> (Int, Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (calls, bytes)
+    }
 }
