@@ -879,7 +879,11 @@ private final class UploadServer: @unchecked Sendable {
             while true {
                 let count = read(fd, &buffer, buffer.count)
                 if count <= 0 { break }
-                if position + count > expected.count || !buffer[0..<count].elementsEqual(expected[position..<(position + count)]) {
+                if position + count > expected.count || !expected.withUnsafeBytes({ reference in
+                    buffer.withUnsafeBytes { actual in
+                        memcmp(actual.baseAddress!, reference.baseAddress! + position, count) == 0
+                    }
+                }) {
                     intact = false
                 }
                 position += count
