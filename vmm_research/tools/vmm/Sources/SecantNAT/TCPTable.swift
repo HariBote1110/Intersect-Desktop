@@ -357,21 +357,18 @@ private struct OutOfOrderStore {
         return removed
     }
 
-    /// Appends every range that starts exactly at `next`, advancing `next` and
-    /// dropping the ranges as they are consumed. The returned count is the number
-    /// of bytes appended; they were already part of the backlog when buffered.
-    @discardableResult
-    mutating func take(from next: inout UInt32, into out: inout [UInt8]) -> Int {
-        var taken = 0
+    /// Appends every range that starts exactly at `next` and advances `next` over
+    /// it, dropping the ranges as they are consumed. The appended bytes were
+    /// already counted in the backlog when they were buffered, so the caller must
+    /// not count them again.
+    mutating func take(from next: inout UInt32, into out: inout [UInt8]) {
         while !ranges.isEmpty, ranges[0].start == next {
             let range = ranges[0]
             out.append(contentsOf: range.bytes)
             next = next &+ UInt32(range.bytes.count)
-            taken += range.bytes.count
             byteCount -= range.bytes.count
             ranges.removeFirst()
         }
-        return taken
     }
 }
 
@@ -753,11 +750,15 @@ private final class TCPConnection {
         // delivered: the bytes are released without ever reaching the host.
         let discarded = outOfOrderData.discard(upTo: rcvNext)
         hostBacklog -= discarded
-        // Bytes appended from the buffer were counted when they were buffered,
-        // so they must not be counted again here.
-        _ = outOfOrderData.take(from: &rcvNext, into: &accepted)
+        accepted.append(contentsOf: takeContiguousBufferedBytes())
         table?.emit(.send(key, accepted))
         return [makeAck()]
+    }
+
+    private func takeContiguousBufferedBytes() -> [UInt8] {
+        var accepted: [UInt8] = []
+        outOfOrderData.take(from: &rcvNext, into: &accepted)
+        return accepted
     }
 
     func hostConnected(now: Double) -> [TCPSegment] {
