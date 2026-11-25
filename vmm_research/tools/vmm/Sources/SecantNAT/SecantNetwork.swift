@@ -172,13 +172,18 @@ public final class SecantNetwork: @unchecked Sendable {
             }
 
             let frames = dequeueFrames()
-            for frame in frames {
+            for (index, frame) in frames.enumerated() {
                 let responses = core.handleGuestFrame(frame)
-                drainOutbound(pendingOutbound, core: core, icmpFD: icmpFD, udpFlows: &udpFlows,
-                              fdToUDPKey: &fdToUDPKey, outstandingEchoes: &outstandingEchoes,
-                              tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
                 for response in responses {
                     onFrame(response)
+                }
+                if index % 16 == 15 || index == frames.count - 1 {
+                    drainOutbound(pendingOutbound, core: core, icmpFD: icmpFD, udpFlows: &udpFlows,
+                                  fdToUDPKey: &fdToUDPKey, outstandingEchoes: &outstandingEchoes,
+                                  tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+                    for key in Array(tcpFlows.keys) {
+                        flushTCPOutgoing(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+                    }
                 }
             }
 
@@ -695,7 +700,6 @@ public final class SecantNetwork: @unchecked Sendable {
             state.outgoingBuffer.append(contentsOf: bytes)
             tcpFlows[key] = state
         }
-        flushTCPOutgoing(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
     }
 
     private func handleTCPShutdownWrite(
