@@ -8,6 +8,7 @@ import Foundation
 public final class SecantNetwork: @unchecked Sendable {
     private let onFrame: @Sendable ([UInt8]) -> Void
     private let dnsPort: UInt16
+    private let onTCPSend: (@Sendable (Int) -> Void)?
 
     private let lock = NSLock()
     private var queuedFrames: [[UInt8]] = []
@@ -62,9 +63,10 @@ public final class SecantNetwork: @unchecked Sendable {
     }
 
     /// Internal initialiser used by tests to redirect DNS to a non-standard port.
-    init(onFrame: @escaping @Sendable ([UInt8]) -> Void, dnsServers: [IPv4Address]? = nil, dnsPort: UInt16) throws {
+    init(onFrame: @escaping @Sendable ([UInt8]) -> Void, dnsServers: [IPv4Address]? = nil, dnsPort: UInt16, onTCPSend: (@Sendable (Int) -> Void)? = nil) throws {
         self.onFrame = onFrame
         self.dnsPort = dnsPort
+        self.onTCPSend = onTCPSend
 
         var fds: [Int32] = [0, 0]
         guard pipe(&fds) == 0 else {
@@ -784,6 +786,7 @@ public final class SecantNetwork: @unchecked Sendable {
                 let ptr = base.advanced(by: state.outgoingOffset)
                 return Darwin.send(fd, ptr, remaining, 0)
             }
+            onTCPSend?(written)
             if written > 0 {
                 state.outgoingOffset += written
                 if state.outgoingOffset >= state.outgoingBuffer.count {
