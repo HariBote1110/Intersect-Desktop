@@ -510,6 +510,18 @@ struct TCPTableTests {
         #expect(actions.items == [.send(key, Array(overlap.dropFirst(50)))])
     }
 
+    @Test("A segment extending beyond advertised receive credit is not partially ACKed")
+    func guestSegmentBeyondReceiveCreditIsNotPartiallyAccepted() throws {
+        let (table, actions) = makeTable()
+        let key = makeKey()
+        _ = performHandshake(table: table, key: key)
+        let payload = [UInt8](repeating: 0x41, count: TCPTable.receiveWindowBytes + 1)
+        let reply = try #require(table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001, payload: payload),
+                                                          key: key, hostAddress: host, hostPort: 80, now: 0.1).first)
+        #expect(reply.acknowledgement == 5001)
+        #expect(actions.items.isEmpty)
+    }
+
     // MARK: - Sequence wrap
 
     @Test("Sequence wrap: guest ISN 0xFFFF_FFF0 with 64 bytes of data works")
