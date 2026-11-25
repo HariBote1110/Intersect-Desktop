@@ -372,7 +372,9 @@ private final class TCPConnection {
     }
 
     func advertisedWindow() -> Int {
-        max(0, TCPTable.receiveWindowBytes - hostBacklog - outOfOrderData.values.reduce(0, { $0 + $1.count }))
+        // Out-of-order data is already counted in `hostBacklog`, so subtracting
+        // it here again would halve the credit granted to the guest.
+        max(0, TCPTable.receiveWindowBytes - hostBacklog)
     }
 
     func windowField(syn: Bool = false) -> UInt16 {
@@ -624,28 +626,76 @@ private final class TCPConnection {
         }
 
         if sequence != rcvNext {
-            let withinForwardWindow = seqGreaterThan(sequence, rcvNext) && seqLessThan(sequence, advertisedEnd)
-            guard withinForwardWindow,
-                  outOfOrderData[sequence] == nil,
-                  outOfOrderData.values.reduce(0, { $0 + $1.count }) + data.count <= TCPTable.receiveWindowBytes
-            else { return [makeAck()] }
-            outOfOrderData[sequence] = data
-            hostBacklog += data.count
+            // Keep only the portion that starts inside the credit the guest was
+            // actually granted. Data beyond `advertisedEnd` must not be ACKed.
+            let available = Int(Int32(bitPattern: advertisedEnd &- sequence))
+            guard available > 0 else { return [makeAck()] }
+            let inWindowCount = min(data.count, available)
+            guard inWindowCount > 0 else { return [makeAck()] }
+            let inWindow = Array(data.prefix(inWindowCount))
+            let existingBytes = outOfOrderData.values.reduce(0, { $0 + $1.count })
+            guard existingBytes + inWindowCount <= TCPTable.receiveWindowBytes else { return [makeAck()] }
+
+            // Trim any buffered bytes this segment already covers, including
+            // when the segment starts inside an existing out-of-order range.
+            for (start, buffered) in outOfOrderData {
+                let bufferedEnd = seqAdd(start, UInt32(buffered.count))
+                let newEnd = seqAdd(sequence, UInt32(inWindow.count))
+                if seqLessThanOrEqual(newEnd, start) || seqLessThanOrEqual(bufferedEnd, sequence) { continue }
+                var trimmed = buffered
+                if seqLessThan(start, sequence) {
+                    let drop = Int(sequence &- start)
+                    trimmed = Array(trimmed.dropFirst(drop))
+                }
+                if seqLessThan(newEnd, bufferedEnd) {
+                    let keep = Int(newEnd &- sequence)
+                    trimmed = Array(trimmed.prefix(keep))
+                }
+                if trimmed.isEmpty {
+                    outOfOrderData.removeValue(forKey: start)
+                } else {
+                    outOfOrderData[start] = trimmed
+                }
+                hostBacklog -= buffered.count - trimmed.count
+            }
+            guard outOfOrderData[sequence] == nil else { return [makeAck()] }
+            outOfOrderData[sequence] = inWindow
+            hostBacklog += inWindow.count
             return [makeAck()]
         }
 
         let window = max(0, Int(Int32(bitPattern: advertisedEnd &- rcvNext)))
         let acceptCount = min(data.count, window)
-        if acceptCount != data.count {
-            return [makeAck()]
-        }
-
-        var accepted = data
+        guard acceptCount > 0 else { return [makeAck()] }
+        // A segment may straddle the advertised edge. Deliver the in-window
+        // prefix and leave the rest for the guest to retransmit once the
+        // window opens; dropping the whole segment would stall the upload.
+        var accepted = Array(data.prefix(acceptCount))
         hostBacklog += acceptCount
         rcvNext = seqAdd(rcvNext, UInt32(accepted.count))
-        while let next = outOfOrderData.removeValue(forKey: rcvNext) {
-            accepted.append(contentsOf: next)
-            rcvNext = seqAdd(rcvNext, UInt32(next.count))
+        // Merge contiguous and overlapping buffered ranges. A newer segment may
+        // start inside a buffered range, so match by coverage, not by exact key.
+        while true {
+            var merged = false
+            for (start, buffered) in outOfOrderData {
+                let bufferedEnd = seqAdd(start, UInt32(buffered.count))
+                if seqLessThan(start, rcvNext) && seqGreaterThan(bufferedEnd, rcvNext) {
+                    let skip = Int(rcvNext &- start)
+                    accepted.append(contentsOf: buffered.dropFirst(skip))
+                    rcvNext = bufferedEnd
+                    outOfOrderData.removeValue(forKey: start)
+                    merged = true
+                    break
+                }
+                if start == rcvNext {
+                    accepted.append(contentsOf: buffered)
+                    rcvNext = seqAdd(rcvNext, UInt32(buffered.count))
+                    outOfOrderData.removeValue(forKey: start)
+                    merged = true
+                    break
+                }
+            }
+            if !merged { break }
         }
         table?.emit(.send(key, accepted))
         return [makeAck()]
