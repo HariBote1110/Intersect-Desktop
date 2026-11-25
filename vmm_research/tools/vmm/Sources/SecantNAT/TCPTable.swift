@@ -277,6 +277,104 @@ private struct ByteQueue {
     }
 }
 
+/// Guest bytes that arrived ahead of `rcvNext`, kept as disjoint, non-adjacent
+/// ranges in ascending sequence order together with a running byte count. All
+/// comparisons are relative to the caller's `rcvNext`, so the sequence number
+/// wrap-around is handled by the same helpers as the rest of the table.
+private struct OutOfOrderStore {
+    private(set) var byteCount = 0
+    private var ranges: [(start: UInt32, bytes: [UInt8])] = []
+
+    var isEmpty: Bool { ranges.isEmpty }
+
+    private func end(of index: Int) -> UInt32 {
+        ranges[index].start &+ UInt32(ranges[index].bytes.count)
+    }
+
+    /// Stores the parts of `bytes`, which begin at `start`, that no buffered
+    /// range holds yet, and returns how many bytes were added. Existing bytes
+    /// win: the guest resends identical data, so a stored range is never
+    /// rewritten.
+    mutating func insert(start: UInt32, bytes: [UInt8]) -> Int {
+        guard !bytes.isEmpty else { return 0 }
+        let segmentEnd = start &+ UInt32(bytes.count)
+
+        // The ranges that overlap or touch the new segment. Touching ranges are
+        // included so that the result is merged rather than left adjacent.
+        var first = 0
+        while first < ranges.count, seqLessThan(end(of: first), start) { first += 1 }
+        var last = first
+        while last < ranges.count, seqLessThanOrEqual(ranges[last].start, segmentEnd) { last += 1 }
+
+        if first == last {
+            ranges.insert((start, bytes), at: first)
+            byteCount += bytes.count
+            return bytes.count
+        }
+
+        var mergedStart = start
+        if seqLessThan(ranges[first].start, mergedStart) { mergedStart = ranges[first].start }
+        var mergedEnd = segmentEnd
+        if seqLessThan(mergedEnd, end(of: last - 1)) { mergedEnd = end(of: last - 1) }
+
+        var merged = [UInt8](repeating: 0, count: Int(mergedEnd &- mergedStart))
+        let newOffset = Int(start &- mergedStart)
+        merged.replaceSubrange(newOffset..<(newOffset + bytes.count), with: bytes)
+        var covered = 0
+        for index in first..<last {
+            let range = ranges[index]
+            let rangeEnd = end(of: index)
+            let overlapStart = seqLessThan(range.start, start) ? start : range.start
+            let overlapEnd = seqLessThan(segmentEnd, rangeEnd) ? segmentEnd : rangeEnd
+            if seqLessThan(overlapStart, overlapEnd) {
+                covered += Int(overlapEnd &- overlapStart)
+            }
+            let offset = Int(range.start &- mergedStart)
+            merged.replaceSubrange(offset..<(offset + range.bytes.count), with: range.bytes)
+        }
+        ranges.replaceSubrange(first..<last, with: [(mergedStart, merged)])
+
+        let added = bytes.count - covered
+        byteCount += added
+        return added
+    }
+
+    /// Drops every byte below `limit` and returns how many were thrown away.
+    /// Those bytes were retransmitted by the guest in order, so they will never
+    /// be delivered from here and must leave the backlog.
+    mutating func discard(upTo limit: UInt32) -> Int {
+        var removed = 0
+        while !ranges.isEmpty, seqLessThanOrEqual(end(of: 0), limit) {
+            removed += ranges[0].bytes.count
+            ranges.removeFirst()
+        }
+        if !ranges.isEmpty, seqLessThan(ranges[0].start, limit) {
+            let drop = Int(limit &- ranges[0].start)
+            removed += drop
+            ranges[0] = (limit, Array(ranges[0].bytes.dropFirst(drop)))
+        }
+        byteCount -= removed
+        return removed
+    }
+
+    /// Appends every range that starts exactly at `next`, advancing `next` and
+    /// dropping the ranges as they are consumed. The returned count is the number
+    /// of bytes appended; they were already part of the backlog when buffered.
+    @discardableResult
+    mutating func take(from next: inout UInt32, into out: inout [UInt8]) -> Int {
+        var taken = 0
+        while !ranges.isEmpty, ranges[0].start == next {
+            let range = ranges[0]
+            out.append(contentsOf: range.bytes)
+            next = next &+ UInt32(range.bytes.count)
+            taken += range.bytes.count
+            byteCount -= range.bytes.count
+            ranges.removeFirst()
+        }
+        return taken
+    }
+}
+
 private final class TCPConnection {
     enum State {
         case connecting
@@ -334,7 +432,7 @@ private final class TCPConnection {
     var hostBacklog: Int = 0
     var lastAdvertisedWindow = 0
     var advertisedEnd: UInt32
-    var outOfOrderData: [UInt32: [UInt8]] = [:]
+    var outOfOrderData = OutOfOrderStore()
 
     weak var table: TCPTable?
     let initialSequence: () -> UInt32
@@ -632,35 +730,13 @@ private final class TCPConnection {
             guard available > 0 else { return [makeAck()] }
             let inWindowCount = min(data.count, available)
             guard inWindowCount > 0 else { return [makeAck()] }
-            let inWindow = Array(data.prefix(inWindowCount))
-            let existingBytes = outOfOrderData.values.reduce(0, { $0 + $1.count })
-            guard existingBytes + inWindowCount <= TCPTable.receiveWindowBytes else { return [makeAck()] }
+            guard outOfOrderData.byteCount + inWindowCount <= TCPTable.receiveWindowBytes else { return [makeAck()] }
 
-            // Trim any buffered bytes this segment already covers, including
-            // when the segment starts inside an existing out-of-order range.
-            for (start, buffered) in outOfOrderData {
-                let bufferedEnd = seqAdd(start, UInt32(buffered.count))
-                let newEnd = seqAdd(sequence, UInt32(inWindow.count))
-                if seqLessThanOrEqual(newEnd, start) || seqLessThanOrEqual(bufferedEnd, sequence) { continue }
-                var trimmed = buffered
-                if seqLessThan(start, sequence) {
-                    let drop = Int(sequence &- start)
-                    trimmed = Array(trimmed.dropFirst(drop))
-                }
-                if seqLessThan(newEnd, bufferedEnd) {
-                    let keep = Int(newEnd &- sequence)
-                    trimmed = Array(trimmed.prefix(keep))
-                }
-                if trimmed.isEmpty {
-                    outOfOrderData.removeValue(forKey: start)
-                } else {
-                    outOfOrderData[start] = trimmed
-                }
-                hostBacklog -= buffered.count - trimmed.count
-            }
-            guard outOfOrderData[sequence] == nil else { return [makeAck()] }
-            outOfOrderData[sequence] = inWindow
-            hostBacklog += inWindow.count
+            // Only the bytes no buffered range holds yet are new; the guest resends
+            // identical bytes, so keeping the ones already stored is safe.
+            let inWindow = Array(data.prefix(inWindowCount))
+            let added = outOfOrderData.insert(start: sequence, bytes: inWindow)
+            hostBacklog += added
             return [makeAck()]
         }
 
@@ -673,30 +749,13 @@ private final class TCPConnection {
         var accepted = Array(data.prefix(acceptCount))
         hostBacklog += acceptCount
         rcvNext = seqAdd(rcvNext, UInt32(accepted.count))
-        // Merge contiguous and overlapping buffered ranges. A newer segment may
-        // start inside a buffered range, so match by coverage, not by exact key.
-        while true {
-            var merged = false
-            for (start, buffered) in outOfOrderData {
-                let bufferedEnd = seqAdd(start, UInt32(buffered.count))
-                if seqLessThan(start, rcvNext) && seqGreaterThan(bufferedEnd, rcvNext) {
-                    let skip = Int(rcvNext &- start)
-                    accepted.append(contentsOf: buffered.dropFirst(skip))
-                    rcvNext = bufferedEnd
-                    outOfOrderData.removeValue(forKey: start)
-                    merged = true
-                    break
-                }
-                if start == rcvNext {
-                    accepted.append(contentsOf: buffered)
-                    rcvNext = seqAdd(rcvNext, UInt32(buffered.count))
-                    outOfOrderData.removeValue(forKey: start)
-                    merged = true
-                    break
-                }
-            }
-            if !merged { break }
-        }
+        // Buffered ranges the guest has now retransmitted over can never be
+        // delivered: the bytes are released without ever reaching the host.
+        let discarded = outOfOrderData.discard(upTo: rcvNext)
+        hostBacklog -= discarded
+        // Bytes appended from the buffer were counted when they were buffered,
+        // so they must not be counted again here.
+        _ = outOfOrderData.take(from: &rcvNext, into: &accepted)
         table?.emit(.send(key, accepted))
         return [makeAck()]
     }
