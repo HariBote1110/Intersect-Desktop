@@ -510,6 +510,28 @@ struct TCPTableTests {
         #expect(actions.items == [.send(key, Array(overlap.dropFirst(50)))])
     }
 
+    @Test("Reassembly accounts for overlapping buffered bytes once and honours the advertised edge")
+    func overlappingBufferedUpload() throws {
+        let (table, actions) = makeTable()
+        let key = makeKey()
+        _ = performHandshake(table: table, key: key)
+        func send(_ offset: UInt32, _ bytes: [UInt8]) throws -> TCPSegment {
+            try #require(table.handleGuestSegment(ackSegment(seq: 5001 + offset, ack: 1001, payload: bytes),
+                                                  key: key, hostAddress: host, hostPort: 80, now: 0.1).first)
+        }
+        actions.removeAll()
+        // Only the first byte starts inside the unscaled SYN window.
+        _ = try send(65534, [1, 2])
+        let buffered = [UInt8](repeating: 3, count: 256)
+        let reply = try send(128, buffered)
+        #expect(reply.acknowledgement == 5001)
+        #expect(Int(reply.window) << 7 == TCPTable.receiveWindowBytes - buffered.count)
+        let head = [UInt8](repeating: 4, count: 128)
+        let filled = try send(0, head + buffered.prefix(64))
+        #expect(filled.acknowledgement == 5001 + 384)
+        #expect(actions.items == [.send(key, head + buffered)])
+    }
+
     @Test("A segment extending beyond advertised receive credit is not partially ACKed")
     func guestSegmentBeyondReceiveCreditIsNotPartiallyAccepted() throws {
         let (table, actions) = makeTable()
