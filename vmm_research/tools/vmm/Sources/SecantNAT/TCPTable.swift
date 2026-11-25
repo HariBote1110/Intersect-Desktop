@@ -127,6 +127,15 @@ public final class TCPTable {
         return connection.setHostBacklog(bytes: bytes)
     }
 
+    func hostBacklog(_ key: TCPConnectionKey) -> Int {
+        connections[key]?.hostBacklog ?? 0
+    }
+
+    func hostDidWrite(_ key: TCPConnectionKey, bytes: Int) -> [TCPSegment] {
+        guard let connection = connections[key] else { return [] }
+        return connection.setHostBacklog(bytes: connection.hostBacklog - bytes)
+    }
+
     public func tick(now: Double) -> [TCPSegment] {
         tickByConnection(now: now).flatMap { $0.segments }
     }
@@ -327,7 +336,8 @@ private final class TCPConnection {
 
     // Host backlog / advertised window
     var hostBacklog: Int = 0
-    var lastAdvertisedWindow: Int = TCPTable.receiveWindowBytes
+    var lastAdvertisedWindow = 0
+    var advertisedEnd: UInt32
 
     weak var table: TCPTable?
     let initialSequence: () -> UInt32
@@ -347,6 +357,7 @@ private final class TCPConnection {
         self.ourWindowScale = guestWindowScale != nil ? 7 : 0
         self.mss = min(self.guestMSS, 1460)
         self.rcvNext = seqAdd(guestISN, 1)
+        self.advertisedEnd = self.rcvNext
         self.initialSequence = initialSequence
         self.table = table
     }
@@ -367,13 +378,14 @@ private final class TCPConnection {
         max(0, TCPTable.receiveWindowBytes - hostBacklog)
     }
 
-    func windowField() -> UInt16 {
-        let w = advertisedWindow()
-        // The guest only knows the window it was last sent, so remember it here:
-        // setHostBacklog compares against it to decide whether an update is due.
-        lastAdvertisedWindow = w
-        let shifted = w >> Int(ourWindowScale)
-        return UInt16(min(shifted, 65535))
+    func windowField(syn: Bool = false) -> UInt16 {
+        let shift = syn ? 0 : Int(ourWindowScale)
+        let field = UInt16(clamping: advertisedWindow() >> shift)
+        lastAdvertisedWindow = Int(field) << shift
+        // Rounding a scaled field down must not revoke credit already in flight.
+        let end = rcvNext &+ UInt32(lastAdvertisedWindow)
+        if seqGreaterThan(end, advertisedEnd) { advertisedEnd = end }
+        return field
     }
 
     func makeSegment(flags: TCPFlags, seq: UInt32, ack: UInt32? = nil, payload: [UInt8] = [], mss: UInt16? = nil, windowScale: UInt8? = nil) -> TCPSegment {
@@ -610,14 +622,17 @@ private final class TCPConnection {
             return [makeAck()]
         }
 
-        let window = advertisedWindow()
+        let window = max(0, Int(Int32(bitPattern: advertisedEnd &- rcvNext)))
         let acceptCount = min(payload.count, window)
         if acceptCount <= 0 {
             return [makeAck()]
         }
 
-        let accepted = Array(payload.prefix(acceptCount))
+        let accepted = acceptCount == payload.count ? payload : Array(payload.prefix(acceptCount))
         rcvNext = seqAdd(rcvNext, UInt32(accepted.count))
+        // Reserve credit before emitting the ACK, including data still waiting
+        // in the outbound batch. Only a successful socket write releases it.
+        hostBacklog += acceptCount
         table?.emit(.send(key, accepted))
         return [makeAck()]
     }
@@ -640,7 +655,7 @@ private final class TCPConnection {
             sequence: ourISN,
             acknowledgement: rcvNext,
             flags: flags,
-            window: windowField(),
+            window: windowField(syn: true),
             mss: mssOpt,
             windowScale: wscaleOpt,
             payload: []
@@ -700,11 +715,11 @@ private final class TCPConnection {
 
     func setHostBacklog(bytes: Int) -> [TCPSegment] {
         hostBacklog = max(0, bytes)
-        let newWindow = advertisedWindow()
+        let shift = Int(ourWindowScale)
+        let newWindow = Int(UInt16(clamping: advertisedWindow() >> shift)) << shift
         let old = lastAdvertisedWindow
         let grew = newWindow - old
         if (grew >= 65536) || (old == 0 && newWindow > 0) {
-            lastAdvertisedWindow = newWindow
             // Send window update ACK if in a state where we can
             if state == .established || state == .finWaitGuest || state == .closeWait || state == .closing || state == .lastAck {
                 return [makeAck()]
