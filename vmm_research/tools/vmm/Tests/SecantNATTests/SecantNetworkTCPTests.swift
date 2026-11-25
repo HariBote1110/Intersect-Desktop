@@ -998,6 +998,8 @@ private final class UploadServer: @unchecked Sendable {
     print("Upload: \(received) bytes, \(String(format: "%.2f", speed)) MB/s, ACKs \(acks), ACKs/MB \(Double(acks) / (Double(received) / 1_000_000)), host sends \(calls), sends/MB \(Double(calls) / (Double(received) / 1_000_000)), bytes/send \(calls == 0 ? 0 : bytes / calls), SYN window \(syn.window), scale \(scale), last window \(window), guest fast retransmits \(fastRetransmissions), timeout recovery rounds \(timeoutRetransmissions)")
     #expect(received == total)
     #expect(intact)
+    #expect(fastRetransmissions == 0, "guest needed \(fastRetransmissions) fast retransmissions")
+    #expect(timeoutRetransmissions == 0, "guest needed \(timeoutRetransmissions) timeout recovery rounds")
     if performanceRun {
         #expect(speed >= 7.0, "host-only guest upload fell below the measured stable range")
     }
