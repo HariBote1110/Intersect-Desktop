@@ -520,12 +520,18 @@ struct TCPTableTests {
                                                   key: key, hostAddress: host, hostPort: 80, now: 0.1).first)
         }
         actions.removeAll()
-        // Only the first byte starts inside the unscaled SYN window.
+        // Only the first byte of this segment starts inside the unscaled SYN
+        // window; the rest is beyond the advertised edge and must not be ACKed.
         _ = try send(65534, [1, 2])
         let buffered = [UInt8](repeating: 3, count: 256)
         let reply = try send(128, buffered)
         #expect(reply.acknowledgement == 5001)
-        #expect(Int(reply.window) << 7 == TCPTable.receiveWindowBytes - buffered.count)
+        // One byte from the first segment is buffered out of order, so the
+        // receive credit accounts for it exactly once, together with the 256
+        // newly buffered bytes.
+        let pendingBytes = buffered.count + 1
+        let expectedWindow = ((TCPTable.receiveWindowBytes - pendingBytes) >> 7) << 7
+        #expect(Int(reply.window) << 7 == expectedWindow)
         let head = [UInt8](repeating: 4, count: 128)
         let filled = try send(0, head + buffered.prefix(64))
         #expect(filled.acknowledgement == 5001 + 384)
