@@ -429,7 +429,7 @@ struct TCPTableTests {
         let (table, actions) = makeTable()
         let key = makeKey()
         _ = performHandshake(table: table, key: key)
-        let first = ackSegment(seq: 5001, ack: 1001, payload: [0x41])
+        let first = ackSegment(seq: 5001, ack: 1001, payload: [UInt8](repeating: 0x41, count: 128))
         let initialAck = try #require(table.handleGuestSegment(first, key: key, hostAddress: host,
                                                               hostPort: 80, now: 0.1).first)
         let advertisedBytes = Int(initialAck.window) << 7
@@ -451,7 +451,7 @@ struct TCPTableTests {
             #expect(actions.items == [.send(key, payload)])
             #expect(reply.acknowledgement == sequence)
             if accepted == 1460 * 16 {
-                #expect(table.setHostBacklog(key, bytes: 1 + accepted).isEmpty)
+                #expect(table.setHostBacklog(key, bytes: 128 + accepted).isEmpty)
             }
             if accepted == advertisedBytes { #expect(reply.window == 0) }
         }
@@ -464,8 +464,8 @@ struct TCPTableTests {
         #expect(closed.acknowledgement == sequence)
         #expect(closed.window == 0)
 
-        // Even one byte drained reopens the wire window once it permits a whole
-        // scaling unit. The peer cannot see the 127 free bytes before this point.
+        // Draining less than one scaling unit cannot reopen the wire window.
+        #expect(table.setHostBacklog(key, bytes: accepted + 1).isEmpty)
         let reopened = try #require(table.setHostBacklog(key, bytes: accepted).first)
         #expect(reopened.acknowledgement == sequence)
         #expect(reopened.window == 1)
