@@ -492,6 +492,24 @@ struct TCPTableTests {
         #expect(actions.items == [.send(key, first + second)])
     }
 
+    @Test("Partially overlapping retransmission delivers only the new in-window suffix")
+    func guestPartialOverlapData() throws {
+        let (table, actions) = makeTable()
+        let key = makeKey()
+        _ = performHandshake(table: table, key: key)
+        actions.removeAll()
+        let first = [UInt8](repeating: 0x41, count: 100)
+        _ = table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001, payload: first),
+                                     key: key, hostAddress: host, hostPort: 80, now: 0.1)
+        actions.removeAll()
+
+        let overlap = [UInt8](repeating: 0x42, count: 100)
+        let ack = try #require(table.handleGuestSegment(ackSegment(seq: 5051, ack: 1001, payload: overlap),
+                                                        key: key, hostAddress: host, hostPort: 80, now: 0.2).first)
+        #expect(ack.acknowledgement == 5151)
+        #expect(actions.items == [.send(key, Array(overlap.dropFirst(50)))])
+    }
+
     // MARK: - Sequence wrap
 
     @Test("Sequence wrap: guest ISN 0xFFFF_FFF0 with 64 bytes of data works")
