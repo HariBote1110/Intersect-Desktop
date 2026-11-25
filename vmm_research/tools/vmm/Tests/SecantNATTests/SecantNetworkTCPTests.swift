@@ -842,3 +842,120 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
     try await runBackToBackDownloads(reusePort: false, dropEvery: 1500, dropBurst: 8)
     try await runBackToBackDownloads(reusePort: true, dropEvery: 1500, dropBurst: 8)
 }
+
+private final class UploadServer: @unchecked Sendable {
+    private let listener: Int32
+    let port: UInt16
+    private let lock = NSLock()
+    private var receivedBytes = 0
+    private var valid = true
+
+    init() throws {
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        guard listener >= 0 else { throw POSIXError(.EIO) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr = in_addr(s_addr: in_addr_t(0x7f000001).bigEndian)
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard result == 0, listen(listener, 1) == 0 else { throw POSIXError(.EIO) }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(listener, $0, &length) }
+        }
+        self.listener = listener
+        port = UInt16(bigEndian: address.sin_port)
+        Thread.detachNewThread { [self] in
+            let fd = accept(listener, nil, nil)
+            guard fd >= 0 else { return }
+            defer { close(fd) }
+            var buffer = [UInt8](repeating: 0, count: 65536)
+            var position = 0
+            var intact = true
+            while true {
+                let count = read(fd, &buffer, buffer.count)
+                if count <= 0 { break }
+                for index in 0..<count where buffer[index] != UInt8(truncatingIfNeeded: (position + index) &* 37 &+ 11) {
+                    intact = false
+                }
+                position += count
+                lock.lock()
+                receivedBytes = position
+                valid = intact
+                lock.unlock()
+            }
+        }
+    }
+
+    func snapshot() -> (Int, Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (receivedBytes, valid)
+    }
+
+    func stop() { shutdown(listener, SHUT_RDWR); close(listener) }
+}
+
+@Test func guestUploadThroughSecantNetwork() throws {
+    let total = 256 * 1024 * 1024
+    let server = try UploadServer()
+    defer { server.stop() }
+    let collector = TCPFrameCollector()
+    let network = try SecantNetwork(onFrame: { collector.append($0) }, dnsServers: [])
+    defer { network.stop() }
+    let port: UInt16 = 43_000
+    let isn: UInt32 = 800_000
+    network.send(frame: makeGuestFrame(TCPSegment(sourcePort: port, destinationPort: server.port,
+        sequence: isn, acknowledgement: 0, flags: [.syn], window: 65535, mss: 1460, windowScale: 7)))
+    guard let syn = waitForFrame(collector, timeout: 5, matching: { $0.flags.contains(.syn) }) else {
+        Issue.record("upload handshake timed out")
+        return
+    }
+    let scale = Int(syn.windowScale ?? 0)
+    var window = UInt32(syn.window)
+    var acknowledged = isn &+ 1
+    var next = acknowledged
+    let hostAck = syn.sequence &+ 1
+    network.send(frame: makeGuestFrame(TCPSegment(sourcePort: port, destinationPort: server.port,
+        sequence: next, acknowledgement: hostAck, flags: [.ack], window: 65535)))
+    let payloads = (0..<256).map { offset in
+        (0..<1460).map { UInt8(truncatingIfNeeded: (offset + $0) &* 37 &+ 11) }
+    }
+    var sent = 0
+    var acks = 0
+    let start = Date()
+    let deadline = start.addingTimeInterval(300)
+    while Date() < deadline && server.snapshot().0 < total {
+        while sent < total {
+            let inFlight = Int(next &- acknowledged)
+            let count = min(1460, total - sent, Int(window) - inFlight)
+            if count <= 0 { break }
+            let payload = Array(payloads[sent & 255].prefix(count))
+            network.send(frame: makeGuestFrame(TCPSegment(sourcePort: port, destinationPort: server.port,
+                sequence: next, acknowledgement: hostAck, flags: [.ack], window: 65535, payload: payload)))
+            sent += count
+            next = next &+ UInt32(count)
+        }
+        let frames = collector.drain()
+        if frames.isEmpty { Thread.sleep(forTimeInterval: 0.0001) }
+        for frame in frames {
+            guard let segment = parseTCPFrame(frame), segment.flags.contains(.ack) else { continue }
+            acks += 1
+            if Int32(bitPattern: segment.acknowledgement &- acknowledged) > 0 {
+                acknowledged = segment.acknowledgement
+            }
+            window = UInt32(segment.window) << scale
+        }
+    }
+    let elapsed = Date().timeIntervalSince(start)
+    let (received, intact) = server.snapshot()
+    let speed = Double(received) / elapsed / 1_000_000
+    print("Upload: \(received) bytes, \(String(format: "%.2f", speed)) MB/s, ACKs \(acks), ACKs/MB \(Double(acks) / (Double(received) / 1_000_000)), SYN window \(syn.window), scale \(scale), last window \(window); host send calls not instrumented")
+    #expect(received == total)
+    #expect(intact)
+    #expect(speed >= 654.7, "upload throughput must reach twice the measured 327.35 MB/s baseline")
+}
