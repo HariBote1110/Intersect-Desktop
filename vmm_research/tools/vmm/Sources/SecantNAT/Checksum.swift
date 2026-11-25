@@ -8,24 +8,18 @@
 ///   - initial: A running sum to add in, useful when checksumming in parts.
 /// - Returns: The ones' complement of the folded 16-bit sum.
 public func internetChecksum(_ bytes: ArraySlice<UInt8>, initial: UInt32 = 0) -> UInt16 {
-    var sum: UInt32 = initial
+    var sum: UInt64 = UInt64(initial)
     var index = bytes.startIndex
     let end = bytes.endIndex
 
     while index + 1 < end {
-        sum += UInt32(bytes[index]) << 8 | UInt32(bytes[index + 1])
+        sum += UInt64(bytes[index]) << 8 | UInt64(bytes[index + 1])
         index += 2
-        if sum > 0xFFFF {
-            sum = (sum & 0xFFFF) + (sum >> 16)
-        }
     }
 
     if index < end {
         // Odd final byte: padded on the right with a zero.
-        sum += UInt32(bytes[index]) << 8
-        if sum > 0xFFFF {
-            sum = (sum & 0xFFFF) + (sum >> 16)
-        }
+        sum += UInt64(bytes[index]) << 8
     }
 
     while sum > 0xFFFF {
