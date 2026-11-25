@@ -338,6 +338,7 @@ private final class TCPConnection {
     var hostBacklog: Int = 0
     var lastAdvertisedWindow = 0
     var advertisedEnd: UInt32
+    var outOfOrderData: [UInt32: [UInt8]] = [:]
 
     weak var table: TCPTable?
     let initialSequence: () -> UInt32
@@ -616,9 +617,13 @@ private final class TCPConnection {
     }
 
     func handleData(_ payload: [UInt8], seq: UInt32) -> [TCPSegment] {
-        // Only accept in-order data
         if seq != rcvNext {
-            // Out-of-order or duplicate → duplicate ACK
+            guard seqGreaterThan(seq, rcvNext), seqLessThan(seq, advertisedEnd),
+                  outOfOrderData[seq] == nil,
+                  outOfOrderData.values.reduce(0, { $0 + $1.count }) + payload.count <= TCPTable.receiveWindowBytes
+            else { return [makeAck()] }
+            outOfOrderData[seq] = payload
+            hostBacklog += payload.count
             return [makeAck()]
         }
 
@@ -628,11 +633,13 @@ private final class TCPConnection {
             return [makeAck()]
         }
 
-        let accepted = acceptCount == payload.count ? payload : Array(payload.prefix(acceptCount))
-        rcvNext = seqAdd(rcvNext, UInt32(accepted.count))
-        // Reserve credit before emitting the ACK, including data still waiting
-        // in the outbound batch. Only a successful socket write releases it.
+        var accepted = acceptCount == payload.count ? payload : Array(payload.prefix(acceptCount))
         hostBacklog += acceptCount
+        rcvNext = seqAdd(rcvNext, UInt32(accepted.count))
+        while let next = outOfOrderData.removeValue(forKey: rcvNext) {
+            accepted.append(contentsOf: next)
+            rcvNext = seqAdd(rcvNext, UInt32(next.count))
+        }
         table?.emit(.send(key, accepted))
         return [makeAck()]
     }
