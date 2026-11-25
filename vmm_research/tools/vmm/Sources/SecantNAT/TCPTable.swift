@@ -127,10 +127,6 @@ public final class TCPTable {
         return connection.setHostBacklog(bytes: bytes)
     }
 
-    func hostBacklog(_ key: TCPConnectionKey) -> Int {
-        connections[key]?.hostBacklog ?? 0
-    }
-
     func hostDidWrite(_ key: TCPConnectionKey, bytes: Int) -> [TCPSegment] {
         guard let connection = connections[key] else { return [] }
         return connection.setHostBacklog(bytes: connection.hostBacklog - bytes)
@@ -619,9 +615,6 @@ private final class TCPConnection {
     func handleData(_ payload: [UInt8], seq: UInt32) -> [TCPSegment] {
         var data = payload
         var sequence = seq
-        if ProcessInfo.processInfo.environment["SECANT_TRACE"] == "1", !payload.isEmpty {
-            print("TCP_IN seq=\(seq) rcvNext=\(rcvNext) payload=\(payload.count) backlog=\(hostBacklog) pending=\(outOfOrderData.values.reduce(0, { $0 + $1.count })) credit=\(advertisedEnd &- rcvNext)")
-        }
         let segmentEnd = seqAdd(sequence, UInt32(data.count))
         if seqLessThan(sequence, rcvNext) {
             if seqLessThanOrEqual(segmentEnd, rcvNext) { return [makeAck()] }
