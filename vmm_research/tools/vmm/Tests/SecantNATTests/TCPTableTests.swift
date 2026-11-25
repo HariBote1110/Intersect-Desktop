@@ -532,16 +532,20 @@ struct TCPTableTests {
         #expect(actions.items == [.send(key, head + buffered)])
     }
 
-    @Test("A segment extending beyond advertised receive credit is not partially ACKed")
-    func guestSegmentBeyondReceiveCreditIsNotPartiallyAccepted() throws {
+    @Test("An in-order segment beyond advertised credit delivers its in-window prefix")
+    func inOrderSegmentBeyondAdvertisedCreditDeliversPrefix() throws {
         let (table, actions) = makeTable()
         let key = makeKey()
-        _ = performHandshake(table: table, key: key)
-        let payload = [UInt8](repeating: 0x41, count: TCPTable.receiveWindowBytes + 1)
+        let synAck = performHandshake(table: table, key: key)
+        let credit = Int(synAck[0].window)
+        actions.removeAll()
+        let payload = [UInt8](repeating: 0x41, count: credit + 1)
         let reply = try #require(table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001, payload: payload),
                                                           key: key, hostAddress: host, hostPort: 80, now: 0.1).first)
-        #expect(reply.acknowledgement == 5001)
-        #expect(actions.items.isEmpty)
+        // The byte beyond the advertised edge must not be ACKed, but the
+        // in-window prefix must reach the host so the guest can make progress.
+        #expect(reply.acknowledgement == 5001 + UInt32(credit))
+        #expect(actions.items == [.send(key, Array(payload.prefix(credit)))])
     }
 
     // MARK: - Sequence wrap
