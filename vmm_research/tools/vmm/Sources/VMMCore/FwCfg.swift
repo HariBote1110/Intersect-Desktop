@@ -33,6 +33,10 @@ public final class FwCfg: @unchecked Sendable {
     private enum Item {
         static let signature: UInt16 = 0x0000
         static let features: UInt16 = 0x0001
+        /// The first selector `setItem` may fill (boot menu flag, etc.).
+        static let firstNumbered: UInt16 = 0x0002
+        /// The last selector `setItem` may fill; `0x0019` is the file directory.
+        static let lastNumbered: UInt16 = 0x0018
         static let fileDirectory: UInt16 = 0x0019
         /// Files registered with `addFile` start here.
         static let firstFile: UInt16 = 0x0020
@@ -82,6 +86,10 @@ public final class FwCfg: @unchecked Sendable {
 
     private var files: [File] = []
 
+    /// Contents of the numbered items (selectors `0x0002`...`0x0018`) the caller
+    /// set with `setItem`. A selector that is absent reads nothing, as before.
+    private var numberedItems: [UInt16: [UInt8]] = [:]
+
     /// The file directory item, kept in step with `files`.
     private var directory: [UInt8] = []
 
@@ -103,6 +111,29 @@ public final class FwCfg: @unchecked Sendable {
     }
 
     // MARK: - Files
+
+    /// Sets a numbered item (a selector between `0x0002` and `0x0018`) so it
+    /// reads `contents` through both the data register and DMA, like a file, but
+    /// without appearing in the file directory.
+    ///
+    /// The selectors the device owns itself (signature, feature bitmap, file
+    /// directory) and every selector outside `0x0002`...`0x0018` (including the
+    /// file range from `0x0020`) cannot be overwritten; those selectors refuse the call and keep their existing behaviour.
+    ///
+    /// - Parameters:
+    ///   - selector: the item's selector, in `0x0002`...`0x0018`.
+    ///   - contents: the bytes of the item.
+    /// - Returns: whether the item was set.
+    @discardableResult
+    public func setItem(_ selector: UInt16, contents: [UInt8]) -> Bool {
+        guard selector >= Item.firstNumbered, selector <= Item.lastNumbered else {
+            return false
+        }
+        lock.lock()
+        numberedItems[selector] = contents
+        lock.unlock()
+        return true
+    }
 
     /// Adds a file, which takes the next selector from `0x0020` upwards.
     ///
@@ -272,6 +303,9 @@ public final class FwCfg: @unchecked Sendable {
             return directory
 
         default:
+            if let contents = numberedItems[selector] {
+                return contents
+            }
             guard selector >= Item.firstFile else { return nil }
             let index = Int(selector - Item.firstFile)
             guard index < files.count else { return nil }
