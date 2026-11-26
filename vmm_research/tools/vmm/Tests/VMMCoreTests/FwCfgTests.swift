@@ -134,7 +134,8 @@ private struct Harness {
     }
 
     /// Sets a numbered item (a selector below the file range).
-    func setItem(_ selector: UInt16, _ contents: [UInt8]) {
+    @discardableResult
+    func setItem(_ selector: UInt16, _ contents: [UInt8]) -> Bool {
         fwcfg.setItem(selector, contents: contents)
     }
 
@@ -953,7 +954,7 @@ struct FwCfgTests {
     }
 
     @Test("The boot menu wait file serves the timeout and sits in the directory")
-    func bootMenuWaitFile() throws {
+    func bootMenuWaitFileServesTimeout() throws {
         let harness = Harness()
         harness.setItem(0x000E, [0x01, 0x00])
         // 5000 ms, little endian.
