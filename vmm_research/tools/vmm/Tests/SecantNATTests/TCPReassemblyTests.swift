@@ -118,6 +118,38 @@ struct TCPReassemblyTests {
         func probeWindow() throws -> UInt16 {
             try send(0, [0xFF]).window
         }
+
+        /// The exact number of bytes held out of order. The window field is
+        /// scaled down by 128, so it cannot see a drift of up to 127 bytes.
+        var outOfOrderBytes: Int {
+            table.outOfOrderByteCount(TCPReassemblyTests.key)
+        }
+
+        /// The whole backlog: out-of-order bytes plus in-order bytes the host
+        /// socket has not taken yet.
+        var backlog: Int {
+            table.hostBacklog(TCPReassemblyTests.key)
+        }
+
+        /// Payload bytes the out-of-order store has copied so far.
+        var copiedBytes: Int {
+            table.outOfOrderCopyCount(TCPReassemblyTests.key)
+        }
+
+        /// Hands one segment to the table without requiring an ACK back.
+        func rawSend(_ offset: Int, _ bytes: [UInt8]) {
+            let segment = TCPSegment(
+                sourcePort: 40000,
+                destinationPort: 80,
+                sequence: base &+ UInt32(offset),
+                acknowledgement: TCPReassemblyTests.hostAck,
+                flags: [.ack],
+                window: 65535,
+                payload: bytes
+            )
+            _ = table.handleGuestSegment(segment, key: TCPReassemblyTests.key,
+                                         hostAddress: TCPReassemblyTests.host, hostPort: 80, now: 1.0)
+        }
     }
 
     // MARK: - Overlapping re-cuts
@@ -126,17 +158,31 @@ struct TCPReassemblyTests {
     func segmentStartingInsideBufferedRange() throws {
         let upload = try Upload(isn: 5000)
         _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
+
         _ = try upload.send(200, TCPReassemblyTests.stream(200..<300))
+        #expect(upload.outOfOrderBytes == 100)
+        #expect(upload.backlog == 100)
+
         _ = try upload.send(250, TCPReassemblyTests.stream(250..<400))
+        // 250..<300 was buffered; only 300..<400 is new.
+        #expect(upload.outOfOrderBytes == 200)
+        #expect(upload.backlog == 200)
+
         // Fill the hole only part of the way: the buffered range now straddles
         // rcvNext, so its tail has to be emitted from the right offset.
         _ = try upload.send(100, TCPReassemblyTests.stream(100..<220))
         #expect(upload.delivered == TCPReassemblyTests.stream(0..<400))
         #expect(upload.lastAck == upload.base &+ 400)
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
 
         // The rest of the hole is a duplicate now.
         _ = try upload.send(220, TCPReassemblyTests.stream(220..<250))
         #expect(upload.delivered == TCPReassemblyTests.stream(0..<400))
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
     }
 
     @Test("A segment ending inside a buffered range stores only the bytes that were not buffered")
@@ -144,12 +190,19 @@ struct TCPReassemblyTests {
         let upload = try Upload(isn: 5000)
         _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
         _ = try upload.send(2000, TCPReassemblyTests.stream(2000..<4000))
+        #expect(upload.outOfOrderBytes == 2000)
+        #expect(upload.backlog == 2000)
+
         let overlap = try upload.send(1500, TCPReassemblyTests.stream(1500..<2500))
         // 1500..<2500 is new, 2000..<2500 was already buffered: 2,500 bytes are held.
         #expect(overlap.window == TCPReassemblyTests.windowField(buffered: 2500))
+        #expect(upload.outOfOrderBytes == 2500)
+        #expect(upload.backlog == 2500)
 
         _ = try upload.send(100, TCPReassemblyTests.stream(100..<1500))
         #expect(upload.delivered == TCPReassemblyTests.stream(0..<4000))
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
         #expect(try upload.probeWindow() == TCPReassemblyTests.fullWindowField)
     }
 
@@ -158,12 +211,18 @@ struct TCPReassemblyTests {
         let upload = try Upload(isn: 5000)
         _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
         _ = try upload.send(2000, TCPReassemblyTests.stream(2000..<3000))
+        #expect(upload.outOfOrderBytes == 1000)
+
         let covering = try upload.send(1500, TCPReassemblyTests.stream(1500..<3500))
         #expect(covering.window == TCPReassemblyTests.windowField(buffered: 2000))
+        #expect(upload.outOfOrderBytes == 2000)
+        #expect(upload.backlog == 2000)
 
         _ = try upload.send(100, TCPReassemblyTests.stream(100..<1500))
         #expect(upload.delivered == TCPReassemblyTests.stream(0..<3500))
         #expect(upload.lastAck == upload.base &+ 3500)
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
         // Nothing may stay counted in the backlog once the host has taken it all.
         #expect(try upload.probeWindow() == TCPReassemblyTests.fullWindowField)
     }
@@ -173,12 +232,20 @@ struct TCPReassemblyTests {
         let upload = try Upload(isn: 5000)
         _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
         _ = try upload.send(2000, TCPReassemblyTests.stream(2000..<2500))
+        #expect(upload.outOfOrderBytes == 500)
         _ = try upload.send(3000, TCPReassemblyTests.stream(3000..<3500))
+        #expect(upload.outOfOrderBytes == 1000)
+
         let bridge = try upload.send(2500, TCPReassemblyTests.stream(2500..<3000))
         #expect(bridge.window == TCPReassemblyTests.windowField(buffered: 1500))
+        // Adjacent chunks may stay separate; every buffered byte still counts.
+        #expect(upload.outOfOrderBytes == 1500)
+        #expect(upload.backlog == 1500)
 
         _ = try upload.send(100, TCPReassemblyTests.stream(100..<2000))
         #expect(upload.delivered == TCPReassemblyTests.stream(0..<3500))
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
         #expect(try upload.probeWindow() == TCPReassemblyTests.fullWindowField)
     }
 
@@ -206,8 +273,201 @@ struct TCPReassemblyTests {
         #expect(try upload.probeWindow() == (try control.probeWindow()))
     }
 
-    // MARK: - Randomised
+    // MARK: - Exact backlog accounting
 
+    @Test("Exact out-of-order byte count after each step of an overlapping re-cut")
+    func exactCountsAcrossOverlappingRecuts() throws {
+        let upload = try Upload(isn: 5000)
+        _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
+
+        _ = try upload.send(200, TCPReassemblyTests.stream(200..<300))
+        #expect(upload.outOfOrderBytes == 100)
+        #expect(upload.backlog == 100)
+
+        _ = try upload.send(250, TCPReassemblyTests.stream(250..<400))
+        // 250..<300 was buffered; only 300..<400 is new.
+        #expect(upload.outOfOrderBytes == 200)
+        #expect(upload.backlog == 200)
+
+        _ = try upload.send(100, TCPReassemblyTests.stream(100..<220))
+        // 100..<220 is in order, and the stored 200..<400 follows it from 220,
+        // so the whole 100..<400 run is delivered at once.
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
+
+        // The rest of the hole is a duplicate now.
+        _ = try upload.send(220, TCPReassemblyTests.stream(220..<250))
+        #expect(upload.delivered == TCPReassemblyTests.stream(0..<400))
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
+    }
+
+    @Test("Exact out-of-order byte count after each step of a bridging segment")
+    func exactCountsAcrossBridgingSegment() throws {
+        let upload = try Upload(isn: 5000)
+        _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
+        _ = try upload.send(2000, TCPReassemblyTests.stream(2000..<2500))
+        #expect(upload.outOfOrderBytes == 500)
+        _ = try upload.send(3000, TCPReassemblyTests.stream(3000..<3500))
+        #expect(upload.outOfOrderBytes == 1000)
+
+        _ = try upload.send(2500, TCPReassemblyTests.stream(2500..<3000))
+        // The bridge fills the hole. Its bytes were not buffered, so all three
+        // chunks count until the hole below them closes.
+        #expect(upload.outOfOrderBytes == 1500)
+        #expect(upload.backlog == 1500)
+
+        _ = try upload.send(100, TCPReassemblyTests.stream(100..<2000))
+        #expect(upload.delivered == TCPReassemblyTests.stream(0..<3500))
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
+    }
+
+    @Test("A zero-length segment changes nothing")
+    func zeroLengthSegment() throws {
+        let upload = try Upload(isn: 5000)
+        _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
+        _ = try upload.send(2000, TCPReassemblyTests.stream(2000..<3000))
+        let before = upload.outOfOrderBytes
+        let ackBefore = upload.lastAck
+
+        upload.rawSend(1500, [])
+        #expect(upload.outOfOrderBytes == before)
+        #expect(upload.backlog == before)
+        #expect(upload.lastAck == ackBefore)
+        #expect(upload.delivered == TCPReassemblyTests.stream(0..<100))
+
+        // An empty retransmission of delivered data is ignored too.
+        upload.rawSend(0, [])
+        #expect(upload.outOfOrderBytes == before)
+        #expect(upload.backlog == before)
+        #expect(upload.lastAck == ackBefore)
+    }
+
+    @Test("A segment exactly equal to a buffered range adds nothing")
+    func exactlyEqualRange() throws {
+        let upload = try Upload(isn: 5000)
+        _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
+        _ = try upload.send(2000, TCPReassemblyTests.stream(2000..<3000))
+        #expect(upload.outOfOrderBytes == 1000)
+
+        _ = try upload.send(2000, TCPReassemblyTests.stream(2000..<3000))
+        #expect(upload.outOfOrderBytes == 1000)
+        #expect(upload.backlog == 1000)
+
+        // An exactly equal range abutting the buffered one, at each end.
+        _ = try upload.send(1500, TCPReassemblyTests.stream(1500..<2000))
+        #expect(upload.outOfOrderBytes == 1500)
+        #expect(upload.backlog == 1500)
+        _ = try upload.send(3000, TCPReassemblyTests.stream(3000..<3500))
+        #expect(upload.outOfOrderBytes == 2000)
+        #expect(upload.backlog == 2000)
+    }
+
+    // MARK: - Cap
+
+    @Test("A mostly duplicate segment that would add bytes that fit is accepted")
+    func mostlyDuplicateSegmentWithinCap() throws {
+        let upload = try Upload(isn: 5000)
+        let cap = TCPTable.receiveWindowBytes
+
+        // Advance rcvNext with in-order data, then send a duplicate so the ACK
+        // extends the advertised edge to a whole window past rcvNext.
+        _ = try upload.send(0, TCPReassemblyTests.stream(0..<1000))
+        _ = try upload.probeWindow()
+        #expect(upload.outOfOrderBytes == 0)
+
+        // Fill the store to within 100 bytes of the cap, as full as it can be
+        // and still accept a few new bytes. A one-byte gap below the stored
+        // range keeps rcvNext at 1000 so the range really is out of order.
+        let storedStart = 1001
+        let storedEnd = storedStart + cap - 100
+        _ = try upload.send(storedStart, TCPReassemblyTests.stream(storedStart..<storedEnd))
+        #expect(upload.outOfOrderBytes == cap - 100)
+        #expect(upload.backlog == cap - 100)
+
+        // A 5,000-byte segment that overlaps the stored range by all but its
+        // last 50 bytes: 99 % duplicate, 50 new bytes that fit under the cap.
+        let start = storedEnd - 4950
+        upload.rawSend(start, TCPReassemblyTests.stream(start..<(start + 5000)))
+        #expect(upload.outOfOrderBytes == cap - 50)
+        #expect(upload.backlog == cap - 50)
+
+        // Drain everything: the backlog returns to exactly 0.
+        _ = try upload.send(1000, TCPReassemblyTests.stream(1000..<2000))
+        #expect(upload.delivered == TCPReassemblyTests.stream(0..<(storedEnd + 50)))
+        #expect(upload.outOfOrderBytes == 0)
+        #expect(upload.backlog == 0)
+    }
+
+    // MARK: - Cost
+
+    @Test("Appending 1-byte segments to one growing range copies O(bytes inserted)")
+    func copyCostForOneByteSegments() throws {
+        // One byte less than a window: the store starts just past rcvNext, and
+        // the advertised edge is exactly one window beyond rcvNext.
+        let total = (1 << 20) - 1
+        let start = 101
+        for reverse in [false, true] {
+            let upload = try Upload(isn: 5000)
+            _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
+            // A duplicate opens the advertised edge to a whole window past rcvNext.
+            _ = try upload.probeWindow()
+            if reverse {
+                var end = start + total
+                while end > start {
+                    let lower = end - 1
+                    upload.rawSend(lower, TCPReassemblyTests.stream(lower..<end))
+                    end = lower
+                }
+            } else {
+                for offset in start..<(start + total) {
+                    upload.rawSend(offset, TCPReassemblyTests.stream(offset..<(offset + 1)))
+                }
+            }
+            #expect(upload.outOfOrderBytes == total)
+            #expect(upload.backlog == total)
+            // One copy to store each byte, with room to spare: a store that
+            // rewrites a chunk per insert blows this budget.
+            #expect(upload.copiedBytes <= 3 * total,
+                    "copied \(upload.copiedBytes) bytes for \(total) inserted (reverse \(reverse))")
+        }
+    }
+
+    @Test("Appending 1,460-byte segments to one growing range copies O(bytes inserted)")
+    func copyCostForMSSSegments() throws {
+        let total = (1 << 20) - 1
+        let start = 101
+        let mss = 1460
+        for reverse in [false, true] {
+            let upload = try Upload(isn: 5000)
+            _ = try upload.send(0, TCPReassemblyTests.stream(0..<100))
+            _ = try upload.probeWindow()
+            if reverse {
+                var end = start + total
+                while end > start {
+                    let lower = max(start, end - mss)
+                    upload.rawSend(lower, TCPReassemblyTests.stream(lower..<end))
+                    end = lower
+                }
+            } else {
+                var offset = start
+                while offset < start + total {
+                    let end = min(offset + mss, start + total)
+                    upload.rawSend(offset, TCPReassemblyTests.stream(offset..<end))
+                    offset = end
+                }
+            }
+            #expect(upload.outOfOrderBytes == total)
+            #expect(upload.backlog == total)
+            #expect(upload.copiedBytes <= 3 * total,
+                    "copied \(upload.copiedBytes) bytes for \(total) inserted (reverse \(reverse))")
+        }
+    }
+
+    // MARK: - Randomised
     @Test("Random reordering, duplication and overlapping re-cuts deliver the stream exactly once")
     func randomisedReassembly() throws {
         var random = SplitMix64(seed: 0x5EC4_2E7A_11B0_0001)
@@ -242,8 +502,12 @@ struct TCPReassemblyTests {
             for index in order {
                 let segment = segments[index]
                 _ = try upload.send(segment.offset, segment.bytes)
+                #expect(upload.backlog == upload.outOfOrderBytes,
+                        "iteration \(iteration): backlog \(upload.backlog) != buffered \(upload.outOfOrderBytes) after offset \(segment.offset)")
                 if random.next() % 8 == 0 {
                     _ = try upload.send(segment.offset, segment.bytes)
+                    #expect(upload.backlog == upload.outOfOrderBytes,
+                            "iteration \(iteration): duplicate at offset \(segment.offset) left backlog \(upload.backlog) != buffered \(upload.outOfOrderBytes)")
                 }
             }
 
@@ -253,6 +517,8 @@ struct TCPReassemblyTests {
                 return
             }
             #expect(upload.lastAck == upload.base &+ UInt32(length))
+            #expect(upload.outOfOrderBytes == 0, "iteration \(iteration) (ISN \(isn)) left \(upload.outOfOrderBytes) bytes buffered")
+            #expect(upload.backlog == 0, "iteration \(iteration) (ISN \(isn)) left a backlog of \(upload.backlog)")
             let window = try upload.probeWindow()
             if window != TCPReassemblyTests.fullWindowField {
                 Issue.record("iteration \(iteration) (ISN \(isn)) left the window at \(window) instead of \(TCPReassemblyTests.fullWindowField)")

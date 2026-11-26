@@ -127,6 +127,25 @@ public final class TCPTable {
         return connection.setHostBacklog(bytes: bytes)
     }
 
+    /// The guest bytes held out of order for `key`. Internal so the tests can
+    /// assert an exact count: the advertised window is scaled down by up to 127
+    /// bytes per step, which hides small drifts in the backlog.
+    func outOfOrderByteCount(_ key: TCPConnectionKey) -> Int {
+        connections[key]?.outOfOrderData.byteCount ?? 0
+    }
+
+    /// The whole guest backlog for `key`: bytes held out of order plus in-order
+    /// bytes the host socket has not written yet.
+    func hostBacklog(_ key: TCPConnectionKey) -> Int {
+        connections[key]?.hostBacklog ?? 0
+    }
+
+    /// Payload bytes the out-of-order store has copied so far for `key`, so a
+    /// test can hold the store to a copying budget instead of a wall clock.
+    func outOfOrderCopyCount(_ key: TCPConnectionKey) -> Int {
+        connections[key]?.outOfOrderData.copiedBytes ?? 0
+    }
+
     func hostDidWrite(_ key: TCPConnectionKey, bytes: Int) -> [TCPSegment] {
         guard let connection = connections[key] else { return [] }
         return connection.setHostBacklog(bytes: connection.hostBacklog - bytes)
@@ -283,6 +302,10 @@ private struct ByteQueue {
 /// wrap-around is handled by the same helpers as the rest of the table.
 private struct OutOfOrderStore {
     private(set) var byteCount = 0
+    /// Payload bytes the store has written. The whole-union rewrite below makes
+    /// this grow with the square of the range length, so a test can hold the
+    /// store to a copying budget instead of a wall clock.
+    private(set) var copiedBytes = 0
     private var ranges: [(start: UInt32, bytes: [UInt8])] = []
 
     var isEmpty: Bool { ranges.isEmpty }
@@ -320,6 +343,7 @@ private struct OutOfOrderStore {
         var merged = [UInt8](repeating: 0, count: Int(mergedEnd &- mergedStart))
         let newOffset = Int(start &- mergedStart)
         merged.replaceSubrange(newOffset..<(newOffset + bytes.count), with: bytes)
+        copiedBytes += bytes.count
         var covered = 0
         for index in first..<last {
             let range = ranges[index]
@@ -331,6 +355,7 @@ private struct OutOfOrderStore {
             }
             let offset = Int(range.start &- mergedStart)
             merged.replaceSubrange(offset..<(offset + range.bytes.count), with: range.bytes)
+            copiedBytes += range.bytes.count
         }
         ranges.replaceSubrange(first..<last, with: [(mergedStart, merged)])
 
