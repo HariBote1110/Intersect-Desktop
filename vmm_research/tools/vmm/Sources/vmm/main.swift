@@ -871,9 +871,11 @@ private func printUsage() {
       --trace-mmio-stats   count MMIO accesses per guest physical address and
                            print the ten busiest when the VMM stops
       --boot-menu-wait-ms <n>
-                           firmware boot-menu wait in milliseconds (firmware mode,
-                           default: 0, boot at once); e.g. 5000 to give time to
-                           press Esc for the firmware setup
+                           firmware boot-menu wait in milliseconds (firmware mode
+                           with ACPI; ignored with --no-acpi, which has no
+                           fw_cfg and keeps the 5 s wait; default: 0, boot at
+                           once); e.g. 5000 to give time to press Esc for the
+                           firmware setup
     """
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
@@ -2476,7 +2478,9 @@ private func main(options: Options) {
         // enables the menu so it reads etc/boot-menu-wait, whose little endian
         // milliseconds decide the Boot Manager timeout. Serving 0 there means
         // the firmware does not linger 5 s (its Timeout default) before booting.
-        device.setItem(BootMenuWait.menuSelector, contents: BootMenuWait.menuEnabledContents)
+        guard device.setItem(BootMenuWait.menuSelector, contents: BootMenuWait.menuEnabledContents) else {
+            fail("fw_cfg refused the boot menu item")
+        }
         device.addFile(BootMenuWait.fileName,
                        contents: BootMenuWait.contents(options.bootMenuWaitMs))
         print("[v2] fw_cfg: \(BootMenuWait.fileName) \(options.bootMenuWaitMs) ms")

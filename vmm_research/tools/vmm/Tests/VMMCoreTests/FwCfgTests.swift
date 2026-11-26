@@ -946,7 +946,7 @@ struct FwCfgTests {
         #expect(harness.setItem(0x0018, [0xBB]))
 
         // The devices own signature, feature and directory selectors cannot be
-        // overwritten, nor can the file range below it.
+        // overwritten, nor can any selector outside 0x0002...0x0018.
         #expect(!harness.setItem(0x0000, [0xAA]))
         #expect(!harness.setItem(0x0001, [0xAA]))
         #expect(!harness.setItem(0x0019, [0xAA]))

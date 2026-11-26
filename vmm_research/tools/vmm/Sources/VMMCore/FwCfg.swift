@@ -117,8 +117,8 @@ public final class FwCfg: @unchecked Sendable {
     /// without appearing in the file directory.
     ///
     /// The selectors the device owns itself (signature, feature bitmap, file
-    /// directory) and the file range below `0x0020` cannot be overwritten; those
-    /// selectors refuse the call and keep their existing behaviour.
+    /// directory) and every selector outside `0x0002`...`0x0018` (including the
+    /// file range from `0x0020`) cannot be overwritten; those selectors refuse the call and keep their existing behaviour.
     ///
     /// - Parameters:
     ///   - selector: the item's selector, in `0x0002`...`0x0018`.

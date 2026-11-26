@@ -10,7 +10,7 @@ import Foundation
 /// that little endian value in milliseconds, rounded up to whole seconds.
 ///
 /// Secant always serves both: selector `0x000e` as 1 (the menu is enabled) and
-/// the file as the requested wait lb (little endian). With the default wait of
+/// the file as the requested wait, little endian. With the default wait of
 /// 0 the timeout becomes `(0 + 999) / 1000`, i.e. 0 s, so the Boot Manager does
 /// not linger waiting for a key.
 public enum BootMenuWait {
