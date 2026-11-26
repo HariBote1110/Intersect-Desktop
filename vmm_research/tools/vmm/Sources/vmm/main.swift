@@ -793,6 +793,9 @@ private struct Options {
     var sharePath: String?
     /// `--share-readonly`: every write to the share fails with EROFS.
     var shareReadOnly = false
+    /// `--boot-menu-wait-ms <n>`: firmware boot-menu wait in milliseconds
+    /// (default 0, boot at once); 5000 gives time to press Esc for the setup.
+    var bootMenuWaitMs: UInt16 = BootMenuWait.defaultMilliseconds
 }
 
 private func printUsage() {
@@ -806,6 +809,7 @@ private func printUsage() {
               [--usb-cdrom <iso>] [--usb-input] [--usb-net] [--control-fifo <path>]
               [--window] [--virtio-gpu [<WxH>]] [--clipboard] [--share <dir>]
               [--share-readonly] [--display-size <WxH>] [--no-reboot]
+              [--boot-menu-wait-ms <n>]
 
       --kernel <Image>     uncompressed arm64 Linux Image (boot protocol header)
       --initrd <file>      initramfs / initrd archive (optional)
@@ -866,6 +870,10 @@ private func printUsage() {
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
                            print the ten busiest when the VMM stops
+       --boot-menu-wait-ms <n>
+                            firmware boot-menu wait in milliseconds (firmware mode,
+                            default: 0, boot at once); e.g. 5000 to give time to
+                            press Esc for the firmware setup
     """
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
@@ -981,6 +989,15 @@ private func parseOptions() -> Options {
             options.traceFwCfg = true
         case "--trace-mmio-stats":
             options.traceMMIOStats = true
+        case "--boot-menu-wait-ms":
+            let text = value()
+            guard let milliseconds = BootMenuWait.parse(text) else {
+                FileHandle.standardError.write(Data(("ERROR: --boot-menu-wait-ms expects"
+                    + " 0...65535 milliseconds, got \(text)\n").utf8))
+                printUsage()
+                exit(2)
+            }
+            options.bootMenuWaitMs = milliseconds
         case "-h", "--help":
             printUsage()
             exit(0)
@@ -2454,6 +2471,15 @@ private func main(options: Options) {
         print("[v2] fw_cfg: etc/acpi/rsdp \(acpi.rsdp.count) bytes,"
               + " etc/acpi/tables \(acpi.tables.count) bytes,"
               + " etc/table-loader \(acpi.loader.count) bytes (\(options.cpuCount) CPUs)")
+
+        // Boot menu wait. Selector 0x000e is edk2's QemuFwCfgItemBootMenu; 1
+        // enables the menu so it reads etc/boot-menu-wait, whose little endian
+        // milliseconds decide the Boot Manager timeout. Serving 0 there means
+        // the firmware does not linger 5 s (its Timeout default) before booting.
+        device.setItem(BootMenuWait.menuSelector, contents: BootMenuWait.menuEnabledContents)
+        device.addFile(BootMenuWait.fileName,
+                       contents: BootMenuWait.contents(options.bootMenuWaitMs))
+        print("[v2] fw_cfg: \(BootMenuWait.fileName) \(options.bootMenuWaitMs) ms")
 
         // SMBIOS. The UUID is fresh on every boot, which is what a real machine
         // does when it is not keeping one in NVRAM.
