@@ -296,93 +296,138 @@ private struct ByteQueue {
     }
 }
 
-/// Guest bytes that arrived ahead of `rcvNext`, kept as disjoint, non-adjacent
-/// ranges in ascending sequence order together with a running byte count. All
-/// comparisons are relative to the caller's `rcvNext`, so the sequence number
-/// wrap-around is handled by the same helpers as the rest of the table.
+/// One stored run of guest bytes that arrived ahead of `rcvNext`.
+private struct OutOfOrderChunk {
+    var start: UInt32
+    var bytes: [UInt8]
+
+    var end: UInt32 { start &+ UInt32(bytes.count) }
+}
+
+/// Guest bytes that arrived ahead of `rcvNext`, kept as disjoint chunks in
+/// ascending sequence order together with a running byte count. A chunk is
+/// written once and never rewritten, so adding bytes at either end of the
+/// stored data copies only the bytes that were just inserted. All comparisons
+/// are relative to the caller's `rcvNext`, so the sequence number wrap-around is
+/// handled by the same helpers as the rest of the table.
 private struct OutOfOrderStore {
     private(set) var byteCount = 0
-    /// Payload bytes the store has written. The whole-union rewrite below makes
-    /// this grow with the square of the range length, so a test can hold the
-    /// store to a copying budget instead of a wall clock.
+    /// Payload bytes the store has copied so far, so a test can hold it to a
+    /// copying budget instead of a wall clock.
     private(set) var copiedBytes = 0
-    private var ranges: [(start: UInt32, bytes: [UInt8])] = []
+    private var chunks: [OutOfOrderChunk] = []
+    /// Chunks below this index have been consumed. Removing from the front only
+    /// moves the head; the storage is compacted once the dead prefix is large.
+    private var head = 0
 
-    var isEmpty: Bool { ranges.isEmpty }
+    var isEmpty: Bool { head == chunks.count }
 
-    private func end(of index: Int) -> UInt32 {
-        ranges[index].start &+ UInt32(ranges[index].bytes.count)
+    private var count: Int { chunks.count - head }
+
+    private subscript(index: Int) -> OutOfOrderChunk {
+        get { chunks[head + index] }
+        set { chunks[head + index] = newValue }
     }
 
-    /// Stores the parts of `bytes`, which begin at `start`, that no buffered
-    /// range holds yet, and returns how many bytes were added. Existing bytes
-    /// win: the guest resends identical data, so a stored range is never
-    /// rewritten.
-    mutating func insert(start: UInt32, bytes: [UInt8]) -> Int {
+    /// The first chunk that ends after `sequence`, or `count` when every chunk
+    /// lies wholly before it. Chunks are sorted and disjoint, so their ends are
+    /// sorted too and a binary search applies.
+    private func firstChunkEndingAfter(_ sequence: UInt32) -> Int {
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = (low + high) / 2
+            if seqLessThanOrEqual(self[mid].end, sequence) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    private mutating func appendChunk(_ chunk: OutOfOrderChunk) {
+        chunks.append(chunk)
+    }
+
+    private mutating func prependChunk(_ chunk: OutOfOrderChunk) {
+        if head > 0 {
+            head -= 1
+            chunks[head] = chunk
+            return
+        }
+        // Grow a fresh prefix so that prepending stays amortised O(1).
+        let padding = max(8, chunks.count)
+        var rebuilt = [OutOfOrderChunk](repeating: chunk, count: padding)
+        rebuilt.append(contentsOf: chunks)
+        chunks = rebuilt
+        head = padding - 1
+    }
+
+    private mutating func insertChunk(_ chunk: OutOfOrderChunk, at index: Int) {
+        if index == 0 {
+            prependChunk(chunk)
+        } else if index == count {
+            appendChunk(chunk)
+        } else {
+            chunks.insert(chunk, at: head + index)
+        }
+    }
+
+    private mutating func removeFirstChunk() {
+        head += 1
+        if head == chunks.count {
+            chunks.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= 1024 && head * 2 >= chunks.count {
+            chunks.removeFirst(head)
+            head = 0
+        }
+    }
+
+    /// Stores the parts of `bytes`, which begin at `start`, that no chunk holds
+    /// yet, and returns how many bytes were added. Existing bytes win: the guest
+    /// resends identical data, so a stored chunk is never rewritten. When the
+    /// new bytes would take the store past `limit` nothing is stored at all and
+    /// zero is returned.
+    mutating func insert(start: UInt32, bytes: [UInt8], limit: Int) -> Int {
         guard !bytes.isEmpty else { return 0 }
         let segmentEnd = start &+ UInt32(bytes.count)
 
-        // The ranges that overlap or touch the new segment. Touching ranges are
-        // included so that the result is merged rather than left adjacent.
-        var first = 0
-        while first < ranges.count, seqLessThan(end(of: first), start) { first += 1 }
-        var last = first
-        while last < ranges.count, seqLessThanOrEqual(ranges[last].start, segmentEnd) { last += 1 }
-
-        if first == last {
-            ranges.insert((start, bytes), at: first)
-            byteCount += bytes.count
-            return bytes.count
-        }
-
-        var mergedStart = start
-        if seqLessThan(ranges[first].start, mergedStart) { mergedStart = ranges[first].start }
-        var mergedEnd = segmentEnd
-        if seqLessThan(mergedEnd, end(of: last - 1)) { mergedEnd = end(of: last - 1) }
-
-        var merged = [UInt8](repeating: 0, count: Int(mergedEnd &- mergedStart))
-        let newOffset = Int(start &- mergedStart)
-        merged.replaceSubrange(newOffset..<(newOffset + bytes.count), with: bytes)
-        copiedBytes += bytes.count
-        var covered = 0
-        for index in first..<last {
-            let range = ranges[index]
-            let rangeEnd = end(of: index)
-            let overlapStart = seqLessThan(range.start, start) ? start : range.start
-            let overlapEnd = seqLessThan(segmentEnd, rangeEnd) ? segmentEnd : rangeEnd
-            if seqLessThan(overlapStart, overlapEnd) {
-                covered += Int(overlapEnd &- overlapStart)
+        var index = firstChunkEndingAfter(start)
+        var cursor = start
+        var pieces: [(index: Int, start: UInt32, bytes: [UInt8])] = []
+        var added = 0
+        while seqLessThan(cursor, segmentEnd) {
+            if index < count {
+                let chunk = self[index]
+                if seqLessThan(cursor, chunk.start) {
+                    let pieceEnd = seqLessThan(chunk.start, segmentEnd) ? chunk.start : segmentEnd
+                    let offset = Int(cursor &- start)
+                    let piece = Array(bytes[offset..<(offset + Int(pieceEnd &- cursor))])
+                    pieces.append((index, cursor, piece))
+                    added += piece.count
+                    cursor = pieceEnd
+                }
+                if seqLessThan(cursor, chunk.end) { cursor = chunk.end }
+                index += 1
+            } else {
+                let offset = Int(cursor &- start)
+                let piece = Array(bytes[offset...])
+                pieces.append((index, cursor, piece))
+                added += piece.count
+                cursor = segmentEnd
             }
-            let offset = Int(range.start &- mergedStart)
-            merged.replaceSubrange(offset..<(offset + range.bytes.count), with: range.bytes)
-            copiedBytes += range.bytes.count
         }
-        ranges.replaceSubrange(first..<last, with: [(mergedStart, merged)])
 
-        let added = bytes.count - covered
+        guard byteCount + added <= limit else { return 0 }
+        // Insert from the back so the recorded indices stay valid.
+        for piece in pieces.reversed() {
+            insertChunk(OutOfOrderChunk(start: piece.start, bytes: piece.bytes), at: piece.index)
+        }
+        copiedBytes += added
         byteCount += added
         return added
-    }
-
-    /// Returns how many bytes of `bytes`, which begin at `start`, no buffered
-    /// range holds yet. The cap is charged for these bytes only: a mostly
-    /// duplicate segment may still be accepted when its new bytes fit.
-    func uncoveredCount(start: UInt32, bytes: [UInt8]) -> Int {
-        guard !bytes.isEmpty else { return 0 }
-        let segmentEnd = start &+ UInt32(bytes.count)
-        var index = 0
-        while index < ranges.count, seqLessThan(end(of: index), start) { index += 1 }
-        var covered = 0
-        while index < ranges.count, seqLessThan(ranges[index].start, segmentEnd) {
-            let rangeEnd = end(of: index)
-            let overlapStart = seqLessThan(ranges[index].start, start) ? start : ranges[index].start
-            let overlapEnd = seqLessThan(segmentEnd, rangeEnd) ? segmentEnd : rangeEnd
-            if seqLessThan(overlapStart, overlapEnd) {
-                covered += Int(overlapEnd &- overlapStart)
-            }
-            index += 1
-        }
-        return bytes.count - covered
     }
 
     /// Drops every byte below `limit` and returns how many were thrown away.
@@ -390,30 +435,31 @@ private struct OutOfOrderStore {
     /// be delivered from here and must leave the backlog.
     mutating func discard(upTo limit: UInt32) -> Int {
         var removed = 0
-        while !ranges.isEmpty, seqLessThanOrEqual(end(of: 0), limit) {
-            removed += ranges[0].bytes.count
-            ranges.removeFirst()
+        while !isEmpty, seqLessThanOrEqual(self[0].end, limit) {
+            removed += self[0].bytes.count
+            removeFirstChunk()
         }
-        if !ranges.isEmpty, seqLessThan(ranges[0].start, limit) {
-            let drop = Int(limit &- ranges[0].start)
+        if !isEmpty, seqLessThan(self[0].start, limit) {
+            let drop = Int(limit &- self[0].start)
             removed += drop
-            ranges[0] = (limit, Array(ranges[0].bytes.dropFirst(drop)))
+            self[0] = OutOfOrderChunk(start: limit, bytes: Array(self[0].bytes.dropFirst(drop)))
         }
         byteCount -= removed
         return removed
     }
 
-    /// Appends every range that starts exactly at `next` and advances `next` over
-    /// it, dropping the ranges as they are consumed. The appended bytes were
+    /// Appends every chunk that starts exactly at `next` and advances `next` over
+    /// it, dropping the chunks as they are consumed. The appended bytes were
     /// already counted in the backlog when they were buffered, so the caller must
     /// not count them again.
     mutating func take(from next: inout UInt32, into out: inout [UInt8]) {
-        while !ranges.isEmpty, ranges[0].start == next {
-            let range = ranges[0]
-            out.append(contentsOf: range.bytes)
-            next = next &+ UInt32(range.bytes.count)
-            byteCount -= range.bytes.count
-            ranges.removeFirst()
+        while !isEmpty, self[0].start == next {
+            let chunk = self[0]
+            out.append(contentsOf: chunk.bytes)
+            copiedBytes += chunk.bytes.count
+            next = next &+ UInt32(chunk.bytes.count)
+            byteCount -= chunk.bytes.count
+            removeFirstChunk()
         }
     }
 }
@@ -775,13 +821,12 @@ private final class TCPConnection {
             guard inWindowCount > 0 else { return [makeAck()] }
 
             // Only the bytes no buffered range holds yet are new; the guest resends
-            // identical bytes, so keeping the ones already stored is safe. The cap
-            // is charged for the new bytes only, so a mostly duplicate segment is
-            // still accepted while its new bytes fit.
+            // identical bytes, so keeping the ones already stored is safe. The store
+            // charges the cap for those new bytes only, so a mostly duplicate segment
+            // is still accepted while its new bytes fit.
             let inWindow = Array(data.prefix(inWindowCount))
-            let uncovered = outOfOrderData.uncoveredCount(start: sequence, bytes: inWindow)
-            guard outOfOrderData.byteCount + uncovered <= TCPTable.receiveWindowBytes else { return [makeAck()] }
-            let added = outOfOrderData.insert(start: sequence, bytes: inWindow)
+            let added = outOfOrderData.insert(start: sequence, bytes: inWindow,
+                                              limit: TCPTable.receiveWindowBytes)
             hostBacklog += added
             return [makeAck()]
         }
