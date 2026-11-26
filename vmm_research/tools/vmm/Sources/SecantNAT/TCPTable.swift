@@ -364,6 +364,27 @@ private struct OutOfOrderStore {
         return added
     }
 
+    /// Returns how many bytes of `bytes`, which begin at `start`, no buffered
+    /// range holds yet. The cap is charged for these bytes only: a mostly
+    /// duplicate segment may still be accepted when its new bytes fit.
+    func uncoveredCount(start: UInt32, bytes: [UInt8]) -> Int {
+        guard !bytes.isEmpty else { return 0 }
+        let segmentEnd = start &+ UInt32(bytes.count)
+        var index = 0
+        while index < ranges.count, seqLessThan(end(of: index), start) { index += 1 }
+        var covered = 0
+        while index < ranges.count, seqLessThan(ranges[index].start, segmentEnd) {
+            let rangeEnd = end(of: index)
+            let overlapStart = seqLessThan(ranges[index].start, start) ? start : ranges[index].start
+            let overlapEnd = seqLessThan(segmentEnd, rangeEnd) ? segmentEnd : rangeEnd
+            if seqLessThan(overlapStart, overlapEnd) {
+                covered += Int(overlapEnd &- overlapStart)
+            }
+            index += 1
+        }
+        return bytes.count - covered
+    }
+
     /// Drops every byte below `limit` and returns how many were thrown away.
     /// Those bytes were retransmitted by the guest in order, so they will never
     /// be delivered from here and must leave the backlog.
@@ -752,11 +773,14 @@ private final class TCPConnection {
             guard available > 0 else { return [makeAck()] }
             let inWindowCount = min(data.count, available)
             guard inWindowCount > 0 else { return [makeAck()] }
-            guard outOfOrderData.byteCount + inWindowCount <= TCPTable.receiveWindowBytes else { return [makeAck()] }
 
             // Only the bytes no buffered range holds yet are new; the guest resends
-            // identical bytes, so keeping the ones already stored is safe.
+            // identical bytes, so keeping the ones already stored is safe. The cap
+            // is charged for the new bytes only, so a mostly duplicate segment is
+            // still accepted while its new bytes fit.
             let inWindow = Array(data.prefix(inWindowCount))
+            let uncovered = outOfOrderData.uncoveredCount(start: sequence, bytes: inWindow)
+            guard outOfOrderData.byteCount + uncovered <= TCPTable.receiveWindowBytes else { return [makeAck()] }
             let added = outOfOrderData.insert(start: sequence, bytes: inWindow)
             hostBacklog += added
             return [makeAck()]
