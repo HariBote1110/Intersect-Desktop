@@ -953,6 +953,35 @@ struct FwCfgTests {
         #expect(!harness.setItem(0x0020, [0xAA]))
     }
 
+    @Test("Reset keeps numbered items readable")
+    func resetKeepsNumberedItems() {
+        let harness = Harness()
+        harness.setItem(BootMenuWait.menuSelector, BootMenuWait.menuEnabledContents)
+
+        harness.fwcfg.reset()
+
+        #expect(harness.readItem(selector: BootMenuWait.menuSelector, length: 2)
+            == BootMenuWait.menuEnabledContents)
+    }
+
+    @Test("A numbered item is read only: a DMA write reports an error")
+    func numberedItemIsReadOnly() {
+        let harness = Harness()
+        harness.setItem(BootMenuWait.menuSelector, BootMenuWait.menuEnabledContents)
+        harness.put([0xAA, 0xBB], at: Harness.buffer)
+
+        let control = harness.runDMA(
+            control: DMAControl.select | DMAControl.write | DMAControl.selector(BootMenuWait.menuSelector),
+            length: 2,
+            address: Harness.buffer
+        )
+
+        #expect(control & DMAControl.error != 0)
+        #expect(harness.readItem(selector: BootMenuWait.menuSelector, length: 2)
+            == BootMenuWait.menuEnabledContents)
+        #expect(harness.writes.count == 0)
+    }
+
     @Test("The boot menu wait file serves the timeout and sits in the directory")
     func bootMenuWaitFileServesTimeout() throws {
         let harness = Harness()
