@@ -870,10 +870,10 @@ private func printUsage() {
                            the completion word the device wrote back
       --trace-mmio-stats   count MMIO accesses per guest physical address and
                            print the ten busiest when the VMM stops
-       --boot-menu-wait-ms <n>
-                            firmware boot-menu wait in milliseconds (firmware mode,
-                            default: 0, boot at once); e.g. 5000 to give time to
-                            press Esc for the firmware setup
+      --boot-menu-wait-ms <n>
+                           firmware boot-menu wait in milliseconds (firmware mode,
+                           default: 0, boot at once); e.g. 5000 to give time to
+                           press Esc for the firmware setup
     """
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
