@@ -277,20 +277,24 @@ final class DisplayView: NSView {
         let panUnits = tablet?.panUnitsPerDetent ?? 1
         // The deltas are used as delivered, so the user's natural-scrolling setting
         // applies. Momentum events are dropped by the accumulator in detent mode.
+        // A new trackpad gesture starts with .began, or .mayBegin when the fingers
+        // touch down before any movement. The accumulator locks its axis from there.
         let units = scrollAccumulator.add(
             deltaX: Double(event.scrollingDeltaX),
             deltaY: Double(event.scrollingDeltaY),
             isPrecise: event.hasPreciseScrollingDeltas,
             isMomentum: !event.momentumPhase.isEmpty,
             horizontalUnitsPerDetent: panUnits,
-            verticalUnitsPerDetent: wheelUnits
+            verticalUnitsPerDetent: wheelUnits,
+            gestureBegan: event.phase.contains(.began) || event.phase.contains(.mayBegin)
         )
         if Self.traceScroll {
-            print(String(format: "[scroll] t=%.3f phase=%lu momentum=%lu precise=%d dx=%.2f dy=%.2f -> v=%d h=%d (units %d/%d)",
-                         event.timestamp, event.phase.rawValue, event.momentumPhase.rawValue,
-                         event.hasPreciseScrollingDeltas ? 1 : 0,
-                         Double(event.scrollingDeltaX), Double(event.scrollingDeltaY),
-                         units.vertical, units.horizontal, wheelUnits, panUnits))
+            let line = String(format: "[scroll] t=%.3f phase=%lu momentum=%lu precise=%d dx=%.2f dy=%.2f -> v=%d h=%d (units %d/%d)",
+                              event.timestamp, event.phase.rawValue, event.momentumPhase.rawValue,
+                              event.hasPreciseScrollingDeltas ? 1 : 0,
+                              Double(event.scrollingDeltaX), Double(event.scrollingDeltaY),
+                              units.vertical, units.horizontal, wheelUnits, panUnits)
+            print(line + " rail=\(scrollAccumulator.rail)")
         }
         if wheelUnits == 1 && panUnits == 1 {
             // A classic wheel: whole detents, one step report and one neutral
