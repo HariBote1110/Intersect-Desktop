@@ -47,11 +47,11 @@ enum TPMCommand {
 
     /// An ordinary NV index, owner-writable and owner-readable, with an empty owner auth.
     static func nvDefineSpace(index: UInt32, size: UInt16) -> [UInt8] {
-        let owner_write_and_read: UInt32 = (1 << 1) | (1 << 17)  // TPMA_NV_OWNERWRITE | OWNERREAD
+        let ownerReadWrite: UInt32 = (1 << 1) | (1 << 17)  // TPMA_NV_OWNERWRITE | OWNERREAD
         // TPMS_NV_PUBLIC: nvIndex, nameAlg, attributes, authPolicy (empty), dataSize.
         var publicArea: [UInt8] = be32(index)
         publicArea += be16(sha256)
-        publicArea += be32(owner_write_and_read)
+        publicArea += be32(ownerReadWrite)
         publicArea += be16(0)
         publicArea += be16(size)
         // Parameters: the empty auth (TPM2B_AUTH), then TPM2B_NV_PUBLIC.
