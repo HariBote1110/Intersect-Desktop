@@ -264,3 +264,34 @@
   - 90 秒後に Ctrl-C を 2 回送った。1 回目は電源ボタンがない旨の案内、2 回目で停止した。`[v2] stopped after 91.24 s`、終了コード 0。
 - 気づいた点: UEFI と PL011 のシリアル出力は `secant.log` ではなく、`intersect` の標準出力に出る（PL011 の出力先は SecantCore 側にあり、S8 の sink を通らない）。
 - まだないもの: 正しく電源を切る手段（ACPI の電源ボタン）。いまは Windows の中からシャットダウンするしかない。
+
+## I3 の実施メモ
+
+### 配線
+
+- `SecantMachineDisplay`（`Sources/SecantDisplay/SecantMachineDisplay.swift`）: 機械を build した後、start の前に作る。CLI の `--window` と同じ（フレームゲート、クリップボード、`onVCPUsStopped` の連鎖）。`showWindow(title:)` と `closeWindow()` は主スレッド、`detach()` は冪等。
+- `SecantSessionDisplay`（IntersectRuntime の公開プロトコル）: `attach(_:)` と `detach()`。`SecantVMSession` は build の後、start の前に `attach`。停止（`stop()` でもゲストの終了でも）で `waitUntilStopped` の後に `detach`。開始に失敗したときも `detach`（一度だけ）。
+- アプリ: `AppSecantDisplay` が背景スレッドで `attach` し、窓の操作は `DispatchQueue.main.async` で `SecantDisplayRegistry`（主スレッド）へ渡す。`main.sync` は使わない。
+- 表示ボタン: `intersect` の VM が動いているとき「Show Display」。閉じた窓は同じ表示を開き直す。
+
+### 判断
+
+- 窓を閉じても VM は止まらない。`onStop` は窓の参照を忘れるだけ。
+- `DisplayWindowController.open` の `installsMenu: false`。CLI の既定（メニューを置き換える）は変えない。アプリでは Cmd+Q と Cmd+W は窓に効かない。停止は「Force Stop」か Shut Down を使う。
+- Secant の VM は一度に 1 台（I4 まで）。2 台目の開始は「Only one Secant VM can run at a time for now.」で拒否する。
+- I2 の制限（アプリの prepare が `secant/` を作ってから拒否する）は、拒否をやめたので解消した。
+- ファームウェア: `scripts/make-app.sh` が `vmm_research/firmware/` の `SECANT_EFI.fd`、`LICENSES.md`、`licenses/` を `Contents/Resources` に複製する。スクリプトは実行していない（構文の確認だけ）。
+
+### 未確認（親が実機で確かめる）
+
+- 窓が開き、ゲストの画面が出る。キーボードとマウスが効く。クリップボードが往復する。
+- 窓を閉じて「Show Display」で開き直せる。VM は止まらない。
+- Force Stop で窓が閉じる。ゲストが自分で終わったとき窓が閉じる。
+- Shut Down は Secant の案内（電源ボタンなし）をエラーとして出す。これは仕様どおり。
+- 署名済みのアプリで Hypervisor が使えること（I2 の `intersect` と同じエンタイトルメント）。
+
+### テスト
+
+- Red（`1c835c0`、`eaedf23`）: 表示の順序（attach は build の後・start の前、detach は停止後・ゲスト終了後、ビルド失敗では attach しない、開始失敗では detach、表示なし）、アプリの開始・二重起動の拒否・showDisplay・ファクトリー。
+- Green（`4f019b4`、`4b3ecf0`、`f8a4ce7`、`770f336`）: 全件 1918 件が通る（I2 までの 1908 件に 10 件追加）。
+- `SecantMachineDisplay` と窓は単体テストしない（Hypervisor の機械と AppKit が要るため）。
