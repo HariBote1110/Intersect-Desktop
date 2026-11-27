@@ -1048,6 +1048,7 @@ struct SnapshotListModelTests {
 // MARK: - updateConfiguration
 
 @Suite("LibraryModel updateConfiguration")
+@MainActor
 struct LibraryModelConfigurationTests {
 
     @Test("a stopped VM's configuration is saved and the list refreshes")

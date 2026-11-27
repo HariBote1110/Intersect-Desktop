@@ -16,9 +16,11 @@ public struct VMItem: Identifiable, Equatable, Sendable {
     public var diskSizeGiB: Int
     public var state: VMSessionState
     public var canStart: Bool
+    /// The stored display size, or nil when the backend default applies.
+    public var display: DisplayDefinition?
 
     public init(name: String, guest: GuestOS, backend: VMBackend, cpuCount: Int, memoryMiB: Int,
-                diskSizeGiB: Int, state: VMSessionState, canStart: Bool) {
+                diskSizeGiB: Int, state: VMSessionState, canStart: Bool, display: DisplayDefinition? = nil) {
         self.name = name
         self.guest = guest
         self.backend = backend
@@ -27,6 +29,19 @@ public struct VMItem: Identifiable, Equatable, Sendable {
         self.diskSizeGiB = diskSizeGiB
         self.state = state
         self.canStart = canStart
+        self.display = display
+    }
+}
+
+/// Why a configuration change is refused before anything is written.
+private enum ConfigurationRefusal: Error {
+    case multipleDisks
+
+    var message: String {
+        switch self {
+        case .multipleDisks:
+            return String(localized: "Only a VM with one disk can change its disk size.")
+        }
     }
 }
 
@@ -160,6 +175,71 @@ public final class LibraryModel {
         refresh()
     }
 
+    // MARK: - Configuration
+
+    /// Saves a stopped VM's CPU count, memory, disk size and display size, then refreshes the list.
+    ///
+    /// CPU and memory must lie in `limits`. The disk may grow up to `limits.diskGiB`'s upper
+    /// bound and never shrink. `display` is written only when given. Returns false, with
+    /// `presentedError` set, when the change is refused; nothing is written then.
+    @discardableResult
+    public func updateConfiguration(
+        _ id: VMItem.ID,
+        cpuCount: Int,
+        memoryMiB: Int,
+        diskGiB: Int,
+        display: (width: Int, height: Int)?,
+        limits: VMDraftLimits = .host()
+    ) -> Bool {
+        guard let item = items.first(where: { $0.name == id }) else { return false }
+
+        guard Self.isQuiescent(item.state) else {
+            presentedError = String(localized: "Stop '\(id)' before changing its configuration.")
+            return false
+        }
+        guard limits.cpu.contains(cpuCount) else {
+            presentedError = String(
+                localized: "CPU must be between \(limits.cpu.lowerBound) and \(limits.cpu.upperBound)."
+            )
+            return false
+        }
+        guard limits.memoryMiB.contains(memoryMiB) else {
+            presentedError = String(
+                localized: "Memory must be between \(limits.memoryMiB.lowerBound / 1024) and \(limits.memoryMiB.upperBound / 1024) GiB."
+            )
+            return false
+        }
+        guard (item.diskSizeGiB...max(item.diskSizeGiB, limits.diskGiB.upperBound)).contains(diskGiB) else {
+            presentedError = String(
+                localized: "Disk size must be between \(item.diskSizeGiB) and \(limits.diskGiB.upperBound) GiB."
+            )
+            return false
+        }
+
+        do {
+            try store.update(named: id) { definition in
+                guard definition.disks.count == 1 else {
+                    throw ConfigurationRefusal.multipleDisks
+                }
+                definition.cpuCount = cpuCount
+                definition.memoryMiB = memoryMiB
+                definition.disks[0].sizeGiB = diskGiB
+                if let display {
+                    definition.display = DisplayDefinition(width: display.width, height: display.height)
+                }
+            }
+        } catch let refusal as ConfigurationRefusal {
+            presentedError = refusal.message
+            return false
+        } catch {
+            presentedError = VMLaunchMessages.describe(error, name: id)
+            return false
+        }
+
+        refresh()
+        return true
+    }
+
     // MARK: - Starting and stopping
 
     public func start(_ id: VMItem.ID, installMedia: [URL] = []) {
@@ -283,7 +363,8 @@ public final class LibraryModel {
             memoryMiB: definition.memoryMiB,
             diskSizeGiB: definition.disks.reduce(0) { $0 + $1.sizeGiB },
             state: state,
-            canStart: Self.canStart(backend: definition.backend, state: state)
+            canStart: Self.canStart(backend: definition.backend, state: state),
+            display: definition.display
         )
     }
 
