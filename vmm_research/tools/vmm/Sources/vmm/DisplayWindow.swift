@@ -285,6 +285,13 @@ final class DisplayView: NSView {
             horizontalUnitsPerDetent: panUnits,
             verticalUnitsPerDetent: wheelUnits
         )
+        if Self.traceScroll {
+            print(String(format: "[scroll] t=%.3f phase=%lu momentum=%lu precise=%d dx=%.2f dy=%.2f -> v=%d h=%d (units %d/%d)",
+                         event.timestamp, event.phase.rawValue, event.momentumPhase.rawValue,
+                         event.hasPreciseScrollingDeltas ? 1 : 0,
+                         Double(event.scrollingDeltaX), Double(event.scrollingDeltaY),
+                         units.vertical, units.horizontal, wheelUnits, panUnits))
+        }
         if wheelUnits == 1 && panUnits == 1 {
             // A classic wheel: whole detents, one step report and one neutral
             // report each.
@@ -321,6 +328,9 @@ final class DisplayView: NSView {
         keyDown(with: event)
         return true
     }
+
+    /// Set by `VMM_TRACE_SCROLL=1`: one `[scroll]` line per scroll event the view gets.
+    private static let traceScroll = ProcessInfo.processInfo.environment["VMM_TRACE_SCROLL"] == "1"
 
     /// Set by `VMM_TRACE_KEYS=1`: one `[keys]` line per key event the view gets.
     private static let traceKeys = ProcessInfo.processInfo.environment["VMM_TRACE_KEYS"] == "1"
