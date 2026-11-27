@@ -65,3 +65,28 @@ viogpudo を入れても、Windows は起動時の画面（ramfb、GOP の frame
 - 正攻法: UTM（utmapp/UTM#6332）は、起動時の framebuffer を virtio-gpu の PCI BAR の中に置いて同様の問題を直した。framebuffer が virtio-gpu の BAR の中にあれば、Windows はそれを virtio-gpu と同じ装置の起動画面とみなす。そのため viogpudo が読み込まれると BasicDisplay から引き継ぐと考えられる（推測。Windows の POST device の引き継ぎの仕組みによる）。Secant では、自前の edk2 の ramfb ドライバーと VMM の両方を変える必要がある。
 - 簡易策: ゲストで BasicDisplay を無効にする。ただし、viogpudo が動かないときに画面が出なくなるおそれがある。
 - 未計測: virtio-gpu の経路の更新の速さ（fps）。今回は 1.5 s 間隔の有無しか見ていない。
+
+## 2026-11-27 追記 2: 起動画面を virtio-gpu の BAR0 に置き、画面が 1 枚になった
+
+### 作ったもの（main には未取り込み）
+- VMM（ブランチ gpu-bootfb、disp-path の上）: `--gpu-boot-framebuffer`（`--virtio-gpu` と併用）。
+  - virtio-gpu の BAR0 を 16 MiB の起動画面（32 bit、prefetchable）にし、ホストのメモリーを `hv_vm_map` で直接貼る。virtio のレジスターと MSI-X は BAR2 に移す。
+  - このモードでは `etc/ramfb` を出さず、`opt/org.secant/gpu-fb`（ramfb と同じ 28 バイトの形式）を出す。
+- edk2（ブランチ edk2-gpufb、パッチ 0003）: VirtioGpuDxe は `opt/org.secant/gpu-fb` があるときだけ、BAR0 を直接書ける画面にした GOP（BGRX）を作る。Blt は FrameBufferBltLib で行う。
+  - 最初の版は、BAR0 が Device メモリーのまま `dc zva` を実行し、アライメント例外（ESR 0x96000061、FAR = BAR0+0x80）で止まった。BAR0 の GCD 属性を EFI_MEMORY_WC（ArmVirt では Normal Non-cacheable）にして直した。
+- 切り分け: 新しいファームウェアを新しいモードなしで使っても、古いファームウェアを新しいモードで使っても、起動した（gp4a、gp4b）。
+
+### 結果（gp6、h19-s-prep の複製、viogpudo 0.1.302）
+| 段階 | 画面 | 備考 |
+|---|---|---|
+| viogpudo の前 | 1 枚（640×480、主画面） | 撮影は真っ黒（下記） |
+| viogpudo を入れて再起動した後 | 1 枚（1024×768、主画面） | 表示アダプターは VirtIO GPU DOD の 1 件。BasicDisplay のサービスは RUNNING のまま |
+| 1 s ごとに 1 行を出す窓（40 枚） | 39 回中 39 回変化 | 最後の画面に「tick 53」まで出ている |
+
+- **2 枚目の画面はできなかった。** UTM の方法（起動画面を装置の BAR に置く）は Secant でも効いた。
+
+### 残っている問題: viogpudo の前の画面が黒い
+- DEBUG 版（gp7）で、黒でない画素を数えた（4 画素おきの標本）: 6 s では 410 / 49152、12 s 以降は 0 で、デスクトップの段階も 0。
+- Windows の BasicDisplay は 640×480 と報告している。起動画面を使えず、画面なしで動いている可能性がある（未確認）。
+- data abort の回数は、普段の起動と同じくらいだった。
+- 次の一手: BAR0 の貼り付けと剥がし、gpu-fb の設定、表示の切り替えをログに出して、Windows が BAR0 を動かしたり、読み書きを止めたりしていないかを見る。
