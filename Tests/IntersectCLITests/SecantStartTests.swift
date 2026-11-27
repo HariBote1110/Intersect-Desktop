@@ -106,7 +106,7 @@ struct SecantStartTests {
 
         #expect(code == 0)
         #expect(output.joined() == "started win11\n")
-        #expect(errors.joined().contains("warning: Secant has no TPM"))
+        #expect(!errors.joined().contains("Secant has no TPM"))
         guard case .secant = recorder.plan else {
             Issue.record("expected a Secant plan")
             return

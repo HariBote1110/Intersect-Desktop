@@ -104,7 +104,7 @@ struct SecantLaunchPlannerTests {
         let result = try plan(bundle: bundle)
 
         #expect(result.configuration == referenceConfiguration(for: bundle))
-        #expect(result.warnings == [tpmWarning])
+        #expect(result.warnings.isEmpty)
     }
 
     @Test("the TPM state path is the bundle's secant/tpm-state.bin, even before the file exists")
@@ -228,7 +228,7 @@ struct SecantLaunchPlannerTests {
 
         #expect(result.configuration.sharePath == "/Users/yuki/Shared")
         #expect(result.configuration.shareReadOnly)
-        #expect(result.warnings == [tpmWarning])
+        #expect(result.warnings.isEmpty)
     }
 
     @Test("a shared folder with another tag warns that the guest sees the tag share")
@@ -243,9 +243,8 @@ struct SecantLaunchPlannerTests {
         let result = try plan(bundle: bundle)
 
         #expect(result.configuration.sharePath == "/Users/yuki/Docs")
-        #expect(result.warnings.count == 2)
+        #expect(result.warnings.count == 1)
         #expect(result.warnings.contains { $0.contains("docs") && $0.contains("share") })
-        #expect(result.warnings.contains(tpmWarning))
     }
 
     @Test("a serial console has no Secant equivalent and is reported as a warning")
@@ -256,8 +255,7 @@ struct SecantLaunchPlannerTests {
 
         let result = try plan(bundle: bundle)
 
-        #expect(result.warnings.count == 2)
-        #expect(result.warnings.contains(tpmWarning))
+        #expect(result.warnings.count == 1)
     }
 
     @Test("the TPM warning is one sentence that names the TPM")
