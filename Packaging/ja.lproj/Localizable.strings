@@ -1,0 +1,96 @@
+/* Japanese strings for the Intersect app. Keys are the English texts in the source. */
+
+/* App: quit alert */
+"Shut down running virtual machines?" = "実行中の仮想マシンをシャットダウンしますか？";
+"Intersect will ask every running VM to shut down before quitting." = "終了する前に、Intersect は実行中のすべての仮想マシンにシャットダウンを要求します。";
+"Shut Down and Quit" = "シャットダウンして終了";
+"Cancel" = "キャンセル";
+"Force Stop and Quit" = "強制停止して終了";
+"Loading…" = "読み込み中…";
+
+/* Library: alerts */
+"Error" = "エラー";
+"OK" = "OK";
+"Delete \"%@\"?" = "「%@」を削除しますか？";
+"Move to Trash" = "ゴミ箱に入れる";
+"Delete permanently" = "完全に削除";
+"This virtual machine will be permanently deleted." = "この仮想マシンは完全に削除されます。";
+"This virtual machine will be moved to the Bin." = "この仮想マシンはゴミ箱に移動されます。";
+"Create Snapshot" = "スナップショットを作成";
+"Name" = "名前";
+"Enter a name for the snapshot." = "スナップショットの名前を入力してください。";
+"Create" = "作成";
+"Restore Snapshot" = "スナップショットを復元";
+"Restore" = "復元";
+"Are you sure you want to restore \"%@\"?" = "「%@」を復元してもよろしいですか？";
+"Delete Snapshot" = "スナップショットを削除";
+"Delete" = "削除";
+"Are you sure you want to delete \"%@\"?" = "「%@」を削除してもよろしいですか？";
+
+/* Sidebar and empty state */
+"Create Virtual Machine…" = "仮想マシンを作成…";
+"No virtual machines" = "仮想マシンがありません";
+"Virtual Machines" = "仮想マシン";
+"Broken Bundles" = "破損したバンドル";
+"Delete…" = "削除…";
+
+/* Detail: actions */
+"Start" = "起動";
+"Start with ISO…" = "ISO から起動…";
+"Show Display" = "画面を表示";
+"Shut Down" = "シャットダウン";
+"Force Stop" = "強制停止";
+
+/* Detail: configuration */
+"Configuration" = "構成";
+"Edit…" = "編集…";
+"CPU" = "CPU";
+"%lld cores" = "%lld コア";
+"Memory" = "メモリ";
+"Disk" = "ディスク";
+"Display" = "画面";
+"Network" = "ネットワーク";
+"Backend" = "バックエンド";
+
+/* Detail: snapshots */
+"Snapshots" = "スナップショット";
+"No snapshots yet" = "スナップショットはまだありません";
+"Snapshots are only available while the VM is stopped." = "スナップショットは仮想マシンの停止中にだけ利用できます。";
+
+/* VM state names */
+"Starting" = "起動中";
+"Running" = "実行中";
+"Paused" = "一時停止中";
+"Stopping" = "停止処理中";
+"Stopped" = "停止中";
+"Exited" = "終了済み";
+"Failed" = "失敗";
+
+/* Create sheet */
+"Create Virtual Machine" = "仮想マシンを作成";
+"Operating System" = "オペレーティングシステム";
+"Windows" = "Windows";
+"Linux" = "Linux";
+"Name is required." = "名前を入力してください。";
+"Invalid name: %@" = "名前が無効です: %@";
+"A virtual machine with this name already exists." = "同じ名前の仮想マシンが既にあります。";
+"CPU must be between %lld and %lld." = "CPU は %lld から %lld の間で指定してください。";
+"Memory must be between %lld and %lld GiB." = "メモリは %lld から %lld GiB の間で指定してください。";
+"Disk size must be between %lld and %lld GiB." = "ディスクサイズは %lld から %lld GiB の間で指定してください。";
+"%@ is not available for %@." = "%@ は %@ では利用できません。";
+
+/* Edit configuration sheet */
+"Edit Configuration" = "構成を編集";
+"Enlarging the disk does not resize the Windows partition; extend it in Disk Management." = "ディスクを拡張しても Windows のパーティションは自動では広がりません。「ディスクの管理」で拡張してください。";
+"Resolution" = "解像度";
+"Windows may keep its previous resolution until you change it in Display settings." = "Windows は、「ディスプレイ」の設定で変更するまで以前の解像度を使うことがあります。";
+"The configuration could not be saved." = "構成を保存できませんでした。";
+"Save" = "保存";
+
+/* Model: messages shown in the app */
+"Only a VM with one disk can change its disk size." = "ディスクが 1 つの仮想マシンだけ、ディスクサイズを変更できます。";
+"'%@' is already running." = "「%@」は既に実行中です。";
+"'%@' is not inside the VM store and was not deleted." = "「%@」は仮想マシンの保管場所の中にないため、削除されませんでした。";
+"Stop '%@' before changing its configuration." = "構成を変更する前に「%@」を停止してください。";
+"%@ is not available yet." = "%@ はまだ利用できません。";
+"The Secant helper process is not available." = "Secant ヘルパープロセスは利用できません。";

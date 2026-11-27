@@ -1,0 +1,97 @@
+/* English (development language). Each value is its key. */
+
+
+/* App: quit alert */
+"Shut down running virtual machines?" = "Shut down running virtual machines?";
+"Intersect will ask every running VM to shut down before quitting." = "Intersect will ask every running VM to shut down before quitting.";
+"Shut Down and Quit" = "Shut Down and Quit";
+"Cancel" = "Cancel";
+"Force Stop and Quit" = "Force Stop and Quit";
+"Loading…" = "Loading…";
+
+/* Library: alerts */
+"Error" = "Error";
+"OK" = "OK";
+"Delete \"%@\"?" = "Delete \"%@\"?";
+"Move to Trash" = "Move to Trash";
+"Delete permanently" = "Delete permanently";
+"This virtual machine will be permanently deleted." = "This virtual machine will be permanently deleted.";
+"This virtual machine will be moved to the Bin." = "This virtual machine will be moved to the Bin.";
+"Create Snapshot" = "Create Snapshot";
+"Name" = "Name";
+"Enter a name for the snapshot." = "Enter a name for the snapshot.";
+"Create" = "Create";
+"Restore Snapshot" = "Restore Snapshot";
+"Restore" = "Restore";
+"Are you sure you want to restore \"%@\"?" = "Are you sure you want to restore \"%@\"?";
+"Delete Snapshot" = "Delete Snapshot";
+"Delete" = "Delete";
+"Are you sure you want to delete \"%@\"?" = "Are you sure you want to delete \"%@\"?";
+
+/* Sidebar and empty state */
+"Create Virtual Machine…" = "Create Virtual Machine…";
+"No virtual machines" = "No virtual machines";
+"Virtual Machines" = "Virtual Machines";
+"Broken Bundles" = "Broken Bundles";
+"Delete…" = "Delete…";
+
+/* Detail: actions */
+"Start" = "Start";
+"Start with ISO…" = "Start with ISO…";
+"Show Display" = "Show Display";
+"Shut Down" = "Shut Down";
+"Force Stop" = "Force Stop";
+
+/* Detail: configuration */
+"Configuration" = "Configuration";
+"Edit…" = "Edit…";
+"CPU" = "CPU";
+"%lld cores" = "%lld cores";
+"Memory" = "Memory";
+"Disk" = "Disk";
+"Display" = "Display";
+"Network" = "Network";
+"Backend" = "Backend";
+
+/* Detail: snapshots */
+"Snapshots" = "Snapshots";
+"No snapshots yet" = "No snapshots yet";
+"Snapshots are only available while the VM is stopped." = "Snapshots are only available while the VM is stopped.";
+
+/* VM state names */
+"Starting" = "Starting";
+"Running" = "Running";
+"Paused" = "Paused";
+"Stopping" = "Stopping";
+"Stopped" = "Stopped";
+"Exited" = "Exited";
+"Failed" = "Failed";
+
+/* Create sheet */
+"Create Virtual Machine" = "Create Virtual Machine";
+"Operating System" = "Operating System";
+"Windows" = "Windows";
+"Linux" = "Linux";
+"Name is required." = "Name is required.";
+"Invalid name: %@" = "Invalid name: %@";
+"A virtual machine with this name already exists." = "A virtual machine with this name already exists.";
+"CPU must be between %lld and %lld." = "CPU must be between %lld and %lld.";
+"Memory must be between %lld and %lld GiB." = "Memory must be between %lld and %lld GiB.";
+"Disk size must be between %lld and %lld GiB." = "Disk size must be between %lld and %lld GiB.";
+"%@ is not available for %@." = "%@ is not available for %@.";
+
+/* Edit configuration sheet */
+"Edit Configuration" = "Edit Configuration";
+"Enlarging the disk does not resize the Windows partition; extend it in Disk Management." = "Enlarging the disk does not resize the Windows partition; extend it in Disk Management.";
+"Resolution" = "Resolution";
+"Windows may keep its previous resolution until you change it in Display settings." = "Windows may keep its previous resolution until you change it in Display settings.";
+"The configuration could not be saved." = "The configuration could not be saved.";
+"Save" = "Save";
+
+/* Model: messages shown in the app */
+"Only a VM with one disk can change its disk size." = "Only a VM with one disk can change its disk size.";
+"'%@' is already running." = "'%@' is already running.";
+"'%@' is not inside the VM store and was not deleted." = "'%@' is not inside the VM store and was not deleted.";
+"Stop '%@' before changing its configuration." = "Stop '%@' before changing its configuration.";
+"%@ is not available yet." = "%@ is not available yet.";
+"The Secant helper process is not available." = "The Secant helper process is not available.";

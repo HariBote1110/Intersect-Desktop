@@ -156,7 +156,7 @@ private func sourceLiterals() -> [(file: String, literal: String)] {
     let diskLow = 16, diskHigh = 2048
     #expect(japanese("CPU must be between \(cpuLow) and \(cpuHigh).") == "CPU は 1 から 8 の間で指定してください。")
     #expect(japanese("Memory must be between \(memoryLow) and \(memoryHigh) GiB.") == "メモリは 1 から 16 GiB の間で指定してください。")
-    #expect(japanese("Disk size must be between \(diskLow) and \(diskHigh) GiB.") == "ディスクサイズは 16 から 2048 GiB の間で指定してください。")
+    #expect(japanese("Disk size must be between \(diskLow) and \(diskHigh) GiB.") == "ディスクサイズは 16 から 2,048 GiB の間で指定してください。")
 }
 
 @Test func createSheetMessagesWithValuesAreTranslated() {

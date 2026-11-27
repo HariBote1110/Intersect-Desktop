@@ -26,6 +26,9 @@ if [ -d "${package_access_resources}" ]; then
     cp -R "${package_access_resources}/" "${resources_dir}/"
 fi
 
+# UI strings: SwiftUI and String(localized:) look them up in Contents/Resources/<lang>.lproj.
+cp -R "${root_dir}/Packaging/en.lproj" "${root_dir}/Packaging/ja.lproj" "${resources_dir}/"
+
 # Secant firmware and its licences, found by IntersectRuntime in Contents/Resources.
 secant_firmware_dir="${root_dir}/vmm_research/firmware"
 cp "${secant_firmware_dir}/SECANT_EFI.fd" "${secant_firmware_dir}/LICENSES.md" "${resources_dir}/"

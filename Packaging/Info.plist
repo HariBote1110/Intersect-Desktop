@@ -6,6 +6,13 @@
     <string>app.intersect.desktop</string>
     <key>CFBundleExecutable</key>
     <string>Intersect</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>ja</string>
+    </array>
     <key>CFBundleName</key>
     <string>Intersect</string>
     <key>CFBundleDisplayName</key>
