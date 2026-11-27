@@ -785,6 +785,9 @@ private struct Options {
     /// `--display-size WxH`: the initial ramfb frame size, handed to the firmware
     /// through fw_cfg (`opt/org.secant/ramfb-resolution`).
     var displaySize: (width: UInt32, height: UInt32)?
+    /// `--gpu-boot-framebuffer`: BAR 0 of the virtio-gpu function is a 16 MiB boot
+    /// framebuffer that the firmware configures through fw_cfg; needs --virtio-gpu.
+    var gpuBootFramebuffer = false
     /// `--clipboard`: a virtio console on PCI slot 6 whose port shares the text
     /// clipboard with a guest agent. `VMM_CLIPBOARD_PASTEBOARD` names the pasteboard.
     var clipboard = false
@@ -858,6 +861,9 @@ private func printUsage() {
                            screenshots then show its scanout instead of ramfb
       --display-size <WxH> the only frame size ramfb offers (firmware mode): width 320...7680
                            and a multiple of 8, height 240...4320; the firmware starts at it
+      --gpu-boot-framebuffer  with --virtio-gpu: BAR 0 of the virtio-gpu function is the boot
+                           framebuffer the firmware sets up (fw_cfg opt/org.secant/gpu-fb), shown
+                           until the guest's virtio-gpu driver sets a scanout
       --clipboard          share the text clipboard with a guest agent through a virtio
                            console on PCI slot 6 (port org.secant.clipboard); the
                            VMM_CLIPBOARD_PASTEBOARD environment variable names a
@@ -972,6 +978,8 @@ private func parseOptions() -> Options {
                 size = parsed
             }
             options.virtioGPUSize = size
+        case "--gpu-boot-framebuffer":
+            options.gpuBootFramebuffer = true
         case "--display-size":
             let text = value()
             guard let size = RamFBDisplaySize.parse(text) else {
@@ -1008,6 +1016,11 @@ private func parseOptions() -> Options {
             printUsage()
             exit(2)
         }
+    }
+    if options.gpuBootFramebuffer && options.virtioGPUSize == nil {
+        FileHandle.standardError.write(Data(("ERROR: --gpu-boot-framebuffer needs --virtio-gpu\n").utf8))
+        printUsage()
+        exit(2)
     }
     return options
 }
@@ -1281,6 +1294,7 @@ private final class ScreenshotRequest: @unchecked Sendable {
     private let lock = NSLock()
     private var ramfbValue: RamFB?
     private var gpuValue: VirtioGPU?
+    private var bootFramebufferValue: BootFramebuffer?
     private var pathValue: URL?
     private var writtenCount = 0
 
@@ -1299,6 +1313,13 @@ private final class ScreenshotRequest: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The boot framebuffer, shown after the virtio-gpu scanout and before ramfb.
+    func attach(bootFramebuffer: BootFramebuffer?) {
+        lock.lock()
+        bootFramebufferValue = bootFramebuffer
+        lock.unlock()
+    }
+
     /// Writes one frame. Returns a short line for the console, or nil when
     /// there was nothing to do.
     @discardableResult
@@ -1306,11 +1327,14 @@ private final class ScreenshotRequest: @unchecked Sendable {
         lock.lock()
         let ramfb = ramfbValue
         let gpu = gpuValue
+        let bootFramebuffer = bootFramebufferValue
         let path = pathValue
         lock.unlock()
         guard let path else { return nil }
         do {
             if let gpu, gpu.hasScanoutContent, let frame = gpu.snapshotRGBA() {
+                try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: path)
+            } else if let bootFramebuffer, let frame = bootFramebuffer.snapshotRGBA() {
                 try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: path)
             } else if let ramfb {
                 try ramfb.writePNG(to: path)
@@ -1492,6 +1516,8 @@ private struct Devices: @unchecked Sendable {
     let virtioConsolePCI: VirtioPCIDevice?
     /// `--share`. The virtio-fs transport, returned to deviceStatus 0 by a warm reset.
     let virtioFSPCI: VirtioPCIDevice?
+    /// `--gpu-boot-framebuffer`. Its configuration is forgotten by a warm reset.
+    let bootFramebuffer: BootFramebuffer?
 }
 
 // MARK: - Register helpers
@@ -1870,6 +1896,7 @@ private func performWarmReset(devices: Devices, images: BootImages) {
             // item the firmware filled in is zeroed so that the next boot's
             // QemuRamfbDxe sets it up again from scratch.
             devices.fwCfg?.clearFile("etc/ramfb")
+            devices.fwCfg?.clearFile(BootFramebufferConfig.fwCfgName)
 
         case .ramFB:
             devices.ramFB?.reset()
@@ -1882,6 +1909,7 @@ private func performWarmReset(devices: Devices, images: BootImages) {
 
         case .virtioGPU:
             devices.virtioGPUPCI?.reset()
+            devices.bootFramebuffer?.reset()
 
         case .virtioConsole:
             devices.virtioConsolePCI?.reset()
@@ -2440,6 +2468,34 @@ private func main(options: Options) {
 
     let memory = GuestMemory(base: ramBase, pointer: ramPointer, size: Int(ramSize))
 
+    // -- 6b'. Boot framebuffer (--gpu-boot-framebuffer): one host buffer that
+    // BAR 0 of the virtio-gpu function maps at the BAR address.
+    var bootFramebuffer: BootFramebuffer?
+    if options.gpuBootFramebuffer {
+        guard acpiEnabled else {
+            fail("--gpu-boot-framebuffer needs the firmware's fw_cfg; it is not available with --no-acpi")
+        }
+        let framebufferFlags = hv_memory_flags_t(HV_MEMORY_READ) | hv_memory_flags_t(HV_MEMORY_WRITE)
+        bootFramebuffer = BootFramebuffer(
+            window: pcieMMIOBase ..< (pcieMMIOBase + pcieMMIOSize),
+            map: { base, host, size in
+                let result = hv_vm_map(host, base, size, framebufferFlags)
+                if result != 0 {
+                    FileHandle.standardError.write(Data(("ERROR: hv_vm_map of the boot framebuffer at "
+                        + "\(hex(base)) failed with \(hex32(UInt32(bitPattern: result)))\n").utf8))
+                    return false
+                }
+                return true
+            },
+            unmap: { base, size in
+                let result = hv_vm_unmap(base, size)
+                if result != 0 {
+                    FileHandle.standardError.write(Data(("ERROR: hv_vm_unmap of the boot framebuffer at "
+                        + "\(hex(base)) failed with \(hex32(UInt32(bitPattern: result)))\n").utf8))
+                }
+            })
+    }
+
     // -- 6c. fw_cfg (V4a): ACPI and SMBIOS tables -------------------------
     var fwCfg: FwCfg?
     /// V4e. Kept outside the fw_cfg scope so that a warm reset can release the
@@ -2500,23 +2556,40 @@ private func main(options: Options) {
         // With --virtio-gpu it stays published: edk2 and early boot draw to ramfb,
         // and the screenshot and window show the virtio-gpu scanout only once the
         // guest has transferred pixels to it (VirtioGPU.hasScanoutContent).
-        let ramfb = RamFB(memory: memory)
-        ramfb.onWarning = { message in
-            print("[v2] \(message)")
+        if let bootFramebuffer {
+            // Boot framebuffer mode: the same 28 byte record goes to
+            // opt/org.secant/gpu-fb, and the model accepts it only at BAR 0.
+            // etc/ramfb is not published, so the firmware sees one display.
+            bootFramebuffer.onWarning = { message in
+                print("[v2] \(message)")
+            }
+            device.addFile(BootFramebufferConfig.fwCfgName,
+                           contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
+                           writable: true,
+                           onWrite: { contents in
+                               bootFramebuffer.configure(contents)
+                           })
+            print("[v2] fw_cfg: \(BootFramebufferConfig.fwCfgName) \(RamFBConfig.byteCount) bytes"
+                  + " (writable, XR24, BAR 0)")
+        } else {
+            let ramfb = RamFB(memory: memory)
+            ramfb.onWarning = { message in
+                print("[v2] \(message)")
+            }
+            device.addFile("etc/ramfb",
+                           contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
+                           writable: true,
+                           onWrite: { contents in
+                               ramfb.configure(contents)
+                           })
+            print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
+            ramFB = ramfb
         }
-        device.addFile("etc/ramfb",
-                       contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
-                       writable: true,
-                       onWrite: { contents in
-                           ramfb.configure(contents)
-                       })
-        print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
         if let size = options.displaySize {
             device.addFile(RamFBDisplaySize.fwCfgName,
                            contents: RamFBDisplaySize.fwCfgContents(of: size))
             print("[v2] fw_cfg: \(RamFBDisplaySize.fwCfgName) \(size.width)x\(size.height)")
         }
-        ramFB = ramfb
         screenshot.configure(ramfb: ramFB, path: options.screenshotPath)
         fwCfg = device
     }
@@ -2756,17 +2829,22 @@ private func main(options: Options) {
     var virtioGPUPCIDevice: VirtioPCIDevice?
     if let size = options.virtioGPUSize {
         let backend = VirtioGPU(width: size.width, height: size.height, memory: memory)
-        let device = VirtioPCIDevice(backend: backend, memory: memory)
+        let device = VirtioPCIDevice(backend: backend, memory: memory, bootFramebuffer: bootFramebuffer)
         device.connectMSI(virtioMSISink)
         pciBridge.attach(device, slot: 4)
         virtioGPUBackend = backend
         virtioGPUPCIDevice = device
         screenshot.attach(gpu: backend)
+        screenshot.attach(bootFramebuffer: bootFramebuffer)
         // Slot 4 shares the swizzle of slot 0, so pin A lands on SPI 3 (INTID 35), the
         // same line the ACPI _PRT and the device tree name for it.
         let spi = pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 4, pin: 1)
         print("[v2] virtio-gpu: slot 4, preferred \(size.width)x\(size.height),"
               + " INTx pin A -> SPI \(spi) (INTID \(32 + spi))")
+        if bootFramebuffer != nil {
+            print("[v2] virtio-gpu: BAR 0 is the 16 MiB boot framebuffer (prefetchable),"
+                  + " registers on BAR 2")
+        }
     }
 
     // -- 7c. virtio-console (V4f): the clipboard port on PCI slot 6 -------
@@ -2821,7 +2899,8 @@ private func main(options: Options) {
                           ramFB: ramFB, virtioPCI: virtioPCIDevice, nvme: nvmeController,
                           virtioGPUPCI: virtioGPUPCIDevice,
                           virtioConsolePCI: virtioConsolePCIDevice,
-                          virtioFSPCI: virtioFSPCIDevice)
+                          virtioFSPCI: virtioFSPCIDevice,
+                          bootFramebuffer: bootFramebuffer)
 
     // -- 8. Threads -------------------------------------------------------
     makeTerminalRaw()
@@ -2875,7 +2954,9 @@ private func main(options: Options) {
     // runs. Its frames come through a gate that closes before guest RAM is
     // unmapped at the end of the run.
     let displayFrames: DisplayFrameGate? = options.window
-        ? DisplayFrameGate(ramFB: devices.ramFB, gpu: virtioGPUBackend, isPaused: { control.isResetRequested })
+        ? DisplayFrameGate(ramFB: devices.ramFB, gpu: virtioGPUBackend,
+                           bootFramebuffer: devices.bootFramebuffer,
+                           isPaused: { control.isResetRequested })
         : nil
     if let displayFrames {
         DispatchQueue.main.sync {

@@ -91,6 +91,8 @@ public enum BootFramebufferConfigError: Error, Equatable, CustomStringConvertibl
 /// it names the address of the boot framebuffer BAR, uses XR24, and describes a
 /// frame that fits inside that BAR. A stride of zero means one packed row.
 public enum BootFramebufferConfig {
+    /// The fw_cfg item the firmware writes the record to.
+    public static let fwCfgName = "opt/org.secant/gpu-fb"
     /// Smallest accepted side of the frame, in pixels.
     public static let minimumSide: UInt32 = 16
 
