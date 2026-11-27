@@ -49,6 +49,11 @@ public protocol PCIDevice: AnyObject {
     func connectInterrupt(_ setLevel: @escaping (Bool) -> Void)
     func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64
     func barWrite(bar: Int, offset: UInt64, size: Int, value: UInt64)
+    /// Reports the address of a BAR and whether Memory Space Enable is set, after
+    /// the guest changed either of them or the function was reset. Called with
+    /// the bridge lock released, so the function may map or unmap the window.
+    /// The default implementation ignores the report.
+    func barDecodeChanged(bar: Int, address: UInt64, memoryEnabled: Bool)
     /// Handles a configuration space write that falls inside the body of a
     /// capability. The default implementation ignores it.
     func capabilityWrite(capabilityIndex: Int, offset: Int, size: Int, value: UInt32)
@@ -58,6 +63,12 @@ public protocol PCIDevice: AnyObject {
 }
 
 public extension PCIDevice {
+    func barDecodeChanged(bar: Int, address: UInt64, memoryEnabled: Bool) {
+        _ = bar
+        _ = address
+        _ = memoryEnabled
+    }
+
     /// Handles a configuration space write that falls inside the body of a
     /// capability.
     ///
@@ -214,6 +225,15 @@ public final class PCIHostBridge: @unchecked Sendable {
         let value: UInt32
     }
 
+    /// The decoding state of one BAR, collected under the lock and reported after
+    /// it is released.
+    private struct DecodeReport {
+        let device: PCIDevice
+        let bar: Int
+        let address: UInt64
+        let enabled: Bool
+    }
+
     private struct DecodedAddress {
         let bus: Int
         let device: Int
@@ -306,10 +326,14 @@ public final class PCIHostBridge: @unchecked Sendable {
         if let decoded = decodeECAM(address) {
             var accesses: [CapabilityAccess] = []
             writeConfiguration(decoded, size: size, value: value, accesses: &accesses)
+            let reports = decodeReportsAfterWrite(decoded)
             lock.unlock()
-            // The function sees the writes in the order the guest made them,
-            // and any INTx change it reports reaches `updateInterrupt` with
-            // the lock free.
+            // The function hears about BAR moves and Command changes first, then
+            // sees the writes in the order the guest made them, and any INTx
+            // change it reports reaches `updateInterrupt` with the lock free.
+            for report in reports {
+                report.device.barDecodeChanged(bar: report.bar, address: report.address, memoryEnabled: report.enabled)
+            }
             for access in accesses {
                 access.device.capabilityWrite(
                     capabilityIndex: access.capabilityIndex,
@@ -331,6 +355,26 @@ public final class PCIHostBridge: @unchecked Sendable {
             value: mask(value, size: size)
         )
         return true
+    }
+
+    /// The decoding state of the function a configuration write reached, when the
+    /// write could have changed a BAR or the Command register. Called under the lock.
+    private func decodeReportsAfterWrite(_ decoded: DecodedAddress) -> [DecodeReport] {
+        guard decoded.register < 0x28 else { return [] }
+        guard decoded.bus == 0, decoded.function == 0 else { return [] }
+        guard decoded.device < slots.count, let slot = slots[decoded.device] else { return [] }
+        return decodeReports(slot)
+    }
+
+    /// The decoding state of every BAR of a slot. Called under the lock.
+    private func decodeReports(_ slot: Slot) -> [DecodeReport] {
+        let enabled = slot.command & Self.commandMemorySpace != 0
+        var reports: [DecodeReport] = []
+        for (index, bar) in slot.bars.enumerated() {
+            guard let bar else { continue }
+            reports.append(DecodeReport(device: slot.device, bar: index, address: bar.address, enabled: enabled))
+        }
+        return reports
     }
 
     // MARK: - Address decoding
@@ -592,6 +636,7 @@ public final class PCIHostBridge: @unchecked Sendable {
     /// line is lowered.
     public func reset() {
         var events: [(spi: UInt32, level: Bool)] = []
+        var reports: [DecodeReport] = []
 
         lock.lock()
         for slot in slots {
@@ -603,6 +648,7 @@ public final class PCIHostBridge: @unchecked Sendable {
             }
             slot.command = 0
             slot.interruptLine = 0
+            reports += decodeReports(slot)
 
             guard slot.interruptLevel, slot.device.interruptPin != 0 else { continue }
             slot.interruptLevel = false
@@ -617,6 +663,9 @@ public final class PCIHostBridge: @unchecked Sendable {
         }
         lock.unlock()
 
+        for report in reports {
+            report.device.barDecodeChanged(bar: report.bar, address: report.address, memoryEnabled: report.enabled)
+        }
         for event in events {
             raiseSPI(event.spi, event.level)
         }
