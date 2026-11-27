@@ -407,6 +407,61 @@ struct LibraryStartStopTests {
         #expect(recorder.sessions.isEmpty)
     }
 
+    @Test("a Secant VM can be started from the model")
+    func secantVMCanStart() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "win", backend: .intersect))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+        #expect(model.items.first?.canStart == true)
+
+        model.start("win")
+        #expect(model.presentedError == nil)
+        #expect(await waitUntil { recorder.sessions.count == 1 })
+    }
+
+    @Test("a second Secant VM is refused while one is running")
+    func secondSecantVMIsRefused() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "first", backend: .intersect))
+        _ = try store.create(makeDefinition(name: "second", backend: .intersect))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("first")
+        #expect(await waitUntil { recorder.sessions.count == 1 })
+        recorder.latest?.advance(to: .running)
+        #expect(await waitUntil { model.items.first { $0.name == "first" }?.state == .running })
+
+        model.start("second")
+        #expect(model.presentedError == "Only one Secant VM can run at a time for now.")
+        #expect(recorder.sessions.count == 1)
+    }
+
+    @Test("showDisplay asks the presenter for that VM")
+    func showDisplayCallsPresenter() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "win", backend: .intersect))
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        var shown: [String] = []
+        model.displayPresenter = { shown.append($0) }
+        model.showDisplay("win")
+        #expect(shown == ["win"])
+    }
+
     @Test("start runs the session off the main thread and reflects its state")
     func startReflectsState() async throws {
         let root = try makeTemporaryRoot()
