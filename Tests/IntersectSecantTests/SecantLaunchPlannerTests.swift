@@ -306,13 +306,14 @@ struct SecantLaunchPlannerTests {
         #expect(planError(bundle: bundle) as? SecantBackendError == .notPrepared("secant/SECANT_EFI.fd"))
     }
 
-    @Test("a definition with no disks is refused by schema validation")
+    @Test("a definition with no disks is refused by schema validation, already when the store creates it")
     func noDisks() throws {
         let base = try makeBaseDirectory()
         defer { try? FileManager.default.removeItem(at: base) }
-        let bundle = try makeBundle(in: base, definition: makeDefinition(disks: []))
 
-        #expect(planError(bundle: bundle) as? VMDefinitionError == .noDisks)
+        #expect(throws: VMDefinitionError.noDisks) {
+            try makeBundle(in: base, definition: makeDefinition(disks: []))
+        }
     }
 
     @Test("two disks are refused, naming the count")
