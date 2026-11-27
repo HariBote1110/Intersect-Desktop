@@ -22,6 +22,8 @@ protocol SecantMachineControllable: AnyObject, Sendable {
     /// Sets up the machine. Its console output goes to `logSink` from now on.
     func build(logSink: SecantLogSink) throws
     func start() throws
+    /// Presses the virtual power button; the guest then shuts itself down.
+    func requestPowerButton() throws
     func stop()
     /// Blocks until the machine has torn down, and returns its exit code.
     func waitUntilStopped() -> Int32
@@ -41,6 +43,7 @@ final class SecantMachineAdapter: SecantMachineControllable, @unchecked Sendable
     }
 
     func start() throws { try machine.start() }
+    func requestPowerButton() throws { try machine.requestPowerButton() }
     func stop() { machine.stop() }
     func waitUntilStopped() -> Int32 { machine.waitUntilStopped() }
 }
@@ -80,9 +83,6 @@ private final class SecantLogFile: @unchecked Sendable {
 
 /// One Secant VM. Thread-safe; state notifications may arrive on any thread.
 public final class SecantVMSession: VMSession, @unchecked Sendable {
-
-    /// The text for a power-off request, which Secant cannot honour yet.
-    static let powerOffText = "Secant has no power button yet; shut Windows down from inside, or stop the VM"
 
     private let bundle: VMBundle
     private let machine: any SecantMachineControllable
@@ -160,10 +160,15 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
         watchForExit()
     }
 
-    /// Secant has no power button, so there is no graceful request. The caller can stop
-    /// the VM, or the guest can shut itself down.
+    /// Asks the guest to shut down by pressing the virtual power button. Windows answers
+    /// with its own shutdown; the session stays `.stopping` until the machine powers off.
     public func requestPowerOff() throws {
-        throw VMLaunchError.unavailable(Self.powerOffText)
+        do {
+            try machine.requestPowerButton()
+        } catch {
+            throw VMLaunchError.failed((error as? CustomStringConvertible)?.description ?? error.localizedDescription)
+        }
+        setState(.stopping)
     }
 
     /// Stops the machine and waits for its teardown. Stopping a VM that never started is a no-op.

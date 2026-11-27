@@ -23,10 +23,6 @@ public enum StartCommand {
     /// Exit code for something this build cannot do yet, or a missing dependency.
     public static let unavailableExitCode: Int32 = 69
 
-    /// Said on the first Ctrl-C for a Secant VM, which has no power button yet.
-    static let secantCtrlCText =
-        "Secant has no power button yet; press Ctrl-C again to stop the VM (Windows is not shut down cleanly)\n"
-
     /// The command line after `start` and the VM name have been read.
     public struct Options {
         public var name: String
@@ -109,16 +105,13 @@ public enum StartCommand {
         standardOutput("started \(definition.name)\n")
 
         // 8. Wait, turning the first SIGINT/SIGTERM into a graceful shutdown request
-        //    and the second into a forced stop. Secant has no graceful request, so its
-        //    first Ctrl-C only explains that.
+        //    and the second into a forced stop.
         let signals = SignalCounter()
         factory.installSignalHandler {
             switch signals.next() {
             case 1:
                 try? runner.requestPowerOff()
-                standardError(isSecant
-                    ? secantCtrlCText
-                    : "requesting shutdown; press Ctrl-C again to force\n")
+                standardError("requesting shutdown; press Ctrl-C again to force\n")
             default:
                 runner.stop()
             }
