@@ -343,3 +343,24 @@
   - `secant` の制御 FIFO の `power`: `[v2] power button pressed` の 8 秒後に、Windows が PSCI SYSTEM_OFF を呼んで止まった。
   - アプリの「Shut Down」（SecantVMSession.requestPowerOff）: ユーザーが押し、同じく `power button pressed` → SYSTEM_OFF で止まった（起動から 63 s）。
 - 調査の時点では Windows が GED を扱うかは文書で確かめられなかった。実機で確かめたので、ここに記録する。
+
+## I4 の実施メモ（2026-11-28）
+
+- 入口: `Sources/IntersectApp/main.swift` が最初に `--secant-helper` を見る。補助モードは SwiftUI を起動せず、`NSApplication` を accessory にして VM の窓だけを出す（`SecantHelperMode.swift`）。`IntersectApp` の `@main` は外した。
+- 行プロトコル: `SecantHelperWire`（`Sources/IntersectRuntime/SecantHelperProtocol.swift`）。補助 → アプリは `state` / `failed` / `warning`、アプリ → 補助は `powerOff` / `stop` / `showDisplay`。解釈できない行は無視する。
+- 起動引数: `--secant-helper --root <root> --name <vm>` に、インストールメディアの `--install-media <path>` を並べる。指示の引数に加えた。GUI の「インストールメディアで開始」を 2 台目で黙って落とさないため。
+- アプリ側: `HelperVMSession`（`HelperVMSession.swift`）。プロセス起動は `SecantHelperProcessLauncher` の seam で、テストは偽物を使う。停止は要求を送り、30 秒で終わらなければ terminate する。終了時に最終状態が無ければ failed。
+- 補助側: `SecantHelperHost`（`SecantHelperHost.swift`）。最終状態（stopped / exited / failed）を書いてから終了する（0 / 0 / 1）。アプリの入力が閉じたときの方針は `SecantHelperEOFPolicy`: 起動中は止める、動作中は電源ボタンを押して 60 秒待ってから止める、停止中は待ってから止める。
+- モデル: 同じプロセスで動く Secant VM が 1 台でもあれば補助プロセスで動かす。判定は一覧の状態（`items`）で行う。セッションの状態は開始が非同期で走るまで `.stopped` のままなので使わない。補助のファクトリが無い場合は「The Secant helper process is not available.」を出す。
+- 権限: 補助は同じ実行ファイルなので、`com.apple.security.hypervisor` をそのまま持つ。entitlements の変更は無い。
+- 一覧の状態と窓: 補助の窓はアプリの `SecantDisplayRegistry` に登録し、`showDisplay` は補助へ `showDisplay` を送る。
+- 警告: 補助の準備が出す `warning` は、いまは画面に出さない（`HelperVMSession` が捨てる）。
+- テスト: 全件 1998 件が通る。新規は行プロトコル、`HelperVMSession`、`SecantHelperHost`、モデルの振り分けの各テスト。既存の「一度に 1 台」のテストは、振り分けの仕様に置き換えた。
+
+### 未確認（親が実機で確かめる）
+
+- 補助プロセスの窓が accessory の方針で前面に出るか、Dock に出ないか。
+- 2 台を同時に動かせるか（Hypervisor の 1 プロセス 1 VM）。補助の VM が実際に起動して Windows が見えるか。
+- アプリを終了したときに、補助が入力の EOF で電源ボタンを押し、60 秒後に止まるか。
+- 補助の準備が出す警告を、GUI にどう出すか（未対応）。
+- `signal(SIGPIPE, SIG_IGN)` を launcher の中で全体に設定している。アプリ全体への影響は確かめていない。
