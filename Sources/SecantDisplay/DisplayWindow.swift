@@ -424,7 +424,7 @@ final class DisplayView: NSView {
 /// The display window: a plain titled window holding one `DisplayView`. Closing
 /// it, or Cmd+Q, asks the VMM to stop through `onStop`.
 @MainActor
-final class DisplayWindowController: NSObject, NSWindowDelegate {
+public final class DisplayWindowController: NSObject, NSWindowDelegate {
     /// The window refers to its delegate weakly, so the controller is kept here.
     private static var current: DisplayWindowController?
 
@@ -432,7 +432,7 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
     private let view: DisplayView
     private let onStop: () -> Void
 
-    static func windowTitle(width: Int, height: Int) -> String {
+    public static func windowTitle(width: Int, height: Int) -> String {
         "Secant Engine — \(width)×\(height)"
     }
 
@@ -446,9 +446,10 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
     /// Opens the window. The guest frame size sets the initial content size,
     /// scaled down when it is more than 90% of the screen, and 1024 by 768 is
     /// used until the first frame arrives.
-    static func open(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
-                     keyboard: USBKeyboard?, tablet: USBTablet?,
-                     onStop: @escaping () -> Void) {
+    @discardableResult
+    public static func open(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
+                            keyboard: USBKeyboard?, tablet: USBTablet?,
+                            onStop: @escaping () -> Void) -> DisplayWindowController {
         let probe = BGRXFrame()
         _ = captureSource(probe)
         let width = probe.width > 0 ? probe.width : ControlCommand.defaultFrameWidth
@@ -495,6 +496,7 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
                 print("[ui] window frame 1 s after open \(window.frame)")
             }
         }
+        return controller
     }
 
     /// A minimal menu: Quit (Cmd+Q) asks the VMM to stop, and Close (Cmd+W)
@@ -526,12 +528,22 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
         window.performClose(nil)
     }
 
-    func windowWillClose(_ notification: Notification) {
+    /// Closes the window from the VMM's side. Input is released and the frame pump
+    /// stops first. `onStop` is not called: the caller is the one that stops.
+    public func close() {
+        view.releaseAllInput()
+        view.stop()
+        window.delegate = nil
+        window.close()
+        if Self.current === self { Self.current = nil }
+    }
+
+    public func windowWillClose(_ notification: Notification) {
         view.stop()
         onStop()
     }
 
-    func windowDidResignKey(_ notification: Notification) {
+    public func windowDidResignKey(_ notification: Notification) {
         view.releaseAllInput()
     }
 }
@@ -541,7 +553,7 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
 /// The window's capture queue reads while the VMM tears down on the orchestrator
 /// thread. `close()` waits for a capture in progress, and every later capture
 /// returns nil, so no read follows the unmapping of guest RAM.
-final class DisplayFrameGate: @unchecked Sendable {
+public final class DisplayFrameGate: @unchecked Sendable {
     private let lock = NSLock()
     private var isClosed = false
     private let ramFB: RamFB?
@@ -553,7 +565,7 @@ final class DisplayFrameGate: @unchecked Sendable {
     /// `isPaused` is true while a warm reset puts the frame buffer back.
     /// The virtio-gpu scanout is shown first once the guest has transferred pixels
     /// to it, then the boot framebuffer when one is configured, then ramfb.
-    init(ramFB: RamFB?, gpu: VirtioGPU? = nil, bootFramebuffer: BootFramebuffer? = nil,
+    public init(ramFB: RamFB?, gpu: VirtioGPU? = nil, bootFramebuffer: BootFramebuffer? = nil,
          isPaused: @escaping @Sendable () -> Bool) {
         self.ramFB = ramFB
         self.gpu = gpu
@@ -563,7 +575,7 @@ final class DisplayFrameGate: @unchecked Sendable {
 
     /// Copies the frame on screen into `frame` and returns the changed rows, or nil
     /// when no row changed or no frame is available.
-    func capture(into frame: BGRXFrame) -> ClosedRange<Int>? {
+    public func capture(into frame: BGRXFrame) -> ClosedRange<Int>? {
         lock.lock()
         defer { lock.unlock() }
         guard !isClosed, !isPaused() else { return nil }
@@ -592,22 +604,9 @@ final class DisplayFrameGate: @unchecked Sendable {
         return .none
     }
 
-    func close() {
+    public func close() {
         lock.lock()
         isClosed = true
         lock.unlock()
     }
-}
-
-/// Runs the application event loop on the calling thread, which must be the
-/// main thread. `startVMM` runs first, on this thread, and is expected to start
-/// the VMM on a secondary thread: the loop does not return while the VMM runs,
-/// and the VMM ends the process itself.
-@MainActor
-func runDisplayApplication(startVMM: () -> Void) {
-    let application = NSApplication.shared
-    application.setActivationPolicy(.regular)
-    startVMM()
-    application.activate()
-    application.run()
 }

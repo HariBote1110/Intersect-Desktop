@@ -37,6 +37,7 @@ import Darwin
 import Foundation
 import Hypervisor
 import SecantCore
+import SecantDisplay
 import SecantMachine
 import SecantNAT
 

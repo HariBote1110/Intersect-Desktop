@@ -16,22 +16,27 @@ import SecantCore
 ///
 /// All pasteboard access happens on one serial queue, and the device callbacks
 /// only hand data over to it.
-final class ClipboardBridge: @unchecked Sendable {
+///
+/// Ownership: the caller keeps the bridge alive, and `stop()` ends it. The timer and
+/// the console callback hold the bridge weakly, so dropping the last reference
+/// releases it even without `stop()`.
+public final class ClipboardBridge: @unchecked Sendable {
     /// Environment variable naming a private pasteboard.
-    static let pasteboardVariable = "VMM_CLIPBOARD_PASTEBOARD"
+    public static let pasteboardVariable = "VMM_CLIPBOARD_PASTEBOARD"
     static let pollInterval: DispatchTimeInterval = .milliseconds(500)
 
     private let console: VirtioConsole
     private let pasteboard: NSPasteboard
     private let queue = DispatchQueue(label: "org.secant.vmm.clipboard")
     private var timer: DispatchSourceTimer?
+    private var isStopped = false
     private var decoder = ClipboardFrame.Decoder()
     private var lastChangeCount: Int
     private var sentToGuest = 0
     private var receivedFromGuest = 0
 
     /// Starts the bridge. Changes made before this call are not sent.
-    init(console: VirtioConsole, environment: [String: String] = ProcessInfo.processInfo.environment) {
+    public init(console: VirtioConsole, environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.console = console
         if let name = environment[Self.pasteboardVariable], !name.isEmpty {
             pasteboard = NSPasteboard(name: NSPasteboard.Name(name))
@@ -41,19 +46,35 @@ final class ClipboardBridge: @unchecked Sendable {
         }
         lastChangeCount = pasteboard.changeCount
 
-        console.onReceive = { [self] data in
-            queue.async { self.receive(data) }
+        console.onReceive = { [weak self] data in
+            self?.queue.async { [weak self] in self?.receive(data) }
         }
 
         let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(deadline: .now() + Self.pollInterval, repeating: Self.pollInterval)
-        source.setEventHandler { [self] in poll() }
+        source.setEventHandler { [weak self] in self?.poll() }
         source.resume()
         timer = source
     }
 
+    deinit {
+        timer?.cancel()
+    }
+
+    /// Ends the bridge: no further pasteboard reads, console writes or prints.
+    /// Idempotent. Must not be called on the bridge's own queue.
+    public func stop() {
+        queue.sync {
+            guard !isStopped else { return }
+            isStopped = true
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
     /// A change of the pasteboard that is not the bridge's own write goes to the guest.
     private func poll() {
+        guard !isStopped else { return }
         let count = pasteboard.changeCount
         guard count != lastChangeCount else { return }
         lastChangeCount = count
@@ -70,6 +91,7 @@ final class ClipboardBridge: @unchecked Sendable {
     /// Writes the texts of a guest message to the pasteboard. The resulting change
     /// count is remembered so that `poll` does not send them back.
     private func receive(_ data: Data) {
+        guard !isStopped else { return }
         for text in decoder.append(data) {
             pasteboard.clearContents()
             pasteboard.setString(text, forType: .string)
