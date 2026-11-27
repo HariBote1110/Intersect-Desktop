@@ -53,7 +53,14 @@ private let tabletReportDescriptor: [UInt8] = [
     0x75, 0x08,
     0x95, 0x01,
     0x81, 0x06,
-    0x95, 0x02,
+    0x05, 0x0C,
+    0x0A, 0x38, 0x02,
+    0x15, 0x81,
+    0x25, 0x7F,
+    0x75, 0x08,
+    0x95, 0x01,
+    0x81, 0x06,
+    0x95, 0x01,
     0x75, 0x08,
     0x81, 0x03,
     0xC0,
@@ -61,7 +68,7 @@ private let tabletReportDescriptor: [UInt8] = [
 ]
 
 /// Builds the expected 8-byte report for the tablet's layout.
-private func tabletReport(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8) -> [UInt8] {
+private func tabletReport(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8, pan: Int8 = 0) -> [UInt8] {
     [
         buttons & 0x07,
         UInt8(truncatingIfNeeded: x),
@@ -69,7 +76,7 @@ private func tabletReport(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8) -> 
         UInt8(truncatingIfNeeded: y),
         UInt8(truncatingIfNeeded: y >> 8),
         UInt8(bitPattern: wheel),
-        0x00,
+        UInt8(bitPattern: pan),
         0x00
     ]
 }
@@ -222,10 +229,10 @@ struct USBTabletTests {
         #expect(Array(descriptor[(buttonInput + 6)..<(buttonInput + 8)]) == [0x81, 0x01])
     }
 
-    @Test("Report descriptor is 71 bytes as declared in the HID descriptor")
+    @Test("Report descriptor is 86 bytes as declared in the HID descriptor")
     func reportDescriptorBytes() {
         let tablet = USBTablet()
-        #expect(tabletReportDescriptor.count == 0x47)
+        #expect(tabletReportDescriptor.count == 0x56)
 
         let response = tablet.controlTransfer(
             setup: tabletGetDescriptor(0x2200, requestType: 0x81),
@@ -435,6 +442,37 @@ struct USBTabletTests {
             tablet.endpointIn(address: 0x81)
                 == .data([0x05, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00])
         )
+    }
+
+    @Test("AC Pan is byte 6 with a signed range, and byte 7 stays padding")
+    func panByte() {
+        let tablet = USBTablet()
+        tablet.pointerMove(x: 1, y: 2, buttons: 0, wheel: 0, pan: -3)
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 0, pan: -3)))
+        tablet.pointerMove(x: 1, y: 2, buttons: 0, wheel: 0, pan: 200)
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 0, pan: 127)))
+    }
+
+    @Test("A scroll detent is a wheel report then a neutral report, and repeats are not dropped")
+    func scrollDetentPairs() {
+        let tablet = USBTablet()
+        tablet.scrollDetent(x: 10, y: 20, buttons: 0, wheel: 1, pan: 0)
+        tablet.scrollDetent(x: 10, y: 20, buttons: 0, wheel: 1, pan: 0)
+        tablet.scrollDetent(x: 10, y: 20, buttons: 0, wheel: 0, pan: 1)
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 1)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 1)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 0, pan: 1)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 0, pan: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("A zero scroll detent queues nothing")
+    func zeroScrollDetent() {
+        let tablet = USBTablet()
+        tablet.scrollDetent(x: 1, y: 1, buttons: 0, wheel: 0, pan: 0)
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
     }
 
     @Test("Pure motion coalesces into the newest undelivered report")
