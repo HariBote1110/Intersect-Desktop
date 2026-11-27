@@ -227,10 +227,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     public var deviceID: UInt16 { UInt16(0x1040 &+ Int(backend.deviceType)) }
     public var revisionID: UInt8 { 1 }
     /// Base class 0x01 (mass storage), subclass 0x80, programming interface 0x00.
-    /// With a boot framebuffer the function is a VGA-compatible controller
-    /// (base 0x03, subclass 0x00), so firmware and Windows treat it as the display
-    /// that owns the boot screen. Otherwise the backend's class applies.
-    public var classCode: UInt32 { bootFramebuffer == nil ? backend.pciClassCode : 0x03_00_00 }
+    public var classCode: UInt32 { backend.pciClassCode }
     public var subsystemVendorID: UInt16 { 0x1AF4 }
     public var subsystemID: UInt16 { backend.pciSubsystemID }
     public var interruptPin: UInt8 { 1 }
