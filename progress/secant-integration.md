@@ -96,3 +96,15 @@
 ### S7 の実機確認（2026-11-28）
 
 - `secant-restart-check --kernel alpine-3.24.4-netboot/Image --initrd initramfs-virt --seconds 8` を実機で実行した。同じプロセスで 2 回とも Linux 6.18.60 が `/init` まで起動し、8.00 s で止まった（`round 1: exit=0`、`round 2: exit=0`、終了コード 0）。`hv_vm_destroy` の後に `hv_vm_create` し直せることを確かめた。
+
+## S8 の実施メモ
+
+- API（`Sources/SecantMachine/SecantLog.swift`）: `SecantLogStream`（`.standardOutput` と `.standardError`）と `SecantLogSink`（`write` のクロージャ）。`SecantLogSink.standard` は既定の出力先で、`.discard` は何も書かない。`SecantMachine.logSink` は既定で `.standard`。`build` より前に設定する。
+- `.standard` の標準出力は `print` と同じ stdio の stream へ `fwrite` で書く（flush はしない）。標準エラーは従来どおり `FileHandle.standardError.write`。そのため CLI の出力は、バイト単位でも両方の順序でも変わらない。
+- 機械の中の入口: `log`（改行を付ける、`print` と同じ）と `logError`（テキストをそのまま書く）。`SecantMachine` の外の型（`ScreenshotRequest`、`VariableStore`、`VarsFlashMapping`、`openVariableStore`）は、機械が渡す sink を受け取る。大域の可変状態は作らない。
+- 逃げるクロージャ（`PL011` や `CFIFlash` の `onWarning` など）の中の呼び出しは `self.` を明示する。
+- 確認: S7 のバイナリと次の 7 通りを比べた（stdout・stderr・終了コードを別々に）。`--help`、引数なし、`--kernel a --firmware b`、存在しない firmware と vars、`Package.swift` を kernel とする場合、`Package.swift` を firmware とし vars にディレクトリを渡す場合、ヘッダ付きの kernel で initrd がない場合。すべて一致した。後の 2 つは `hv_vm_create` まで進むものがあるが、ゲストは起動していない。
+- 残った出力（ライブラリの外）: SecantCore に 5 箇所（`VirtioFS.swift` 2、`USBTablet.swift` 3）。SecantNAT は 0。SecantCore の分は S9 以降で sink に通す。
+- 残った環境変数の読み取り（副作用ではないので残す）: `SecantMachineBuild.swift` の 2 箇所（`VMM_FLASH_DIRECT_MAP`、`VMM_TRACE_XHCI`）。
+- 注意: `.discard` にしても、`build` の失敗の値と `runFailure` は記録される。消えるのは出力だけ。
+- 注意: sink への書き込みは vCPU のスレッドからも呼ばれる。`.standard` は stdio の lock で守られている（`print` と同じ）。ホストが自分の sink を使うときは、スレッドで安全にすること。
