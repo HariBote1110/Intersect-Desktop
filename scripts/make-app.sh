@@ -1,12 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-# Build the release executable as IntersectApp, then package it as Intersect.app.
+# Build the release executable as IntersectApp, then package it as Intersect Desktop.app.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root_dir="$(cd "${script_dir}/.." && pwd)"
 build_dir="${root_dir}/build"
-app_dir="${build_dir}/Intersect.app"
+app_dir="${build_dir}/Intersect Desktop.app"
 contents_dir="${app_dir}/Contents"
 macos_dir="${contents_dir}/MacOS"
 resources_dir="${contents_dir}/Resources"
