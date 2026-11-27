@@ -60,3 +60,35 @@
 - `ClipboardBridge` は CLI に残した。`build` は `clipboardConsole`（virtio-console の back end）を公開し、CLI が `build` の後で bridge を作る。スレッドの起動より前。
 - `validate()` は 2 回呼ぶ。CLI は、従来どおり終了コードと出力を変えないよう、`boot` の先頭で `exitWithConfigurationError` 付きで呼ぶ。`build` も `throws` の形で呼ぶ（ライブラリの呼び出し元が検査を忘れないため）。
 - 残った注意: bridge が作られるのは `build` が戻った後になる。`VMM_CLIPBOARD_PASTEBOARD` を設定したときだけ出る `[clip] using the private pasteboard` の行が、`[v4f] virtio-fs` の行より後に出る。それ以外の出力は変わらない。
+
+## S7 の実施メモ
+
+- API（`Sources/SecantMachine/SecantMachineLifecycle.swift`）: `start()` は vCPU のスレッドと、実行を受け持つスレッドを起動してすぐ戻る。`stop()` は何度呼んでもよく、どのスレッドからでもよく、待たない。`waitUntilStopped()` は後始末が終わるまで待ち、終了コードを返す（何度呼んでも同じ値）。`isRunning` と `runFailure` も公開。`build` → `start` は一度きり。停止した機械は作り直さず、新しい `SecantMachine` を作る。
+- 状態: `idle` → `build` 成功で `built` → `start` で `running` → 後始末の終わりで `stopped`。`build` 前の `start` は throw。`stop` が `built` の段階で来たら、その場で `releaseResources` を行う。`idle` や `built` で `waitUntilStopped` を呼ぶと 0 がすぐ返る。
+- ホストとの差し込み口（すべて `public var`、`start` より前に設定）: `stopRequestedByHost`、`takeScreenshotRequest`、`takeStateDumpRequest`、`onStopBegun`（端末の復元を行う。旧 `restoreHostTerminal` の代わり）、`onVCPUsStopped`（表示のゲートを閉じる）。`startThread` は CLI と共有するため `public`。
+- 後始末の順序: ①`requestExit` と vCPU の kick → ② `onStopBegun` → ③ vCPU スレッドの join → ④ `clearVCpuIDs` → ⑤ `onVCPUsStopped` → ⑥ 最後のスクリーンショット → ⑦ `releaseResources`（nvme と cdrom の fd、USB ネットワーク、`hv_vm_destroy`、RAM と firmware の munmap、disk の fd、vars の fsync と close）→ ⑧ 要約の表示 → ⑨ 終了コードの公開。
+- `build` が途中で失敗した場合も `releaseResources` を行う。`hv_vm_create` に成功していれば `hv_vm_destroy` まで行うので、同じプロセスで次の機械を作れる。
+- スレッドの失敗（`exitOnThreadError` の置き換え）: 最初の 1 件だけを記録して `ERROR: …` を出し、終了コード 1 で停止する。後始末は通常どおり行う。
+- CLI（`Sources/secant/main.swift`）: 検査 → build → ClipboardBridge → 端末の raw 化とシグナル → `start()` → stdin と FIFO のスレッドを起動 → 窓 → `waitUntilStopped()` → stdin と FIFO のスレッドを join → 端末の復元 → 信号があれば 128+信号、なければ終了コード。
+
+### 出力の順序の変更（S6 までとの違い）
+
+1. 窓の `[ui] --window: display window open` の行は、vCPU のスレッドが動き出した後に出る（以前は起動の前）。
+2. スレッドの失敗のとき、以前は `ERROR` を出してすぐ終了していた（要約・最後のスクリーンショット・`hv_vm_destroy` はなし）。今は後始末が続き、`[v2] stopped after …` を含む要約が `ERROR` の後に出る。終了コードは 1 のまま。
+3. スレッドの失敗と信号が重なったとき、以前は 1 で終了していた。今は信号を優先し、128+信号で終了する。
+4. stdin と FIFO のスレッドは、要約を出した後で join される（以前は最後のスクリーンショットの前）。どちらも 100 ms 以内に抜けるので、出力は変わらない想定。
+5. 端末の復元は、停止が始まった位置（vCPU の kick の直後、join の前）のまま。
+
+### 残った注意
+
+- `stop()` と vCPU スレッドの `hv_vcpu_destroy` が重なると、解放済みの vCPU ID に `hv_vcpus_exit` が当たることがある。HVF はエラーを返すだけで、結果は無視している。
+- `stop()` と `build()` を同時に呼ばない（呼び出し側の責任）。
+- ClipboardBridge は CLI が持ったままなので、機械の停止では解放されない（S9 で直す）。
+- 同じプロセスでの 2 台目は、実機で確かめる必要がある（下記）。テストは Hypervisor を使わない部分だけ。
+
+### 実機での確認
+
+- 作ったもの: `.build/release/secant-restart-check`（`scripts/build-secant.sh` と同じ手順で署名）。
+- 実行: VM が他にないときだけ、次を手で実行する。
+  `.build/release/secant-restart-check --kernel <Image> --initrd <initramfs> [--seconds N]`
+  512 MiB・vCPU 1 の Linux を、各回 N 秒（既定 5 秒）動かして止め、`round 1: exit=…` と `round 2: exit=…` を出す。両方が起動・停止できたときだけ 0 で終わる。
