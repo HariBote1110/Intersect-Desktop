@@ -347,6 +347,23 @@ struct VirtioGPUTests {
         #expect(bytesOf(frame, count: 32) == Array(first[0..<16]) + second)
     }
 
+    @Test("A transfer that fails part way leaves the host copy of the resource untouched")
+    func failedTransferLeavesPixelsAlone() {
+        let harness = GPUHarness()
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        // Only the first row is backed, so the second row of the transfer cannot be read.
+        _ = harness.sendControl(attachBacking(1, entries: [(harness.ram.address(0x8000), 16)]))
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
+        let frame = BGRXFrame()
+        #expect(harness.gpu.captureScanout(into: frame) == 0...1)
+
+        harness.ram.write([UInt8](repeating: 0x7A, count: 16), at: 0x8000)
+        let response = harness.sendControl(transferToHost(1, rect(0, 0, 4, 2), offset: 0))
+
+        #expect(u32(response, 0) == Response.errorUnspecified)
+        #expect(harness.gpu.captureScanout(into: frame) == nil)
+    }
+
     // MARK: - Error replies
 
     @Test("SET_SCANOUT on an unknown resource is answered with an invalid resource id")
