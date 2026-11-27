@@ -14,6 +14,7 @@ let package = Package(
         .library(name: "SecantCore", targets: ["SecantCore"]),
         .library(name: "SecantNAT", targets: ["SecantNAT"]),
         .library(name: "SecantMachine", targets: ["SecantMachine"]),
+        .library(name: "SecantDisplay", targets: ["SecantDisplay"]),
         .executable(name: "intersect", targets: ["intersect"]),
         .executable(name: "IntersectApp", targets: ["IntersectApp"]),
         .executable(name: "secant", targets: ["secant"]),
@@ -39,9 +40,14 @@ let package = Package(
             dependencies: ["SecantCore", "SecantNAT"],
             linkerSettings: [.linkedFramework("Hypervisor")]
         ),
+        // Display window and clipboard bridge (S9). Used by the CLI and, later, by the app's main thread.
+        .target(
+            name: "SecantDisplay",
+            dependencies: ["SecantCore", "SecantMachine"]
+        ),
         .executableTarget(
             name: "secant",
-            dependencies: ["SecantCore", "SecantNAT", "SecantMachine"],
+            dependencies: ["SecantCore", "SecantNAT", "SecantMachine", "SecantDisplay"],
             linkerSettings: [.linkedFramework("Hypervisor")]
         ),
         // Builds, starts and stops two machines in one process (S7). Run by hand only.
@@ -68,6 +74,7 @@ let package = Package(
         ),
         .testTarget(name: "SecantCoreTests", dependencies: ["SecantCore"]),
         .testTarget(name: "SecantNATTests", dependencies: ["SecantNAT"]),
-        .testTarget(name: "SecantMachineTests", dependencies: ["SecantMachine"])
+        .testTarget(name: "SecantMachineTests", dependencies: ["SecantMachine"]),
+        .testTarget(name: "SecantDisplayTests", dependencies: ["SecantDisplay", "SecantCore"])
     ]
 )
