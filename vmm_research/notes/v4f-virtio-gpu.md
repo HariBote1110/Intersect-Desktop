@@ -35,9 +35,33 @@ ramfb の 1024×768 の上限を越えるため、virtio-gpu（2D）を作り、
 
 ## 結論
 - VMM 側の欠陥は、測った範囲では見つからない。
-- Red Hat の課題管理に、Windows 11 などで VirtIO GPU DOD ドライバーを使うと画面が固まるという報告がある（RHEL-114593 ほか）。ドライバー側の既知の問題である可能性が高い（未確認）。
+- （訂正 2026-11-27）RHEL-114593 は画面が固まる報告ではなく、win11 aarch64 で解像度を変えられないという報告だった。同じ症状の公開報告は見つかっていない。原因は下の「2026-11-27 追記」を参照。
 - 当面、Windows は ramfb（1024×768）で使う。`--virtio-gpu` は残すが、既定では付けない。
 
 ## 次の一手 / 未検証
 - 新しい virtio-win（0.1.302 より後）が出たら試す。
 - ramfb で 1024×768 を越えるには、QemuRamfbDxe のモードの一覧を増やした edk2 を作る必要がある（ArmVirtQemu の自前ビルド）。
+
+## 2026-11-27 追記: 原因は Windows が画面を 2 枚にしていたこと（仮説を支持）
+
+### 仮説
+viogpudo を入れても、Windows は起動時の画面（ramfb、GOP の framebuffer）に標準の表示ドライバー（BasicDisplay）を動かしたままにする。その結果、画面が 2 枚になる。デスクトップの主画面は BasicDisplay の側で、virtio-gpu は拡張された 2 枚目になる。Secant の窓と `--screenshot` は、virtio-gpu に内容が届くとそちらを映すので、ほとんど変化のない 2 枚目を見ていた。
+
+### 手順（Haiku が実施。scratchpad の h19-results/gp1-*, gp2-*）
+- h19-s-prep の複製、`--virtio-gpu`、virtio-win 0.1.302 の viogpudo（oem2.inf、PCI\VEN_1AF4&DEV_1050）。
+- 画面の一覧は `[System.Windows.Forms.Screen]::AllScreens`。更新の有無は、1.5 s ごとの SIGUSR1 の画面保存（virtio-gpu の走査出力。main.swift:1313）を shasum で比べた。ゲストの中では、1 s ごとに 1 行を出す `cmd /k` を表示しておく。
+- BasicDisplay は PnP の Display ノードではなくサービスとして動いている（`pnputil /enum-devices /class Display` は virtio の 1 件のみ）。`sc stop` はできない（1052）ので、`sc config BasicDisplay start= disabled` のあと再起動した。
+
+### 結果（gp2、どちらも再起動の後、同じ操作）
+| 条件 | 画面 | 40 枚中、前と変わった数（/39） | 最後の画面 |
+|---|---|---|---|
+| BasicDisplay あり | 2 枚（DISPLAY1 主画面 0,0、DISPLAY2 1024,0、各 1024×768） | 23 | cmd の窓は黒い箱で、文字が出ていない |
+| BasicDisplay を無効 | 1 枚（DISPLAY1 主画面） | 39 | cmd の窓に「tick 57」まで出ている |
+
+- 各条件 1 回ずつ。画面の数の違いは BasicDisplay を止めたことの結果であり、別の変数ではない。
+- 結論: **仮説は支持**。VMM 側の欠陥ではない。BasicDisplay が 2 枚目の画面を作らなければ、virtio-gpu には普通に present が届く。
+
+### 次の一手
+- 正攻法: UTM（utmapp/UTM#6332）は、起動時の framebuffer を virtio-gpu の PCI BAR の中に置いて同様の問題を直した。framebuffer が virtio-gpu の BAR の中にあれば、Windows はそれを virtio-gpu と同じ装置の起動画面とみなす。そのため viogpudo が読み込まれると BasicDisplay から引き継ぐと考えられる（推測。Windows の POST device の引き継ぎの仕組みによる）。Secant では、自前の edk2 の ramfb ドライバーと VMM の両方を変える必要がある。
+- 簡易策: ゲストで BasicDisplay を無効にする。ただし、viogpudo が動かないときに画面が出なくなるおそれがある。
+- 未計測: virtio-gpu の経路の更新の速さ（fps）。今回は 1.5 s 間隔の有無しか見ていない。
