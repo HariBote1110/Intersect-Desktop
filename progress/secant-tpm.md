@@ -1,0 +1,41 @@
+# Secant の仮想 TPM 2.0
+
+## 目的
+
+Windows 11 のインストールを LabConfig の回避なしで通す（Parallels と同じ手軽さ）。あわせて BitLocker・Windows Hello が TPM を使えるようにする。
+
+## 決定（2026-11-28）
+
+- **TPM の中身は、公式の参照実装 ms-tpm-20-ref をソースごと同梱してビルドする**（ユーザー決定）。Swift での全自作と libtpms は採らない。
+  - 版: タグ `v1.83r1`（commit ee21db0a、TPM 2.0 Library 1.83）。ライセンスは BSD（2 条項）で、本体の GPL-3.0 と両立する。
+  - 暗号は OpenSSL を使う。要件は 3.0.10 以上で、edk2 に入っている OpenSSL 3.5.7（Apache-2.0）で足りる。
+  - 公式のビルド手順は macOS に対応していない。必要なソースは自前の手順でまとめる。
+- **接続方式は CRB**。TIS（FIFO）は使わない。
+  - 理由 1: Microsoft の TPM2 ACPI プロファイルで、TIS（Start Method 6）は「非準拠」扱い。
+  - 理由 2: Windows ARM64 は TIS で TPM を初期化できないという報告がある（QEMU issue 830）。QEMU も Windows ARM 向けに CRB の sysbus 装置を足した。
+  - 理由 3: Microsoft 自身の ARM 仮想機（Project Mu）も CRB を使う。
+  - CRB は一つのバッファで送受信するので、FIFO より作りやすい。
+- **ファームウェアの検出の仕組み**（edk2-stable202608 で確認）
+  - DTB に compatible `"tcg,tpm-tis-mmio"` のノードがあると、PlatformPeiLib が PcdTpmBaseAddress を設定する（PlatformPeiLib.c:224）。名前は TIS でも、ここは見つけるための目印にすぎない。
+  - 接続方式は、Tpm2GetPtpInterface が INTERFACE_ID レジスタを読んで自動で決める（Tpm2Ptp.c:411）。CRB と答えれば CRB として使う。
+  - ビルドは `-D TPM2_ENABLE=TRUE` にする。Tcg2Pei・Tcg2Dxe・Tcg2Config・QEMU 版の PPI ライブラリが入る。
+  - **ACPI の TPM2 表と DSDT の装置（`_HID MSFT0101`）は Secant が作る。** ArmVirt のビルドには Tcg2Acpi が入っておらず、ファームウェアは何も足さない。
+  - PPI（fw_cfg の `etc/tpm/config`）は、無くても起動は続く。PPI の操作が失敗するだけ。Windows は `_DSM` のエラーを記録するので、後の段階で最小の `_DSM` を用意する。
+- **番地**: 0x0C00_0000 から 0x5000 バイト（未割り当て）。redistributor の上限検査（0x0C00_0000）を足す。
+
+## 段階
+
+| 段階 | 内容 | 終わりの条件 |
+| :--- | :--- | :--- |
+| T1 | ms-tpm-20-ref を取得し、macOS でライブラリとして作る方法を決める。暗号の分担（OpenSSL を全部使うか、ハッシュなどは CommonCrypto を使うか）、プラットフォーム側の関数（NV・時計・乱数・locality・取り消し）、入口（`_TPM_Init`、`TPM_Manufacture`、`ExecuteCommand`）を洗い出す | 研究ノートに手順を書き、ホスト上で `TPM2_Startup` と `TPM2_GetRandom` が通る |
+| T2 | Swift から呼べる TPM エンジン（SecantTPM）を作る。製造、起動、命令の実行、NV 状態の保存と読み込み（バンドルの `secant/tpm-state.bin`） | 単体テストで Startup・GetCapability・PCR_Extend・CreatePrimary が通り、保存後に読み直しても状態が残る |
+| T3 | CRB の MMIO 装置、DTB のノード、ACPI の TPM2 表と DSDT の `TPM0`（MSFT0101）を作る | ファームウェアが TPM を見つけ、計測付きの起動が終わる（Tcg2Dxe のログで確認） |
+| T4 | ファームウェアを `TPM2_ENABLE=TRUE` で作り直す。最小の PPI（`_DSM`）を用意する | Windows の tpm.msc で「TPM は使用する準備ができています」と出る |
+| T5 | Windows 11 のインストールを ISO から回避なしで通す | 「この PC では Windows 11 を実行できません」が出ない |
+| T6 | アプリへの組み込み。TPM の状態を VM と一緒に扱う（スナップショット・複製・削除） | 複製した VM の TPM の扱いを決め、テストで確認する |
+
+## 注意
+
+- TPM の状態を失うと、BitLocker やデバイスの暗号化が回復キーを求める。保存は確実に（書き込みは一時ファイルに書いてから入れ替える）。
+- 0 を返す未割り当ての番地にしておくと、ファームウェアが「TPM あり」と誤判定するおそれがある。装置を置かないときは DTB のノードも出さない。
+- QEMU のソースは仕組みの理解のために読んでよいが、写さない（GPLv2 のファイルがある）。

@@ -1,5 +1,6 @@
 # progress 索引
 
+- [secant-tpm.md](secant-tpm.md) — Secant の仮想 TPM 2.0（ms-tpm-20-ref v1.83r1 を同梱、CRB 方式、ACPI の TPM2 表は Secant が作る。段階 T1〜T6）
 - [app-localisation.md](app-localisation.md) — アプリの日本語化（Packaging/*.lproj の Localizable.strings、make-app.sh でのコピー、鍵の追加の仕方、英語のまま残した文字列）
 - [secant-integration.md](secant-integration.md) — Secant Engine の本体への統合（ライブラリ化して 1 台目はアプリ内、2 台目から補助プロセス。段階 S0〜S9・I1〜I4）
 - [gui-app.md](gui-app.md) — GUI アプリ G1（VM の一覧・作成・削除・起動・停止・スナップショット、qemu だけ起動可）。SwiftPM の 3 target（IntersectRuntime / IntersectAppModel / IntersectApp）と固定のインターフェース、Swift 6 の並行性の規則、--render-previews での見た目の確認、並列の分け方
