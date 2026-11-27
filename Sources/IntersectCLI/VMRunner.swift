@@ -5,6 +5,8 @@ import Dispatch
 import Foundation
 import IntersectCore
 import IntersectQEMU
+import IntersectRuntime
+import IntersectSecant
 
 /// One running VM, as `intersect start` needs it.
 public protocol VMRunner: AnyObject {
@@ -20,7 +22,7 @@ public protocol VMRunner: AnyObject {
 /// replace it with fakes and never start QEMU.
 public struct VMRunnerFactory: @unchecked Sendable {
     /// Builds the runner for a prepared bundle and its launch plan.
-    public var makeRunner: (VMBundle, QEMULaunchPlan) -> VMRunner
+    public var makeRunner: (VMBundle, VMLaunchPlan) -> VMRunner
     /// Whether a tool or firmware file is installed; the default asks the file system.
     public var fileExists: (String) -> Bool
     /// Installs a handler for SIGINT and SIGTERM; it must be safe to call from
@@ -30,7 +32,7 @@ public struct VMRunnerFactory: @unchecked Sendable {
     public var userID: UInt32
 
     public init(
-        makeRunner: @escaping (VMBundle, QEMULaunchPlan) -> VMRunner,
+        makeRunner: @escaping (VMBundle, VMLaunchPlan) -> VMRunner,
         fileExists: @escaping (String) -> Bool,
         installSignalHandler: @escaping (@escaping () -> Void) -> Void,
         userID: UInt32
@@ -43,7 +45,14 @@ public struct VMRunnerFactory: @unchecked Sendable {
 
     /// The production set-up: real QEMU, the file system and the process's signals.
     public static let live = VMRunnerFactory(
-        makeRunner: { bundle, plan in QEMUProcessRunner(bundle: bundle, plan: plan) },
+        makeRunner: { bundle, plan in
+            switch plan {
+            case .qemu(let qemuPlan):
+                return QEMUProcessRunner(bundle: bundle, plan: qemuPlan)
+            case .secant(let secantPlan):
+                return SecantRunner(bundle: bundle, plan: secantPlan)
+            }
+        },
         fileExists: { FileManager.default.fileExists(atPath: $0) },
         installSignalHandler: { handler in SignalHandling.install(handler) },
         userID: getuid()
@@ -116,6 +125,74 @@ public final class QEMUProcessRunner: VMRunner {
         // never be announced again; `record` ignores anything but a final state.
         completion.record(controller.state)
         return completion.wait()
+    }
+}
+
+// MARK: - The Secant wrapper
+
+/// Adapts `SecantVMSession` to `VMRunner`. `waitUntilFinished()` waits until the machine has
+/// ended by itself (`.exited`) or was stopped (`.stopped`).
+public final class SecantRunner: VMRunner {
+
+    /// The first final state the session reported, waited on by `waitUntilFinished()`.
+    private final class Completion: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var finished: QEMURunState?
+
+        func record(_ state: VMSessionState) {
+            let final: QEMURunState
+            switch state {
+            case .exited(let status):
+                final = .exited(status)
+            case .stopped:
+                final = .stopped
+            case .failed:
+                final = .exited(1)
+            case .starting, .running, .paused, .stopping:
+                return
+            }
+            condition.lock()
+            if finished == nil {
+                finished = final
+            }
+            condition.broadcast()
+            condition.unlock()
+        }
+
+        func wait() -> QEMURunState {
+            condition.lock()
+            defer { condition.unlock() }
+            while finished == nil {
+                condition.wait()
+            }
+            return finished ?? .stopped
+        }
+    }
+
+    private let session: SecantVMSession
+    private let completion = Completion()
+
+    public init(bundle: VMBundle, plan: SecantLaunchPlan) {
+        session = SecantVMSession(bundle: bundle, plan: plan)
+    }
+
+    public func start() throws {
+        let completion = self.completion
+        try session.start { state in
+            completion.record(state)
+        }
+    }
+
+    public func requestPowerOff() throws {
+        try session.requestPowerOff()
+    }
+
+    public func stop() {
+        session.stop()
+    }
+
+    public func waitUntilFinished() -> QEMURunState {
+        completion.wait()
     }
 }
 

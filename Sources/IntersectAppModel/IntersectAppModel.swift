@@ -41,7 +41,13 @@ public struct VMSessionFactory: Sendable {
     public static func live(environment: VMLaunchEnvironment) -> VMSessionFactory {
         VMSessionFactory { request, store in
             let preparation = try VMLauncher.prepare(request, store: store, environment: environment)
-            return (QEMUVMSession(preparation: preparation), preparation.warnings)
+            switch preparation.plan {
+            case .qemu:
+                return (QEMUVMSession(preparation: preparation), preparation.warnings)
+            case .secant:
+                // The app's window for Secant VMs comes in stage I3.
+                throw VMLaunchError.unavailable("Secant VMs cannot be started from the app yet")
+            }
         }
     }
 }

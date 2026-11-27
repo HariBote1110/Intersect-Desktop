@@ -18,7 +18,7 @@ public struct CommandRunner {
       create <definition.json>      Create a VM from a definition file
       show <name>                   Print the stored definition of a VM
       delete <name> [--permanent]   Delete a VM (moved to the Trash by default)
-      start <name> [options]        Run a Windows VM on the QEMU backend until it ends
+      start <name> [options]        Run a Windows VM until it ends (QEMU or Secant backend)
       help                          Show this help
 
     Options:
@@ -31,6 +31,9 @@ public struct CommandRunner {
       --clipboard                   Share the clipboard with the guest
 
     Press Ctrl-C once to request a shutdown, twice to force the VM to stop.
+    Secant VMs (backend "intersect") have no shutdown request: Ctrl-C once only
+    explains that, and twice stops the VM. Their firmware comes from
+    INTERSECT_SECANT_FIRMWARE, or SECANT_EFI.fd beside the executable.
 
     """
 

@@ -25,16 +25,16 @@ struct VMLauncherPrepareTests {
             store: store,
             environment: environment
         )
-        defer { removeSocketDirectory(of: preparation.plan) }
+        defer { removeSocketDirectory(of: preparation.qemu) }
 
         #expect(preparation.bundle.definition.name == "win11")
-        #expect(preparation.plan.qemuExecutable == prefix.appendingPathComponent("bin/qemu-system-aarch64"))
-        #expect(preparation.plan.swtpmExecutable == prefix.appendingPathComponent("bin/swtpm"))
-        #expect(preparation.plan.qemuArguments.contains("virtio-gpu-pci"))
-        #expect(preparation.plan.qemuArguments.contains("qemu-vdagent,id=vdagent,clipboard=on"))
-        #expect(preparation.plan.qemuArguments.contains("-S") == false)
+        #expect(preparation.qemu.qemuExecutable == prefix.appendingPathComponent("bin/qemu-system-aarch64"))
+        #expect(preparation.qemu.swtpmExecutable == prefix.appendingPathComponent("bin/swtpm"))
+        #expect(preparation.qemu.qemuArguments.contains("virtio-gpu-pci"))
+        #expect(preparation.qemu.qemuArguments.contains("qemu-vdagent,id=vdagent,clipboard=on"))
+        #expect(preparation.qemu.qemuArguments.contains("-S") == false)
 
-        let socketDirectory = preparation.plan.qmpSocket.deletingLastPathComponent()
+        let socketDirectory = preparation.qemu.qmpSocket.deletingLastPathComponent()
         #expect(socketDirectory.deletingLastPathComponent().path == "/tmp/intersect-\(userID)")
         let uuidText = try String(
             contentsOf: bundle.url.appendingPathComponent("qemu/uuid"),
@@ -65,7 +65,7 @@ struct VMLauncherPrepareTests {
             store: VMStore(rootDirectory: root),
             environment: makeFakeEnvironment(prefix: prefix, userID: UInt32.random(in: 10_000...60_000))
         )
-        defer { removeSocketDirectory(of: preparation.plan) }
+        defer { removeSocketDirectory(of: preparation.qemu) }
 
         #expect(preparation.warnings == [
             "shared folders are not supported by the QEMU backend yet; "
@@ -305,7 +305,7 @@ struct QEMUVMSessionStateTests {
             )
         )
         let session = QEMUVMSession(preparation: preparation, controller: controller)
-        return Fixture(session: session, base: base, plan: preparation.plan)
+        return Fixture(session: session, base: base, plan: preparation.qemu)
     }
 
     @Test("a session starts stopped")

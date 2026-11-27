@@ -3,14 +3,22 @@
 import Foundation
 import IntersectCore
 import IntersectQEMU
+import IntersectSecant
+import SecantMachine
+
+/// The command lines or configuration a start will use, by backend.
+public enum VMLaunchPlan: Sendable, Equatable {
+    case qemu(QEMULaunchPlan)
+    case secant(SecantLaunchPlan)
+}
 
 /// The result of preparing a start, shared by `intersect start` and the app.
 public struct VMLaunchPreparation: Sendable {
     public let bundle: VMBundle
-    public let plan: QEMULaunchPlan
+    public let plan: VMLaunchPlan
     public let warnings: [String]
 
-    public init(bundle: VMBundle, plan: QEMULaunchPlan, warnings: [String]) {
+    public init(bundle: VMBundle, plan: VMLaunchPlan, warnings: [String]) {
         self.bundle = bundle
         self.plan = plan
         self.warnings = warnings
@@ -163,7 +171,7 @@ public enum VMLauncher {
         case .vz:
             throw VMLaunchError.unavailable("starting Linux guests is not implemented yet")
         case .intersect:
-            throw VMLaunchError.unavailable("the Intersect VMM backend is not available yet")
+            return try prepareSecant(bundle: bundle, request: request, environment: environment)
         }
 
         // 3. The host tools and the firmware.
@@ -188,10 +196,80 @@ public enum VMLauncher {
             tools: tools,
             options: launchOptions
         )
-        return VMLaunchPreparation(bundle: bundle, plan: plan, warnings: plan.warnings)
+        return VMLaunchPreparation(bundle: bundle, plan: .qemu(plan), warnings: plan.warnings)
+    }
+
+    /// The `intersect` backend: firmware, the bundle's `secant/` files and the Secant plan.
+    static func prepareSecant(
+        bundle: VMBundle,
+        request: VMLaunchRequest,
+        environment: VMLaunchEnvironment
+    ) throws -> VMLaunchPreparation {
+        let tools = try secantToolPaths(environment: environment)
+        do {
+            try SecantBundlePreparer.prepare(bundle: bundle, tools: tools)
+            let options = SecantLaunchOptions(
+                installMedia: request.installMedia,
+                graphics: secantGraphics(for: request.graphics),
+                clipboard: request.clipboard
+            )
+            let plan = try SecantLaunchPlanner.makePlan(bundle: bundle, options: options)
+            return VMLaunchPreparation(bundle: bundle, plan: .secant(plan), warnings: plan.warnings)
+        } catch let error as SecantBackendError {
+            throw secantLaunchError(error)
+        }
+    }
+
+    /// The display device the request asks for, in Secant's terms.
+    static func secantGraphics(for graphics: QEMUGraphics) -> SecantGraphics {
+        switch graphics {
+        case .ramfb:
+            return .ramfb
+        case .virtioGPU:
+            return .virtioGPU
+        }
+    }
+
+    /// Wording and category for a planner error: a wrong backend or guest is unavailable,
+    /// anything about the bundle or the configuration is a failure.
+    static func secantLaunchError(_ error: SecantBackendError) -> VMLaunchError {
+        switch error {
+        case .wrongBackend, .unsupportedGuest:
+            return .unavailable(error.description)
+        case .notPrepared, .invalidBundleItem, .noDisk, .tooManyDisks,
+             .tooManyInstallMedia, .tooManySharedFolders, .invalidConfiguration:
+            return .failed(error.description)
+        }
     }
 
     // MARK: - Tools
+
+    /// `INTERSECT_SECANT_FIRMWARE`, then the app's resources, then the folder of the running
+    /// executable: the first file that exists wins.
+    ///
+    /// - Throws: `VMLaunchError.unavailable` when none of them exists.
+    static func secantToolPaths(
+        environment: VMLaunchEnvironment,
+        resourceDirectory: URL? = Bundle.main.resourceURL,
+        executableDirectory: URL? = Bundle.main.executableURL?.deletingLastPathComponent()
+    ) throws -> SecantToolPaths {
+        var candidates: [URL] = []
+        if let value = environment.environment["INTERSECT_SECANT_FIRMWARE"], !value.isEmpty {
+            candidates.append(URL(fileURLWithPath: value))
+        }
+        if let resourceDirectory {
+            candidates.append(resourceDirectory.appendingPathComponent("SECANT_EFI.fd"))
+        }
+        if let executableDirectory {
+            candidates.append(executableDirectory.appendingPathComponent("SECANT_EFI.fd"))
+        }
+        guard let found = candidates.first(where: { environment.fileExists($0.path) }) else {
+            throw VMLaunchError.unavailable(
+                "the Secant firmware is missing; set INTERSECT_SECANT_FIRMWARE to SECANT_EFI.fd"
+            )
+        }
+        return SecantToolPaths(firmware: found)
+    }
 
     /// `INTERSECT_QEMU_PREFIX` when set, otherwise the Homebrew locations.
     ///
@@ -333,11 +411,15 @@ public final class QEMUVMSession: VMSession, @unchecked Sendable {
     private var stateChangeHandler: (@Sendable (VMSessionState) -> Void)?
     private var hasStarted = false
 
+    /// - Precondition: `preparation` was made for the QEMU backend.
     public convenience init(preparation: VMLaunchPreparation) {
+        guard case .qemu(let plan) = preparation.plan else {
+            preconditionFailure("QEMUVMSession needs a QEMU launch plan")
+        }
         self.init(
             preparation: preparation,
             controller: QEMUControllerAdapter(
-                QEMUProcessController(bundle: preparation.bundle, plan: preparation.plan)
+                QEMUProcessController(bundle: preparation.bundle, plan: plan)
             )
         )
     }

@@ -6,6 +6,14 @@ import IntersectCore
 import IntersectQEMU
 @testable import IntersectRuntime
 
+extension VMLaunchPreparation {
+    /// The QEMU plan of a QEMU preparation; a test that reaches it with a Secant plan is wrong.
+    var qemu: QEMULaunchPlan {
+        guard case .qemu(let plan) = plan else { preconditionFailure("not a QEMU plan") }
+        return plan
+    }
+}
+
 /// A fresh temporary directory, removed by the test when it is done.
 func makeTemporaryBase() throws -> URL {
     let base = FileManager.default.temporaryDirectory

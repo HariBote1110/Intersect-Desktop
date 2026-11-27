@@ -80,7 +80,9 @@ private func makeFactory(
         makeRunner: { bundle, plan in
             recorder.makeRunnerCount += 1
             recorder.bundle = bundle
-            recorder.plan = plan
+            if case .qemu(let qemuPlan) = plan {
+                recorder.plan = qemuPlan
+            }
             return recorder.runner
         },
         fileExists: fileExists,

@@ -1,0 +1,205 @@
+// A Secant VM run in this process: the session the CLI and, later, the app drive.
+// Mirrors QEMUVMSession's locking and notification order.
+
+import Foundation
+import IntersectCore
+import IntersectSecant
+import SecantMachine
+
+/// What `SecantVMSession` needs from a machine, so tests can supply a fake.
+protocol SecantMachineControllable: AnyObject, Sendable {
+    /// Sets up the machine. Its console output goes to `logSink` from now on.
+    func build(logSink: SecantLogSink) throws
+    func start() throws
+    func stop()
+    /// Blocks until the machine has torn down, and returns its exit code.
+    func waitUntilStopped() -> Int32
+}
+
+/// The real machine, adapted to `SecantMachineControllable`.
+final class SecantMachineAdapter: SecantMachineControllable, @unchecked Sendable {
+    private let machine: SecantMachine
+
+    init(configuration: SecantMachineConfiguration) {
+        machine = SecantMachine(configuration: configuration)
+    }
+
+    func build(logSink: SecantLogSink) throws {
+        machine.logSink = logSink
+        try machine.build(diagnostics: SecantDiagnostics())
+    }
+
+    func start() throws { try machine.start() }
+    func stop() { machine.stop() }
+    func waitUntilStopped() -> Int32 { machine.waitUntilStopped() }
+}
+
+/// Appends console output to one file. Writes come from several threads.
+private final class SecantLogFile: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: FileHandle?
+
+    /// Creates the file when it is missing and opens it for appending.
+    init(url: URL) throws {
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !fileManager.fileExists(atPath: url.path) {
+            guard fileManager.createFile(atPath: url.path, contents: nil) else {
+                throw VMLaunchError.failed("cannot create the log file \(url.path)")
+            }
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        _ = try handle.seekToEnd()
+        self.handle = handle
+    }
+
+    func write(_ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle?.write(contentsOf: Data(text.utf8))
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle?.close()
+        handle = nil
+    }
+}
+
+/// One Secant VM. Thread-safe; state notifications may arrive on any thread.
+public final class SecantVMSession: VMSession, @unchecked Sendable {
+
+    /// The text for a power-off request, which Secant cannot honour yet.
+    static let powerOffText = "Secant has no power button yet; shut Windows down from inside, or stop the VM"
+
+    private let bundle: VMBundle
+    private let machine: any SecantMachineControllable
+
+    /// Guards the fields below.
+    private let lock = NSLock()
+    /// Keeps the notifications in the order of the state writes.
+    private let notificationLock = NSRecursiveLock()
+
+    private var currentState: VMSessionState = .stopped
+    private var stateChangeHandler: (@Sendable (VMSessionState) -> Void)?
+    private var hasStarted = false
+    private var stopRequested = false
+    private var logFile: SecantLogFile?
+
+    public convenience init(bundle: VMBundle, plan: SecantLaunchPlan) {
+        self.init(bundle: bundle, machine: SecantMachineAdapter(configuration: plan.configuration))
+    }
+
+    init(bundle: VMBundle, machine: any SecantMachineControllable) {
+        self.bundle = bundle
+        self.machine = machine
+    }
+
+    public var name: String { bundle.definition.name }
+
+    public var state: VMSessionState {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentState
+    }
+
+    /// The path of the console log, `<bundle>/secant/secant.log`.
+    public var logURL: URL {
+        bundle.url.appendingPathComponent("secant/secant.log")
+    }
+
+    public func start(onStateChange: @escaping @Sendable (VMSessionState) -> Void) throws {
+        lock.lock()
+        guard !hasStarted else {
+            lock.unlock()
+            return
+        }
+        hasStarted = true
+        stateChangeHandler = onStateChange
+        lock.unlock()
+
+        setState(.starting)
+
+        do {
+            let log = try SecantLogFile(url: logURL)
+            lock.lock()
+            logFile = log
+            lock.unlock()
+            try machine.build(logSink: SecantLogSink { _, text in log.write(text) })
+            try machine.start()
+        } catch {
+            let message = describe(error)
+            setState(.failed(message))
+            throw VMLaunchError.failed(message)
+        }
+
+        setState(.running)
+        watchForExit()
+    }
+
+    /// Secant has no power button, so there is no graceful request. The caller can stop
+    /// the VM, or the guest can shut itself down.
+    public func requestPowerOff() throws {
+        throw VMLaunchError.unavailable(Self.powerOffText)
+    }
+
+    /// Stops the machine and waits for its teardown. Stopping a VM that never started is a no-op.
+    public func stop() {
+        lock.lock()
+        stopRequested = true
+        lock.unlock()
+
+        machine.stop()
+        _ = machine.waitUntilStopped()
+        setState(.stopped)
+    }
+
+    // MARK: - Exit
+
+    /// Waits on a background thread for the machine to end by itself.
+    private func watchForExit() {
+        let machine = self.machine
+        let thread = Thread { [weak self] in
+            let code = machine.waitUntilStopped()
+            self?.machineEnded(code)
+        }
+        thread.start()
+    }
+
+    /// Records the machine's own end. A stop requested by `stop()` keeps its `.stopped` state.
+    private func machineEnded(_ code: Int32) {
+        lock.lock()
+        let log = logFile
+        logFile = nil
+        let stopped = stopRequested
+        lock.unlock()
+
+        log?.close()
+        guard !stopped else { return }
+        setState(.exited(code))
+    }
+
+    // MARK: - State
+
+    /// The message for an error thrown while starting.
+    private func describe(_ error: Error) -> String {
+        (error as? CustomStringConvertible)?.description ?? error.localizedDescription
+    }
+
+    /// Replaces the state and notifies, in that order, under one lock, so the
+    /// notifications arrive in the order of the state writes.
+    private func setState(_ newState: VMSessionState) {
+        notificationLock.lock()
+        defer { notificationLock.unlock() }
+
+        lock.lock()
+        let changed = currentState != newState
+        currentState = newState
+        let handler = stateChangeHandler
+        lock.unlock()
+
+        guard changed, let handler else { return }
+        handler(newState)
+    }
+}

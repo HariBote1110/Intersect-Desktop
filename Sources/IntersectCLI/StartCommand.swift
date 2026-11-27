@@ -5,6 +5,7 @@ import Foundation
 import IntersectCore
 import IntersectQEMU
 import IntersectRuntime
+import IntersectSecant
 
 /// A failure with a fixed exit code, reported as `error: <message>`.
 public struct StartFailure: Error {
@@ -21,6 +22,10 @@ public enum StartCommand {
 
     /// Exit code for something this build cannot do yet, or a missing dependency.
     public static let unavailableExitCode: Int32 = 69
+
+    /// Said on the first Ctrl-C for a Secant VM, which has no power button yet.
+    static let secantCtrlCText =
+        "Secant has no power button yet; press Ctrl-C again to stop the VM (Windows is not shut down cleanly)\n"
 
     /// The command line after `start` and the VM name have been read.
     public struct Options {
@@ -83,6 +88,13 @@ public enum StartCommand {
         // 7. Start it. A `QEMUControllerError` is explained here because its text
         //    needs the VM's name and the bundle's paths; other errors keep the
         //    descriptions `CommandRunner` already has.
+        let isSecant: Bool
+        if case .secant = preparation.plan {
+            isSecant = true
+        } else {
+            isSecant = false
+        }
+
         let runner = factory.makeRunner(bundle, preparation.plan)
         do {
             try runner.start()
@@ -91,17 +103,22 @@ public enum StartCommand {
                 exitCode: 1,
                 message: VMLaunchMessages.describe(error, name: definition.name, bundle: bundle)
             )
+        } catch let error as VMLaunchError {
+            throw startFailure(for: error)
         }
         standardOutput("started \(definition.name)\n")
 
         // 8. Wait, turning the first SIGINT/SIGTERM into a graceful shutdown request
-        //    and the second into a forced stop.
+        //    and the second into a forced stop. Secant has no graceful request, so its
+        //    first Ctrl-C only explains that.
         let signals = SignalCounter()
         factory.installSignalHandler {
             switch signals.next() {
             case 1:
                 try? runner.requestPowerOff()
-                standardError("requesting shutdown; press Ctrl-C again to force\n")
+                standardError(isSecant
+                    ? secantCtrlCText
+                    : "requesting shutdown; press Ctrl-C again to force\n")
             default:
                 runner.stop()
             }
@@ -120,10 +137,13 @@ public enum StartCommand {
         case .stopped:
             return
         case .exited(let status):
+            let logPath = isSecant
+                ? bundle.url.appendingPathComponent("secant/secant.log").path
+                : bundle.url.appendingPathComponent("qemu/qemu.log").path
+            let backend = isSecant ? "Secant" : "QEMU"
             throw StartFailure(
                 exitCode: 1,
-                message: "QEMU exited with status \(status); see "
-                    + bundle.url.appendingPathComponent("qemu/qemu.log").path
+                message: "\(backend) exited with status \(status); see \(logPath)"
             )
         case .paused, .running:
             // Not a final state; treat it as a clean stop rather than a crash.
