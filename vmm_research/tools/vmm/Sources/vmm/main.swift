@@ -1297,6 +1297,7 @@ private final class ScreenshotRequest: @unchecked Sendable {
     private var bootFramebufferValue: BootFramebuffer?
     private var pathValue: URL?
     private var writtenCount = 0
+    private let sourceLog = FrameSourceLog()
 
     func configure(ramfb: RamFB?, path: String?) {
         lock.lock()
@@ -1333,12 +1334,16 @@ private final class ScreenshotRequest: @unchecked Sendable {
         guard let path else { return nil }
         do {
             if let gpu, gpu.hasScanoutContent, let frame = gpu.snapshotRGBA() {
+                noteSource(.virtioScanout)
                 try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: path)
             } else if let bootFramebuffer, let frame = bootFramebuffer.snapshotRGBA() {
+                noteSource(.bootFramebuffer)
                 try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: path)
             } else if let ramfb {
+                noteSource(.ramFB)
                 try ramfb.writePNG(to: path)
             } else {
+                noteSource(.none)
                 return nil
             }
             lock.lock()
@@ -1348,6 +1353,13 @@ private final class ScreenshotRequest: @unchecked Sendable {
             return "[v2] screenshot \(number) (\(reason)): \(path.path)"
         } catch {
             return "[v2] screenshot (\(reason)) failed: \(error)"
+        }
+    }
+
+    /// Prints a line when the screenshot's frame source changes.
+    private func noteSource(_ source: FrameSource) {
+        if let line = sourceLog.record(source) {
+            print(line)
         }
     }
 

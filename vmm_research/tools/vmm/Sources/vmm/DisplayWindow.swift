@@ -415,6 +415,7 @@ final class DisplayFrameGate: @unchecked Sendable {
     private let gpu: VirtioGPU?
     private let bootFramebuffer: BootFramebuffer?
     private let isPaused: @Sendable () -> Bool
+    private let sourceLog = FrameSourceLog()
 
     /// `isPaused` is true while a warm reset puts the frame buffer back.
     /// The virtio-gpu scanout is shown first once the guest has transferred pixels
@@ -433,13 +434,29 @@ final class DisplayFrameGate: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !isClosed, !isPaused() else { return nil }
-        if let gpu, gpu.hasScanoutContent, gpu.hasScanout {
-            return gpu.captureScanout(into: frame)
+        let source = currentSource()
+        if let line = sourceLog.record(source) {
+            print(line)
         }
-        if let bootFramebuffer {
-            return bootFramebuffer.captureFrame(into: frame)
+        switch source {
+        case .virtioScanout:
+            return gpu?.captureScanout(into: frame)
+        case .bootFramebuffer:
+            return bootFramebuffer?.captureFrame(into: frame)
+        case .ramFB:
+            return ramFB?.captureFrame(into: frame)
+        case .none:
+            return nil
         }
-        return ramFB?.captureFrame(into: frame)
+    }
+
+    /// The source the frame is taken from: the scanout once it has content, then
+    /// the configured boot framebuffer, then a configured ramfb.
+    private func currentSource() -> FrameSource {
+        if let gpu, gpu.hasScanoutContent, gpu.hasScanout { return .virtioScanout }
+        if let bootFramebuffer, bootFramebuffer.config != nil { return .bootFramebuffer }
+        if let ramFB, ramFB.config != nil { return .ramFB }
+        return .none
     }
 
     func close() {
