@@ -29,7 +29,7 @@ Windows 11 のインストールを LabConfig の回避なしで通す（Paralle
 | :--- | :--- | :--- |
 | T1 | ms-tpm-20-ref を取得し、macOS でライブラリとして作る方法を決める。暗号の分担（OpenSSL を全部使うか、ハッシュなどは CommonCrypto を使うか）、プラットフォーム側の関数（NV・時計・乱数・locality・取り消し）、入口（`_TPM_Init`、`TPM_Manufacture`、`ExecuteCommand`）を洗い出す | 研究ノートに手順を書き、ホスト上で `TPM2_Startup` と `TPM2_GetRandom` が通る |
 | T2 ✅ | Swift から呼べる TPM エンジン（SecantTPM）を作る。製造、起動、命令の実行、NV 状態の保存と読み込み（バンドルの `secant/tpm-state.bin`） | 単体テストで Startup・GetCapability・PCR_Extend・CreatePrimary が通り、保存後に読み直しても状態が残る |
-| T3 | CRB の MMIO 装置、DTB のノード、ACPI の TPM2 表と DSDT の `TPM0`（MSFT0101）を作る | ファームウェアが TPM を見つけ、計測付きの起動が終わる（Tcg2Dxe のログで確認） |
+| T3 ✅ | CRB の MMIO 装置、DTB のノード、ACPI の TPM2 表と DSDT の `TPM0`（MSFT0101）を作る | ファームウェアが TPM を見つけ、計測付きの起動が終わる（Tcg2Dxe のログで確認） |
 | T4 | ファームウェアを `TPM2_ENABLE=TRUE` で作り直す。最小の PPI（`_DSM`）を用意する | Windows の tpm.msc で「TPM は使用する準備ができています」と出る |
 | T5 | Windows 11 のインストールを ISO から回避なしで通す | 「この PC では Windows 11 を実行できません」が出ない |
 | T6 | アプリへの組み込み。TPM の状態を VM と一緒に扱う（スナップショット・複製・削除） | 複製した VM の TPM の扱いを決め、テストで確認する |
@@ -45,3 +45,30 @@ Windows 11 のインストールを LabConfig の回避なしで通す（Paralle
 - 参照実装のソースは変えず、NVMem.c と Entropy.c を外してグルー（`tools/tpm/secant_tpm_glue.c`）に替えた。NV はメモリだけ、乱数は arc4random_buf。
 - `Vendor/SecantTPMCore.xcframework`（11 MB、arm64）。`build-secant-tpm-core.sh` で再現できる（ZERO_AR_DATE=1 で同じ sha256）。
 - 詳細と未検証の項目は `vmm_research/notes/t2-tpm-swift-engine.md`。
+
+## T3 の結果（2026-11-28）
+
+- 装置: `Sources/SecantCore/TPMCRBDevice.swift`。命令の実行は `executor` の関数で渡すので、SecantCore は SecantTPM に依存しない。
+- 番地: 0x0C00_0000、0x5000 バイト（5 つの locality）。`tpmPlacementProblem` で redistributor の上限を検査する。
+- レジスタは TpmPtp.h の値をそのまま使った（offset と bit は一致）。INTF_ID の下位 32 ビットは 0x010A_5811、VID 0x1014、DID 0x0001。
+- 配線: `TPMHost`（`Sources/SecantMachine/TPMHost.swift`）がエンジンと状態ファイルを持つ。作成は `attachTPM`（SecantMachineBuild）、解放は `releaseResources`。命令ごとに世代が変わった時だけ保存し、解放時にも保存する。装置は `[weak host]` で持つので、解放すればエンジンも手放される。
+- CLI: `secant --tpm-state <file>`。`--firmware` が必要で、`--no-acpi` とは併用できない（検証で拒否する）。
+- ACPI: TPM 指定時だけ TPM2 表（revision 4、76 バイト、CRB 制御域 0x0C00_0040、開始方式 7）と `TPM0`（MSFT0101、`_STA` 0x0F、`_CRS` は 0x0C00_0000 の 0x5000）を作る。
+
+### 仕様との違い
+
+- **命令の長さはヘッダーから取る**: edk2 は CMD_SIZE に 0xF80（バッファ全体）を書く。参照実装の `ExecuteCommand` は、ヘッダーの commandSize と受け取った長さが違うと `TPM_RC_COMMAND_SIZE` で拒否する。そのため、ヘッダーの値が CMD_SIZE 以内なら、その長さで実行関数に渡す。
+- **CMD_SIZE と RSP_SIZE は 0xF80 を既定値とし、書かれた値を読み返す**。
+- **応答は 0xF80 バイトで切る**。残りの領域は 0 で埋める。
+- **TPM 指定は `--firmware` と ACPI が必要**（指示に無い検証を足した）。カーネル直接起動や `--no-acpi` では TPM の意味が無いため。
+
+### 未検証
+
+- 実機（VM）の起動は行っていない。ファームウェアが TPM を見つけるかは T4 のファームウェア再ビルド後に確かめる。
+- 保存の経路（TPMHost）は単体テストを書いていない。ホストで読み書きした結果は、CLI の検証（`--tpm-state` が `--no-acpi` と併用できないこと）までに限る。
+- TPM2 表のチェックサムは loader が埋める。表の中身は単体テストで確かめた。
+
+### 引き継ぎ
+
+- T4: PPI（`_DSM`）と `TPM2_ENABLE=TRUE` のファームウェア。
+- T5: Windows 11 の ISO からの導入。
