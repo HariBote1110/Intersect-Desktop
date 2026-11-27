@@ -197,3 +197,62 @@
 - ディスクは 1 件、インストールメディアは 1 件、共有フォルダーは 1 件まで。
 - TPM は無い（警告を常に出す）。Linux ゲストは未対応（`unsupportedGuest`）。
 - 共有フォルダーの `hostPath` は、相対パスでもそのまま渡す（I2 で扱いを決める）。`--display-size` と `--virtio-gpu` の範囲検査は CLI のパーサにあり、このプランナーには無い（I2 で扱いを決める）。
+
+## I2 の実施メモ
+
+- Red（`aae25e8`）: 起動準備、ファームウェアの探索、`SecantVMSession`（偽の機械）、`intersect start` の Secant 経路、アプリの利用不可のテストを先に書いた。
+- Green（`2e05a61`）: 全件 1908 件が通る（I1 までの 1883 件に 25 件追加）。旧「intersect バックエンドは利用不可」のテストは削除した。
+
+### API
+
+- `VMLaunchPlan`（`.qemu(QEMULaunchPlan)` / `.secant(SecantLaunchPlan)`）。`VMLaunchPreparation.plan` はこの型になった。
+- `VMLauncher.prepare` の `.intersect` 経路: ファームウェアを探す → `SecantBundlePreparer.prepare` → `SecantLaunchPlanner.makePlan` → `.secant(plan)`。`SecantBackendError` は `wrongBackend` と `unsupportedGuest` だけを `.unavailable`（終了コード 69）、他は `.failed`（終了コード 1）へ写す。
+- 要求の写像: `graphics` は `.ramfb` → `.ramfb`、`.virtioGPU` → `.virtioGPU`。`installMedia` と `clipboard` はそのまま。表示サイズは既定の 1920x1080。
+- `SecantVMSession`（`Sources/IntersectRuntime/SecantVMSession.swift`）: 内部の `SecantMachineControllable`（`build(logSink:)`、`start`、`stop`、`waitUntilStopped`）を介して機械を動かす。テストでは偽の機械を使う。
+  - 状態: `starting` → （`build` と `start` が成功）→ `running` → 機械が自分で終わると `exited(コード)`。`stop()` は `stopped` にし、その後の終了では上書きしない。`build` か `start` が失敗すると `failed(文言)` にして、`VMLaunchError.failed` を投げる。
+  - 電源オフ要求: `VMLaunchError.unavailable("Secant has no power button yet; shut Windows down from inside, or stop the VM")` を投げ、状態は変えない。Secant には ACPI の電源ボタンが無いため、ゲストが自分で止めるか、`stop()` で止める。
+  - ログ: `<bundle>/secant/secant.log` に、標準出力と標準エラーの両方を追記する。ファイルは `build` より前に作る（`build` が失敗してもできる）。
+  - 診断: `SecantDiagnostics()`（トレースなし、スクリーンショットとダンプのパスなし）。
+- ファームウェアの探索（`VMLauncher.secantToolPaths`）: `INTERSECT_SECANT_FIRMWARE`（空なら無視）、アプリのリソース内の `SECANT_EFI.fd`、実行ファイルのあるフォルダーの `SECANT_EFI.fd` の順。最初に存在したものを使う。無ければ「the Secant firmware is missing; set INTERSECT_SECANT_FIRMWARE to SECANT_EFI.fd」（終了コード 69）。
+- CLI: `VMRunnerFactory.makeRunner` は `(VMBundle, VMLaunchPlan)` を受ける。Secant は `SecantRunner`（`SecantVMSession` を包み、`waitUntilFinished` は `.exited(n)` か `.stopped` を返す）。
+  - 1 回目の Ctrl-C: 「Secant has no power button yet; press Ctrl-C again to stop the VM (Windows is not shut down cleanly)」を標準エラーに出す。2 回目で停止する。
+  - 非 0 の終了: 「Secant exited with status N; see <bundle>/secant/secant.log」。
+- アプリ: `VMSessionFactory.live` は `.secant` のとき「Secant VMs cannot be started from the app yet」を返す（窓は I3）。
+
+### 署名とエンタイトルメント
+
+- `Packaging/Intersect.entitlements` に `com.apple.security.hypervisor` を追加（`virtualization` は残す）。
+- `scripts/build-intersect.sh [swift build の引数]`: `intersect` を release でビルドし、`Packaging/secant.entitlements` で署名して、バイナリのパスを表示する。ファームウェアは複製しない。`--scratch-path` を渡せる。
+
+### 確認（2026-11-28）
+
+- `scripts/build-intersect.sh --scratch-path <scratchpad>/build-i2` は成功。署名後の `codesign -d` で hypervisor のエンタイトルメントを確認。
+- `intersect --help` は終了コード 0。`intersect start`（名前なし）は 64。存在しない VM は 1（`no VM named 'nope'`）。
+- backend `intersect` の VM（`win-secant`）を作り、ファームウェアが無い状態で `start` すると、機械を作る前に 69 で止まることを確認（ファームウェアを環境変数で指定しても存在しなければ同じ）。VM は起動していない。
+
+### 残った注意
+
+- ファームウェアが実在する状態での `intersect start` は、実機の Hypervisor を使うので、ここでは確かめていない。
+- `secant` の `--window` と同じ表示は、I2 では作らない（I3）。
+- 共有フォルダーの `hostPath` は、相対パスをそのまま渡す。CLI のパーサにある `--display-size` と `--virtio-gpu` の範囲検査は、プランナーには無い。
+
+### 使い方（Secant の VM を CLI で起動する手順）
+
+1. 既存の raw ディスク（例: `/path/to/system.img`）を用意する。VM 定義の `disks[0].path` には、その絶対パスを書く（コピーしたくない場合）。
+2. 定義ファイルの例:
+
+```json
+{
+  "schemaVersion": 2,
+  "name": "win-secant",
+  "guest": "windows-arm",
+  "backend": "intersect",
+  "cpuCount": 4,
+  "memoryMiB": 8192,
+  "disks": [{ "path": "/path/to/system.img", "sizeGiB": 64 }],
+  "network": { "mode": "nat" }
+}
+```
+
+3. `scripts/build-intersect.sh` で署名済みの `intersect` を作る。
+4. `intersect create win-secant.json`、続けて `INTERSECT_SECANT_FIRMWARE=/path/to/SECANT_EFI.fd intersect start win-secant`。
