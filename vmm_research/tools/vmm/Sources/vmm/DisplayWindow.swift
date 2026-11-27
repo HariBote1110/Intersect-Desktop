@@ -2,8 +2,61 @@ import AppKit
 import Foundation
 import VMMCore
 
-/// One guest frame as the display window draws it: RGBA8, top row first.
-typealias DisplayFrame = (width: Int, height: Int, pixels: [UInt8])
+/// A frame ready for the window: the image, which holds its own copy of the bytes,
+/// and its size. Built on the capture queue, shown on the main thread.
+struct FrameImage: @unchecked Sendable {
+    let image: CGImage
+    let width: Int
+    let height: Int
+}
+
+/// Copies the guest frame 60 times a second on a background queue and delivers an
+/// image only when the guest pixels changed, so the main thread never copies or
+/// converts a frame.
+final class FramePump: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "secant.display.capture", qos: .userInteractive)
+    private let captureSource: @Sendable (BGRXFrame) -> ClosedRange<Int>?
+    private let deliver: @Sendable (FrameImage) -> Void
+    /// Touched only on `queue`.
+    private let frame = BGRXFrame()
+    /// Created and cancelled on the main thread.
+    private var timer: DispatchSourceTimer?
+
+    init(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
+         deliver: @escaping @Sendable (FrameImage) -> Void) {
+        self.captureSource = captureSource
+        self.deliver = deliver
+    }
+
+    func start() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        self.timer = timer
+        timer.resume()
+    }
+
+    func stop() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    private func tick() {
+        // nil: no row changed, or no frame is available; the window keeps its image.
+        guard captureSource(frame) != nil else { return }
+        guard let image = frame.makeImage() else { return }
+        deliver(FrameImage(image: image, width: frame.width, height: frame.height))
+    }
+}
+
+/// Carries the view to the main queue without making the view itself Sendable.
+private final class ViewBox: @unchecked Sendable {
+    weak var view: DisplayView?
+
+    init(_ view: DisplayView) {
+        self.view = view
+    }
+}
 
 /// The view that shows the guest display and turns host input into guest input.
 ///
@@ -16,15 +69,17 @@ typealias DisplayFrame = (width: Int, height: Int, pixels: [UInt8])
 /// devices take their own locks.
 @MainActor
 final class DisplayView: NSView {
-    /// Pulls the current frame. Nil means there is no frame to show yet, or the
-    /// guest is in a warm reset, and the last frame stays on screen.
-    var frameSource: () -> DisplayFrame? = { nil }
+    /// Copies the current guest frame into a `BGRXFrame` and returns the changed rows,
+    /// or nil when nothing changed or there is no frame, in which case the last image
+    /// stays on screen. Called on the capture queue, and once on the main thread
+    /// when the window opens.
+    var captureSource: @Sendable (BGRXFrame) -> ClosedRange<Int>? = { _ in nil }
 
     private let keyboard: USBKeyboard?
     private let tablet: USBTablet?
-    private var currentFrame: DisplayFrame?
-    private var currentImage: CGImage?
-    private var timer: Timer?
+    /// The size of the frame on screen, nil before the first image.
+    private var frameSize: (width: Int, height: Int)?
+    private var pump: FramePump?
     /// Non-modifier usages the guest sees as held.
     private var pressedKeys = Set<UInt8>()
     /// Modifier usages the guest sees as held.
@@ -40,6 +95,12 @@ final class DisplayView: NSView {
         self.keyboard = keyboard
         self.tablet = tablet
         super.init(frame: frame)
+        // The frame is shown by the layer: AppKit scales the image with the view and
+        // keeps it centred with its aspect ratio, as ViewportMapping does for input.
+        wantsLayer = true
+        layer?.backgroundColor = CGColor(gray: 0, alpha: 1)
+        layer?.contentsGravity = .resizeAspect
+        layer?.magnificationFilter = .linear
     }
 
     required init?(coder: NSCoder) {
@@ -52,70 +113,39 @@ final class DisplayView: NSView {
 
     // MARK: - Frames
 
-    /// Starts the 30 Hz pull of frames from the frame source.
+    /// Starts the 60 Hz capture. Images arrive on the main thread and are set as the
+    /// layer's contents; nothing is drawn in `draw(_:)`.
     func start() {
-        timer = Timer.scheduledTimer(timeInterval: 1.0 / 30.0, target: self,
-                                     selector: #selector(tick(_:)), userInfo: nil, repeats: true)
+        let box = ViewBox(self)
+        let pump = FramePump(captureSource: captureSource, deliver: { packet in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    box.view?.present(packet)
+                }
+            }
+        })
+        self.pump = pump
+        pump.start()
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        pump?.stop()
+        pump = nil
     }
 
-    @objc private func tick(_ timer: Timer) {
-        refreshFrame()
-    }
-
-    /// Pulls a frame and redraws only when its pixels changed.
-    func refreshFrame() {
-        guard let next = frameSource() else { return }
-        if let current = currentFrame,
-           current.width == next.width, current.height == next.height,
-           current.pixels == next.pixels {
-            return
-        }
-        let sizeChanged = currentFrame.map { $0.width != next.width || $0.height != next.height } ?? true
-        currentFrame = next
-        currentImage = makeImage(next)
+    /// Shows a new image. Runs on the main thread.
+    fileprivate func present(_ packet: FrameImage) {
+        let sizeChanged = frameSize.map { $0.width != packet.width || $0.height != packet.height } ?? true
+        frameSize = (width: packet.width, height: packet.height)
+        layer?.contents = packet.image
         if sizeChanged {
-            window?.title = DisplayWindowController.windowTitle(width: next.width, height: next.height)
+            window?.title = DisplayWindowController.windowTitle(width: packet.width, height: packet.height)
         }
-        needsDisplay = true
     }
 
-    private func makeImage(_ frame: DisplayFrame) -> CGImage? {
-        guard let provider = CGDataProvider(data: Data(frame.pixels) as CFData) else { return nil }
-        return CGImage(width: frame.width, height: frame.height,
-                       bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: frame.width * 4,
-                       space: CGColorSpaceCreateDeviceRGB(),
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                       provider: provider, decode: nil,
-                       shouldInterpolate: false, intent: .defaultIntent)
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        context.setFillColor(CGColor(gray: 0, alpha: 1))
-        context.fill(bounds)
-        guard let frame = currentFrame, let image = currentImage,
-              let rect = viewportMapping(for: frame).imageRect else { return }
-        // The origin is at the bottom left here, so the top offset is turned into a bottom offset.
-        let target = CGRect(x: rect.x, y: bounds.height - rect.y - rect.height,
-                            width: rect.width, height: rect.height)
-        context.interpolationQuality = .high
-        context.draw(image, in: target)
-    }
-
-    private func viewportMapping(for frame: DisplayFrame) -> ViewportMapping {
+    private func viewportMapping(width: Int, height: Int) -> ViewportMapping {
         ViewportMapping(viewWidth: Double(bounds.width), viewHeight: Double(bounds.height),
-                        frameWidth: frame.width, frameHeight: frame.height)
+                        frameWidth: width, frameHeight: height)
     }
 
     // MARK: - Pointer
@@ -124,8 +154,8 @@ final class DisplayView: NSView {
     /// when `clamped`, the nearest pixel on the image's edge, so that a drag
     /// that leaves the image still ends on it.
     private func tabletPosition(for event: NSEvent, clamped: Bool) -> (x: UInt16, y: UInt16)? {
-        guard let frame = currentFrame else { return nil }
-        let mapping = viewportMapping(for: frame)
+        guard let size = frameSize else { return nil }
+        let mapping = viewportMapping(width: size.width, height: size.height)
         guard let rect = mapping.imageRect else { return nil }
         let point = convert(event.locationInWindow, from: nil)
         var x = Double(point.x)
@@ -135,7 +165,7 @@ final class DisplayView: NSView {
             y = min(max(y, rect.y), rect.y + rect.height - 0.001)
         }
         guard let pixel = mapping.framePixel(x: x, y: y) else { return nil }
-        return ControlCommand.scaled(x: pixel.x, y: pixel.y, width: frame.width, height: frame.height)
+        return ControlCommand.scaled(x: pixel.x, y: pixel.y, width: size.width, height: size.height)
     }
 
     private func sendPointer(_ position: (x: UInt16, y: UInt16), wheel: Int8 = 0) {
@@ -283,12 +313,13 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
     /// Opens the window. The guest frame size sets the initial content size,
     /// scaled down when it is more than 90% of the screen, and 1024 by 768 is
     /// used until the first frame arrives.
-    static func open(frameSource: @escaping () -> DisplayFrame?,
+    static func open(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
                      keyboard: USBKeyboard?, tablet: USBTablet?,
                      onStop: @escaping () -> Void) {
-        let guest = frameSource()
-        let width = guest?.width ?? ControlCommand.defaultFrameWidth
-        let height = guest?.height ?? ControlCommand.defaultFrameHeight
+        let probe = BGRXFrame()
+        _ = captureSource(probe)
+        let width = probe.width > 0 ? probe.width : ControlCommand.defaultFrameWidth
+        let height = probe.height > 0 ? probe.height : ControlCommand.defaultFrameHeight
         let screen = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 900)
         let fit = min(1, screen.width * 0.9 / CGFloat(width), screen.height * 0.9 / CGFloat(height))
         let contentSize = NSSize(width: (CGFloat(width) * fit).rounded(.down),
@@ -311,7 +342,7 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
 
         let view = DisplayView(frame: NSRect(origin: .zero, size: contentSize),
                                keyboard: keyboard, tablet: tablet)
-        view.frameSource = frameSource
+        view.captureSource = captureSource
 
         let controller = DisplayWindowController(window: window, view: view, onStop: onStop)
         current = controller
@@ -324,7 +355,6 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
         // that no later layout pass can keep a size from before it was shown.
         window.setContentSize(contentSize)
         window.center()
-        view.refreshFrame()
         view.start()
         print("[ui] window frame after open \(window.frame)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -375,9 +405,9 @@ final class DisplayWindowController: NSObject, NSWindowDelegate {
 
 /// Gives the display window its frames, and only while guest RAM is mapped.
 ///
-/// The window's timer reads on the main thread while the VMM tears down on the
-/// orchestrator thread. `close()` waits for a read in progress, and every later
-/// read returns nil, so no read follows the unmapping of guest RAM.
+/// The window's capture queue reads while the VMM tears down on the orchestrator
+/// thread. `close()` waits for a capture in progress, and every later capture
+/// returns nil, so no read follows the unmapping of guest RAM.
 final class DisplayFrameGate: @unchecked Sendable {
     private let lock = NSLock()
     private var isClosed = false
@@ -394,12 +424,16 @@ final class DisplayFrameGate: @unchecked Sendable {
         self.isPaused = isPaused
     }
 
-    func frame() -> DisplayFrame? {
+    /// Copies the frame on screen into `frame` and returns the changed rows, or nil
+    /// when no row changed or no frame is available.
+    func capture(into frame: BGRXFrame) -> ClosedRange<Int>? {
         lock.lock()
         defer { lock.unlock() }
         guard !isClosed, !isPaused() else { return nil }
-        if let gpu, gpu.hasScanoutContent, let frame = gpu.snapshotRGBA() { return frame }
-        return ramFB?.snapshotRGBA()
+        if let gpu, gpu.hasScanoutContent, gpu.hasScanout {
+            return gpu.captureScanout(into: frame)
+        }
+        return ramFB?.captureFrame(into: frame)
     }
 
     func close() {

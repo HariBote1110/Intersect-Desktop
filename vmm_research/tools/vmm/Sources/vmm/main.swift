@@ -2881,7 +2881,7 @@ private func main(options: Options) {
         DispatchQueue.main.sync {
             MainActor.assumeIsolated {
                 DisplayWindowController.open(
-                    frameSource: { displayFrames.frame() },
+                    captureSource: { displayFrames.capture(into: $0) },
                     keyboard: devices.usbKeyboard, tablet: devices.usbTablet,
                     onStop: { control.requestExit() })
             }
