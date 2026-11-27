@@ -77,4 +77,8 @@ public final class SecantMachine: @unchecked Sendable {
     package func externalStopRequested() -> Bool {
         stopRequestedByHost()
     }
+
+    /// Restores the host terminal before a thread error ends the process. The terminal
+    /// state belongs to the CLI, so it is read through this hook; the default does nothing.
+    package var restoreHostTerminal: @Sendable () -> Void = {}
 }
