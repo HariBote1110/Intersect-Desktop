@@ -36,3 +36,10 @@
 - vCPU の ID は `hv_vcpu_destroy` の後も消えずに残る（S7 で消す）。
 - ClipboardBridge は、作ったものを保持していない。循環参照があるので、たまたま生き続けている。止める手段もない（S9 で直す）。
 - 本体のテストの数と Secant のテストの数（移す時点で 1279 件）は、S0 で合計が合うかを確かめる。
+
+## S4 の実施メモ
+
+- `SecantMachine`（`Sources/SecantMachine/SecantMachine.swift`）へ移したもの: `control`、`mmioStatistics`、`dataAbortLock`、`screenshot`、boot mode 系（`firmwareBootMode` など）、`stateRound` と state dump 系、`varsFlashMapping`、`xhciTraceBase` と `xhciTraceEnabled`、`lastDMATraceAddress`。同期の方式と型は変えていない。
+- `Control`、`VCpuPhase`、`ParkOutcome` はライブラリへ移した（`package` アクセス）。
+- 大域に残したもの: `pendingScreenshot` と `pendingStateDump`。SIGUSR1/2 のハンドラは C の関数ポインタで、インスタンスを捕まえられないため。S8 で整理する。`signalReceived`、`savedTermios`、`termiosIsRaw`、`signalHandlerInstalled` も S8 まで残す。
+- ライブラリ側の停止要求の読み取りは `externalStopRequested()` 経由にした。値は CLI が `stopRequestedByHost` に入れる。S8 でこの差し込み口を使う。
