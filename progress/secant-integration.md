@@ -43,3 +43,11 @@
 - `Control`、`VCpuPhase`、`ParkOutcome` はライブラリへ移した（`package` アクセス）。
 - 大域に残したもの: `pendingScreenshot` と `pendingStateDump`。SIGUSR1/2 のハンドラは C の関数ポインタで、インスタンスを捕まえられないため。S8 で整理する。`signalReceived`、`savedTermios`、`termiosIsRaw`、`signalHandlerInstalled` も S8 まで残す。
 - ライブラリ側の停止要求の読み取りは `externalStopRequested()` 経由にした。値は CLI が `stopRequestedByHost` に入れる。S8 でこの差し込み口を使う。
+
+## S5 の実施メモ
+
+- ライブラリ（`Sources/SecantMachine/`）へ移したもの: vCPU のスレッド（`VCPU.swift`）、例外・データアボート・MMIO の振り分け・sysreg のトラップ・WFI（`Exceptions.swift`）、HVC と PSCI（`PSCIHandling.swift`）、warm reset（`WarmReset.swift`、`BootImages` を含む）、`Devices`（`Devices.swift`）、レジスタの読み書きと state dump（`VCPURegisters.swift`、`StateDump.swift`）、MMIO 統計の表示（`MMIOReport.swift`）、fw_cfg の trace（`FwCfgTrace.swift`）、vars ファイルを開く関数（`VariableStoreFile.swift`）、`check`・`xhciBARAddress`（`HypervisorSupport.swift`）、`exitOnThreadError`（`ThreadError.swift`、`SecantMachine` のメソッドになった）。すべて `package` アクセス。
+- 差し込み口: 移したコードは `pendingScreenshot` と `pendingStateDump` を読まないので、新しい差し込みは作らなかった。読むのは CLI の `boot`（`Sources/secant/main.swift` の orchestrate ループ）だけ。
+- 新しい差し込み口は 1 つだけ: `SecantMachine.restoreHostTerminal`。`exitOnThreadError` は端末を戻す必要があり、端末の状態は CLI の大域にあるため。CLI の `boot` が `restoreTerminal` を入れる。
+- `Devices` と `BootImages` は、`package` にしても memberwise の初期化子が `internal` のままになるため、初期化子を明示した（引数の名前と順序は同じ）。
+- 残った `main.swift`: 引数の解析と usage、端末、スレッドのヘルパー、CLI の大域（`pendingScreenshot` ほか）、`boot` と `main`、シグナル、標準入力、control FIFO、エントリポイント。
