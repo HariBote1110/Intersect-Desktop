@@ -23,22 +23,42 @@ usage: render.swift mark <out.png> <width> <height> <scale> <white|dark> <none|b
        render.swift icon <out.png> <size>
 """
 
-// Stops of the horizontal fade (the SVG gradient, offset -> opacity).
+// Stops of the global fade (the SVG mask gradient, offset -> opacity). The mask is
+// always white: only its alpha matters, so it is the same in every variant.
 let fadeStops: [(location: CGFloat, alpha: CGFloat)] = [
     (0.0, 0.18), (0.2, 0.5), (0.4, 1.0), (0.6, 1.0), (0.8, 0.5), (1.0, 0.18),
 ]
 
-// Strokes the two rotated rounded squares in mark units (y down). The caller sets
-// the transform. Each square is clipped and filled separately, as the two SVG
-// elements are, so the overlap composites the same way.
+// Stops of the local sheen (offset -> opacity), in the ink colour. The gradient runs
+// along each square's own rotated x axis, so the band is diagonal on screen.
+let sheenStops: [(location: CGFloat, alpha: CGFloat)] = [
+    (0.0, 0.45), (0.3, 0.7), (0.5, 1.0), (0.7, 0.7), (1.0, 0.45),
+]
+
+// Draws the two rotated rounded squares in mark units (y down). The caller sets the
+// transform. Each square is stroked with the local sheen (in its own rotated
+// coordinate system), composited over both squares inside a transparency layer.
+// The global fade then keeps only the layer's alpha, multiplied by the horizontal
+// fade in mark space. Result: alpha = sheen (over both squares) x global fade.
 func drawMark(_ ctx: CGContext, red: CGFloat, green: CGFloat, blue: CGFloat) {
     let space = CGColorSpace(name: CGColorSpace.sRGB)!
-    let colours = fadeStops.map { CGColor(srgbRed: red, green: green, blue: blue, alpha: $0.alpha) } as CFArray
-    let locations = fadeStops.map { $0.location }
-    guard let gradient = CGGradient(colorsSpace: space, colors: colours, locations: locations) else {
-        fail("cannot create gradient")
+    let sheenColours = sheenStops.map { CGColor(srgbRed: red, green: green, blue: blue, alpha: $0.alpha) } as CFArray
+    let sheenLocations = sheenStops.map { $0.location }
+    guard let sheen = CGGradient(colorsSpace: space, colors: sheenColours, locations: sheenLocations) else {
+        fail("cannot create sheen gradient")
     }
+    // The fade is white (only its alpha is used), as the SVG mask is.
+    let fadeColours = fadeStops.map { CGColor(srgbRed: 1, green: 1, blue: 1, alpha: $0.alpha) } as CFArray
+    let fadeLocations = fadeStops.map { $0.location }
+    guard let fade = CGGradient(colorsSpace: space, colors: fadeColours, locations: fadeLocations) else {
+        fail("cannot create fade gradient")
+    }
+    let extend: CGGradientDrawingOptions = [.drawsBeforeStartLocation, .drawsAfterEndLocation]
     let c = CGFloat(0.5.squareRoot()), s = CGFloat(0.5.squareRoot())
+
+    ctx.saveGState()
+    ctx.setBlendMode(.normal)
+    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
     for tx in [CGFloat(-30), CGFloat(30)] {
         // SVG "translate(tx 0) rotate(45)": p -> R(45 degrees) p + (tx, 0).
         var transform = CGAffineTransform(a: c, b: s, c: -s, d: c, tx: tx, ty: 0)
@@ -49,9 +69,16 @@ func drawMark(_ ctx: CGContext, red: CGFloat, green: CGFloat, blue: CGFloat) {
         ctx.setLineWidth(10)
         ctx.replacePathWithStrokedPath()
         ctx.clip()
-        ctx.drawLinearGradient(gradient, start: CGPoint(x: -96, y: 0), end: CGPoint(x: 96, y: 0), options: [])
+        // The square's own rotated coordinate system: the sheen runs along its x axis.
+        ctx.concatenate(CGAffineTransform(a: c, b: s, c: -s, d: c, tx: tx, ty: 0))
+        ctx.drawLinearGradient(sheen, start: CGPoint(x: -96, y: 0), end: CGPoint(x: 96, y: 0), options: extend)
         ctx.restoreGState()
     }
+    // Global fade in mark space: keeps the layer where the fade is opaque.
+    ctx.setBlendMode(.destinationIn)
+    ctx.drawLinearGradient(fade, start: CGPoint(x: -96, y: 0), end: CGPoint(x: 96, y: 0), options: extend)
+    ctx.endTransparencyLayer()
+    ctx.restoreGState()
 }
 
 func makeContext(width: Int, height: Int) -> CGContext {
