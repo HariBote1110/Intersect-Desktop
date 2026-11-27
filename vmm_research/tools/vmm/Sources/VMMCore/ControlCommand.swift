@@ -197,6 +197,10 @@ enum KeyTable {
         "enter": 0x28, "esc": 0x29, "tab": 0x2B, "space": 0x2C,
         "backspace": 0x2A, "delete": 0x4C,
         "up": 0x52, "down": 0x51, "left": 0x50, "right": 0x4F,
-        "home": 0x4A, "end": 0x4D, "pageup": 0x4B, "pagedown": 0x4E
+        "home": 0x4A, "end": 0x4D, "pageup": 0x4B, "pagedown": 0x4E,
+        // Japanese keyboard keys: 0x90/0x91 are LANG1/LANG2 (kana, eisu on a
+        // Japanese layout); 0x87...0x8B are the International keys.
+        "lang1": 0x90, "kana": 0x90, "lang2": 0x91, "eisu": 0x91,
+        "intl1": 0x87, "intl2": 0x88, "intl3": 0x89, "intl4": 0x8A, "intl5": 0x8B
     ]
 }
