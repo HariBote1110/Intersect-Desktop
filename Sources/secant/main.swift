@@ -136,7 +136,8 @@ private func printUsage() {
                            read control commands from this FIFO, created with mkfifo
                            when missing, one per line: key <combo> (e.g. alt+tab,
                            ctrl+alt+delete), type <text>, move <x> <y>, click [left|right]
-                           [<x> <y>], dblclick [<x> <y>], hold <ms>; needs --usb-input
+                           [<x> <y>], dblclick [<x> <y>], hold <ms>, power (the power button,
+                           ACPI only); the input verbs need --usb-input
       --usb-net            attach a USB CDC-NCM network adapter (MAC 52:54:00:12:34:56)
                            to the same xHCI controller; SecantNAT gives the guest a
                            user-mode NAT on 10.0.2.0/24 (gateway 10.0.2.2, DNS 10.0.2.3)
@@ -411,9 +412,18 @@ extension SecantMachine {
         if let keyboard = devices.usbKeyboard, let tablet = devices.usbTablet {
             let descriptor = try openControlFIFO(path: path)
             let ramFB = devices.ramFB
+            let machine = self
             controlThreadID = try startThread {
                 self.readControlFIFO(descriptor: descriptor, keyboard: keyboard,
-                                tablet: tablet, ramFB: ramFB)
+                                tablet: tablet, ramFB: ramFB,
+                                powerButton: {
+                                    do {
+                                        try machine.requestPowerButton()
+                                        print("[ctl] power button")
+                                    } catch {
+                                        print("[ctl] power button failed: \(error)")
+                                    }
+                                })
             }
             print("[ctl] control FIFO \(path)")
         } else {
@@ -610,7 +620,7 @@ private func openControlFIFO(path: String) throws -> Int32 {
 /// Like the stdin thread, it calls the keyboard and the tablet directly: both
 /// take their own locks, so no lock is held here across a command.
 private func readControlFIFO(descriptor: Int32, keyboard: USBKeyboard,
-                             tablet: USBTablet, ramFB: RamFB?) {
+                             tablet: USBTablet, ramFB: RamFB?, powerButton: () -> Void) {
     defer { close(descriptor) }
     var buffer = [UInt8](repeating: 0, count: 256)
     var pending: [UInt8] = []
@@ -634,7 +644,7 @@ private func readControlFIFO(descriptor: Int32, keyboard: USBKeyboard,
             pending.removeFirst(newline + 1)
             if line.hasSuffix("\r") { line.removeLast() }
             runControlLine(line, pointer: &pointer, keyboard: keyboard,
-                           tablet: tablet, ramFB: ramFB)
+                           tablet: tablet, ramFB: ramFB, power: powerButton)
             if control.shouldExit || signalReceived != 0 { break readLoop }
         }
     }
@@ -643,7 +653,8 @@ private func readControlFIFO(descriptor: Int32, keyboard: USBKeyboard,
 /// Runs one line of the control FIFO. Blank lines and comments are skipped; a
 /// malformed line prints `[ctl] ignored` and never stops the VMM.
 private func runControlLine(_ line: String, pointer: inout (x: UInt16, y: UInt16),
-                            keyboard: USBKeyboard, tablet: USBTablet, ramFB: RamFB?) {
+                            keyboard: USBKeyboard, tablet: USBTablet, ramFB: RamFB?,
+                            power: () -> Void) {
     let trimmed = line.trimmingCharacters(in: .whitespaces)
     if trimmed.isEmpty || trimmed.hasPrefix("#") { return }
     guard let command = ControlCommand.parse(line) else {
@@ -664,6 +675,9 @@ private func runControlLine(_ line: String, pointer: inout (x: UInt16, y: UInt16
 
     case let .hold(milliseconds):
         holdControl(milliseconds: milliseconds)
+
+    case .powerButton:
+        power()
 
     case let .type(text):
         // Every byte must have a key, or nothing is typed at all.
