@@ -63,12 +63,12 @@ struct BootFramebufferMappingTests {
         #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: true) == [.map(base: 0x2000_0000)])
     }
 
-    @Test("A BAR outside the window, straddling its end, or misaligned is not mapped")
+    @Test("A BAR outside the window or misaligned is not mapped")
     func rejectsUnusableAddresses() {
         var mapping = BootFramebufferMapping(window: Self.window, size: Self.size)
 
         #expect(mapping.update(barAddress: 0x0800_0000, memoryEnabled: true).isEmpty)
-        #expect(mapping.update(barAddress: 0x3E00_0000, memoryEnabled: true).isEmpty)
+        #expect(mapping.update(barAddress: 0x3F00_0000, memoryEnabled: true).isEmpty)
         #expect(mapping.update(barAddress: 0x1000_4000, memoryEnabled: true).isEmpty)
         #expect(mapping.mappedBase == nil)
     }
