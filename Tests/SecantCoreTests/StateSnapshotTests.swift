@@ -31,13 +31,18 @@ import Testing
     let vcpuCount = 3
     let round = StateSnapshotRound(vcpuCount: vcpuCount)
     let generation = round.request(park: false)
+    // Dedicated threads, like vCPU threads: the GCD pool can be saturated by other
+    // tests running in parallel, so its workers may not run in time. The timeout is
+    // only an upper bound; `wait` returns as soon as every text has arrived.
     let workers = DispatchGroup()
     for index in 0 ..< vcpuCount {
-        DispatchQueue.global().async(group: workers) {
+        workers.enter()
+        Thread {
             round.report(index: index, generation: generation, text: "vcpu \(index)\n")
-        }
+            workers.leave()
+        }.start()
     }
-    let results = round.wait(timeout: 5)
+    let results = round.wait(timeout: 30)
     workers.wait()
 
     #expect(results.count == vcpuCount)
