@@ -314,6 +314,21 @@ struct VirtioGPUTests {
 
     // MARK: - Capture for the display window
 
+    @Test("captureScanout turns a resource in RGB byte order into BGRX")
+    func captureScanoutSwapsRGBResource() {
+        let harness = GPUHarness()
+        // R8G8B8X8 (format 134): memory order R, G, B, X. One pixel, then the second.
+        harness.ram.write([0x10, 0x20, 0x30, 0xEE, 0x40, 0x50, 0x60, 0xEE], at: 0x8000)
+        _ = harness.sendControl(createResource(1, format: 134, width: 2, height: 1))
+        _ = harness.sendControl(attachBacking(1, entries: [(harness.ram.address(0x8000), 8)]))
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 2, 1), resource: 1))
+        _ = harness.sendControl(transferToHost(1, rect(0, 0, 2, 1), offset: 0))
+
+        let frame = BGRXFrame()
+        #expect(harness.gpu.captureScanout(into: frame) == 0...0)
+        #expect(bytesOf(frame, count: 8) == [0x30, 0x20, 0x10, 0xFF, 0x60, 0x50, 0x40, 0xFF])
+    }
+
     @Test("hasScanout is true only while scanout 0 shows a resource")
     func hasScanoutFollowsSetScanout() {
         let harness = GPUHarness()
