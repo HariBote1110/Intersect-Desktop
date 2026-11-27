@@ -141,3 +141,124 @@ public enum BootFramebufferConfig {
         return .success(accepted)
     }
 }
+
+/// The boot framebuffer behind BAR 0 of the virtio-gpu function.
+///
+/// One host buffer of 16 MiB, aligned to 16 KiB (the Apple Silicon page size),
+/// is mapped into the guest at the BAR address whenever the bridge decodes the
+/// BAR, so the guest draws into it without traps. The owner of the VM supplies
+/// the mapping calls; this class keeps the mapping state under its lock and
+/// holds the `gpu-fb` configuration the firmware wrote.
+public final class BootFramebuffer: @unchecked Sendable {
+    /// Size of the BAR and of the host buffer.
+    public static let size: UInt64 = 16 << 20
+
+    /// Maps `size` bytes of host memory at a guest address with read and write access.
+    public typealias MapHandler = (_ guestBase: UInt64, _ host: UnsafeMutableRawPointer, _ size: Int) -> Bool
+    /// Removes a mapping made by a ``MapHandler``.
+    public typealias UnmapHandler = (_ guestBase: UInt64, _ size: Int) -> Void
+
+    /// The host buffer. The guest sees it at the BAR address while mapped.
+    public let storage: UnsafeMutableRawPointer
+
+    private let lock = NSLock()
+    private let mapHandler: MapHandler
+    private let unmapHandler: UnmapHandler
+    private var mapping: BootFramebufferMapping
+    private var barAddress: UInt64 = 0
+    private var configuration: RamFBConfig?
+    private var warningHandler: ((String) -> Void)?
+
+    /// Creates the buffer. `window` is the MMIO window the BAR is assigned from.
+    public init(window: Range<UInt64>, map: @escaping MapHandler, unmap: @escaping UnmapHandler) {
+        var pointer: UnsafeMutableRawPointer?
+        let status = posix_memalign(&pointer, 16 << 10, Int(Self.size))
+        precondition(status == 0, "boot framebuffer: posix_memalign failed with \(status)")
+        storage = pointer!
+        storage.initializeMemory(as: UInt8.self, repeating: 0, count: Int(Self.size))
+        mapHandler = map
+        unmapHandler = unmap
+        mapping = BootFramebufferMapping(window: window, size: Self.size)
+    }
+
+    deinit {
+        free(storage)
+    }
+
+    /// Receives a warning for a record that is ignored.
+    public var onWarning: ((String) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return warningHandler
+        }
+        set {
+            lock.lock()
+            warningHandler = newValue
+            lock.unlock()
+        }
+    }
+
+    /// The base address currently mapped into the guest, or `nil`.
+    public var mappedBase: UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return mapping.mappedBase
+    }
+
+    /// The current guest address of BAR 0 (zero when unassigned).
+    public var currentBARAddress: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return barAddress
+    }
+
+    /// Called by the PCI function when BAR 0 moves or Memory Space Enable changes.
+    /// Performs the mapping work under the lock, so two updates never interleave.
+    public func barDecodeChanged(address: UInt64, memoryEnabled: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        barAddress = address
+        for action in mapping.update(barAddress: address, memoryEnabled: memoryEnabled) {
+            switch action {
+            case .map(let base):
+                _ = mapHandler(base, storage, Int(Self.size))
+            case .unmap(let base):
+                unmapHandler(base, Int(Self.size))
+            }
+        }
+    }
+
+    /// Decodes a `gpu-fb` record written by the firmware. A refused record is
+    /// reported through `onWarning` and leaves the previous configuration in force.
+    public func configure(_ bytes: [UInt8]) {
+        lock.lock()
+        let result = BootFramebufferConfig.parse(bytes, barAddress: barAddress, size: Self.size)
+        var warning: String?
+        switch result {
+        case .success(let config):
+            configuration = config
+        case .failure(let error):
+            warning = error.description
+        }
+        let handler = warningHandler
+        lock.unlock()
+        if let warning {
+            handler?(warning)
+        }
+    }
+
+    /// The configuration last accepted, or `nil` while the guest has not set one.
+    public var config: RamFBConfig? {
+        lock.lock()
+        defer { lock.unlock() }
+        return configuration
+    }
+
+    /// Forgets the configuration, as a warm reset does.
+    public func reset() {
+        lock.lock()
+        configuration = nil
+        lock.unlock()
+    }
+}

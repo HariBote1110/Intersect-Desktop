@@ -305,6 +305,67 @@ struct VirtioPCITests {
         #expect(bars[5] == nil)
     }
 
+    @Test("With a boot framebuffer, BAR 0 is the 16 MiB prefetchable framebuffer and the registers move to BAR 2")
+    func bootFramebufferLayout() {
+        let owner = MemoryOwner(base: Harness.ramBase, size: 0x1_0000)
+        let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
+                                          map: { _, _, _ in true }, unmap: { _, _ in })
+        let device = VirtioPCIDevice(backend: FakeBackend(), memory: owner.memory,
+                                     bootFramebuffer: framebuffer)
+
+        let bars = device.bars
+        #expect(bars.count == 6)
+        #expect(bars[0] == PCIBar(size: 0x100_0000, prefetchable: true))
+        #expect(bars[1] == nil)
+        #expect(bars[2] == PCIBar(size: 0x8000))
+        #expect(bars[3] == nil)
+        #expect(bars[5] == nil)
+
+        // Every virtio capability names BAR 2, and the MSI-X table and PBA
+        // offsets carry BIR 2 in their low three bits.
+        let capabilities = device.capabilities
+        for capability in capabilities.prefix(4) {
+            #expect(capability.body[2] == 2)
+        }
+        let msix = capabilities[4].body
+        #expect(read32(msix, at: 2) == 0x4000 | 2)
+        #expect(read32(msix, at: 6) == 0x5000 | 2)
+    }
+
+    @Test("With a boot framebuffer, the register block answers on BAR 2 and BAR 0 reads zero")
+    func bootFramebufferRegisters() {
+        let owner = MemoryOwner(base: Harness.ramBase, size: 0x1_0000)
+        let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
+                                          map: { _, _, _ in true }, unmap: { _, _ in })
+        let device = VirtioPCIDevice(backend: FakeBackend(), memory: owner.memory,
+                                     bootFramebuffer: framebuffer)
+
+        #expect(device.barRead(bar: 2, offset: Harness.Common.numQueues, size: 2) == 1)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.numQueues, size: 2) == 0)
+        device.barWrite(bar: 0, offset: Harness.Common.deviceStatus, size: 1, value: 1)
+        #expect(device.barRead(bar: 2, offset: Harness.Common.deviceStatus, size: 1) == 0)
+    }
+
+    @Test("The virtio function forwards BAR 0 decoding to the boot framebuffer")
+    func bootFramebufferDecodeForwarding() {
+        let owner = MemoryOwner(base: Harness.ramBase, size: 0x1_0000)
+        var mapped: [UInt64] = []
+        var unmapped: [UInt64] = []
+        let framebuffer = BootFramebuffer(
+            window: 0x1000_0000..<0x3F00_0000,
+            map: { base, _, _ in mapped.append(base); return true },
+            unmap: { base, _ in unmapped.append(base) })
+        let device = VirtioPCIDevice(backend: FakeBackend(), memory: owner.memory,
+                                     bootFramebuffer: framebuffer)
+
+        device.barDecodeChanged(bar: 0, address: 0x1000_0000, memoryEnabled: true)
+        device.barDecodeChanged(bar: 2, address: 0x2000_0000, memoryEnabled: true)
+        device.barDecodeChanged(bar: 0, address: 0x2000_0000, memoryEnabled: true)
+
+        #expect(mapped == [0x1000_0000, 0x2000_0000])
+        #expect(unmapped == [0x1000_0000])
+    }
+
     @Test("The four vendor-specific capabilities describe the BAR regions")
     func capabilities() {
         let harness = Harness()
