@@ -1044,3 +1044,142 @@ struct SnapshotListModelTests {
         return try handle.read(upToCount: count) ?? Data()
     }
 }
+
+// MARK: - updateConfiguration
+
+@Suite("LibraryModel updateConfiguration")
+struct LibraryModelConfigurationTests {
+
+    @Test("a stopped VM's configuration is saved and the list refreshes")
+    func savesWhenStopped() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "win11", cpuCount: 4, memoryMiB: 4096, diskGiB: 16))
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        let saved = model.updateConfiguration(
+            "win11",
+            cpuCount: 6,
+            memoryMiB: 8192,
+            diskGiB: 32,
+            display: (width: 2560, height: 1440),
+            limits: defaultLimits
+        )
+
+        #expect(saved)
+        #expect(model.presentedError == nil)
+        let item = try #require(model.items.first)
+        #expect(item.cpuCount == 6)
+        #expect(item.memoryMiB == 8192)
+        #expect(item.diskSizeGiB == 32)
+        #expect(item.display == DisplayDefinition(width: 2560, height: 1440))
+        #expect(try store.load(named: "win11").definition.cpuCount == 6)
+    }
+
+    @Test("a running VM refuses the change and says to stop it first")
+    func refusesWhileRunning() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "busy", cpuCount: 4))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("busy")
+        #expect(await waitUntil { recorder.latest != nil })
+        recorder.latest?.advance(to: .running)
+        #expect(await waitUntil { model.items.first?.state == .running })
+
+        let saved = model.updateConfiguration(
+            "busy",
+            cpuCount: 2,
+            memoryMiB: 4096,
+            diskGiB: 8,
+            display: nil,
+            limits: defaultLimits
+        )
+
+        #expect(!saved)
+        #expect(model.presentedError == "Stop 'busy' before changing its configuration.")
+        #expect(try store.load(named: "busy").definition.cpuCount == 4)
+    }
+
+    @Test("values outside the limits are refused and nothing is written")
+    func refusesOutOfLimits() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "win11", cpuCount: 4))
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        let saved = model.updateConfiguration(
+            "win11",
+            cpuCount: 9,
+            memoryMiB: 4096,
+            diskGiB: 8,
+            display: nil,
+            limits: defaultLimits
+        )
+
+        #expect(!saved)
+        #expect(model.presentedError != nil)
+        #expect(try store.load(named: "win11").definition.cpuCount == 4)
+    }
+
+    @Test("a disk shrink is refused by the store and presented")
+    func refusesShrink() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "win11", diskGiB: 32))
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        let saved = model.updateConfiguration(
+            "win11",
+            cpuCount: 4,
+            memoryMiB: 4096,
+            diskGiB: 16,
+            display: nil,
+            limits: defaultLimits
+        )
+
+        #expect(!saved)
+        #expect(model.presentedError != nil)
+        #expect(try store.load(named: "win11").definition.disks[0].sizeGiB == 32)
+    }
+
+    @Test("a VM with several disks is refused for disk resizing")
+    func refusesMultipleDisks() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        var definition = makeDefinition(name: "multi", diskGiB: 16)
+        definition.disks.append(DiskDefinition(path: "second.img", sizeGiB: 16))
+        _ = try store.create(definition)
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+
+        let saved = model.updateConfiguration(
+            "multi",
+            cpuCount: 4,
+            memoryMiB: 4096,
+            diskGiB: 32,
+            display: nil,
+            limits: defaultLimits
+        )
+
+        #expect(!saved)
+        #expect(model.presentedError != nil)
+        #expect(try store.load(named: "multi").definition.disks.map(\.sizeGiB) == [16, 16])
+    }
+}
