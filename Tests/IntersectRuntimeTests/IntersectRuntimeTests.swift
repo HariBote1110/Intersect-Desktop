@@ -94,27 +94,6 @@ struct VMLauncherPrepareTests {
         #expect(error == .unavailable("starting Linux guests is not implemented yet"))
     }
 
-    @Test("the intersect backend is unavailable")
-    func intersectBackend() throws {
-        let base = try makeTemporaryBase()
-        defer { try? FileManager.default.removeItem(at: base) }
-        let root = base.appendingPathComponent("root", isDirectory: true)
-        let prefix = try makeToolPrefix(in: base)
-        try makeVM(in: root, backend: .intersect)
-
-        let error = #expect(throws: VMLaunchError.self) {
-            try VMLauncher.prepare(
-                VMLaunchRequest(name: "win11"),
-                store: VMStore(rootDirectory: root),
-                environment: makeFakeEnvironment(
-                    prefix: prefix,
-                    userID: UInt32.random(in: 10_000...60_000)
-                )
-            )
-        }
-        #expect(error == .unavailable("the Intersect VMM backend is not available yet"))
-    }
-
     @Test("missing QEMU is unavailable and names the first missing path")
     func missingQEMU() throws {
         let base = try makeTemporaryBase()

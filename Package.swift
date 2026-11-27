@@ -64,7 +64,7 @@ let package = Package(
         .testTarget(name: "IntersectQEMUTests", dependencies: ["IntersectQEMU", "IntersectCore"]),
         .testTarget(
             name: "IntersectRuntimeTests",
-            dependencies: ["IntersectRuntime", "IntersectCore", "IntersectQEMU"]
+            dependencies: ["IntersectRuntime", "IntersectCore", "IntersectQEMU", "IntersectSecant", "SecantMachine"]
         ),
         .testTarget(
             name: "IntersectAppModelTests",
@@ -72,7 +72,7 @@ let package = Package(
         ),
         .testTarget(
             name: "IntersectCLITests",
-            dependencies: ["IntersectCLI", "IntersectCore", "IntersectQEMU"]
+            dependencies: ["IntersectCLI", "IntersectCore", "IntersectQEMU", "IntersectRuntime", "IntersectSecant"]
         ),
         .testTarget(
             name: "IntersectSecantTests",
