@@ -51,3 +51,12 @@
 - 新しい差し込み口は 1 つだけ: `SecantMachine.restoreHostTerminal`。`exitOnThreadError` は端末を戻す必要があり、端末の状態は CLI の大域にあるため。CLI の `boot` が `restoreTerminal` を入れる。
 - `Devices` と `BootImages` は、`package` にしても memberwise の初期化子が `internal` のままになるため、初期化子を明示した（引数の名前と順序は同じ）。
 - 残った `main.swift`: 引数の解析と usage、端末、スレッドのヘルパー、CLI の大域（`pendingScreenshot` ほか）、`boot` と `main`、シグナル、標準入力、control FIFO、エントリポイント。
+
+## S6 の実施メモ
+
+- `SecantMachine.build(diagnostics:)`（`Sources/SecantMachine/SecantMachineBuild.swift`）が、CLI の boot にあったセットアップを、この順に行う: 設定の検査・フラグと大域設定・アドレス配置の検査、カーネルかファームウェアの読み込み、ディスク、GIC の形（geometry）、MSI フレーム、メモリ配置、`hv_vm_create`・GIC・RAM、カーネル・initrd・DTB の書き込み、フラッシュ、PL011・PCI ホストブリッジ・GuestMemory・ブート用フレームバッファ、fw_cfg（ACPI・SMBIOS・ramfb）、NVMe、xHCI と USB 機器、virtio（blk・gpu・console・fs）、`Devices` の組み立て。段階ごとに private 関数が 1 つずつあり、`build` がその順に呼ぶ。
+- 段階の後で使う値は `SecantMachine` のプロパティにした（`SecantMachine.swift` の「Set-up results」と「Set-up intermediates」）。スレッドの起動・オーケストレーション・後始末は CLI に残し、それらのプロパティを読む。
+- CLI の診断オプションは `SecantDiagnostics`（`Sources/SecantMachine/SecantDiagnostics.swift`）にまとめた: `traceFwCfg`、`traceMMIOStats`、`screenshotPath`、`stateDumpDirectory`。セットアップが CLI の Options から読むものは、これ以外にない。
+- `ClipboardBridge` は CLI に残した。`build` は `clipboardConsole`（virtio-console の back end）を公開し、CLI が `build` の後で bridge を作る。スレッドの起動より前。
+- `validate()` は 2 回呼ぶ。CLI は、従来どおり終了コードと出力を変えないよう、`boot` の先頭で `exitWithConfigurationError` 付きで呼ぶ。`build` も `throws` の形で呼ぶ（ライブラリの呼び出し元が検査を忘れないため）。
+- 残った注意: bridge が作られるのは `build` が戻った後になる。`VMM_CLIPBOARD_PASTEBOARD` を設定したときだけ出る `[clip] using the private pasteboard` の行が、`[v4f] virtio-fs` の行より後に出る。それ以外の出力は変わらない。
