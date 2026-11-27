@@ -1,5 +1,5 @@
 Secant firmware build record
-generated: 2026-11-27T21:12:45Z
+generated: 2026-11-27T21:19:52Z
 edk2 tag: edk2-stable202608
 edk2 commit: 2970e5699ba6267f3384ffab20f96647578aebc8
 submodules:
@@ -21,7 +21,7 @@ patches:
   0002-PlatformDxe-keep-VMM-resolution.patch e69809f60c355c4eddeffb518bf9185226cc74fb467fba014279c9b2dbbbc4c8
   0003-VirtioGpuDxe-linear-framebuffer-in-BAR0.patch 46e2488f0aa3c64c059f1713a74e0055e1b833fce5d62dbfa823e3e8b5f25a4c
   0004-PlatformBmPrintScLib-quiet-boot.patch 6d034e68b08c25411e4383155c9b91f54ce8ed03c584fb99eeed5712a40b6c26
-logo: Logo.bmp 901e2e90d58218928f25887bcce9acafff06a2569493a44bf7c381e49c90a4ca
+logo: Logo.bmp 08455df39778d95bca741d9b00830d544189e34e9da1d16a2b8d863af7d8d7d7
 toolchain:
   Apple clang version 21.0.0 (clang-2100.1.1.101)
   Homebrew LLD 23.1.6 (compatible with GNU linkers)
@@ -32,4 +32,4 @@ toolchain:
 build: build -a AARCH64 -t CLANGDWARF -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=FALSE
 image: firmware/SECANT_EFI.fd
 size: 3145728 bytes
-sha256: c1a3643b63bd782de71399f36c0d272775aecf9d865fafb8cb00f0c5a4830037
+sha256: 1e162d127ba0c267bbaa46f13087b88b75cb27957d914c4e0f7eecc7a77e6c99
