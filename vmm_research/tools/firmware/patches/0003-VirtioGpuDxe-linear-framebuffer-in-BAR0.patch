@@ -27,15 +27,17 @@ index 80eac08..ea80d67 100644
  
    return Status;
 diff --git a/OvmfPkg/VirtioGpuDxe/Gop.c b/OvmfPkg/VirtioGpuDxe/Gop.c
-index 4282b8d..474813b 100644
+index 4282b8d..d0bc031 100644
 --- a/OvmfPkg/VirtioGpuDxe/Gop.c
 +++ b/OvmfPkg/VirtioGpuDxe/Gop.c
-@@ -8,11 +8,389 @@
+@@ -8,11 +8,474 @@
  
  **/
  
 +#include <IndustryStandard/Acpi.h>
 +#include <Library/BaseLib.h>
++#include <Pi/PiDxeCis.h>
++#include <Library/DxeServicesTableLib.h>
  #include <Library/MemoryAllocationLib.h>
  #include <Library/PcdLib.h>
 +#include <Library/UefiBootServicesTableLib.h>
@@ -163,6 +165,78 @@ index 4282b8d..474813b 100644
 +}
 +
 +/**
++  Makes [Base, Base + Length) of the framebuffer write-combining and turns on
++  memory decoding of the function, so that the frame can be accessed.
++
++  Device memory (the PCI MMIO default) faults on DC ZVA and on unaligned
++  accesses, which FrameBufferBlt issues. Write-combining maps as Normal
++  non-cacheable, which allows them.
++
++  @retval TRUE   The frame is accessible as write-combining memory.
++  @retval FALSE  Any step failed; the frame must not be used.
++**/
++STATIC
++BOOLEAN
++LinearMapWriteCombined (
++  IN EFI_PCI_IO_PROTOCOL  *PciIo,
++  IN EFI_PHYSICAL_ADDRESS Base,
++  IN UINT64               Length
++  )
++{
++  EFI_STATUS                      Status;
++  UINT64                          Supports;
++  EFI_GCD_MEMORY_SPACE_DESCRIPTOR Descriptor;
++
++  Status = PciIo->Attributes (
++                    PciIo,
++                    EfiPciIoAttributeOperationSupported,
++                    0,
++                    &Supports
++                    );
++  if (EFI_ERROR (Status) || ((Supports & EFI_PCI_IO_ATTRIBUTE_MEMORY) == 0)) {
++    DEBUG ((DEBUG_WARN, "%a: PCI memory decoding not supported: %r\n", __func__, Status));
++    return FALSE;
++  }
++
++  Status = PciIo->Attributes (
++                    PciIo,
++                    EfiPciIoAttributeOperationEnable,
++                    EFI_PCI_IO_ATTRIBUTE_MEMORY,
++                    NULL
++                    );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_WARN, "%a: enabling PCI memory decoding: %r\n", __func__, Status));
++    return FALSE;
++  }
++
++  Status = gDS->GetMemorySpaceDescriptor (Base, &Descriptor);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_WARN, "%a: GCD descriptor of BAR0: %r\n", __func__, Status));
++    return FALSE;
++  }
++
++  if ((Descriptor.Capabilities & EFI_MEMORY_WC) == 0) {
++    Status = gDS->SetMemorySpaceCapabilities (
++                    Base,
++                    Length,
++                    Descriptor.Capabilities | EFI_MEMORY_WC
++                    );
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_WARN, "%a: adding WC capability to BAR0: %r\n", __func__, Status));
++      return FALSE;
++    }
++  }
++
++  Status = gDS->SetMemorySpaceAttributes (Base, Length, EFI_MEMORY_WC);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_WARN, "%a: setting WC on BAR0: %r\n", __func__, Status));
++    return FALSE;
++  }
++
++  return TRUE;
++}
++
++/**
 +  Decides whether VgpuGop is the linear framebuffer GOP; see the prototype in
 +  VirtioGpu.h.
 +**/
@@ -181,6 +255,7 @@ index 4282b8d..474813b 100644
 +  EFI_PCI_IO_PROTOCOL                *PciIo;
 +  VOID                               *Resources;
 +  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *Bar;
++  EFI_PHYSICAL_ADDRESS               Base;
 +
 +  if (!QemuFwCfgIsAvailable ()) {
 +    return;
@@ -247,7 +322,7 @@ index 4282b8d..474813b 100644
 +  if ((Bar->Desc != ACPI_ADDRESS_SPACE_DESCRIPTOR) ||
 +      (Bar->ResType != ACPI_ADDRESS_SPACE_TYPE_MEM) ||
 +      (Bar->AddrRangeMin == 0) ||
-+      (Bar->AddrLen < FbSize))
++      (Bar->AddrLen < LINEAR_FB_MAX_SIZE))
 +  {
 +    DEBUG ((
 +      DEBUG_WARN,
@@ -258,13 +333,23 @@ index 4282b8d..474813b 100644
 +    return;
 +  }
 +
-+  VgpuGop->LinearBase = Bar->AddrRangeMin;
++  Base = Bar->AddrRangeMin;
++  FreePool (Resources);
++
++  if (!LinearMapWriteCombined (PciIo, Base, LINEAR_FB_MAX_SIZE)) {
++    DEBUG ((
++      DEBUG_WARN,
++      "%a: BAR0 cannot be used as write-combining memory; using Blt() only\n",
++      __func__
++      ));
++    return;
++  }
++
++  VgpuGop->LinearBase = Base;
 +  VgpuGop->LinearSize = FbSize;
 +  VgpuGop->LinearXRes = XRes;
 +  VgpuGop->LinearYRes = YRes;
-+  FreePool (Resources);
-+
-+  VgpuGop->LinearFb = TRUE;
++  VgpuGop->LinearFb   = TRUE;
 +  DEBUG ((
 +    DEBUG_INFO,
 +    "VirtioGpu: linear framebuffer at BAR0 0x%lx, %ux%u, %lu bytes\n",
@@ -420,7 +505,7 @@ index 4282b8d..474813b 100644
  /**
    Release guest-side and host-side resources that are related to an initialized
    VGPU_GOP.Gop.
-@@ -44,6 +422,20 @@ ReleaseGopResources (
+@@ -44,6 +507,20 @@ ReleaseGopResources (
  {
    EFI_STATUS  Status;
  
@@ -441,7 +526,7 @@ index 4282b8d..474813b 100644
    ASSERT (VgpuGop->ResourceId != 0);
    ASSERT (VgpuGop->BackingStore != NULL);
  
-@@ -247,6 +639,11 @@ GopInitialize (
+@@ -247,6 +724,11 @@ GopInitialize (
  
    VgpuGop = VGPU_GOP_FROM_GOP (This);
  
@@ -453,7 +538,7 @@ index 4282b8d..474813b 100644
    //
    // Set up the Gop -> GopMode -> GopModeInfo pointer chain, and the other
    // (nonzero) constant fields.
-@@ -312,6 +709,7 @@ GopQueryMode (
+@@ -312,6 +794,7 @@ GopQueryMode (
    )
  {
    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *GopModeInfo;
@@ -461,7 +546,7 @@ index 4282b8d..474813b 100644
  
    if ((Info == NULL) ||
        (SizeOfInfo == NULL) ||
-@@ -325,16 +723,24 @@ GopQueryMode (
+@@ -325,16 +808,24 @@ GopQueryMode (
      return EFI_OUT_OF_RESOURCES;
    }
  
@@ -489,7 +574,7 @@ index 4282b8d..474813b 100644
    GopModeInfo->PixelsPerScanLine = GopModeInfo->HorizontalResolution;
  
    *SizeOfInfo = sizeof *GopModeInfo;
-@@ -368,6 +774,11 @@ GopSetMode (
+@@ -368,6 +859,11 @@ GopSetMode (
      GopInitialize (This);
    }
  
@@ -501,7 +586,7 @@ index 4282b8d..474813b 100644
    Status = GopQueryMode (This, ModeNumber, &SizeOfInfo, &GopModeInfo);
    if (Status != EFI_SUCCESS) {
      return Status;
-@@ -572,6 +983,26 @@ GopBlt (
+@@ -572,6 +1068,26 @@ GopBlt (
    EFI_STATUS  Status;
  
    VgpuGop           = VGPU_GOP_FROM_GOP (This);
@@ -590,10 +675,10 @@ index 7d42896..a32bde5 100644
  // VirtIo GPU initialization, and commands (primitives) for the GPU device.
  //
 diff --git a/OvmfPkg/VirtioGpuDxe/VirtioGpu.inf b/OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
-index 7e929fd..f1b7edb 100644
+index 7e929fd..34efa17 100644
 --- a/OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
 +++ b/OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
-@@ -29,11 +29,14 @@
+@@ -29,11 +29,15 @@
    OvmfPkg/OvmfPkg.dec
  
  [LibraryClasses]
@@ -601,6 +686,7 @@ index 7e929fd..f1b7edb 100644
    BaseMemoryLib
    DebugLib
    DevicePathLib
++  DxeServicesTableLib
 +  FrameBufferBltLib
    MemoryAllocationLib
    PrintLib
