@@ -43,11 +43,11 @@ package func classifyMMIO(_ address: UInt64) -> String {
 package func printMMIOStatistics() {
     guard mmioStatistics.isEnabled else { return }
     let entries = mmioStatistics.top(10)
-    print("")
-    print("[v2] MMIO statistics: \(mmioStatistics.totalAccesses()) accesses to"
+    log("")
+    log("[v2] MMIO statistics: \(mmioStatistics.totalAccesses()) accesses to"
           + " \(mmioStatistics.distinctAddresses()) distinct addresses")
     for (rank, item) in entries.enumerated() {
-        print(String(format: "[v2]  %2d. %@  reads=%d writes=%d total=%d  (%@)",
+        log(String(format: "[v2]  %2d. %@  reads=%d writes=%d total=%d  (%@)",
                      rank + 1, hex(item.address), item.entry.reads, item.entry.writes,
                      item.entry.total, classifyMMIO(item.address)))
     }
