@@ -23,7 +23,7 @@ package func handleException(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         return try handleWaitForInterrupt(index, vcpu)
     default:
         let pc = try readRegister(vcpu, HV_REG_PC)
-        print("[v2] unhandled exception on vCPU \(index): EC="
+        log("[v2] unhandled exception on vCPU \(index): EC="
               + String(format: "0x%llx", exceptionClass)
               + " esr=\(hex(syndrome)) far=\(hex(virtualAddress)) ipa=\(hex(physicalAddress))"
               + " pc=\(hex(pc))")
@@ -79,7 +79,7 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
            address < flashBase + 2 * flashBankSize {
             varsFlashMapping?.noteDataAbort(isWrite: isWrite == 1, validSyndrome: false)
         }
-        print("[v2] data abort without a valid syndrome register (ISV=0) at \(hex(address));"
+        log("[v2] data abort without a valid syndrome register (ISV=0) at \(hex(address));"
               + " skipping the instruction")
         return .keepRunning
     }
@@ -140,7 +140,7 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         } else {
             let value = fwCfg.read(offset: offset, size: width)
             if fwCfgTrace {
-                print("[v2] fw_cfg read +\(hex(offset)) size=\(width) -> \(hex(value))")
+                log("[v2] fw_cfg read +\(hex(offset)) size=\(width) -> \(hex(value))")
             }
             try storeResult(value & valueMask)
         }
@@ -154,7 +154,7 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     if fwCfgBootMode, address >= msiFrameBase, address < msiFrameBase + UInt64(max(msiRegionSizeValue, 1)) {
         mmioStatistics.record(address, isWrite: isWrite == 1)
         let direction = isWrite == 1 ? "write" : "read"
-        print("[v2] MSI frame \(direction): address=\(hex(address))"
+        log("[v2] MSI frame \(direction): address=\(hex(address))"
               + " (frame+\(hex(address - msiFrameBase))) \(width) byte\(width == 1 ? "" : "s")"
               + " value=\(hex(isWrite == 1 ? try transferValue() : 0))"
               + " offset=\(hex(address - msiFrameBase))")
@@ -187,7 +187,7 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     if devices.firmwareMode, address >= flashBase, address < flashBank1Base, isWrite == 1 {
         mmioStatistics.record(address, isWrite: true)
         if control.firstCodeWrite() {
-            print("[v2] write to the code flash at \(hex(address)) ignored"
+            log("[v2] write to the code flash at \(hex(address)) ignored"
                   + " (the code area is mapped read/execute only)")
         }
         return .keepRunning
@@ -207,11 +207,11 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
                width == 4,
                let base = xhciBARAddress(from: try transferValue()) {
                 xhciTraceBase = base
-                print("[v2] xhci BAR assigned at \(hex(base))..\(hex(base + XHCIController.barSize))")
+                log("[v2] xhci BAR assigned at \(hex(base))..\(hex(base + XHCIController.barSize))")
             }
             if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
-                FileHandle.standardError.write(Data(("[xhci] W \(hex(address - base)) w\(width)"
-                    + " v=\(hex(try transferValue()))\n").utf8))
+                logError("[xhci] W \(hex(address - base)) w\(width)"
+                    + " v=\(hex(try transferValue()))\n")
             }
             // A write to the configuration space of an unimplemented function
             // has no effect (PCI Express Base Specification, configuration
@@ -219,8 +219,8 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
             _ = devices.pci.mmioWrite(address: address, size: width, value: try transferValue())
         } else if let value = devices.pci.mmioRead(address: address, size: width) {
             if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
-                FileHandle.standardError.write(Data(("[xhci] R \(hex(address - base)) w\(width)"
-                    + " -> \(hex(value & valueMask))\n").utf8))
+                logError("[xhci] R \(hex(address - base)) w\(width)"
+                    + " -> \(hex(value & valueMask))\n")
             }
             try storeResult(value & valueMask)
         } else {
@@ -235,7 +235,7 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     mmioStatistics.record(address, isWrite: isWrite == 1)
     if control.firstUnknownMMIO() {
         let direction = isWrite == 1 ? "write" : "read"
-        print("[v2] unhandled MMIO \(direction) at \(hex(address)) (\(width) byte\(width == 1 ? "" : "s"),"
+        log("[v2] unhandled MMIO \(direction) at \(hex(address)) (\(width) byte\(width == 1 ? "" : "s"),"
               + " x\(transferRegister)); reads return 0 from now on")
     }
     try storeResult(0)
@@ -267,10 +267,10 @@ package func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
         let value = rt == 31 ? UInt64(0) : try readRegister(vcpu, try generalRegister(rt))
         if pmu.write(register, value: value) {
             if let line = control.notePerformanceMonitorRegister(register, handled: true) {
-                print(line)
+                log(line)
             }
         } else if control.firstSystemRegisterTrap() {
-            print(String(format: "[v2] trapped system register %@ (x%d, write %@);"
+            log(String(format: "[v2] trapped system register %@ (x%d, write %@);"
                          + " the write is ignored",
                          register.description, rt, hex(value)))
         }
@@ -279,7 +279,7 @@ package func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
             try writeRegister(vcpu, try generalRegister(rt), value)
         }
         if let line = control.notePerformanceMonitorRegister(register, handled: true) {
-            print(line)
+            log(line)
         }
     } else {
         // Not the PMU's: the V2 answer, a read of zero.
@@ -287,7 +287,7 @@ package func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
             try writeRegister(vcpu, try generalRegister(rt), 0)
         }
         if control.firstSystemRegisterTrap() {
-            print(String(format: "[v2] trapped system register %@ (x%d, read); reads return 0",
+            log(String(format: "[v2] trapped system register %@ (x%d, read); reads return 0",
                          register.description, rt))
         }
     }
