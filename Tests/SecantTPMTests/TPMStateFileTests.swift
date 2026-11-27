@@ -30,6 +30,20 @@ struct TPMStateFileTests {
         #expect(try file.load() == image)
     }
 
+    @Test func saveReplacesTheOldImageAndLeavesNoTempFiles() throws {
+        let dir = try makeScratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = TPMStateFile(url: dir.appendingPathComponent("tpm-state.bin"))
+        try file.save(Data(repeating: 0, count: TPMEngine.nvImageSize))
+
+        let image = Data((0..<TPMEngine.nvImageSize).map { UInt8(($0 * 7) & 0xff) })
+        try file.save(image)
+
+        #expect(try file.load() == image)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["tpm-state.bin"])
+    }
+
     @Test func loadRejectsFileOfWrongSize() throws {
         let dir = try makeScratchDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

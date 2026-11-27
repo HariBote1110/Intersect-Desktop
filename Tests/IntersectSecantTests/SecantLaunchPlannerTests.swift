@@ -72,6 +72,7 @@ private func referenceConfiguration(for bundle: VMBundle) -> SecantMachineConfig
     expected.virtioGPUSize = SecantDisplaySize(width: 1920, height: 1080)
     expected.gpuBootFramebuffer = true
     expected.displaySize = SecantDisplaySize(width: 1920, height: 1080)
+    expected.tpmStateURL = bundle.url.appendingPathComponent("secant/tpm-state.bin")
     return expected
 }
 
@@ -104,6 +105,18 @@ struct SecantLaunchPlannerTests {
 
         #expect(result.configuration == referenceConfiguration(for: bundle))
         #expect(result.warnings == [tpmWarning])
+    }
+
+    @Test("the TPM state path is the bundle's secant/tpm-state.bin, even before the file exists")
+    func tpmStatePath() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let bundle = try makeBundle(in: base)
+
+        let result = try plan(bundle: bundle)
+
+        #expect(result.configuration.tpmStateURL?.path == bundle.url.appendingPathComponent("secant/tpm-state.bin").path)
+        #expect(!FileManager.default.fileExists(atPath: bundle.url.appendingPathComponent("secant/tpm-state.bin").path))
     }
 
     @Test("a relative disk path resolves inside the bundle")
