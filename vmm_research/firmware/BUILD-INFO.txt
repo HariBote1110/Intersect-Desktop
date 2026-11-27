@@ -1,5 +1,5 @@
 Secant firmware build record
-generated: 2026-11-27T21:19:52Z
+generated: 2026-11-27T23:26:56Z
 edk2 tag: edk2-stable202608
 edk2 commit: 2970e5699ba6267f3384ffab20f96647578aebc8
 submodules:
@@ -29,7 +29,8 @@ toolchain:
     Optimized build.
   Python 3.15.2
   GNU Make 3.81
-build: build -a AARCH64 -t CLANGDWARF -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=FALSE
+build: build -a AARCH64 -t CLANGDWARF -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=TRUE
+defines: SECURE_BOOT_ENABLE=TRUE TPM2_ENABLE=TRUE
 image: firmware/SECANT_EFI.fd
 size: 3145728 bytes
-sha256: 1e162d127ba0c267bbaa46f13087b88b75cb27957d914c4e0f7eecc7a77e6c99
+sha256: 4f3410923ccf47be0f366c6ae0738aec93cf961d4db96162576446758fc304fd
