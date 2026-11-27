@@ -106,10 +106,10 @@ private func makeHost(
 }
 
 /// Polls for up to two seconds, letting timers on background queues run.
-private func waitUntilTrue(_ condition: () -> Bool) -> Bool {
+private func waitUntilTrue(_ condition: () -> Bool) async -> Bool {
     for _ in 0..<1000 {
         if condition() { return true }
-        Thread.sleep(forTimeInterval: 0.002)
+        try? await Task.sleep(nanoseconds: 2_000_000)
     }
     return condition()
 }
@@ -239,7 +239,7 @@ struct SecantHelperHostTests {
     }
 
     @Test("end of input while running presses the power button, then stops the VM after the timeout")
-    func endOfInputWhileRunning() {
+    func endOfInputWhileRunning() async {
         let session = FakeHelperSession()
         let output = HostOutput()
         let host = makeHost(session: session, output: output, powerOffTimeout: 0.05)
@@ -249,7 +249,7 @@ struct SecantHelperHostTests {
         host.inputClosed()
 
         #expect(session.powerOffCount == 1)
-        #expect(waitUntilTrue { session.stopCount == 1 })
+        #expect(await waitUntilTrue { session.stopCount == 1 })
     }
 
     @Test("end of input while the guest is shutting down exits when it has stopped, without a stop")
@@ -295,7 +295,7 @@ struct SecantHelperHostTests {
     }
 
     @Test("end of input while stopping does not press the button again but still stops after the timeout")
-    func endOfInputWhileStopping() {
+    func endOfInputWhileStopping() async {
         let session = FakeHelperSession()
         let output = HostOutput()
         let host = makeHost(session: session, output: output, powerOffTimeout: 0.05)
@@ -305,6 +305,6 @@ struct SecantHelperHostTests {
         host.inputClosed()
 
         #expect(session.powerOffCount == 0)
-        #expect(waitUntilTrue { session.stopCount == 1 })
+        #expect(await waitUntilTrue { session.stopCount == 1 })
     }
 }

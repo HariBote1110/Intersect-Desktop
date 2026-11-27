@@ -176,6 +176,7 @@ struct SecantHelperRoutingTests {
 
         model.start("first")
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
+        #expect(await waitForCondition { record.inProcessSessions.first?.startCount == 1 })
         record.inProcessSessions.first?.advance(to: .running)
         #expect(await waitForCondition { model.items.first { $0.name == "first" }?.state == .running })
 
@@ -205,6 +206,7 @@ struct SecantHelperRoutingTests {
 
         model.start("first")
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
+        #expect(await waitForCondition { record.inProcessSessions.first?.startCount == 1 })
         record.inProcessSessions.first?.advance(to: .stopped)
         #expect(await waitForCondition { model.items.first { $0.name == "first" }?.canStart == true })
 
@@ -282,6 +284,7 @@ struct SecantHelperRoutingTests {
 
         model.start("first")
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
+        #expect(await waitForCondition { record.inProcessSessions.first?.startCount == 1 })
         record.inProcessSessions.first?.advance(to: .running)
         #expect(await waitForCondition { model.items.first { $0.name == "first" }?.state == .running })
 

@@ -95,10 +95,10 @@ private final class StateLog: @unchecked Sendable {
 }
 
 /// Polls for up to two seconds, letting timers on background queues run.
-private func waitUntilTrue(_ condition: () -> Bool) -> Bool {
+private func waitUntilTrue(_ condition: () -> Bool) async -> Bool {
     for _ in 0..<1000 {
         if condition() { return true }
-        Thread.sleep(forTimeInterval: 0.002)
+        try? await Task.sleep(nanoseconds: 2_000_000)
     }
     return condition()
 }
@@ -255,7 +255,7 @@ struct HelperVMSessionTests {
     }
 
     @Test("stop terminates the helper when it does not exit within the timeout")
-    func stopTimeoutTerminates() throws {
+    func stopTimeoutTerminates() async throws {
         let launcher = FakeHelperLauncher()
         let session = makeSession(launcher: launcher, stopTimeout: 0.05)
         try session.start { _ in }
@@ -263,7 +263,7 @@ struct HelperVMSessionTests {
 
         session.stop()
 
-        #expect(waitUntilTrue { process.terminateCount == 1 })
+        #expect(await waitUntilTrue { process.terminateCount == 1 })
         process.exit(15)
         #expect(session.state == .stopped)
     }
