@@ -604,6 +604,108 @@ struct USBTabletTests {
         #expect(tablet.endpointIn(address: 0x81) == .noData)
     }
 
+    @Test("A high-resolution wheel scroll is split into chunks of at most 127 and ends with a neutral report")
+    func scrollWheelChunks() {
+        let tablet = USBTablet()
+        tablet.scroll(x: 10, y: 20, buttons: 0, wheelUnits: 300, panUnits: 0)
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 127)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 127)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 46)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 10, y: 20, buttons: 0, wheel: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("Pan scrolls split the same way, and both axes share a report when both have units left")
+    func scrollPanAndSharedReports() {
+        let tablet = USBTablet()
+        tablet.scroll(x: 1, y: 2, buttons: 0, wheelUnits: 200, panUnits: -50)
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 127, pan: -50)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 73)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+
+        tablet.scroll(x: 1, y: 2, buttons: 0, wheelUnits: 0, panUnits: -200)
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 0, pan: -127)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 0, pan: -73)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("A zero scroll queues nothing")
+    func zeroScrollQueuesNothing() {
+        let tablet = USBTablet()
+        tablet.scroll(x: 1, y: 1, buttons: 0, wheelUnits: 0, panUnits: 0)
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("Identical consecutive scrolls are both delivered")
+    func repeatedScrollsKept() {
+        let tablet = USBTablet()
+        tablet.scroll(x: 5, y: 5, buttons: 0, wheelUnits: 120, panUnits: 0)
+        tablet.scroll(x: 5, y: 5, buttons: 0, wheelUnits: 120, panUnits: 0)
+        for _ in 0..<2 {
+            #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 5, y: 5, buttons: 0, wheel: 120)))
+            #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 5, y: 5, buttons: 0, wheel: 0)))
+        }
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    /// A scroll is never merged into a motion report before it, and motion that
+    /// follows a scroll is not merged into the neutral report that ends it.
+    @Test("Scroll reports never coalesce with motion in either direction")
+    func scrollsDoNotCoalesce() {
+        let tablet = USBTablet()
+        tablet.pointerMove(x: 1, y: 1, buttons: 0, wheel: 0)
+        tablet.scroll(x: 2, y: 2, buttons: 0, wheelUnits: 120, panUnits: 0)
+        tablet.pointerMove(x: 3, y: 3, buttons: 0, wheel: 0)
+
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 1, buttons: 0, wheel: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 2, y: 2, buttons: 0, wheel: 120)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 2, y: 2, buttons: 0, wheel: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 3, y: 3, buttons: 0, wheel: 0)))
+        #expect(tablet.endpointIn(address: 0x81) == .noData)
+    }
+
+    @Test("A scroll onto an empty queue fires the data-ready callback once")
+    func scrollDataReadyCallback() {
+        let tablet = USBTablet()
+        let recorder = TabletReadyRecorder()
+        tablet.setDataReady { device in
+            recorder.recordCall()
+            recorder.recordSender(device)
+        }
+        tablet.scroll(x: 1, y: 1, buttons: 0, wheelUnits: 120, panUnits: 0)
+        #expect(recorder.calls == 1)
+        tablet.scroll(x: 1, y: 1, buttons: 0, wheelUnits: 120, panUnits: 0)
+        #expect(recorder.calls == 1)
+    }
+
+    /// At capacity the oldest motion-only report goes first, so no scroll step
+    /// is lost while a pure motion report is still queued. The queue holds 32
+    /// reports, so the 33rd append drops the motion report.
+    @Test("A full queue drops the oldest motion-only report before any scroll step")
+    func overflowDropsMotionFirst() {
+        let tablet = USBTablet()
+        tablet.pointerMove(x: 1, y: 1, buttons: 0, wheel: 0)
+        for _ in 0..<16 {
+            tablet.scroll(x: 1, y: 1, buttons: 0, wheelUnits: 1, panUnits: 0)
+        }
+
+        var reports: [USBInResult] = []
+        while true {
+            let result = tablet.endpointIn(address: 0x81)
+            if result == .noData { break }
+            reports.append(result)
+        }
+        #expect(reports.count == 32)
+        #expect(reports.first == .data(tabletReport(x: 1, y: 1, buttons: 0, wheel: 1)))
+        let steps = reports.filter { report in
+            if case .data(let bytes) = report { return bytes[5] == 1 }
+            return false
+        }
+        #expect(steps.count == 16)
+    }
+
     @Test("Pure motion coalesces into the newest undelivered report")
     func coalescing() {
         let tablet = USBTablet()
