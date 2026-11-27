@@ -99,11 +99,13 @@ cd "$WORK"
 # shellcheck disable=SC1091
 . ./edksetup.sh
 
-# 5. The image. SECURE_BOOT_ENABLE and TPM2_ENABLE follow the Secant decision
-#    (see notes/v3-uefi-boot.md).
+# 5. The image. SECURE_BOOT_ENABLE stays TRUE (see notes/v3-uefi-boot.md).
+#    TPM2_ENABLE is TRUE: TPM 2.0 is enabled for the Secant CRB device
+#    (see progress/secant-tpm.md). Without a TPM device node in the device
+#    tree, the firmware still boots, so VMs without a TPM are unaffected.
 build -a AARCH64 -t CLANGDWARF -b "$BUILD_TARGET" \
     -p ArmVirtPkg/ArmVirtQemu.dsc \
-    -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=FALSE \
+    -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=TRUE \
     -n "$JOBS"
 
 FD="$WORK/Build/ArmVirtQemu-AARCH64/${BUILD_TARGET}_CLANGDWARF/FV/QEMU_EFI.fd"
@@ -135,7 +137,8 @@ SUM="$(shasum -a 256 "$OUT/$FW_NAME" | cut -d' ' -f1)"
     echo "  $("$LLVM_BIN/llvm-ar" --version | head -2 | tail -1)"
     echo "  $(python3 --version 2>&1)"
     echo "  $(make --version | head -1)"
-    echo "build: build -a AARCH64 -t CLANGDWARF -b $BUILD_TARGET -p ArmVirtPkg/ArmVirtQemu.dsc -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=FALSE"
+    echo "build: build -a AARCH64 -t CLANGDWARF -b $BUILD_TARGET -p ArmVirtPkg/ArmVirtQemu.dsc -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=TRUE"
+    echo "defines: SECURE_BOOT_ENABLE=TRUE TPM2_ENABLE=TRUE"
     echo "image: firmware/$FW_NAME"
     echo "size: $(stat -f %z "$OUT/$FW_NAME") bytes"
     echo "sha256: $SUM"
