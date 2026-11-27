@@ -13,10 +13,9 @@
 "Error" = "Error";
 "OK" = "OK";
 "Delete \"%@\"?" = "Delete \"%@\"?";
-"Move to Trash" = "Move to Trash";
-"Delete permanently" = "Delete permanently";
-"This virtual machine will be permanently deleted." = "This virtual machine will be permanently deleted.";
-"This virtual machine will be moved to the Bin." = "This virtual machine will be moved to the Bin.";
+"Move to Bin" = "Move to Bin";
+"Delete Permanently" = "Delete Permanently";
+"Move it to the Bin, or delete it permanently. Permanent deletion cannot be undone." = "Move it to the Bin, or delete it permanently. Permanent deletion cannot be undone.";
 "Create Snapshot" = "Create Snapshot";
 "Name" = "Name";
 "Enter a name for the snapshot." = "Enter a name for the snapshot.";

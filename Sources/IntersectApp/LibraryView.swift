@@ -11,7 +11,6 @@ struct LibraryView: View {
     @State private var model = LibraryModel(store: previewStore, sessions: previewSessions)
     @State private var createSheetPresented = false
     @State private var deleteTarget: VMItem?
-    @State private var deletePermanently = false
     @State private var snapshotCreateTarget: VMItem?
     @State private var restoreTarget: (snapshotID: String, name: String)?
     @State private var snapshotDeleteTarget: (snapshotID: String, name: String)?
@@ -65,20 +64,20 @@ struct LibraryView: View {
         }
         .alert("Delete \"\(deleteTarget?.name ?? "")\"?", isPresented: deleteAlertPresentation) {
             Button("Cancel", role: .cancel) { deleteTarget = nil }
-            Button("Move to Trash", role: .destructive) {
+            Button("Move to Bin") {
                 if let item = deleteTarget {
-                    model.delete(item.id, permanently: deletePermanently)
+                    model.delete(item.id, permanently: false)
                 }
                 deleteTarget = nil
-                deletePermanently = false
             }
-            Toggle("Delete permanently", isOn: $deletePermanently)
+            Button("Delete Permanently", role: .destructive) {
+                if let item = deleteTarget {
+                    model.delete(item.id, permanently: true)
+                }
+                deleteTarget = nil
+            }
         } message: {
-            Text(
-                deletePermanently
-                    ? String(localized: "This virtual machine will be permanently deleted.")
-                    : String(localized: "This virtual machine will be moved to the Bin.")
-            )
+            Text("Move it to the Bin, or delete it permanently. Permanent deletion cannot be undone.")
         }
     }
 
@@ -92,7 +91,7 @@ struct LibraryView: View {
     private var deleteAlertPresentation: Binding<Bool> {
         Binding(
             get: { deleteTarget != nil },
-            set: { if !$0 { deleteTarget = nil; deletePermanently = false } }
+            set: { if !$0 { deleteTarget = nil } }
         )
     }
 

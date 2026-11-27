@@ -12,10 +12,9 @@
 "Error" = "エラー";
 "OK" = "OK";
 "Delete \"%@\"?" = "「%@」を削除しますか？";
-"Move to Trash" = "ゴミ箱に入れる";
-"Delete permanently" = "完全に削除";
-"This virtual machine will be permanently deleted." = "この仮想マシンは完全に削除されます。";
-"This virtual machine will be moved to the Bin." = "この仮想マシンはゴミ箱に移動されます。";
+"Move to Bin" = "ゴミ箱に入れる";
+"Delete Permanently" = "完全に削除";
+"Move it to the Bin, or delete it permanently. Permanent deletion cannot be undone." = "ゴミ箱に入れるか、完全に削除します。完全に削除すると元に戻せません。";
 "Create Snapshot" = "スナップショットを作成";
 "Name" = "名前";
 "Enter a name for the snapshot." = "スナップショットの名前を入力してください。";
