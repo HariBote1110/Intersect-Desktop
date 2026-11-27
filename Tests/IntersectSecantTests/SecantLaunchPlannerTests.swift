@@ -55,9 +55,6 @@ private func makeBundle(
     return bundle
 }
 
-/// The warning every Secant plan carries.
-private let tpmWarning = SecantLaunchPlanner.noTPMWarning
-
 /// The configuration the reference Windows VM produces with default options, built field by field.
 private func referenceConfiguration(for bundle: VMBundle) -> SecantMachineConfiguration {
     var expected = SecantMachineConfiguration()
@@ -256,13 +253,6 @@ struct SecantLaunchPlannerTests {
         let result = try plan(bundle: bundle)
 
         #expect(result.warnings.count == 1)
-    }
-
-    @Test("the TPM warning is one sentence that names the TPM")
-    func tpmWarningText() {
-        #expect(tpmWarning.contains("TPM"))
-        #expect(tpmWarning.hasSuffix("."))
-        #expect(tpmWarning.filter { $0 == "." }.count == 1)
     }
 
     @Test("a plan made after prepare starts from the prepared firmware")

@@ -45,10 +45,6 @@ public struct SecantLaunchPlan: Sendable, Equatable {
 
 public enum SecantLaunchPlanner {
 
-    /// Always reported: Secant has no TPM, so the guest cannot use one.
-    static let noTPMWarning =
-        "Secant has no TPM, so Windows must have been installed without a TPM requirement."
-
     private static let serialConsoleWarning =
         "Secant has no serial console; serialConsole is ignored."
 
@@ -154,7 +150,6 @@ public enum SecantLaunchPlanner {
             throw SecantBackendError.invalidConfiguration(String(describing: error))
         }
 
-        warnings.append(noTPMWarning)
         return SecantLaunchPlan(configuration: configuration, warnings: warnings)
     }
 }

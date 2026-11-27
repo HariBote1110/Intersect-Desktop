@@ -60,7 +60,8 @@ struct VMLauncherSecantPrepareTests {
         #expect(plan.configuration.gpuBootFramebuffer)
         #expect(plan.configuration.clipboard)
         #expect(preparation.warnings == plan.warnings)
-        #expect(preparation.warnings.contains { $0.contains("TPM") })
+        #expect(!preparation.warnings.contains { $0.contains("TPM") })
+        #expect(plan.configuration.tpmStateURL?.lastPathComponent == "tpm-state.bin")
         #expect(FileManager.default.fileExists(atPath: plan.configuration.firmwarePath ?? ""))
     }
 
