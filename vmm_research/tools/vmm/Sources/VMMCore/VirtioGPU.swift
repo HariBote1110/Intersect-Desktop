@@ -90,14 +90,23 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         var length: Int
     }
 
-    /// A 2D resource: its format, size, backing store and host pixel copy.
-    private struct Resource {
-        var format: UInt32
-        var width: Int
-        var height: Int
+    /// A 2D resource: its format, size, backing store and host pixel copy. It is a
+    /// class so that a transfer writes `pixels` in place; a struct copy would make
+    /// every transfer copy the whole resource first.
+    private final class Resource {
+        let format: UInt32
+        let width: Int
+        let height: Int
         var backing: [BackingRange] = []
         /// `width × height × 4` bytes in the resource's own format, stride `width × 4`.
         var pixels: [UInt8]
+
+        init(format: UInt32, width: Int, height: Int, pixels: [UInt8]) {
+            self.format = format
+            self.width = width
+            self.height = height
+            self.pixels = pixels
+        }
     }
 
     /// The area of a resource that scanout 0 shows.
@@ -234,6 +243,15 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     // MARK: - Frame access
 
+    /// Whether scanout 0 is set to a resource. `captureScanout(into:)` answers `nil`
+    /// both when this is false and when no row changed, so a caller that must tell
+    /// them apart asks this first.
+    public var hasScanout: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return scanout != nil
+    }
+
     /// Whether the scanout has been given pixels by a transfer to its resource since
     /// it was set. `snapshotRGBA()` answers with the scanout whether or not this holds.
     public var hasScanoutContent: Bool {
@@ -267,6 +285,46 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             }
         }
         return (width: scanout.width, height: scanout.height, pixels: pixels)
+    }
+
+    /// Copies the area scanout 0 shows into `frame` as BGRX and returns the rows that
+    /// changed, as ``FrameCapture/copyChangedRows(from:width:height:stride:into:)``.
+    ///
+    /// The copy runs under the lock with `memcpy` only when the resource is stored in
+    /// BGR byte order, which is what the guest drivers create. A resource in RGB byte
+    /// order is swapped pixel by pixel under the lock; the swap is not on the common
+    /// path. Returns `nil` while no scanout is set or when no row changed.
+    public func captureScanout(into frame: BGRXFrame) -> ClosedRange<Int>? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let scanout, let resource = resources[scanout.resourceID],
+              let order = Self.channelOrder(of: resource.format),
+              !resource.pixels.isEmpty else {
+            return nil
+        }
+
+        let stride = resource.width * 4
+        let offset = scanout.y * stride + scanout.x * 4
+        if order.red == 2 {
+            return resource.pixels.withUnsafeBytes { raw in
+                frame.update(from: raw.baseAddress! + offset, width: scanout.width,
+                             height: scanout.height, stride: stride)
+            }
+        }
+        var bgrx = [UInt8](repeating: 255, count: scanout.width * scanout.height * 4)
+        for row in 0..<scanout.height {
+            for column in 0..<scanout.width {
+                let source = offset + row * stride + column * 4
+                let destination = (row * scanout.width + column) * 4
+                bgrx[destination] = resource.pixels[source + order.blue]
+                bgrx[destination + 1] = resource.pixels[source + order.green]
+                bgrx[destination + 2] = resource.pixels[source + order.red]
+            }
+        }
+        return bgrx.withUnsafeBytes { raw in
+            frame.update(from: raw.baseAddress!, width: scanout.width,
+                         height: scanout.height, stride: scanout.width * 4)
+        }
     }
 
     /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource since the
@@ -508,24 +566,29 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         let offset = littleEndian64(request, at: 40)
         let id = littleEndian32(request, at: 48)
 
-        guard var resource = resources[id] else { return Response.errorInvalidResource }
+        guard let resource = resources[id] else { return Response.errorInvalidResource }
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
 
         let stride = resource.width * 4
         let rowBytes = Int(area.width) * 4
         let backing = resource.backing
+        // Read every row before writing any, so a transfer that fails part way leaves
+        // the host copy as it was.
+        var rows: [[UInt8]] = []
+        rows.reserveCapacity(Int(area.height))
         for row in 0..<Int(area.height) {
-            let line = Int(area.y) + row
             // The offset already names the rectangle's origin, so only the rows that
             // follow it are stepped by the stride.
             let source = offset + UInt64(row * stride)
             guard let bytes = gather(backing, from: source, count: rowBytes) else {
                 return Response.errorUnspecified
             }
-            let destination = line * stride + Int(area.x) * 4
+            rows.append(bytes)
+        }
+        for (row, bytes) in rows.enumerated() {
+            let destination = (Int(area.y) + row) * stride + Int(area.x) * 4
             resource.pixels.replaceSubrange(destination..<(destination + rowBytes), with: bytes)
         }
-        resources[id] = resource
         if scanout?.resourceID == id {
             scanoutHasContent = true
         }

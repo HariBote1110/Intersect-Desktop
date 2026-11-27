@@ -2,14 +2,16 @@ import Foundation
 
 /// A memory mapped window requested by a PCI function.
 ///
-/// The V2 host bridge only implements 32 bit, non-prefetchable memory BARs, so
-/// the size is the only attribute a device can state. The size must be a power
-/// of two and at least 4096 bytes.
+/// The V2 host bridge implements 32 bit memory BARs only. A device states the
+/// size and whether the window is prefetchable (bit 3 of the BAR, reported
+/// read only). The size must be a power of two and at least 4096 bytes.
 public struct PCIBar: Equatable, Sendable {
     public var size: UInt64
+    public var prefetchable: Bool
 
-    public init(size: UInt64) {
+    public init(size: UInt64, prefetchable: Bool = false) {
         self.size = size
+        self.prefetchable = prefetchable
     }
 }
 
@@ -47,6 +49,11 @@ public protocol PCIDevice: AnyObject {
     func connectInterrupt(_ setLevel: @escaping (Bool) -> Void)
     func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64
     func barWrite(bar: Int, offset: UInt64, size: Int, value: UInt64)
+    /// Reports the address of a BAR and whether Memory Space Enable is set, after
+    /// the guest changed either of them or the function was reset. Called with
+    /// the bridge lock released, so the function may map or unmap the window.
+    /// The default implementation ignores the report.
+    func barDecodeChanged(bar: Int, address: UInt64, memoryEnabled: Bool)
     /// Handles a configuration space write that falls inside the body of a
     /// capability. The default implementation ignores it.
     func capabilityWrite(capabilityIndex: Int, offset: Int, size: Int, value: UInt32)
@@ -56,6 +63,12 @@ public protocol PCIDevice: AnyObject {
 }
 
 public extension PCIDevice {
+    func barDecodeChanged(bar: Int, address: UInt64, memoryEnabled: Bool) {
+        _ = bar
+        _ = address
+        _ = memoryEnabled
+    }
+
     /// Handles a configuration space write that falls inside the body of a
     /// capability.
     ///
@@ -106,16 +119,24 @@ public final class PCIHostBridge: @unchecked Sendable {
     private static let slotCount = 32
     private static let commandMemorySpace: UInt16 = 1 << 1
     private static let statusCapabilityList: UInt16 = 1 << 4
-    /// 32 bit, non-prefetchable memory BAR: the low four bits always read as zero.
+    /// The address bits of a 32 bit memory BAR: the low four bits are type bits.
     private static let barAddressMask: UInt64 = 0xFFFF_FFF0
 
     private final class BarState {
         let size: UInt64
+        let prefetchable: Bool
         var address: UInt64 = 0
         var probing = false
 
-        init(size: UInt64) {
+        init(size: UInt64, prefetchable: Bool) {
             self.size = size
+            self.prefetchable = prefetchable
+        }
+
+        /// Bit 3 of a 32 bit memory BAR marks it prefetchable; bits 1 and 2 (the
+        /// type) stay zero.
+        var typeBits: UInt64 {
+            prefetchable ? 0x8 : 0
         }
 
         var mask: UInt64 {
@@ -154,7 +175,7 @@ public final class PCIHostBridge: @unchecked Sendable {
             self.device = device
             self.interruptSPI = interruptSPI
 
-            var bars = device.bars.map { $0.map { BarState(size: $0.size) } }
+            var bars = device.bars.map { $0.map { BarState(size: $0.size, prefetchable: $0.prefetchable) } }
             if bars.count < 6 {
                 bars.append(contentsOf: [BarState?](repeating: nil, count: 6 - bars.count))
             }
@@ -202,6 +223,15 @@ public final class PCIHostBridge: @unchecked Sendable {
         let offset: Int
         let size: Int
         let value: UInt32
+    }
+
+    /// The decoding state of one BAR, collected under the lock and reported after
+    /// it is released.
+    private struct DecodeReport {
+        let device: PCIDevice
+        let bar: Int
+        let address: UInt64
+        let enabled: Bool
     }
 
     private struct DecodedAddress {
@@ -296,10 +326,14 @@ public final class PCIHostBridge: @unchecked Sendable {
         if let decoded = decodeECAM(address) {
             var accesses: [CapabilityAccess] = []
             writeConfiguration(decoded, size: size, value: value, accesses: &accesses)
+            let reports = decodeReportsAfterWrite(decoded)
             lock.unlock()
-            // The function sees the writes in the order the guest made them,
-            // and any INTx change it reports reaches `updateInterrupt` with
-            // the lock free.
+            // The function hears about BAR moves and Command changes first, then
+            // sees the writes in the order the guest made them, and any INTx
+            // change it reports reaches `updateInterrupt` with the lock free.
+            for report in reports {
+                report.device.barDecodeChanged(bar: report.bar, address: report.address, memoryEnabled: report.enabled)
+            }
             for access in accesses {
                 access.device.capabilityWrite(
                     capabilityIndex: access.capabilityIndex,
@@ -321,6 +355,26 @@ public final class PCIHostBridge: @unchecked Sendable {
             value: mask(value, size: size)
         )
         return true
+    }
+
+    /// The decoding state of the function a configuration write reached, when the
+    /// write could have changed a BAR or the Command register. Called under the lock.
+    private func decodeReportsAfterWrite(_ decoded: DecodedAddress) -> [DecodeReport] {
+        guard decoded.register < 0x28 else { return [] }
+        guard decoded.bus == 0, decoded.function == 0 else { return [] }
+        guard decoded.device < slots.count, let slot = slots[decoded.device] else { return [] }
+        return decodeReports(slot)
+    }
+
+    /// The decoding state of every BAR of a slot. Called under the lock.
+    private func decodeReports(_ slot: Slot) -> [DecodeReport] {
+        let enabled = slot.command & Self.commandMemorySpace != 0
+        var reports: [DecodeReport] = []
+        for (index, bar) in slot.bars.enumerated() {
+            guard let bar else { continue }
+            reports.append(DecodeReport(device: slot.device, bar: index, address: bar.address, enabled: enabled))
+        }
+        return reports
     }
 
     // MARK: - Address decoding
@@ -492,9 +546,9 @@ public final class PCIHostBridge: @unchecked Sendable {
     private func barValue(_ bar: BarState?) -> UInt32 {
         guard let bar else { return 0 }
         if bar.probing {
-            return UInt32(truncatingIfNeeded: bar.mask & Self.barAddressMask)
+            return UInt32(truncatingIfNeeded: (bar.mask & Self.barAddressMask) | bar.typeBits)
         }
-        return UInt32(truncatingIfNeeded: bar.address)
+        return UInt32(truncatingIfNeeded: bar.address | bar.typeBits)
     }
 
     private func configurationBytes(_ slot: Slot) -> [UInt8] {
@@ -582,6 +636,7 @@ public final class PCIHostBridge: @unchecked Sendable {
     /// line is lowered.
     public func reset() {
         var events: [(spi: UInt32, level: Bool)] = []
+        var reports: [DecodeReport] = []
 
         lock.lock()
         for slot in slots {
@@ -593,6 +648,7 @@ public final class PCIHostBridge: @unchecked Sendable {
             }
             slot.command = 0
             slot.interruptLine = 0
+            reports += decodeReports(slot)
 
             guard slot.interruptLevel, slot.device.interruptPin != 0 else { continue }
             slot.interruptLevel = false
@@ -607,6 +663,9 @@ public final class PCIHostBridge: @unchecked Sendable {
         }
         lock.unlock()
 
+        for report in reports {
+            report.device.barDecodeChanged(bar: report.bar, address: report.address, memoryEnabled: report.enabled)
+        }
         for event in events {
             raiseSPI(event.spi, event.level)
         }

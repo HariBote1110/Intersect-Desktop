@@ -171,6 +171,15 @@ public struct XHCITRB: Equatable, Sendable {
         set { Self.setBit(&control, 6, newValue) }
     }
 
+    /// The OUT payload of a Normal or Data Stage TRB with IDT set (xHCI 1.2
+    /// §6.4.1.2.2). The parameter is the data itself, little-endian from bit 0,
+    /// and Transfer Length says how many of its 8 bytes are valid. Without IDT
+    /// the parameter is a buffer address, so callers read guest memory instead.
+    public var immediateBytes: [UInt8] {
+        let count = min(Int(transferLength), 8)
+        return (0..<count).map { UInt8(truncatingIfNeeded: parameter >> (8 * UInt64($0))) }
+    }
+
     /// Block Event Interrupt (BEI), accepted and ignored.
     public var blockEventInterrupt: Bool {
         get { Self.bit(control, 9) }

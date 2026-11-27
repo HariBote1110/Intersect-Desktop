@@ -207,6 +207,30 @@ public final class RamFB: @unchecked Sendable {
         return (width: width, height: height, pixels: pixels)
     }
 
+    /// Copies the current frame into `frame` as BGRX, row by row, and returns the
+    /// rows that changed since `frame` was last filled (see
+    /// ``FrameCapture/copyChangedRows(from:width:height:stride:into:)``).
+    ///
+    /// Returns `nil` when no usable frame is configured, when the frame lies
+    /// outside guest RAM, or when no row changed. The pixels are not converted.
+    public func captureFrame(into frame: BGRXFrame) -> ClosedRange<Int>? {
+        guard let config = config else { return nil }
+        guard config.width > 0, config.height > 0 else { return nil }
+
+        let width = Int(config.width)
+        let height = Int(config.height)
+        let stride = Int(config.stride)
+        let rowBytes = width * 4
+        guard rowBytes <= stride else { return nil }
+
+        // The visible bytes run from the first pixel to the end of the last row's pixels.
+        let (span, overflowed) = UInt64(height - 1).multipliedReportingOverflow(by: UInt64(stride))
+        guard !overflowed, span + UInt64(rowBytes) <= UInt64(Int.max) else { return nil }
+        guard let source = memory.pointer(at: config.address, length: Int(span) + rowBytes) else { return nil }
+
+        return frame.update(from: UnsafeRawPointer(source), width: width, height: height, stride: stride)
+    }
+
     /// Writes the current frame as a PNG file.
     ///
     /// Throws when there is no readable frame or when ImageIO cannot create the

@@ -30,6 +30,11 @@ struct HIDControlState {
     /// DEVICE_REMOTE_WAKEUP armed through SET_FEATURE, reported in bit 1 of the
     /// device's GET_STATUS and cleared by CLEAR_FEATURE or a bus reset.
     var remoteWakeup = false
+    /// Length of the feature report in bytes. Zero means the device has none, so
+    /// GET_REPORT and SET_REPORT of the feature type keep their keyboard answers.
+    var featureReportLength = 0
+    /// The stored feature report: `featureReportLength` bytes once the device has one.
+    var featureReport: [UInt8] = []
 
     /// The nine-byte HID descriptor taken out of the configuration bundle.
     var hidDescriptor: [UInt8] {
@@ -116,6 +121,9 @@ struct HIDControlState {
                 return .dataIn(inputReport)
             case 0x02 where storesOutputReport:
                 return .dataIn([leds])
+            case 0x03 where featureReportLength > 0:
+                // The controller cuts the answer to wLength.
+                return .dataIn(featureReport)
             default:
                 return .stall
             }
@@ -127,8 +135,17 @@ struct HIDControlState {
             return .dataIn([protocolValue])
 
         case 0x09: // SET_REPORT
-            // Never stall it. Only an output report (type 2 in the high byte of
-            // wValue) is meaningful; input and feature reports are swallowed.
+            // Never stall it. A feature report is stored when the device has one;
+            // otherwise only an output report (type 2 in the high byte of wValue)
+            // is meaningful, and input reports are swallowed.
+            if setup.value >> 8 == 0x03, featureReportLength > 0 {
+                var stored = [UInt8](repeating: 0, count: featureReportLength)
+                for (index, byte) in dataOut.prefix(featureReportLength).enumerated() {
+                    stored[index] = byte
+                }
+                featureReport = stored
+                return .dataAccepted(count: min(dataOut.count, featureReportLength))
+            }
             let count = dataOut.isEmpty ? 0 : 1
             if storesOutputReport, setup.value >> 8 == 0x02, let first = dataOut.first {
                 leds = first

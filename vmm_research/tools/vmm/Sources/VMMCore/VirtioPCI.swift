@@ -170,6 +170,9 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     private let backend: VirtioDeviceBackend
     private let memory: GuestMemory
     private let lock = NSLock()
+    /// The boot framebuffer that BAR 0 exposes, or `nil` for the plain layout in
+    /// which BAR 0 holds the register block.
+    private let bootFramebuffer: BootFramebuffer?
 
     /// Interrupt line callback installed by the PCI host bridge. The line
     /// starts low, so the callback is only used when the state changes.
@@ -200,10 +203,16 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     private var configVector: UInt16 = VirtioPCIDevice.noVector
     private var msiSignal: ((UInt64, UInt32) -> Void)?
 
-    public init(backend: VirtioDeviceBackend, memory: GuestMemory) {
+    /// Creates the transport.
+    /// - Parameters:
+    ///   - bootFramebuffer: when given, BAR 0 is the 16 MiB boot framebuffer and
+    ///     the register block moves to BAR 2. Every capability and the MSI-X
+    ///     table and PBA name BAR 2 then.
+    public init(backend: VirtioDeviceBackend, memory: GuestMemory, bootFramebuffer: BootFramebuffer? = nil) {
         let vectors = max(backend.queueCount + 1, 2)
         self.backend = backend
         self.memory = memory
+        self.bootFramebuffer = bootFramebuffer
         self.queues = (0..<max(backend.queueCount, 0)).map { _ in
             QueueState(size: backend.maxQueueSize)
         }
@@ -223,7 +232,20 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     public var subsystemID: UInt16 { backend.pciSubsystemID }
     public var interruptPin: UInt8 { 1 }
 
+    /// BAR that holds the register block: BAR 0, or BAR 2 with a boot framebuffer.
+    private var registerBAR: UInt8 {
+        bootFramebuffer == nil ? 0 : 2
+    }
+
     public var bars: [PCIBar?] {
+        if bootFramebuffer != nil {
+            return [
+                PCIBar(size: BootFramebuffer.size, prefetchable: true),
+                nil,
+                PCIBar(size: Self.barSize),
+                nil, nil, nil
+            ]
+        }
         var bars: [PCIBar?] = [PCIBar(size: Self.barSize)]
         bars.append(contentsOf: Array(repeating: nil, count: 5))
         return bars
@@ -341,8 +363,14 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
 
     // MARK: - BAR access
 
+    /// Forwards the decoding state of BAR 0 to the boot framebuffer, which maps it.
+    public func barDecodeChanged(bar: Int, address: UInt64, memoryEnabled: Bool) {
+        guard bar == 0, let bootFramebuffer else { return }
+        bootFramebuffer.barDecodeChanged(address: address, memoryEnabled: memoryEnabled)
+    }
+
     public func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64 {
-        guard bar == 0, size > 0, offset < Self.barSize else { return 0 }
+        guard bar == Int(registerBAR), size > 0, offset < Self.barSize else { return 0 }
 
         var effects = Effects()
         var value: UInt64 = 0
@@ -395,7 +423,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     }
 
     public func barWrite(bar: Int, offset: UInt64, size: Int, value: UInt64) {
-        guard bar == 0, size > 0, offset < Self.barSize else { return }
+        guard bar == Int(registerBAR), size > 0, offset < Self.barSize else { return }
 
         var effects = Effects()
 
@@ -855,8 +883,9 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             UInt8(truncatingIfNeeded: control),
             UInt8(truncatingIfNeeded: control >> 8)
         ]
-        body.append(contentsOf: littleEndian(Region.msixTableOffset))
-        body.append(contentsOf: littleEndian(Region.msixPBAOffset))
+        // The BIR in the low three bits names the BAR of each structure.
+        body.append(contentsOf: littleEndian(Region.msixTableOffset | UInt32(registerBAR)))
+        body.append(contentsOf: littleEndian(Region.msixPBAOffset | UInt32(registerBAR)))
         return body
     }
 
@@ -882,7 +911,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     ) -> PCICapability {
         let capabilityLength: UInt8 = notifyMultiplier == nil ? 16 : 20
         // cap_len, cfg_type, bar, id, padding[2]
-        var body: [UInt8] = [capabilityLength, type.rawValue, 0, 0, 0, 0]
+        var body: [UInt8] = [capabilityLength, type.rawValue, registerBAR, 0, 0, 0]
         body.append(contentsOf: littleEndian(offset))
         body.append(contentsOf: littleEndian(length))
         if let multiplier = notifyMultiplier {
