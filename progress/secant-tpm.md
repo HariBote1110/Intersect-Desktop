@@ -72,3 +72,4 @@ Windows 11 のインストールを LabConfig の回避なしで通す（Paralle
 
 - T4: PPI（`_DSM`）と `TPM2_ENABLE=TRUE` のファームウェア。
 - T5: Windows 11 の ISO からの導入。
+- アプリ: `SecantLaunchPlanner` が全起動で `<bundle>/secant/tpm-state.bin` を `tpmStateURL` に渡す（ファイルが無ければ初回起動で TPM を作る）。
