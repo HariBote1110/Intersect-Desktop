@@ -79,12 +79,34 @@ struct LibraryView: View {
         } message: {
             Text("Move it to the Bin, or delete it permanently. Permanent deletion cannot be undone.")
         }
+        .alert("\"\(model.blankDiskPrompt ?? "")\" has no operating system yet", isPresented: blankDiskPresentation) {
+            Button("Choose ISO…") {
+                let id = model.blankDiskPrompt
+                model.blankDiskPrompt = nil
+                if let id { selectISO(for: id) }
+            }
+            Button("Start Anyway") {
+                let id = model.blankDiskPrompt
+                model.blankDiskPrompt = nil
+                if let id { model.start(id, allowBlankDisk: true) }
+            }
+            Button("Cancel", role: .cancel) { model.blankDiskPrompt = nil }
+        } message: {
+            Text("Its disk is empty, so there is nothing to start. Choose the installation ISO to install an operating system.")
+        }
     }
 
     private var errorPresentation: Binding<Bool> {
         Binding(
             get: { model.presentedError != nil },
             set: { if !$0 { model.presentedError = nil } }
+        )
+    }
+
+    private var blankDiskPresentation: Binding<Bool> {
+        Binding(
+            get: { model.blankDiskPrompt != nil },
+            set: { if !$0 { model.blankDiskPrompt = nil } }
         )
     }
 

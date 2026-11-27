@@ -37,6 +37,10 @@
 /* Detail: actions */
 "Start" = "Start";
 "Start with ISO…" = "Start with ISO…";
+"Choose ISO…" = "Choose ISO…";
+"Start Anyway" = "Start Anyway";
+"\"%@\" has no operating system yet" = "\"%@\" has no operating system yet";
+"Its disk is empty, so there is nothing to start. Choose the installation ISO to install an operating system." = "Its disk is empty, so there is nothing to start. Choose the installation ISO to install an operating system.";
 "Show Display" = "Show Display";
 "Shut Down" = "Shut Down";
 "Force Stop" = "Force Stop";

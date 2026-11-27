@@ -36,6 +36,10 @@
 /* Detail: actions */
 "Start" = "起動";
 "Start with ISO…" = "ISO から起動…";
+"Choose ISO…" = "ISO を選ぶ…";
+"Start Anyway" = "このまま起動";
+"\"%@\" has no operating system yet" = "「%@」にはまだ OS が入っていません";
+"Its disk is empty, so there is nothing to start. Choose the installation ISO to install an operating system." = "ディスクが空なので、起動できるものがありません。インストール用の ISO を選んで OS を入れてください。";
 "Show Display" = "画面を表示";
 "Shut Down" = "シャットダウン";
 "Force Stop" = "強制停止";

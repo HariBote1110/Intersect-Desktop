@@ -125,6 +125,9 @@ public final class LibraryModel {
     public private(set) var brokenBundles: [URL] = []
     public var selection: VMItem.ID?
     public var presentedError: String?
+    /// Set when a start is held back because the VM's disk is blank and no install media was
+    /// given. The app asks the user, then starts again with `allowBlankDisk` or with media.
+    public var blankDiskPrompt: VMItem.ID?
     public private(set) var lastWarnings: [String] = []
     /// Shows or reopens the display window of a running VM. Set by the app, which owns the windows.
     public var displayPresenter: (@MainActor (VMItem.ID) -> Void)?
@@ -271,13 +274,28 @@ public final class LibraryModel {
 
     // MARK: - Starting and stopping
 
-    public func start(_ id: VMItem.ID, installMedia: [URL] = []) {
+    /// True when the VM's first disk has no boot signature or GPT header. An unreadable bundle
+    /// is not blank here: the start proceeds and reports its own error.
+    private func hasBlankFirstDisk(_ id: VMItem.ID) -> Bool {
+        guard let bundle = try? store.load(named: id),
+              let disk = bundle.definition.disks.first else { return false }
+        return DiskContents.looksBlank(at: bundle.diskURL(for: disk))
+    }
+
+    /// Starts a VM. With no install media and a blank first disk, nothing starts: `blankDiskPrompt`
+    /// is set so the app can ask first. `allowBlankDisk` skips that check.
+    public func start(_ id: VMItem.ID, installMedia: [URL] = [], allowBlankDisk: Bool = false) {
         guard let item = items.first(where: { $0.name == id }) else { return }
 
         guard item.canStart else {
             presentedError = item.backend == .qemu || item.backend == .intersect
                 ? String(localized: "'\(id)' is already running.")
                 : String(localized: "\(item.backend.displayName) is not available yet.")
+            return
+        }
+
+        if installMedia.isEmpty, !allowBlankDisk, hasBlankFirstDisk(id) {
+            blankDiskPrompt = id
             return
         }
 
