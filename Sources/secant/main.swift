@@ -379,9 +379,8 @@ extension SecantMachine {
         stateDumpDirectory: options.stateDumpDirectory))
     // The clipboard bridge is the CLI's (it talks to the host pasteboard). It starts
     // once the set-up has returned and before any thread runs.
-    if let console = clipboardConsole {
-        _ = ClipboardBridge(console: console)
-    }
+    // The CLI owns the bridge for the whole run and stops it after the machine has stopped.
+    let clipboard = clipboardConsole.map { ClipboardBridge(console: $0) }
     let devices: Devices = self.devices
 
     // -- 8. Start. The machine runs on its own threads; this function keeps the
@@ -437,6 +436,7 @@ extension SecantMachine {
     // -- 9. Wait. The machine's teardown ends the run; it joins its own threads and
     // releases the VM before this returns.
     let code = waitUntilStopped()
+    clipboard?.stop()
 
     // The stdin and FIFO threads leave on their own once the machine has stopped.
     pthread_join(stdinThreadID, nil)
