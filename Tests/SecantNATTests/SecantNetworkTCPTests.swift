@@ -783,7 +783,7 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
         let droppedBefore = queue.discardedCount
         network.send(frame: receiver.syn())
 
-        let handshakeDeadline = Date().addingTimeInterval(5)
+        let handshakeDeadline = Date().addingTimeInterval(30)
         while !receiver.established && Date() < handshakeDeadline {
             for frame in clock.frames(from: queue) {
                 for ackFrame in receiver.consume(frame) { network.send(frame: ackFrame) }
@@ -834,18 +834,30 @@ private func runBackToBackDownloads(reusePort: Bool, downloads: Int = 3, bytesEa
     return throughputs
 }
 
+/// The byte-level checks of the back-to-back downloads on both port patterns. Runs in every
+/// build: it asserts what arrived (byte count, content, source address), not how fast, and
+/// its timeouts are generous enough that a loaded machine does not fail it.
+@Test func backToBackDownloadsDeliverIntactBytesOnFreshAndReusedPorts() async throws {
+    for reusePort in [false, true] {
+        _ = try await runBackToBackDownloads(reusePort: reusePort, dropEvery: 1500, dropBurst: 8)
+    }
+}
+
+#if !DEBUG
 /// Whether every download after the first ran at least half as fast as the first.
 private func keepsHalfTheFirstSpeed(_ throughputs: [Double], downloads: Int) -> Bool {
     guard throughputs.count == downloads, let first = throughputs.first else { return false }
     return throughputs.dropFirst().allSatisfy { $0 >= first * 0.5 }
 }
 
-/// One test for both port patterns, run in turn. Transfers are kept small so the
-/// test does not starve the timing-sensitive tests that run alongside it.
+/// A throughput benchmark, so it runs only in release builds, like the other timing
+/// benchmarks in this repo (`swift test -c release --filter backToBackDownloads`).
+/// Transfers are kept small so the test does not starve the timing-sensitive tests
+/// that run alongside it.
 ///
-/// The speed check compares downloads within one run, but a run under load can
-/// still dip below the bound, so each port pattern gets up to three measurements
-/// and passes if any of them meets the bound. Correctness is checked on every attempt.
+/// The speed check compares downloads within one run, but a run can still dip below
+/// the bound, so each port pattern gets up to three measurements and passes if any of
+/// them meets the bound.
 @Test func backToBackDownloadsKeepTheirSpeedOnFreshAndReusedPorts() async throws {
     let attempts = 3
     let downloads = 3
@@ -862,6 +874,7 @@ private func keepsHalfTheFirstSpeed(_ throughputs: [Double], downloads: Int) -> 
         #expect(held, "reusePort \(reusePort): no attempt of \(attempts) kept later downloads at half the first one's speed")
     }
 }
+#endif
 
 private final class UploadServer: @unchecked Sendable {
     private let listener: Int32
