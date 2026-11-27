@@ -111,7 +111,7 @@ struct FrameCaptureBenchmark {
 
     /// Runs one case against the new path (`RamFB.captureFrame` into a reused `BGRXFrame`)
     /// and prints the median, min and max.
-    private static func measureNewPath(_ change: Change, label: String) -> Double {
+    private static func measureNewPath(_ change: Change, label: String, withImage: Bool = false) -> Double {
         let ram = RAM(size: ramSize)
         ram.fill()
         let ramfb = RamFB(memory: ram.memory)
@@ -127,7 +127,10 @@ struct FrameCaptureBenchmark {
             case .full: ram.toggleAll()
             }
             let start = DispatchTime.now().uptimeNanoseconds
-            _ = ramfb.captureFrame(into: frame)
+            let changed = ramfb.captureFrame(into: frame) != nil
+            if withImage && changed {
+                _ = frame.makeImage()
+            }
             let end = DispatchTime.now().uptimeNanoseconds
             if index >= warmUps {
                 samples.append(Double(end - start) / 1_000_000)
@@ -160,6 +163,14 @@ struct FrameCaptureBenchmark {
         let oneRow = Self.measureNewPath(.oneRow, label: "new one-row")
         let full = Self.measureNewPath(.full, label: "new full")
         #expect(unchanged > 0)
+        #expect(oneRow > 0)
+        #expect(full > 0)
+    }
+
+    @Test("new path with the CGImage the window builds on a changed frame")
+    func newPathWithImage() {
+        let oneRow = Self.measureNewPath(.oneRow, label: "new+image one-row", withImage: true)
+        let full = Self.measureNewPath(.full, label: "new+image full", withImage: true)
         #expect(oneRow > 0)
         #expect(full > 0)
     }
