@@ -25,14 +25,17 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         // Interface: HID class 3, subclass 0 and protocol 0 — this is not a
         // boot device, so the interface descriptor says nothing about a mouse.
         0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
-        0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x56, 0x00,
+        0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x8C, 0x00,
         0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x08
     ]
 
-    /// 86 bytes: three button bits with five bits of constant padding, absolute
-    /// 16-bit X and Y (0...0x7FFF), a signed 8-bit wheel, a signed 8-bit AC Pan
-    /// (Consumer 0x0238) and one constant padding byte, so one report fills the
-    /// eight-byte interrupt packet.
+    /// 140 bytes. The pointer collection holds three button bits with five bits
+    /// of constant padding and absolute 16-bit X and Y (0...0x7FFF). The wheel
+    /// and AC Pan each sit in a logical collection that first declares a 2-bit
+    /// Resolution Multiplier feature (physical 1...120), then the relative input
+    /// item (a signed 8-bit wheel, and AC Pan from Consumer 0x0238). A 4-bit
+    /// constant feature pad completes the one-byte feature report, and one
+    /// constant input byte completes the eight-byte input report.
     private static let reportDescriptor: [UInt8] = [
         0x05, 0x01,
         0x09, 0x02,
@@ -58,13 +61,38 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         0x75, 0x10,
         0x95, 0x02,
         0x81, 0x02,
+        0xC0,
+        0xA1, 0x02,
         0x05, 0x01,
+        0x09, 0x48,
+        0x15, 0x00,
+        0x25, 0x01,
+        0x35, 0x01,
+        0x45, 0x78,
+        0x75, 0x02,
+        0x95, 0x01,
+        0xB1, 0x02,
+        0x35, 0x00,
+        0x45, 0x00,
         0x09, 0x38,
         0x15, 0x81,
         0x25, 0x7F,
         0x75, 0x08,
         0x95, 0x01,
         0x81, 0x06,
+        0xC0,
+        0xA1, 0x02,
+        0x05, 0x01,
+        0x09, 0x48,
+        0x15, 0x00,
+        0x25, 0x01,
+        0x35, 0x01,
+        0x45, 0x78,
+        0x75, 0x02,
+        0x95, 0x01,
+        0xB1, 0x02,
+        0x35, 0x00,
+        0x45, 0x00,
         0x05, 0x0C,
         0x0A, 0x38, 0x02,
         0x15, 0x81,
@@ -72,10 +100,13 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         0x75, 0x08,
         0x95, 0x01,
         0x81, 0x06,
+        0xC0,
+        0x75, 0x04,
+        0x95, 0x01,
+        0xB1, 0x03,
         0x95, 0x01,
         0x75, 0x08,
         0x81, 0x03,
-        0xC0,
         0xC0
     ]
 
@@ -87,7 +118,9 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         manufacturer: "Intersect",
         product: "Intersect USB Tablet",
         serial: "0",
-        storesOutputReport: false
+        storesOutputReport: false,
+        featureReportLength: 1,
+        featureReport: [0]
     )
 
     private var dataReady: (@Sendable (USBDevice) -> Void)?
@@ -137,8 +170,28 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         dataInCapacity: Int
     ) -> USBControlResponse {
         lock.lock()
+        let before = state.featureReport.first
+        let response = state.respond(to: setup, dataOut: dataOut, inputReport: currentReportLocked())
+        let logLine = multiplierLogLocked(before: before)
+        lock.unlock()
+        if let logLine { print(logLine) }
+        return response
+    }
+
+    /// Units one wheel detent is worth: 120 once the guest has set the wheel's
+    /// resolution multiplier to its logical 1, otherwise 1 (one unit per detent,
+    /// the classic wheel).
+    public var wheelUnitsPerDetent: Int {
+        lock.lock()
         defer { lock.unlock() }
-        return state.respond(to: setup, dataOut: dataOut, inputReport: currentReportLocked())
+        return unitsPerDetentLocked(shift: 0)
+    }
+
+    /// Units one AC Pan detent is worth, with the same rule as `wheelUnitsPerDetent`.
+    public var panUnitsPerDetent: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return unitsPerDetentLocked(shift: 2)
     }
 
     public func endpointOut(address: UInt8, data: [UInt8]) -> USBOutResult {
@@ -155,16 +208,20 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
 
     public func reset() {
         lock.lock()
+        let before = state.featureReport.first
         state.configuration = 0
         state.protocolValue = 0
         state.idleDuration = 0
         state.remoteWakeup = false
+        state.featureReport = [UInt8](repeating: 0, count: state.featureReportLength)
         queue = []
         lastReport = USBTablet.makeReport(x: 0, y: 0, buttons: 0, wheel: 0, pan: 0)
         lastButtons = 0
         lastWheel = 0
         lastPan = 0
+        let logLine = multiplierLogLocked(before: before)
         lock.unlock()
+        if let logLine { print(logLine) }
     }
 
     public func setDataReady(_ callback: (@Sendable (USBDevice) -> Void)?) {
@@ -250,6 +307,22 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
     /// the last report (what a real device would answer for GET_REPORT).
     private func currentReportLocked() -> [UInt8] {
         queue.last ?? lastReport
+    }
+
+    /// Units per detent for the wheel (`shift` 0) or AC Pan (`shift` 2), read
+    /// from the two-bit resolution multiplier in the feature report.
+    private func unitsPerDetentLocked(shift: UInt8) -> Int {
+        let feature = state.featureReport.first ?? 0
+        return ((feature >> shift) & 0x03) == 1 ? 120 : 1
+    }
+
+    /// The log line for a change of the stored feature byte, or nil when the
+    /// byte is unchanged. Called with the lock held; the caller prints it after
+    /// releasing the lock.
+    private func multiplierLogLocked(before: UInt8?) -> String? {
+        guard state.featureReport.first != before else { return nil }
+        return "[v2] usb tablet: resolution multiplier wheel=\(unitsPerDetentLocked(shift: 0))"
+            + " pan=\(unitsPerDetentLocked(shift: 2))"
     }
 
     /// Byte 0 = buttons and padding, bytes 1...2 = X, bytes 3...4 = Y (both
