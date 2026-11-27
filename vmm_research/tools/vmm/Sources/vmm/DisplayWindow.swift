@@ -88,8 +88,20 @@ final class DisplayView: NSView {
     private var buttons: UInt8 = 0
     /// The last tablet position sent, for wheel reports and releases.
     private var lastPointer: (x: UInt16, y: UInt16)?
-    /// Scroll distance not yet turned into wheel notches.
-    private var scrollRemainder: CGFloat = 0
+    /// Scroll distance not yet turned into wheel detents.
+    private var scrollAccumulator = ScrollAccumulator()
+
+    /// A 1x1 transparent cursor that replaces the host cursor over the guest image.
+    /// The guest draws its own cursor into the frame, so one of them is enough.
+    private static let hiddenCursor: NSCursor = {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 4, bitsPerPixel: 32)!
+        let image = NSImage(size: NSSize(width: 1, height: 1))
+        image.addRepresentation(rep)
+        return NSCursor(image: image, hotSpot: .zero)
+    }()
 
     init(frame: NSRect, keyboard: USBKeyboard?, tablet: USBTablet?) {
         self.keyboard = keyboard
@@ -140,12 +152,40 @@ final class DisplayView: NSView {
         layer?.contents = packet.image
         if sizeChanged {
             window?.title = DisplayWindowController.windowTitle(width: packet.width, height: packet.height)
+            window?.invalidateCursorRects(for: self)
         }
     }
 
     private func viewportMapping(width: Int, height: Int) -> ViewportMapping {
         ViewportMapping(viewWidth: Double(bounds.width), viewHeight: Double(bounds.height),
                         frameWidth: width, frameHeight: height)
+    }
+
+    // MARK: - Cursor
+
+    /// The guest image's rectangle in this view's bottom-left coordinates, or nil
+    /// before the first frame.
+    private func imageRectInView() -> NSRect? {
+        guard let size = frameSize,
+              let rect = viewportMapping(width: size.width, height: size.height).imageRect else {
+            return nil
+        }
+        return NSRect(x: rect.x, y: Double(bounds.height) - rect.y - rect.height,
+                      width: rect.width, height: rect.height)
+    }
+
+    /// Over the image the host cursor is hidden; over the bars around it the
+    /// normal arrow shows. Cursor rects also end when the window loses focus.
+    override func resetCursorRects() {
+        discardCursorRects()
+        if let rect = imageRectInView() {
+            addCursorRect(rect.intersection(bounds), cursor: DisplayView.hiddenCursor)
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        window?.invalidateCursorRects(for: self)
     }
 
     // MARK: - Pointer
@@ -204,17 +244,22 @@ final class DisplayView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard let pointer = lastPointer else { return }
-        // A wheel notch is one report. Trackpad deltas come in points, so about
-        // ten points count as one notch.
-        let scale: CGFloat = event.hasPreciseScrollingDeltas ? 0.1 : 1
-        scrollRemainder += event.scrollingDeltaY * scale
-        while scrollRemainder >= 1 {
-            tablet?.pointerMove(x: pointer.x, y: pointer.y, buttons: buttons, wheel: 1)
-            scrollRemainder -= 1
-        }
-        while scrollRemainder <= -1 {
-            tablet?.pointerMove(x: pointer.x, y: pointer.y, buttons: buttons, wheel: -1)
-            scrollRemainder += 1
+        // The deltas are used as delivered, so the user's natural-scrolling setting
+        // applies. Momentum events are dropped by the accumulator.
+        let detents = scrollAccumulator.add(
+            deltaX: Double(event.scrollingDeltaX),
+            deltaY: Double(event.scrollingDeltaY),
+            isPrecise: event.hasPreciseScrollingDeltas,
+            isMomentum: !event.momentumPhase.isEmpty
+        )
+        var vertical = detents.vertical
+        var horizontal = detents.horizontal
+        while vertical != 0 || horizontal != 0 {
+            let wheel = Int8(vertical.signum())
+            let pan = Int8(horizontal.signum())
+            tablet?.scrollDetent(x: pointer.x, y: pointer.y, buttons: buttons, wheel: wheel, pan: pan)
+            vertical -= Int(wheel)
+            horizontal -= Int(pan)
         }
     }
 
@@ -235,22 +280,44 @@ final class DisplayView: NSView {
         return true
     }
 
+    /// Set by `VMM_TRACE_KEYS=1`: one `[keys]` line per key event the view gets.
+    private static let traceKeys = ProcessInfo.processInfo.environment["VMM_TRACE_KEYS"] == "1"
+
+    /// Logs an event with its key code, modifier flags and the HID usages sent
+    /// for it (`none` when the event was dropped).
+    private func traceKey(_ kind: String, _ event: NSEvent, usages: [UInt8]) {
+        guard Self.traceKeys else { return }
+        let sent = usages.isEmpty ? "none" : usages.map { String(format: "0x%02X", $0) }.joined(separator: ",")
+        print("[keys] \(kind) keyCode=0x\(String(event.keyCode, radix: 16, uppercase: true))"
+              + " modifierFlags=0x\(String(event.modifierFlags.rawValue, radix: 16))"
+              + " usage=\(sent)")
+    }
+
     override func keyDown(with event: NSEvent) {
         // Unmapped keys are dropped and never call super, so AppKit does not beep.
         guard !event.isARepeat, !isHostShortcut(event),
-              let usage = MacKeyCodeMap.usage(forKeyCode: event.keyCode) else { return }
+              let usage = MacKeyCodeMap.usage(forKeyCode: event.keyCode) else {
+            traceKey("keyDown", event, usages: [])
+            return
+        }
+        traceKey("keyDown", event, usages: [usage])
         pressedKeys.insert(usage)
         keyboard?.keyDown(usage: usage)
     }
 
     override func keyUp(with event: NSEvent) {
         guard let usage = MacKeyCodeMap.usage(forKeyCode: event.keyCode),
-              pressedKeys.remove(usage) != nil else { return }
+              pressedKeys.remove(usage) != nil else {
+            traceKey("keyUp", event, usages: [])
+            return
+        }
+        traceKey("keyUp", event, usages: [usage])
         keyboard?.keyUp(usage: usage)
     }
 
     override func flagsChanged(with event: NSEvent) {
         let wanted = Set(MacKeyCodeMap.modifierUsages(forFlags: event.modifierFlags.rawValue))
+        traceKey("flagsChanged", event, usages: heldModifiers.symmetricDifference(wanted).sorted())
         // AppKit does not deliver the key-up of a key pressed with Command, so
         // when Command is let go, the keys still held are released here.
         if heldModifiers.contains(0xE3), !wanted.contains(0xE3) {
@@ -278,7 +345,7 @@ final class DisplayView: NSView {
         keyboard?.releaseAll()
         pressedKeys.removeAll()
         heldModifiers.removeAll()
-        scrollRemainder = 0
+        scrollAccumulator.reset()
         if buttons != 0 {
             buttons = 0
             if let pointer = lastPointer {

@@ -14,7 +14,7 @@ private let tabletDeviceDescriptor: [UInt8] = [
 private let tabletConfigurationDescriptor: [UInt8] = [
     0x09, 0x02, 0x22, 0x00, 0x01, 0x01, 0x00, 0xA0, 0x32,
     0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
-    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x47, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x56, 0x00,
     0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x08
 ]
 
@@ -449,7 +449,7 @@ struct USBTabletTests {
         let tablet = USBTablet()
         tablet.pointerMove(x: 1, y: 2, buttons: 0, wheel: 0, pan: -3)
         #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 0, pan: -3)))
-        tablet.pointerMove(x: 1, y: 2, buttons: 0, wheel: 0, pan: 200)
+        tablet.pointerMove(x: 1, y: 2, buttons: 0, wheel: 0, pan: Int8.max)
         #expect(tablet.endpointIn(address: 0x81) == .data(tabletReport(x: 1, y: 2, buttons: 0, wheel: 0, pan: 127)))
     }
 

@@ -5,8 +5,8 @@ import Foundation
 /// 0110h, interface subclass 0 and protocol 0), so the interrupt endpoint's
 /// bInterval is a plain millisecond value. Thread safe like the keyboard.
 public final class USBTablet: USBDevice, @unchecked Sendable {
-    /// Size of one pointer report in bytes: buttons/padding, X, Y, wheel and the
-    /// two constant padding bytes the report descriptor declares.
+    /// Size of one pointer report in bytes: buttons/padding, X, Y, wheel, AC Pan
+    /// and the one constant padding byte the report descriptor declares.
     public static let reportLength = 8
 
     /// Deepest backlog of undelivered reports.
@@ -25,13 +25,14 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         // Interface: HID class 3, subclass 0 and protocol 0 — this is not a
         // boot device, so the interface descriptor says nothing about a mouse.
         0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
-        0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x47, 0x00,
+        0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x56, 0x00,
         0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x08
     ]
 
-    /// 71 bytes: three button bits with five bits of constant padding, absolute
-    /// 16-bit X and Y (0...0x7FFF), a signed 8-bit wheel and two constant
-    /// padding bytes, so one report fills the eight-byte interrupt packet.
+    /// 86 bytes: three button bits with five bits of constant padding, absolute
+    /// 16-bit X and Y (0...0x7FFF), a signed 8-bit wheel, a signed 8-bit AC Pan
+    /// (Consumer 0x0238) and one constant padding byte, so one report fills the
+    /// eight-byte interrupt packet.
     private static let reportDescriptor: [UInt8] = [
         0x05, 0x01,
         0x09, 0x02,
@@ -64,7 +65,14 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         0x75, 0x08,
         0x95, 0x01,
         0x81, 0x06,
-        0x95, 0x02,
+        0x05, 0x0C,
+        0x0A, 0x38, 0x02,
+        0x15, 0x81,
+        0x25, 0x7F,
+        0x75, 0x08,
+        0x95, 0x01,
+        0x81, 0x06,
+        0x95, 0x01,
         0x75, 0x08,
         0x81, 0x03,
         0xC0,
@@ -92,6 +100,8 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
     /// without decoding `lastReport` again.
     private var lastButtons: UInt8 = 0
     private var lastWheel: Int8 = 0
+    /// The newest report's AC Pan, used for the same coalescing test.
+    private var lastPan: Int8 = 0
 
     public init() {}
 
@@ -150,9 +160,10 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         state.idleDuration = 0
         state.remoteWakeup = false
         queue = []
-        lastReport = USBTablet.makeReport(x: 0, y: 0, buttons: 0, wheel: 0)
+        lastReport = USBTablet.makeReport(x: 0, y: 0, buttons: 0, wheel: 0, pan: 0)
         lastButtons = 0
         lastWheel = 0
+        lastPan = 0
         lock.unlock()
     }
 
@@ -172,15 +183,17 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
     /// A pure motion report (same buttons as the newest queued report, wheel 0)
     /// replaces that report instead of appending, so fast pointer motion does
     /// not overflow the queue. A button or wheel change is always appended.
-    public func pointerMove(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8) {
-        // The descriptor's wheel range is -127...127, one less than Int8 can
-        // hold at the bottom, so clamp it before it reaches the report.
+    public func pointerMove(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8, pan: Int8 = 0) {
+        // The descriptor's wheel and pan ranges are -127...127, one less than
+        // Int8 can hold at the bottom, so clamp them before they reach the report.
         let clampedWheel = max(wheel, -127)
+        let clampedPan = max(pan, -127)
         let report = USBTablet.makeReport(
             x: min(x, USBTablet.maximumCoordinate),
             y: min(y, USBTablet.maximumCoordinate),
             buttons: buttons & 0x07,
-            wheel: clampedWheel
+            wheel: clampedWheel,
+            pan: clampedPan
         )
 
         var callback: (@Sendable (USBDevice) -> Void)?
@@ -194,7 +207,9 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         let wasEmpty = queue.isEmpty
         if !wasEmpty,
            clampedWheel == 0,
+           clampedPan == 0,
            lastWheel == 0,
+           lastPan == 0,
            (buttons & 0x07) == lastButtons {
             queue[queue.index(before: queue.endIndex)] = report
         } else {
@@ -207,6 +222,7 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         lastReport = report
         lastButtons = buttons & 0x07
         lastWheel = clampedWheel
+        lastPan = clampedPan
 
         if wasEmpty {
             callback = dataReady
@@ -218,6 +234,16 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         callback?(self)
     }
 
+    /// One wheel or pan detent: a report carrying the step, then a report with
+    /// the step back at zero. A report that repeats the previous one is dropped,
+    /// so the zero report is what lets the next identical step be seen.
+    /// Nothing is queued when both steps are zero.
+    public func scrollDetent(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8, pan: Int8) {
+        guard wheel != 0 || pan != 0 else { return }
+        pointerMove(x: x, y: y, buttons: buttons, wheel: wheel, pan: pan)
+        pointerMove(x: x, y: y, buttons: buttons, wheel: 0, pan: 0)
+    }
+
     // MARK: - Report building
 
     /// The newest undelivered report when one is queued, otherwise the state of
@@ -227,8 +253,10 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
     }
 
     /// Byte 0 = buttons and padding, bytes 1...2 = X, bytes 3...4 = Y (both
-    /// little endian), byte 5 = the signed wheel, bytes 6...7 = padding.
-    private static func makeReport(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8) -> [UInt8] {
+    /// little endian), byte 5 = the signed wheel, byte 6 = the signed AC Pan,
+    /// byte 7 = padding.
+    private static func makeReport(x: UInt16, y: UInt16, buttons: UInt8,
+                                   wheel: Int8, pan: Int8) -> [UInt8] {
         [
             buttons,
             UInt8(truncatingIfNeeded: x),
@@ -236,7 +264,7 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
             UInt8(truncatingIfNeeded: y),
             UInt8(truncatingIfNeeded: y >> 8),
             UInt8(bitPattern: wheel),
-            0x00,
+            UInt8(bitPattern: pan),
             0x00
         ]
     }
