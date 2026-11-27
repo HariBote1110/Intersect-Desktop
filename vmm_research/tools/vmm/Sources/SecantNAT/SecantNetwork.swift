@@ -798,14 +798,12 @@ public final class SecantNetwork: @unchecked Sendable {
                     state.outgoingOffset = 0
                 }
                 tcpFlows[key] = state
-                let segments = core.tcp.setHostBacklog(key, bytes: state.outgoingBuffer.count - state.outgoingOffset)
+                let segments = core.tcp.hostDidWrite(key, bytes: written)
                 deliverTCPSegments(segments, key: key, core: core)
                 guard tcpFlows[key] != nil else { return }
                 state = tcpFlows[key]!
             } else if written < 0 && errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
                 tcpFlows[key] = state
-                let segments = core.tcp.setHostBacklog(key, bytes: state.outgoingBuffer.count - state.outgoingOffset)
-                deliverTCPSegments(segments, key: key, core: core)
                 return
             } else {
                 tcpFlows[key] = state
@@ -816,8 +814,6 @@ public final class SecantNetwork: @unchecked Sendable {
         }
 
         tcpFlows[key] = state
-        let segments = core.tcp.setHostBacklog(key, bytes: 0)
-        deliverTCPSegments(segments, key: key, core: core)
         performTCPShutdownWriteIfNeeded(key: key, tcpFlows: &tcpFlows)
     }
 

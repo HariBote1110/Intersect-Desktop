@@ -127,6 +127,30 @@ public final class TCPTable {
         return connection.setHostBacklog(bytes: bytes)
     }
 
+    /// The guest bytes held out of order for `key`. Internal so the tests can
+    /// assert an exact count: the advertised window is scaled down by up to 127
+    /// bytes per step, which hides small drifts in the backlog.
+    func outOfOrderByteCount(_ key: TCPConnectionKey) -> Int {
+        connections[key]?.outOfOrderData.byteCount ?? 0
+    }
+
+    /// The whole guest backlog for `key`: bytes held out of order plus in-order
+    /// bytes the host socket has not written yet.
+    func hostBacklog(_ key: TCPConnectionKey) -> Int {
+        connections[key]?.hostBacklog ?? 0
+    }
+
+    /// Payload bytes the out-of-order store has copied so far for `key`, so a
+    /// test can hold the store to a copying budget instead of a wall clock.
+    func outOfOrderCopyCount(_ key: TCPConnectionKey) -> Int {
+        connections[key]?.outOfOrderData.copiedBytes ?? 0
+    }
+
+    func hostDidWrite(_ key: TCPConnectionKey, bytes: Int) -> [TCPSegment] {
+        guard let connection = connections[key] else { return [] }
+        return connection.setHostBacklog(bytes: connection.hostBacklog - bytes)
+    }
+
     public func tick(now: Double) -> [TCPSegment] {
         tickByConnection(now: now).flatMap { $0.segments }
     }
@@ -272,6 +296,174 @@ private struct ByteQueue {
     }
 }
 
+/// One stored run of guest bytes that arrived ahead of `rcvNext`.
+private struct OutOfOrderChunk {
+    var start: UInt32
+    var bytes: [UInt8]
+
+    var end: UInt32 { start &+ UInt32(bytes.count) }
+}
+
+/// Guest bytes that arrived ahead of `rcvNext`, kept as disjoint chunks in
+/// ascending sequence order together with a running byte count. A chunk is
+/// written once and never rewritten, so adding bytes at either end of the
+/// stored data copies only the bytes that were just inserted. All comparisons
+/// are relative to the caller's `rcvNext`, so the sequence number wrap-around is
+/// handled by the same helpers as the rest of the table.
+private struct OutOfOrderStore {
+    private(set) var byteCount = 0
+    /// Payload bytes the store has copied so far, so a test can hold it to a
+    /// copying budget instead of a wall clock.
+    private(set) var copiedBytes = 0
+    private var chunks: [OutOfOrderChunk] = []
+    /// Chunks below this index have been consumed. Removing from the front only
+    /// moves the head; the storage is compacted once the dead prefix is large.
+    private var head = 0
+
+    var isEmpty: Bool { head == chunks.count }
+
+    private var count: Int { chunks.count - head }
+
+    private subscript(index: Int) -> OutOfOrderChunk {
+        get { chunks[head + index] }
+        set { chunks[head + index] = newValue }
+    }
+
+    /// The first chunk that ends after `sequence`, or `count` when every chunk
+    /// lies wholly before it. Chunks are sorted and disjoint, so their ends are
+    /// sorted too and a binary search applies.
+    private func firstChunkEndingAfter(_ sequence: UInt32) -> Int {
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = (low + high) / 2
+            if seqLessThanOrEqual(self[mid].end, sequence) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    private mutating func appendChunk(_ chunk: OutOfOrderChunk) {
+        chunks.append(chunk)
+    }
+
+    private mutating func prependChunk(_ chunk: OutOfOrderChunk) {
+        if head > 0 {
+            head -= 1
+            chunks[head] = chunk
+            return
+        }
+        // Grow a fresh prefix so that prepending stays amortised O(1).
+        let padding = max(8, chunks.count)
+        var rebuilt = [OutOfOrderChunk](repeating: chunk, count: padding)
+        rebuilt.append(contentsOf: chunks)
+        chunks = rebuilt
+        head = padding - 1
+    }
+
+    private mutating func insertChunk(_ chunk: OutOfOrderChunk, at index: Int) {
+        if index == 0 {
+            prependChunk(chunk)
+        } else if index == count {
+            appendChunk(chunk)
+        } else {
+            chunks.insert(chunk, at: head + index)
+        }
+    }
+
+    private mutating func removeFirstChunk() {
+        head += 1
+        if head == chunks.count {
+            chunks.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= 1024 && head * 2 >= chunks.count {
+            chunks.removeFirst(head)
+            head = 0
+        }
+    }
+
+    /// Stores the parts of `bytes`, which begin at `start`, that no chunk holds
+    /// yet, and returns how many bytes were added. Existing bytes win: the guest
+    /// resends identical data, so a stored chunk is never rewritten. When the
+    /// new bytes would take the store past `limit` nothing is stored at all and
+    /// zero is returned.
+    mutating func insert(start: UInt32, bytes: [UInt8], limit: Int) -> Int {
+        guard !bytes.isEmpty else { return 0 }
+        let segmentEnd = start &+ UInt32(bytes.count)
+
+        var index = firstChunkEndingAfter(start)
+        var cursor = start
+        var pieces: [(index: Int, start: UInt32, bytes: [UInt8])] = []
+        var added = 0
+        while seqLessThan(cursor, segmentEnd) {
+            if index < count {
+                let chunk = self[index]
+                if seqLessThan(cursor, chunk.start) {
+                    let pieceEnd = seqLessThan(chunk.start, segmentEnd) ? chunk.start : segmentEnd
+                    let offset = Int(cursor &- start)
+                    let piece = Array(bytes[offset..<(offset + Int(pieceEnd &- cursor))])
+                    pieces.append((index, cursor, piece))
+                    added += piece.count
+                    cursor = pieceEnd
+                }
+                if seqLessThan(cursor, chunk.end) { cursor = chunk.end }
+                index += 1
+            } else {
+                let offset = Int(cursor &- start)
+                let piece = Array(bytes[offset...])
+                pieces.append((index, cursor, piece))
+                added += piece.count
+                cursor = segmentEnd
+            }
+        }
+
+        guard byteCount + added <= limit else { return 0 }
+        // Insert from the back so the recorded indices stay valid.
+        for piece in pieces.reversed() {
+            insertChunk(OutOfOrderChunk(start: piece.start, bytes: piece.bytes), at: piece.index)
+        }
+        copiedBytes += added
+        byteCount += added
+        return added
+    }
+
+    /// Drops every byte below `limit` and returns how many were thrown away.
+    /// Those bytes were retransmitted by the guest in order, so they will never
+    /// be delivered from here and must leave the backlog.
+    mutating func discard(upTo limit: UInt32) -> Int {
+        var removed = 0
+        while !isEmpty, seqLessThanOrEqual(self[0].end, limit) {
+            removed += self[0].bytes.count
+            removeFirstChunk()
+        }
+        if !isEmpty, seqLessThan(self[0].start, limit) {
+            let drop = Int(limit &- self[0].start)
+            removed += drop
+            self[0] = OutOfOrderChunk(start: limit, bytes: Array(self[0].bytes.dropFirst(drop)))
+        }
+        byteCount -= removed
+        return removed
+    }
+
+    /// Appends every chunk that starts exactly at `next` and advances `next` over
+    /// it, dropping the chunks as they are consumed. The appended bytes were
+    /// already counted in the backlog when they were buffered, so the caller must
+    /// not count them again.
+    mutating func take(from next: inout UInt32, into out: inout [UInt8]) {
+        while !isEmpty, self[0].start == next {
+            let chunk = self[0]
+            out.append(contentsOf: chunk.bytes)
+            copiedBytes += chunk.bytes.count
+            next = next &+ UInt32(chunk.bytes.count)
+            byteCount -= chunk.bytes.count
+            removeFirstChunk()
+        }
+    }
+}
+
 private final class TCPConnection {
     enum State {
         case connecting
@@ -327,7 +519,9 @@ private final class TCPConnection {
 
     // Host backlog / advertised window
     var hostBacklog: Int = 0
-    var lastAdvertisedWindow: Int = TCPTable.receiveWindowBytes
+    var lastAdvertisedWindow = 0
+    var advertisedEnd: UInt32
+    var outOfOrderData = OutOfOrderStore()
 
     weak var table: TCPTable?
     let initialSequence: () -> UInt32
@@ -347,6 +541,7 @@ private final class TCPConnection {
         self.ourWindowScale = guestWindowScale != nil ? 7 : 0
         self.mss = min(self.guestMSS, 1460)
         self.rcvNext = seqAdd(guestISN, 1)
+        self.advertisedEnd = self.rcvNext
         self.initialSequence = initialSequence
         self.table = table
     }
@@ -364,16 +559,19 @@ private final class TCPConnection {
     }
 
     func advertisedWindow() -> Int {
+        // Out-of-order data is already counted in `hostBacklog`, so subtracting
+        // it here again would halve the credit granted to the guest.
         max(0, TCPTable.receiveWindowBytes - hostBacklog)
     }
 
-    func windowField() -> UInt16 {
-        let w = advertisedWindow()
-        // The guest only knows the window it was last sent, so remember it here:
-        // setHostBacklog compares against it to decide whether an update is due.
-        lastAdvertisedWindow = w
-        let shifted = w >> Int(ourWindowScale)
-        return UInt16(min(shifted, 65535))
+    func windowField(syn: Bool = false) -> UInt16 {
+        let shift = syn ? 0 : Int(ourWindowScale)
+        let field = UInt16(clamping: advertisedWindow() >> shift)
+        lastAdvertisedWindow = Int(field) << shift
+        // Rounding a scaled field down must not revoke credit already in flight.
+        let end = rcvNext &+ UInt32(lastAdvertisedWindow)
+        if seqGreaterThan(end, advertisedEnd) { advertisedEnd = end }
+        return field
     }
 
     func makeSegment(flags: TCPFlags, seq: UInt32, ack: UInt32? = nil, payload: [UInt8] = [], mss: UInt16? = nil, windowScale: UInt8? = nil) -> TCPSegment {
@@ -604,22 +802,57 @@ private final class TCPConnection {
     }
 
     func handleData(_ payload: [UInt8], seq: UInt32) -> [TCPSegment] {
-        // Only accept in-order data
-        if seq != rcvNext {
-            // Out-of-order or duplicate → duplicate ACK
+        var data = payload
+        var sequence = seq
+        let segmentEnd = seqAdd(sequence, UInt32(data.count))
+        if seqLessThan(sequence, rcvNext) {
+            if seqLessThanOrEqual(segmentEnd, rcvNext) { return [makeAck()] }
+            let duplicateBytes = Int(rcvNext &- sequence)
+            data = Array(data.dropFirst(duplicateBytes))
+            sequence = rcvNext
+        }
+
+        if sequence != rcvNext {
+            // Keep only the portion that starts inside the credit the guest was
+            // actually granted. Data beyond `advertisedEnd` must not be ACKed.
+            let available = Int(Int32(bitPattern: advertisedEnd &- sequence))
+            guard available > 0 else { return [makeAck()] }
+            let inWindowCount = min(data.count, available)
+            guard inWindowCount > 0 else { return [makeAck()] }
+
+            // Only the bytes no buffered range holds yet are new; the guest resends
+            // identical bytes, so keeping the ones already stored is safe. The store
+            // charges the cap for those new bytes only, so a mostly duplicate segment
+            // is still accepted while its new bytes fit.
+            let inWindow = Array(data.prefix(inWindowCount))
+            let added = outOfOrderData.insert(start: sequence, bytes: inWindow,
+                                              limit: TCPTable.receiveWindowBytes)
+            hostBacklog += added
             return [makeAck()]
         }
 
-        let window = advertisedWindow()
-        let acceptCount = min(payload.count, window)
-        if acceptCount <= 0 {
-            return [makeAck()]
-        }
-
-        let accepted = Array(payload.prefix(acceptCount))
+        let window = max(0, Int(Int32(bitPattern: advertisedEnd &- rcvNext)))
+        let acceptCount = min(data.count, window)
+        guard acceptCount > 0 else { return [makeAck()] }
+        // A segment may straddle the advertised edge. Deliver the in-window
+        // prefix and leave the rest for the guest to retransmit once the
+        // window opens; dropping the whole segment would stall the upload.
+        var accepted = Array(data.prefix(acceptCount))
+        hostBacklog += acceptCount
         rcvNext = seqAdd(rcvNext, UInt32(accepted.count))
+        // Buffered ranges the guest has now retransmitted over can never be
+        // delivered: the bytes are released without ever reaching the host.
+        let discarded = outOfOrderData.discard(upTo: rcvNext)
+        hostBacklog -= discarded
+        accepted.append(contentsOf: takeContiguousBufferedBytes())
         table?.emit(.send(key, accepted))
         return [makeAck()]
+    }
+
+    private func takeContiguousBufferedBytes() -> [UInt8] {
+        var accepted: [UInt8] = []
+        outOfOrderData.take(from: &rcvNext, into: &accepted)
+        return accepted
     }
 
     func hostConnected(now: Double) -> [TCPSegment] {
@@ -640,7 +873,7 @@ private final class TCPConnection {
             sequence: ourISN,
             acknowledgement: rcvNext,
             flags: flags,
-            window: windowField(),
+            window: windowField(syn: true),
             mss: mssOpt,
             windowScale: wscaleOpt,
             payload: []
@@ -700,11 +933,11 @@ private final class TCPConnection {
 
     func setHostBacklog(bytes: Int) -> [TCPSegment] {
         hostBacklog = max(0, bytes)
-        let newWindow = advertisedWindow()
+        let shift = Int(ourWindowScale)
+        let newWindow = Int(UInt16(clamping: advertisedWindow() >> shift)) << shift
         let old = lastAdvertisedWindow
         let grew = newWindow - old
         if (grew >= 65536) || (old == 0 && newWindow > 0) {
-            lastAdvertisedWindow = newWindow
             // Send window update ACK if in a state where we can
             if state == .established || state == .finWaitGuest || state == .closeWait || state == .closing || state == .lastAck {
                 return [makeAck()]

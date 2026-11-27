@@ -102,6 +102,7 @@ struct TCPTableTests {
         #expect(seg.acknowledgement == 5001)
         #expect(seg.mss == 1460)
         #expect(seg.windowScale == 7)
+        #expect(seg.window == UInt16.max)
     }
 
     @Test("hostConnected without guest wscale omits wscale option")
@@ -423,30 +424,134 @@ struct TCPTableTests {
 
     // MARK: - Window / backlog
 
-    @Test("setHostBacklog reduces advertised window and sends window update when it reopens")
-    func hostBacklogWindowUpdate() {
-        let (table, _) = makeTable()
+    @Test("In-flight upload data keeps its advertised credit while the host socket is blocked")
+    func uploadUsesAdvertisedWindow() throws {
+        let (table, actions) = makeTable()
         let key = makeKey()
         _ = performHandshake(table: table, key: key)
+        let first = ackSegment(seq: 5001, ack: 1001, payload: [UInt8](repeating: 0x41, count: 128))
+        let initialAck = try #require(table.handleGuestSegment(first, key: key, hostAddress: host,
+                                                              hostPort: 80, now: 0.1).first)
+        let advertisedBytes = Int(initialAck.window) << 7
+        #expect(advertisedBytes == TCPTable.receiveWindowBytes - 128)
+        var sequence = initialAck.acknowledgement
 
-        // Reduce window significantly (more than 64 KiB reduction from what was advertised)
-        let backlog = TCPTable.receiveWindowBytes - 100
-        _ = table.setHostBacklog(key, bytes: backlog)
-        // The guest learns the small window from the next ACK we send: here, the ACK of a little data.
-        let smallAck = table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001, payload: [0x41]),
-                                                key: key, hostAddress: host, hostPort: 80, now: 0.1)
-        #expect(smallAck.contains { $0.flags.contains(.ack) && Int($0.window) << 7 < 65536 })
-
-        // Reopen: set backlog to 0, window grows by >= 64 KiB from last advertised
-        let update2 = table.setHostBacklog(key, bytes: 0)
-        // Should produce a window update ACK when window reopens by >= 64 KiB
-        let hasWindowUpdate = update2.contains { $0.flags.contains(.ack) && !$0.flags.contains(.syn) && !$0.flags.contains(.fin) && !$0.flags.contains(.rst) && $0.payload.isEmpty }
-        #expect(hasWindowUpdate)
-
-        // The window in the update should be large (receiveWindowBytes worth, possibly scaled)
-        if let upd = update2.first(where: { $0.flags.contains(.ack) && $0.payload.isEmpty }) {
-            #expect(upd.window > 0)
+        // The entire original window may already be in flight when a smaller
+        // window field arrives. Exercise both a pending batch and a blocked send.
+        var accepted = 0
+        while accepted < advertisedBytes {
+            let count = min(1460, advertisedBytes - accepted)
+            let payload = [UInt8](repeating: 0x42, count: count)
+            let segment = ackSegment(seq: sequence, ack: 1001, payload: payload)
+            actions.removeAll()
+            let reply = try #require(table.handleGuestSegment(segment, key: key, hostAddress: host,
+                                                             hostPort: 80, now: 0.2).first)
+            sequence &+= UInt32(count)
+            accepted += count
+            #expect(actions.items == [.send(key, payload)])
+            #expect(reply.acknowledgement == sequence)
+            if accepted == 1460 * 16 {
+                #expect(table.setHostBacklog(key, bytes: 128 + accepted).isEmpty)
+            }
+            if accepted == advertisedBytes { #expect(reply.window == 0) }
         }
+
+        actions.removeAll()
+        let probe = ackSegment(seq: sequence, ack: 1001, payload: [0x43])
+        let closed = try #require(table.handleGuestSegment(probe, key: key, hostAddress: host,
+                                                          hostPort: 80, now: 0.3).first)
+        #expect(actions.isEmpty)
+        #expect(closed.acknowledgement == sequence)
+        #expect(closed.window == 0)
+
+        // Draining less than one scaling unit cannot reopen the wire window.
+        #expect(table.setHostBacklog(key, bytes: accepted + 1).isEmpty)
+        let reopened = try #require(table.setHostBacklog(key, bytes: accepted).first)
+        #expect(reopened.acknowledgement == sequence)
+        #expect(reopened.window == 1)
+    }
+
+    @Test("Out-of-order guest TCP data is buffered and delivered once the gap arrives")
+    func guestOutOfOrderDataReassembles() throws {
+        let (table, actions) = makeTable()
+        let key = makeKey()
+        _ = performHandshake(table: table, key: key)
+        actions.removeAll()
+        let first = [UInt8](repeating: 0x41, count: 100)
+        let second = [UInt8](repeating: 0x42, count: 100)
+        let outOfOrder = ackSegment(seq: 5101, ack: 1001, payload: second)
+        let duplicateAck = try #require(table.handleGuestSegment(outOfOrder, key: key, hostAddress: host,
+                                                                  hostPort: 80, now: 0.1).first)
+        #expect(duplicateAck.acknowledgement == 5001)
+        #expect(actions.items.isEmpty)
+
+        let inOrder = ackSegment(seq: 5001, ack: 1001, payload: first)
+        let ack = try #require(table.handleGuestSegment(inOrder, key: key, hostAddress: host,
+                                                         hostPort: 80, now: 0.2).first)
+        #expect(ack.acknowledgement == 5201)
+        #expect(actions.items == [.send(key, first + second)])
+    }
+
+    @Test("Partially overlapping retransmission delivers only the new in-window suffix")
+    func guestPartialOverlapData() throws {
+        let (table, actions) = makeTable()
+        let key = makeKey()
+        _ = performHandshake(table: table, key: key)
+        actions.removeAll()
+        let first = [UInt8](repeating: 0x41, count: 100)
+        _ = table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001, payload: first),
+                                     key: key, hostAddress: host, hostPort: 80, now: 0.1)
+        actions.removeAll()
+
+        let overlap = [UInt8](repeating: 0x42, count: 100)
+        let ack = try #require(table.handleGuestSegment(ackSegment(seq: 5051, ack: 1001, payload: overlap),
+                                                        key: key, hostAddress: host, hostPort: 80, now: 0.2).first)
+        #expect(ack.acknowledgement == 5151)
+        #expect(actions.items == [.send(key, Array(overlap.dropFirst(50)))])
+    }
+
+    @Test("Reassembly accounts for overlapping buffered bytes once and honours the advertised edge")
+    func overlappingBufferedUpload() throws {
+        let (table, actions) = makeTable()
+        let key = makeKey()
+        _ = performHandshake(table: table, key: key)
+        func send(_ offset: UInt32, _ bytes: [UInt8]) throws -> TCPSegment {
+            try #require(table.handleGuestSegment(ackSegment(seq: 5001 + offset, ack: 1001, payload: bytes),
+                                                  key: key, hostAddress: host, hostPort: 80, now: 0.1).first)
+        }
+        actions.removeAll()
+        // Only the first byte of this segment starts inside the unscaled SYN
+        // window; the rest is beyond the advertised edge and must not be ACKed.
+        _ = try send(65534, [1, 2])
+        let buffered = [UInt8](repeating: 3, count: 256)
+        let reply = try send(128, buffered)
+        #expect(reply.acknowledgement == 5001)
+        // One byte from the first segment is buffered out of order, so the
+        // receive credit accounts for it exactly once, together with the 256
+        // newly buffered bytes.
+        let pendingBytes = buffered.count + 1
+        let expectedWindow = ((TCPTable.receiveWindowBytes - pendingBytes) >> 7) << 7
+        #expect(Int(reply.window) << 7 == expectedWindow)
+        let head = [UInt8](repeating: 4, count: 128)
+        let filled = try send(0, head + buffered.prefix(64))
+        #expect(filled.acknowledgement == 5001 + 384)
+        #expect(actions.items == [.send(key, head + buffered)])
+    }
+
+    @Test("An in-order segment beyond advertised credit delivers its in-window prefix")
+    func inOrderSegmentBeyondAdvertisedCreditDeliversPrefix() throws {
+        let (table, actions) = makeTable()
+        let key = makeKey()
+        let synAck = performHandshake(table: table, key: key)
+        let credit = Int(synAck[0].window)
+        actions.removeAll()
+        let payload = [UInt8](repeating: 0x41, count: credit + 1)
+        let reply = try #require(table.handleGuestSegment(ackSegment(seq: 5001, ack: 1001, payload: payload),
+                                                          key: key, hostAddress: host, hostPort: 80, now: 0.1).first)
+        // The byte beyond the advertised edge must not be ACKed, but the
+        // in-window prefix must reach the host so the guest can make progress.
+        #expect(reply.acknowledgement == 5001 + UInt32(credit))
+        #expect(actions.items == [.send(key, Array(payload.prefix(credit)))])
     }
 
     // MARK: - Sequence wrap
