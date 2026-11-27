@@ -174,6 +174,12 @@ private func sourceLiterals() -> [(file: String, literal: String)] {
     #expect(japanese("Are you sure you want to delete \"\(name)\"?") == "「W11」を削除してもよろしいですか？")
 }
 
+@Test func deleteAlertButtonsAndMessageAreTranslated() {
+    #expect(japanese("Move to Bin") == "ゴミ箱に入れる")
+    #expect(japanese("Delete Permanently") == "完全に削除")
+    #expect(japanese("Move it to the Bin, or delete it permanently. Permanent deletion cannot be undone.") == "ゴミ箱に入れるか、完全に削除します。完全に削除すると元に戻せません。")
+}
+
 @Test func countsWithUnitsAreTranslated() {
     let cores = 4
     #expect(japanese("\(cores) cores") == "4 コア")
