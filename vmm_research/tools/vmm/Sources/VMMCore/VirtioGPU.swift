@@ -269,6 +269,46 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         return (width: scanout.width, height: scanout.height, pixels: pixels)
     }
 
+    /// Copies the area scanout 0 shows into `frame` as BGRX and returns the rows that
+    /// changed, as ``FrameCapture/copyChangedRows(from:width:height:stride:into:)``.
+    ///
+    /// The copy runs under the lock with `memcpy` only when the resource is stored in
+    /// BGR byte order, which is what the guest drivers create. A resource in RGB byte
+    /// order is swapped pixel by pixel under the lock; the swap is not on the common
+    /// path. Returns `nil` while no scanout is set or when no row changed.
+    public func captureScanout(into frame: BGRXFrame) -> ClosedRange<Int>? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let scanout, let resource = resources[scanout.resourceID],
+              let order = Self.channelOrder(of: resource.format),
+              !resource.pixels.isEmpty else {
+            return nil
+        }
+
+        let stride = resource.width * 4
+        let offset = scanout.y * stride + scanout.x * 4
+        if order.red == 2 {
+            return resource.pixels.withUnsafeBytes { raw in
+                frame.update(from: raw.baseAddress! + offset, width: scanout.width,
+                             height: scanout.height, stride: stride)
+            }
+        }
+        var bgrx = [UInt8](repeating: 255, count: scanout.width * scanout.height * 4)
+        for row in 0..<scanout.height {
+            for column in 0..<scanout.width {
+                let source = offset + row * stride + column * 4
+                let destination = (row * scanout.width + column) * 4
+                bgrx[destination] = resource.pixels[source + order.blue]
+                bgrx[destination + 1] = resource.pixels[source + order.green]
+                bgrx[destination + 2] = resource.pixels[source + order.red]
+            }
+        }
+        return bgrx.withUnsafeBytes { raw in
+            frame.update(from: raw.baseAddress!, width: scanout.width,
+                         height: scanout.height, stride: scanout.width * 4)
+        }
+    }
+
     /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource since the
     /// device was last reset.
     public var frameCount: Int {
