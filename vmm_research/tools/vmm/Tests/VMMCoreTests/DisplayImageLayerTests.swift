@@ -19,8 +19,10 @@ struct DisplayImageLayerTests {
         #expect(layer.action(forKey: "position") == nil)
     }
 
-    @Test("A plain CALayer does animate contents (the bug this guards against)")
-    func plainLayerAnimatesContents() {
-        #expect(CALayer().action(forKey: "contents") != nil)
+    @Test("The image layer maps contents to NSNull in its actions")
+    func contentsActionIsNull() {
+        // A plain CALayer returns nil from action(forKey:) on this macOS, so the
+        // dictionary itself is checked: it is what disables the crossfade.
+        #expect(DisplayImageLayer.make().actions?["contents"] is NSNull)
     }
 }
