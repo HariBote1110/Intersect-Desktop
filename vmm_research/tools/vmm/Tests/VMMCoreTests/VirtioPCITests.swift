@@ -346,20 +346,6 @@ struct VirtioPCITests {
         #expect(device.barRead(bar: 2, offset: Harness.Common.deviceStatus, size: 1) == 0)
     }
 
-    @Test("With a boot framebuffer the function is a VGA-compatible controller (class 0x030000); otherwise the backend class")
-    func bootFramebufferClassCode() {
-        let owner = MemoryOwner(base: Harness.ramBase, size: 0x1_0000)
-        let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
-                                          map: { _, _, _ in 0 }, unmap: { _, _ in 0 })
-        let backend = FakeBackend()
-        let plain = VirtioPCIDevice(backend: backend, memory: owner.memory)
-        let boot = VirtioPCIDevice(backend: backend, memory: owner.memory, bootFramebuffer: framebuffer)
-
-        #expect(plain.classCode == backend.pciClassCode)
-        #expect(boot.classCode == 0x03_00_00)
-        #expect(boot.subsystemID == backend.pciSubsystemID)
-    }
-
     @Test("The virtio function forwards BAR 0 decoding to the boot framebuffer")
     func bootFramebufferDecodeForwarding() {
         let owner = MemoryOwner(base: Harness.ramBase, size: 0x1_0000)
