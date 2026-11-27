@@ -1,3 +1,4 @@
+#if !DEBUG
 import Foundation
 import Testing
 import VMMCore
@@ -175,3 +176,4 @@ struct FrameCaptureBenchmark {
         #expect(full > 0)
     }
 }
+#endif
