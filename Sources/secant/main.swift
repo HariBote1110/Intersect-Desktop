@@ -52,12 +52,6 @@ nonisolated(unsafe) private var xhciTraceEnabled = false
 
 // MARK: - Diagnostics
 
-private func fail(_ message: String) -> Never {
-    FileHandle.standardError.write(Data(("ERROR: " + message + "\n").utf8))
-    restoreTerminal()
-    exit(1)
-}
-
 /// Decodes a guest write to the xHCI controller's BAR register.
 ///
 /// The controller is PCI slot 3, function 0, BAR 0, so its BAR register is at
@@ -69,9 +63,9 @@ private func xhciBARAddress(from value: UInt64) -> UInt64? {
     return address == 0 || address == 0xFFFF_FFF0 ? nil : address
 }
 
-private func check(_ name: String, _ result: hv_return_t) {
+private func check(_ name: String, _ result: hv_return_t) throws {
     guard result == 0 else {
-        fail("\(name) failed with \(hex32(UInt32(bitPattern: result)))")
+        throw SecantMachineError.hypervisor(call: name, status: result)
     }
 }
 
@@ -528,7 +522,7 @@ private final class ThreadBox: @unchecked Sendable {
     }
 }
 
-private func startThread(_ body: @escaping @Sendable () -> Void) -> pthread_t {
+private func startThread(_ body: @escaping @Sendable () -> Void) throws -> pthread_t {
     let box = Unmanaged.passRetained(ThreadBox(body))
     var thread: pthread_t?
     let result = pthread_create(&thread, nil, { rawPointer in
@@ -538,7 +532,7 @@ private func startThread(_ body: @escaping @Sendable () -> Void) -> pthread_t {
     }, box.toOpaque())
     guard result == 0, let thread else {
         if result != 0 { box.release() }
-        fail("pthread_create failed with errno \(result)")
+        throw SecantMachineError.failed("pthread_create failed with errno \(result)")
     }
     return thread
 }
@@ -649,11 +643,27 @@ private func printUsage() {
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
 
+/// Prints `ERROR: <description>` on stderr, restores the terminal and exits with
+/// status 1. Only the CLI entry point, the refused-configuration path and the
+/// thread-level catches (through `exitOnThreadError`) call it.
+private func exitWithError(_ error: Error) -> Never {
+    let description = (error as? CustomStringConvertible)?.description ?? "\(error)"
+    FileHandle.standardError.write(Data(("ERROR: " + description + "\n").utf8))
+    restoreTerminal()
+    exit(1)
+}
+
+/// TEMPORARY, until S7: a background thread cannot hand an error back to main(),
+/// so it ends the process exactly as the CLI always has. S7 removes this.
+private func exitOnThreadError(_ error: Error) -> Never {
+    exitWithError(error)
+}
+
 /// Reports a refused configuration the way the CLI always has, then exits.
 private func exitWithConfigurationError(_ error: SecantConfigurationError) -> Never {
     if case .memoryBelowMinimum = error {
         // Guest RAM has always been refused with this exit: no usage text.
-        fail(error.description)
+        exitWithError(error)
     }
     if !error.description.isEmpty {
         FileHandle.standardError.write(Data(("ERROR: " + error.description + "\n").utf8))
@@ -803,34 +813,6 @@ private func parseOptions() -> Options {
 
 // MARK: - Reading files
 
-private func readFile(_ path: String) -> Data {
-    guard let data = FileManager.default.contents(atPath: path) else {
-        fail("cannot read \(path)")
-    }
-    return data
-}
-
-private func inspectImageHeader(_ data: Data) -> ImageHeader {
-    guard data.count >= 64 else {
-        fail("kernel image is only \(data.count) bytes; an arm64 Image header needs 64")
-    }
-    let magic = littleEndianU32(data, 56)
-    // "ARMd" stored little endian, i.e. bytes 'A' 'R' 'M' 0x64.
-    guard magic == 0x644d_5241 else {
-        fail("bad arm64 Image magic \(hex32(magic)) at offset 56 (expected 0x644d5241 \"ARMd\")")
-    }
-    let header = ImageHeader(textOffset: littleEndianU64(data, 8),
-                             imageSize: littleEndianU64(data, 16),
-                             flags: littleEndianU64(data, 48))
-    guard header.imageSize > 0 else {
-        fail("arm64 Image header reports image_size 0")
-    }
-    guard header.imageSize <= UInt64(data.count) else {
-        fail("arm64 Image header reports image_size \(header.imageSize) but the file is \(data.count) bytes")
-    }
-    return header
-}
-
 // MARK: - Firmware boot support
 
 nonisolated(unsafe) private var firmwareBootMode = false
@@ -927,23 +909,23 @@ private func traceFwCfgCompletion(address: UInt64, memory: GuestMemory) {
 
 /// Opens (or creates) the variable store. A missing or empty file is filled
 /// with 0xFF, which is what an erased NOR flash reads as.
-private func openVariableStore(_ path: String) -> (store: VariableStore, contents: [UInt8]) {
+private func openVariableStore(_ path: String) throws -> (store: VariableStore, contents: [UInt8]) {
     let descriptor = open(path, O_RDWR | O_CREAT, 0o644)
     guard descriptor >= 0 else {
-        fail("cannot open or create \(path): errno \(errno)")
+        throw SecantMachineError.failed("cannot open or create \(path): errno \(errno)")
     }
     var status = stat()
     guard fstat(descriptor, &status) == 0 else {
         close(descriptor)
-        fail("fstat on \(path) failed")
+        throw SecantMachineError.failed("fstat on \(path) failed")
     }
     guard (status.st_mode & S_IFMT) == S_IFREG else {
         close(descriptor)
-        fail("--vars expects a regular file, \(path) is not one")
+        throw SecantMachineError.failed("--vars expects a regular file, \(path) is not one")
     }
     guard UInt64(status.st_size) <= flashBankSize else {
         close(descriptor)
-        fail("variable store \(path) is \(status.st_size) bytes; the flash bank is \(flashBankSize)")
+        throw SecantMachineError.failed("variable store \(path) is \(status.st_size) bytes; the flash bank is \(flashBankSize)")
     }
 
     let store = VariableStore(descriptor: descriptor, path: path)
@@ -961,7 +943,7 @@ private func openVariableStore(_ path: String) -> (store: VariableStore, content
         if result < 0 {
             if errno == EINTR { continue }
             close(descriptor)
-            fail("cannot read \(path): errno \(errno)")
+            throw SecantMachineError.failed("cannot read \(path): errno \(errno)")
         }
         if result == 0 { break }
         filled += result
@@ -1030,19 +1012,19 @@ private struct Devices: @unchecked Sendable {
 
 // MARK: - Register helpers
 
-private func readRegister(_ vcpu: hv_vcpu_t, _ which: hv_reg_t) -> UInt64 {
+private func readRegister(_ vcpu: hv_vcpu_t, _ which: hv_reg_t) throws -> UInt64 {
     var value: UInt64 = 0
-    check("hv_vcpu_get_reg", hv_vcpu_get_reg(vcpu, which, &value))
+    try check("hv_vcpu_get_reg", hv_vcpu_get_reg(vcpu, which, &value))
     return value
 }
 
-private func writeRegister(_ vcpu: hv_vcpu_t, _ which: hv_reg_t, _ value: UInt64) {
-    check("hv_vcpu_set_reg", hv_vcpu_set_reg(vcpu, which, value))
+private func writeRegister(_ vcpu: hv_vcpu_t, _ which: hv_reg_t, _ value: UInt64) throws {
+    try check("hv_vcpu_set_reg", hv_vcpu_set_reg(vcpu, which, value))
 }
 
-private func readSystemRegister(_ vcpu: hv_vcpu_t, _ which: hv_sys_reg_t) -> UInt64 {
+private func readSystemRegister(_ vcpu: hv_vcpu_t, _ which: hv_sys_reg_t) throws -> UInt64 {
     var value: UInt64 = 0
-    check("hv_vcpu_get_sys_reg", hv_vcpu_get_sys_reg(vcpu, which, &value))
+    try check("hv_vcpu_get_sys_reg", hv_vcpu_get_sys_reg(vcpu, which, &value))
     return value
 }
 
@@ -1053,7 +1035,7 @@ private func readSystemRegister(_ vcpu: hv_vcpu_t, _ which: hv_sys_reg_t) -> UIn
 /// as an error and the dump carries on: a state dump must never stop the VMM.
 private func collectVCPUState(_ vcpu: hv_vcpu_t, index: Int, lastReason: String,
                               lastPC: UInt64, lastESR: UInt64, lastFAR: UInt64,
-                              lastIPA: UInt64) -> String {
+                              lastIPA: UInt64) throws -> String {
     var text = VCPUStateText(index: index)
 
     func register(_ name: String, _ which: hv_reg_t) {
@@ -1075,7 +1057,7 @@ private func collectVCPUState(_ vcpu: hv_vcpu_t, index: Int, lastReason: String,
     register("pc", HV_REG_PC)
     register("cpsr", HV_REG_CPSR)
     for number in 0 ... 30 {
-        register("x\(number)", generalRegister(UInt64(number)))
+        register("x\(number)", try generalRegister(UInt64(number)))
     }
 
     let systemRegisters: [(String, hv_sys_reg_t)] = [
@@ -1195,9 +1177,9 @@ private func performStateDump(memory: GuestMemory) {
 }
 
 /// X0..X30 are numbered consecutively from HV_REG_X0.
-private func generalRegister(_ index: UInt64) -> hv_reg_t {
+private func generalRegister(_ index: UInt64) throws -> hv_reg_t {
     guard index <= 30 else {
-        fail("x\(index) is not a general purpose register")
+        throw SecantMachineError.failed("x\(index) is not a general purpose register")
     }
     return hv_reg_t(rawValue: HV_REG_X0.rawValue + UInt32(index))
 }
@@ -1282,11 +1264,11 @@ private struct BootImages {
 /// leaves whatever it likes behind, and the firmware and the kernel both
 /// initialise what they need. The pieces a boot loader puts in RAM are another
 /// matter — they have to be put back exactly as a boot loader would.
-private func performWarmReset(devices: Devices, images: BootImages) {
+private func performWarmReset(devices: Devices, images: BootImages) throws {
     for step in WarmReset.steps {
         switch step {
         case .gic:
-            check("hv_gic_reset", hv_gic_reset())
+            try check("hv_gic_reset", hv_gic_reset())
 
         case .deviceTree:
             // The firmware looks for the device tree at the start of RAM, and
@@ -1387,7 +1369,7 @@ private func performWarmReset(devices: Devices, images: BootImages) {
 
 // MARK: - Main
 
-private func main(options: Options) {
+private func main(options: Options) throws {
     // Diagnostics and the guest console share stdout; keep the ordering and do
     // not lose lines when stdout is a file or a pipe.
     setvbuf(stdout, nil, _IONBF, 0)
@@ -1420,23 +1402,23 @@ private func main(options: Options) {
     let pageSize = UInt64(getpagesize())
     let ramSize = options.machine.memoryMiB * 1024 * 1024
     guard ramSize % pageSize == 0 else {
-        fail("guest RAM size \(ramSize) is not a multiple of the page size \(pageSize)")
+        throw SecantMachineError.failed("guest RAM size \(ramSize) is not a multiple of the page size \(pageSize)")
     }
 
     // The guest physical map must not overlap. Check it before anything runs.
     guard pcieMMIOBase >= gicDistributorBase + 0x0100_0000 else {
-        fail("PCI MMIO window at \(hex(pcieMMIOBase)) overlaps the GIC region")
+        throw SecantMachineError.failed("PCI MMIO window at \(hex(pcieMMIOBase)) overlaps the GIC region")
     }
     guard pcieMMIOBase + pcieMMIOSize <= pcieECAMBase else {
-        fail("PCI MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))"
+        throw SecantMachineError.failed("PCI MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))"
              + " overlaps the ECAM at \(hex(pcieECAMBase))")
     }
     guard pcieECAMBase + pcieECAMSize <= ramBase else {
-        fail("PCIE ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
+        throw SecantMachineError.failed("PCIE ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
              + " reaches guest RAM at \(hex(ramBase))")
     }
     guard UInt64(pcieBusCount) * 0x10_0000 == pcieECAMSize else {
-        fail("ECAM size \(hex(pcieECAMSize)) is not \(pcieBusCount) buses of 1 MiB")
+        throw SecantMachineError.failed("ECAM size \(hex(pcieECAMSize)) is not \(pcieBusCount) buses of 1 MiB")
     }
 
     // -- 1. Kernel image or firmware --------------------------------------
@@ -1449,19 +1431,19 @@ private func main(options: Options) {
     var initrdEnd: UInt64?
 
     if let firmwarePath = options.machine.firmwarePath {
-        let data = readFile(firmwarePath)
+        let data = try readFile(firmwarePath)
         guard !data.isEmpty else {
-            fail("firmware \(firmwarePath) is empty")
+            throw SecantMachineError.failed("firmware \(firmwarePath) is empty")
         }
         guard UInt64(data.count) <= flashBankSize else {
-            fail("firmware \(firmwarePath) is \(data.count) bytes;"
+            throw SecantMachineError.failed("firmware \(firmwarePath) is \(data.count) bytes;"
                  + " bank 0 of the flash is \(flashBankSize) bytes")
         }
         firmwareData = data
         print("[v2] firmware: \(firmwarePath) \(data.count) bytes at \(hex(flashBase)) (read/execute)")
     } else if let kernelPath = options.machine.kernelPath {
-        let data = readFile(kernelPath)
-        let header = inspectImageHeader(data)
+        let data = try readFile(kernelPath)
+        let header = try inspectImageHeader(data)
         kernelData = data
         kernelEntryAddress = ramBase + kernelLoadOffset + header.textOffset
         kernelEndAddress = kernelEntryAddress + header.imageSize
@@ -1470,9 +1452,9 @@ private func main(options: Options) {
               + " flags=\(hex(header.flags))")
 
         if let initrdPath = options.machine.initrdPath {
-            let initrd = readFile(initrdPath)
+            let initrd = try readFile(initrdPath)
             guard !initrd.isEmpty else {
-                fail("initrd \(initrdPath) is empty")
+                throw SecantMachineError.failed("initrd \(initrdPath) is empty")
             }
             initrdData = initrd
             print("[v2] initrd: \(initrdPath) \(initrd.count) bytes")
@@ -1486,19 +1468,19 @@ private func main(options: Options) {
         let flags = options.machine.diskReadOnly ? O_RDONLY : O_RDWR
         let descriptor = open(diskPath, flags)
         guard descriptor >= 0 else {
-            fail("cannot open \(diskPath): errno \(errno)")
+            throw SecantMachineError.failed("cannot open \(diskPath): errno \(errno)")
         }
         var status = stat()
         guard fstat(descriptor, &status) == 0 else {
-            fail("fstat on \(diskPath) failed")
+            throw SecantMachineError.failed("fstat on \(diskPath) failed")
         }
         guard (status.st_mode & S_IFMT) == S_IFREG else {
-            fail("--disk expects a regular file, \(diskPath) is not one")
+            throw SecantMachineError.failed("--disk expects a regular file, \(diskPath) is not one")
         }
         diskSize = UInt64(status.st_size)
         guard diskSize > 0, diskSize % 512 == 0 else {
             close(descriptor)
-            fail("disk image \(diskPath) is \(diskSize) bytes;"
+            throw SecantMachineError.failed("disk image \(diskPath) is \(diskSize) bytes;"
                  + " it must be a non-zero multiple of 512")
         }
         diskDescriptor = descriptor
@@ -1511,10 +1493,10 @@ private func main(options: Options) {
     var distributorAlignment = 0
     var redistributorRegionSize = 0
     var redistributorAlignment = 0
-    check("hv_gic_get_distributor_size", hv_gic_get_distributor_size(&distributorSize))
-    check("hv_gic_get_distributor_base_alignment", hv_gic_get_distributor_base_alignment(&distributorAlignment))
-    check("hv_gic_get_redistributor_region_size", hv_gic_get_redistributor_region_size(&redistributorRegionSize))
-    check("hv_gic_get_redistributor_base_alignment", hv_gic_get_redistributor_base_alignment(&redistributorAlignment))
+    try check("hv_gic_get_distributor_size", hv_gic_get_distributor_size(&distributorSize))
+    try check("hv_gic_get_distributor_base_alignment", hv_gic_get_distributor_base_alignment(&distributorAlignment))
+    try check("hv_gic_get_redistributor_region_size", hv_gic_get_redistributor_region_size(&redistributorRegionSize))
+    try check("hv_gic_get_redistributor_base_alignment", hv_gic_get_redistributor_base_alignment(&redistributorAlignment))
 
     print("[v2] GIC distributor: size=\(hex(UInt64(distributorSize)))"
           + " base_alignment=\(hex(UInt64(distributorAlignment)))")
@@ -1522,30 +1504,30 @@ private func main(options: Options) {
           + " base_alignment=\(hex(UInt64(redistributorAlignment)))")
 
     guard distributorAlignment > 0, redistributorAlignment > 0 else {
-        fail("GIC reported a zero base alignment (distributor \(distributorAlignment),"
+        throw SecantMachineError.failed("GIC reported a zero base alignment (distributor \(distributorAlignment),"
              + " redistributor \(redistributorAlignment))")
     }
     guard gicDistributorBase % UInt64(distributorAlignment) == 0 else {
-        fail("distributor base \(hex(gicDistributorBase)) is not aligned to \(hex(UInt64(distributorAlignment)))")
+        throw SecantMachineError.failed("distributor base \(hex(gicDistributorBase)) is not aligned to \(hex(UInt64(distributorAlignment)))")
     }
 
     let redistributorSize = UInt64(redistributorRegionSize)
     let redistributorAlignmentValue = UInt64(redistributorAlignment)
     guard redistributorSize <= gicRedistributorMaximumSize else {
-        fail("redistributor region needs \(hex(redistributorSize)) bytes but the design"
+        throw SecantMachineError.failed("redistributor region needs \(hex(redistributorSize)) bytes but the design"
              + " reserves only \(hex(gicRedistributorMaximumSize)) (0x0A00_0000..0x0C00_0000)")
     }
     guard gicRedistributorBase % redistributorAlignmentValue == 0 else {
-        fail("redistributor base \(hex(gicRedistributorBase)) is not aligned to \(hex(redistributorAlignmentValue))")
+        throw SecantMachineError.failed("redistributor base \(hex(gicRedistributorBase)) is not aligned to \(hex(redistributorAlignmentValue))")
     }
 
     // How many vCPUs the GIC can host, from the size of one redistributor.
     var redistributorSizePerVCpu = 0
-    check("hv_gic_get_redistributor_size", hv_gic_get_redistributor_size(&redistributorSizePerVCpu))
+    try check("hv_gic_get_redistributor_size", hv_gic_get_redistributor_size(&redistributorSizePerVCpu))
     var maximumVCpus: UInt32 = 0
-    check("hv_vm_get_max_vcpu_count", hv_vm_get_max_vcpu_count(&maximumVCpus))
+    try check("hv_vm_get_max_vcpu_count", hv_vm_get_max_vcpu_count(&maximumVCpus))
     guard redistributorSizePerVCpu > 0 else {
-        fail("hv_gic_get_redistributor_size reported zero")
+        throw SecantMachineError.failed("hv_gic_get_redistributor_size reported zero")
     }
     let perVCpuSize = UInt64(redistributorSizePerVCpu)
     let redistributorsThatFit = Int(gicRedistributorMaximumSize / perVCpuSize)
@@ -1554,10 +1536,10 @@ private func main(options: Options) {
     print("[v2] vCPUs: \(options.machine.cpuCount)"
           + " (hypervisor maximum \(maximumVCpus), GIC room \(redistributorsThatFit))")
     guard options.machine.cpuCount <= Int(maximumVCpus) else {
-        fail("--cpus \(options.machine.cpuCount) exceeds the hypervisor maximum of \(maximumVCpus)")
+        throw SecantMachineError.failed("--cpus \(options.machine.cpuCount) exceeds the hypervisor maximum of \(maximumVCpus)")
     }
     guard options.machine.cpuCount <= redistributorsThatFit else {
-        fail("--cpus \(options.machine.cpuCount) needs \(UInt64(options.machine.cpuCount) * perVCpuSize) bytes of"
+        throw SecantMachineError.failed("--cpus \(options.machine.cpuCount) needs \(UInt64(options.machine.cpuCount) * perVCpuSize) bytes of"
              + " redistributor space, but only \(hex(gicRedistributorMaximumSize)) is reserved")
     }
 
@@ -1567,28 +1549,28 @@ private func main(options: Options) {
           + " redistributor \(hex(gicRedistributorBase))..\(hex(redistributorEnd))")
 
     guard distributorEnd <= gicRedistributorBase else {
-        fail("distributor region \(hex(gicDistributorBase))..\(hex(distributorEnd))"
+        throw SecantMachineError.failed("distributor region \(hex(gicDistributorBase))..\(hex(distributorEnd))"
              + " overlaps the redistributor base \(hex(gicRedistributorBase))")
     }
     let overlapsUART = gicRedistributorBase < uartBase + uartSize && uartBase < redistributorEnd
     guard !overlapsUART else {
-        fail("redistributor region \(hex(gicRedistributorBase))..\(hex(redistributorEnd))"
+        throw SecantMachineError.failed("redistributor region \(hex(gicRedistributorBase))..\(hex(redistributorEnd))"
              + " overlaps the UART at \(hex(uartBase))")
     }
     guard redistributorEnd <= pcieMMIOBase else {
-        fail("redistributor region \(hex(gicRedistributorBase))..\(hex(redistributorEnd))"
+        throw SecantMachineError.failed("redistributor region \(hex(gicRedistributorBase))..\(hex(redistributorEnd))"
              + " reaches the PCI MMIO window at \(hex(pcieMMIOBase))")
     }
 
     // -- 3b. GIC MSI frame (V4a): size and alignment come from HVF ----------
     var msiRegionSize = 0
     var msiRegionAlignment = 0
-    check("hv_gic_get_msi_region_size", hv_gic_get_msi_region_size(&msiRegionSize))
-    check("hv_gic_get_msi_region_base_alignment",
+    try check("hv_gic_get_msi_region_size", hv_gic_get_msi_region_size(&msiRegionSize))
+    try check("hv_gic_get_msi_region_base_alignment",
           hv_gic_get_msi_region_base_alignment(&msiRegionAlignment))
     var spiINTIDBase: UInt32 = 0
     var spiINTIDCount: UInt32 = 0
-    check("hv_gic_get_spi_interrupt_range", hv_gic_get_spi_interrupt_range(&spiINTIDBase, &spiINTIDCount))
+    try check("hv_gic_get_spi_interrupt_range", hv_gic_get_spi_interrupt_range(&spiINTIDBase, &spiINTIDCount))
 
     print("[v2] GIC MSI region: size=\(hex(UInt64(msiRegionSize)))"
           + " base_alignment=\(hex(UInt64(msiRegionAlignment)))"
@@ -1597,27 +1579,27 @@ private func main(options: Options) {
 
     if acpiEnabled {
         guard msiRegionSize > 0, msiRegionAlignment > 0 else {
-            fail("the GIC MSI region reports size \(msiRegionSize) and alignment"
+            throw SecantMachineError.failed("the GIC MSI region reports size \(msiRegionSize) and alignment"
                  + " \(msiRegionAlignment); both must be non-zero")
         }
         let msiSize = UInt64(msiRegionSize)
         let msiAlignment = UInt64(msiRegionAlignment)
         guard msiFrameBase % msiAlignment == 0 else {
-            fail("MSI frame base \(hex(msiFrameBase)) is not aligned to \(hex(msiAlignment))")
+            throw SecantMachineError.failed("MSI frame base \(hex(msiFrameBase)) is not aligned to \(hex(msiAlignment))")
         }
         // The frame lives between the distributor and the redistributors, which
         // is the only hole in the interrupt-controller region.
         guard msiFrameBase >= distributorEnd else {
-            fail("MSI frame \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)) overlaps the"
+            throw SecantMachineError.failed("MSI frame \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)) overlaps the"
                  + " distributor region, which ends at \(hex(distributorEnd))")
         }
         guard msiFrameBase + msiSize <= gicRedistributorBase else {
-            fail("MSI frame \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)) does not fit"
+            throw SecantMachineError.failed("MSI frame \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)) does not fit"
                  + " below the redistributor base \(hex(gicRedistributorBase))")
         }
         guard msiINTIDBase >= spiINTIDBase,
               msiINTIDBase + msiINTIDCount <= spiINTIDBase + spiINTIDCount else {
-            fail("MSI INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1) are outside"
+            throw SecantMachineError.failed("MSI INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1) are outside"
                  + " the HVF SPI range \(spiINTIDBase)..\(spiINTIDBase + spiINTIDCount - 1)")
         }
         print("[v2] MSI frame at \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)),"
@@ -1644,17 +1626,17 @@ private func main(options: Options) {
 
         // The two flash banks and the RTC must stay clear of everything else.
         guard flashBase + 2 * flashBankSize <= gicDistributorBase else {
-            fail("the flash banks end at \(hex(flashBase + 2 * flashBankSize)),"
+            throw SecantMachineError.failed("the flash banks end at \(hex(flashBase + 2 * flashBankSize)),"
                  + " above the GIC distributor at \(hex(gicDistributorBase))")
         }
         guard rtcBase >= uartBase + uartSize, rtcBase + rtcSize <= gicRedistributorBase else {
-            fail("the PL031 at \(hex(rtcBase)) does not fit between the UART and the redistributors")
+            throw SecantMachineError.failed("the PL031 at \(hex(rtcBase)) does not fit between the UART and the redistributors")
         }
         if acpiEnabled {
             // The fw_cfg window sits right above the RTC, in the hole between the
             // UART and the redistributors.
             guard fwCfgBase >= rtcBase + rtcSize, fwCfgBase + fwCfgSize <= gicRedistributorBase else {
-                fail("the fw_cfg window \(hex(fwCfgBase))..\(hex(fwCfgBase + fwCfgSize))"
+                throw SecantMachineError.failed("the fw_cfg window \(hex(fwCfgBase))..\(hex(fwCfgBase + fwCfgSize))"
                      + " does not fit between the PL031 (ends \(hex(rtcBase + rtcSize)))"
                      + " and the redistributors (\(hex(gicRedistributorBase)))")
             }
@@ -1684,41 +1666,41 @@ private func main(options: Options) {
               + " (\(pcieBusCount) buses), MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))")
 
         guard kernelEnd <= dtbAddress else {
-            fail("kernel (ends at \(hex(kernelEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
+            throw SecantMachineError.failed("kernel (ends at \(hex(kernelEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
         }
         if let initrdEnd {
             guard initrdEnd <= dtbAddress else {
-                fail("initrd (ends at \(hex(initrdEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
+                throw SecantMachineError.failed("initrd (ends at \(hex(initrdEnd))) does not fit below the DTB region (\(hex(dtbAddress)))")
             }
         }
         guard dtbAddress >= ramBase else {
-            fail("DTB region at \(hex(dtbAddress)) is below the start of RAM")
+            throw SecantMachineError.failed("DTB region at \(hex(dtbAddress)) is below the start of RAM")
         }
     }
 
     // -- 5. VM, GIC, RAM --------------------------------------------------
-    check("hv_vm_create", hv_vm_create(nil))
+    try check("hv_vm_create", hv_vm_create(nil))
 
     let gicConfig = hv_gic_config_create()
-    check("hv_gic_config_set_distributor_base",
+    try check("hv_gic_config_set_distributor_base",
           hv_gic_config_set_distributor_base(gicConfig, gicDistributorBase))
-    check("hv_gic_config_set_redistributor_base",
+    try check("hv_gic_config_set_redistributor_base",
           hv_gic_config_set_redistributor_base(gicConfig, gicRedistributorBase))
     if acpiEnabled {
-        check("hv_gic_config_set_msi_region_base",
+        try check("hv_gic_config_set_msi_region_base",
               hv_gic_config_set_msi_region_base(gicConfig, msiFrameBase))
-        check("hv_gic_config_set_msi_interrupt_range",
+        try check("hv_gic_config_set_msi_interrupt_range",
               hv_gic_config_set_msi_interrupt_range(gicConfig, msiINTIDBase, msiINTIDCount))
         print("[v2] GIC MSI region configured: base \(hex(msiFrameBase)),"
               + " INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1)")
     }
-    check("hv_gic_create", hv_gic_create(gicConfig))
+    try check("hv_gic_create", hv_gic_create(gicConfig))
     print("[v2] GICv3 created")
 
     let ramPointer = mmap(nil, Int(ramSize), PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANON, -1, 0)
     guard ramPointer != MAP_FAILED, let ramPointer else {
-        fail("mmap of \(ramSize) bytes failed")
+        throw SecantMachineError.failed("mmap of \(ramSize) bytes failed")
     }
     memset(ramPointer, 0, Int(ramSize))
 
@@ -1726,7 +1708,7 @@ private func main(options: Options) {
         hv_memory_flags_t(HV_MEMORY_READ) |
         hv_memory_flags_t(HV_MEMORY_WRITE) |
         hv_memory_flags_t(HV_MEMORY_EXEC)
-    check("hv_vm_map", hv_vm_map(ramPointer, ramBase, Int(ramSize), memoryFlags))
+    try check("hv_vm_map", hv_vm_map(ramPointer, ramBase, Int(ramSize), memoryFlags))
     print("[v2] mapped \(options.machine.memoryMiB) MiB at \(hex(ramBase)) (RWX)")
 
     func hostPointer(_ guestAddress: UInt64) -> UnsafeMutableRawPointer {
@@ -1779,7 +1761,7 @@ private func main(options: Options) {
     let deviceTree = buildDeviceTree(layout)
     let dtbLimit = firmwareMode ? firmwareDTBLimit : dtbRegionSize
     guard UInt64(deviceTree.count) <= dtbLimit else {
-        fail("device tree is \(deviceTree.count) bytes, larger than the \(dtbLimit) byte region")
+        throw SecantMachineError.failed("device tree is \(deviceTree.count) bytes, larger than the \(dtbLimit) byte region")
     }
     _ = deviceTree.withUnsafeBytes { bytes in
         memcpy(hostPointer(dtbAddress), bytes.baseAddress!, bytes.count)
@@ -1805,14 +1787,14 @@ private func main(options: Options) {
         let pointer = mmap(nil, Int(rounded), PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANON, -1, 0)
         guard pointer != MAP_FAILED, let pointer else {
-            fail("mmap of \(rounded) bytes for the firmware failed")
+            throw SecantMachineError.failed("mmap of \(rounded) bytes for the firmware failed")
         }
         memset(pointer, 0, Int(rounded))
         _ = firmwareData.withUnsafeBytes { bytes in
             memcpy(pointer, bytes.baseAddress!, bytes.count)
         }
         let codeFlags = hv_memory_flags_t(HV_MEMORY_READ) | hv_memory_flags_t(HV_MEMORY_EXEC)
-        check("hv_vm_map(firmware)", hv_vm_map(pointer, flashBase, Int(rounded), codeFlags))
+        try check("hv_vm_map(firmware)", hv_vm_map(pointer, flashBase, Int(rounded), codeFlags))
         firmwareMapping = pointer
         firmwareMappedSize = rounded
         print("[v2] mapped firmware at \(hex(flashBase))..\(hex(flashBase + rounded)) (RX)")
@@ -1822,9 +1804,9 @@ private func main(options: Options) {
         // a write (a CFI command) arrives as a data abort and is emulated by
         // CFIFlash, which writes changes back to the file.
         guard let varsPath else {
-            fail("--firmware requires --vars")
+            throw SecantMachineError.failed("--firmware requires --vars")
         }
-        let (store, contents) = openVariableStore(varsPath)
+        let (store, contents) = try openVariableStore(varsPath)
         variableStore = store
         let model = CFIFlash(contents: contents, windowSize: flashBankSize)
         model.onWarning = { message in
@@ -1887,7 +1869,7 @@ private func main(options: Options) {
     var bootFramebuffer: BootFramebuffer?
     if options.machine.gpuBootFramebuffer {
         guard acpiEnabled else {
-            fail("--gpu-boot-framebuffer needs the firmware's fw_cfg; it is not available with --no-acpi")
+            throw SecantMachineError.failed("--gpu-boot-framebuffer needs the firmware's fw_cfg; it is not available with --no-acpi")
         }
         let framebufferFlags = hv_memory_flags_t(HV_MEMORY_READ) | hv_memory_flags_t(HV_MEMORY_WRITE)
         bootFramebuffer = BootFramebuffer(
@@ -1942,7 +1924,7 @@ private func main(options: Options) {
         // milliseconds decide the Boot Manager timeout. Serving 0 there means
         // the firmware does not linger 5 s (its Timeout default) before booting.
         guard device.setItem(BootMenuWait.menuSelector, contents: BootMenuWait.menuEnabledContents) else {
-            fail("fw_cfg refused the boot menu item")
+            throw SecantMachineError.failed("fw_cfg refused the boot menu item")
         }
         device.addFile(BootMenuWait.fileName,
                        contents: BootMenuWait.contents(options.machine.bootMenuWaitMs))
@@ -2009,19 +1991,19 @@ private func main(options: Options) {
         let flags = options.machine.nvmeReadOnly ? O_RDONLY : O_RDWR
         let descriptor = open(nvmePath, flags)
         guard descriptor >= 0 else {
-            fail("cannot open \(nvmePath): errno \(errno)")
+            throw SecantMachineError.failed("cannot open \(nvmePath): errno \(errno)")
         }
         var status = stat()
         guard fstat(descriptor, &status) == 0 else {
-            fail("fstat on \(nvmePath) failed")
+            throw SecantMachineError.failed("fstat on \(nvmePath) failed")
         }
         guard (status.st_mode & S_IFMT) == S_IFREG else {
             close(descriptor)
-            fail("--nvme expects a regular file, \(nvmePath) is not one")
+            throw SecantMachineError.failed("--nvme expects a regular file, \(nvmePath) is not one")
         }
         guard status.st_size > 0, status.st_size % 512 == 0 else {
             close(descriptor)
-            fail("NVMe image \(nvmePath) is \(status.st_size) bytes;"
+            throw SecantMachineError.failed("NVMe image \(nvmePath) is \(status.st_size) bytes;"
                  + " it must be a non-zero multiple of 512")
         }
         nvmeDescriptor = descriptor
@@ -2055,7 +2037,7 @@ private func main(options: Options) {
                   + " \(options.machine.nvmeReadOnly ? "read-only" : "read-write")), slot 2, MSI-X")
         } catch {
             close(descriptor)
-            fail("NVMe controller setup failed: \(error)")
+            throw SecantMachineError.failed("NVMe controller setup failed: \(error)")
         }
     }
 
@@ -2135,16 +2117,16 @@ private func main(options: Options) {
             // USBMassStorageBOT gives the guest a plain SCSI CD-ROM.
             let descriptor = open(isoPath, O_RDONLY)
             guard descriptor >= 0 else {
-                fail("cannot open \(isoPath): errno \(errno)")
+                throw SecantMachineError.failed("cannot open \(isoPath): errno \(errno)")
             }
             var status = stat()
             guard fstat(descriptor, &status) == 0 else {
                 close(descriptor)
-                fail("fstat on \(isoPath) failed")
+                throw SecantMachineError.failed("fstat on \(isoPath) failed")
             }
             guard (status.st_mode & S_IFMT) == S_IFREG else {
                 close(descriptor)
-                fail("--usb-cdrom expects a regular file, \(isoPath) is not one")
+                throw SecantMachineError.failed("--usb-cdrom expects a regular file, \(isoPath) is not one")
             }
             do {
                 let media = try SCSICDROM(fileDescriptor: descriptor)
@@ -2168,7 +2150,7 @@ private func main(options: Options) {
                 port += 1
             } catch {
                 close(descriptor)
-                fail("USB CD-ROM setup failed: \(error)")
+                throw SecantMachineError.failed("USB CD-ROM setup failed: \(error)")
             }
         }
         if options.machine.usbNet {
@@ -2184,7 +2166,7 @@ private func main(options: Options) {
                 device.onTransmit = { frame in network.send(frame: frame) }
                 usbNetwork = network
             } catch {
-                fail("USB network setup failed: \(error)")
+                throw SecantMachineError.failed("USB network setup failed: \(error)")
             }
             // The announcement runs off the thread that queued the frame, under
             // `dataAbortLock`, the same rule the mass-storage device follows, so
@@ -2227,7 +2209,7 @@ private func main(options: Options) {
                   + " \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 1, pin: 1))"
                   + " (INTID \(32 + pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 1, pin: 1)))")
         } catch {
-            fail("virtio-blk backend setup failed: \(error)")
+            throw SecantMachineError.failed("virtio-blk backend setup failed: \(error)")
         }
     }
 
@@ -2285,7 +2267,7 @@ private func main(options: Options) {
             virtioFSBackend = backend
             virtioFSPCIDevice = device
         } catch {
-            fail("virtio-fs: cannot open the shared directory \(sharePath): \(error)")
+            throw SecantMachineError.failed("virtio-fs: cannot open the shared directory \(sharePath): \(error)")
         }
         // Slot 5 has the swizzle of slot 1 (the same four-slot cycle), so pin A
         // shares SPI \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 5, pin: 1)) with
@@ -2294,7 +2276,7 @@ private func main(options: Options) {
               + (options.machine.shareReadOnly ? " read-only" : "")
               + " INTx pin A -> SPI \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 5, pin: 1))")
     } else if options.machine.shareReadOnly {
-        fail("--share-readonly needs --share <dir>")
+        throw SecantMachineError.failed("--share-readonly needs --share <dir>")
     }
 
     let devices = Devices(pl011: pl011, pci: pciBridge, blockBackend: blockBackend,
@@ -2321,9 +2303,14 @@ private func main(options: Options) {
     var vcpuThreads: [pthread_t] = []
     vcpuThreads.reserveCapacity(options.machine.cpuCount)
     for index in 0 ..< options.machine.cpuCount {
-        let thread = startThread {
-            let code = runVirtualCPU(index: index, entryPC: entryPC,
-                                     dtbAddress: dtbEntryAddress, devices: devices)
+        let thread = try startThread {
+            let code: Int32
+            do {
+                code = try runVirtualCPU(index: index, entryPC: entryPC,
+                                         dtbAddress: dtbEntryAddress, devices: devices)
+            } catch {
+                exitOnThreadError(error)
+            }
             control.recordExit(index: index, code: code)
             // A vCPU that stopped on its own (SYSTEM_OFF, a fatal fault) takes the
             // whole machine down; the others leave hv_vcpu_run through the kick.
@@ -2338,16 +2325,16 @@ private func main(options: Options) {
         }
         vcpuThreads.append(thread)
     }
-    let stdinThreadID = startThread {
+    let stdinThreadID = try startThread {
         readStandardInput(pl011: pl011, keyboard: devices.usbKeyboard)
     }
     // `--control-fifo` needs the USB devices, so it only starts with `--usb-input`.
     var controlThreadID: pthread_t?
     if let path = options.controlFIFOPath {
         if let keyboard = devices.usbKeyboard, let tablet = devices.usbTablet {
-            let descriptor = openControlFIFO(path: path)
+            let descriptor = try openControlFIFO(path: path)
             let ramFB = devices.ramFB
-            controlThreadID = startThread {
+            controlThreadID = try startThread {
                 readControlFIFO(descriptor: descriptor, keyboard: keyboard,
                                 tablet: tablet, ramFB: ramFB)
             }
@@ -2465,8 +2452,8 @@ private func main(options: Options) {
             resetCount += 1
             print("[v4e] warm reset #\(resetCount)")
 
-            dataAbortLock.withLock {
-                performWarmReset(devices: devices, images: bootImages)
+            try dataAbortLock.withLock {
+                try performWarmReset(devices: devices, images: bootImages)
             }
             control.resetPhases()
             control.finishReset()
@@ -2702,18 +2689,18 @@ private func pressOnKeyboard(_ key: USBKeymap.Key, keyboard: USBKeyboard) {
 /// Opens `--control-fifo`, creating the FIFO with mkfifo when it is missing. It
 /// is opened O_RDWR, so a writer closing its end never makes the reader see
 /// end-of-file.
-private func openControlFIFO(path: String) -> Int32 {
+private func openControlFIFO(path: String) throws -> Int32 {
     var status = stat()
     if stat(path, &status) == 0 {
         guard (status.st_mode & S_IFMT) == S_IFIFO else {
-            fail("--control-fifo \(path) exists and is not a FIFO")
+            throw SecantMachineError.failed("--control-fifo \(path) exists and is not a FIFO")
         }
     } else if mkfifo(path, 0o600) != 0 {
-        fail("cannot create control FIFO \(path): errno \(errno)")
+        throw SecantMachineError.failed("cannot create control FIFO \(path): errno \(errno)")
     }
     let descriptor = open(path, O_RDWR)
     guard descriptor >= 0 else {
-        fail("cannot open control FIFO \(path): errno \(errno)")
+        throw SecantMachineError.failed("cannot open control FIFO \(path): errno \(errno)")
     }
     return descriptor
 }
@@ -2893,11 +2880,11 @@ private func restoreGICCPUInterface(vcpu: hv_vcpu_t, index: Int, snapshot: GICCP
 /// HVF requires. vCPU 0 is the boot CPU; the others stay off until PSCI CPU_ON
 /// names them, and go back to waiting when the guest issues CPU_OFF.
 private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
-                           devices: Devices) -> Int32 {
+                           devices: Devices) throws -> Int32 {
     var vcpu: hv_vcpu_t = 0
     var exitInfoPointer: UnsafeMutablePointer<hv_vcpu_exit_t>?
     guard hv_vcpu_create(&vcpu, &exitInfoPointer, nil) == 0, let exitInfo = exitInfoPointer else {
-        fail("hv_vcpu_create failed for vCPU \(index)")
+        throw SecantMachineError.failed("hv_vcpu_create failed for vCPU \(index)")
     }
     defer { hv_vcpu_destroy(vcpu) }
     control.setVCpu(index, id: vcpu)
@@ -2910,7 +2897,7 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     // redistributors by MPIDR affinity and the value must be final before the
     // vCPU runs, so it is set here and never changed afterwards.
     let mpidr = 0x8000_0000 | UInt64(index)
-    check("hv_vcpu_set_sys_reg(MPIDR_EL1)",
+    try check("hv_vcpu_set_sys_reg(MPIDR_EL1)",
           hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, mpidr))
 
     // V4f: the PMU is advertised as PMUv3 (PMUVer 1).
@@ -2921,10 +2908,10 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     // accepts PMUVer 1 with EL2 disabled, and every PMU register access then
     // arrives as a system register trap, where the vCPU's `VirtualPMU` answers
     // it (a cycle counter and nothing else).
-    let dfr0 = readSystemRegister(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1)
+    let dfr0 = try readSystemRegister(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1)
     let pmuVerOne = (dfr0 & ~UInt64(0xF << 8)) | UInt64(1 << 8)
     if pmuVerOne != dfr0 {
-        check("hv_vcpu_set_sys_reg(ID_AA64DFR0_EL1.PMUVer=1)",
+        try check("hv_vcpu_set_sys_reg(ID_AA64DFR0_EL1.PMUVer=1)",
               hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1, pmuVerOne))
         if index == 0 {
             print("[v2] vCPU 0: ID_AA64DFR0_EL1 \(hex(dfr0)) -> \(hex(pmuVerOne))"
@@ -2938,12 +2925,12 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     // timer expires. Clear it once at start-up so the very first expiry is
     // reported (and delivered by the GIC device).
     var vtimerMasked = true
-    check("hv_vcpu_get_vtimer_mask", hv_vcpu_get_vtimer_mask(vcpu, &vtimerMasked))
+    try check("hv_vcpu_get_vtimer_mask", hv_vcpu_get_vtimer_mask(vcpu, &vtimerMasked))
     if index == 0 {
         print("[v2] vtimer mask at start: \(vtimerMasked)")
     }
     if vtimerMasked {
-        check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
+        try check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
     }
 
     // V4f: the CPU-interface registers as they stand before the guest runs. A
@@ -2959,20 +2946,20 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     /// address; a vCPU that has already run (hotplug offline, then online
     /// again) would otherwise keep the old TTBR/TCR and fetch through a stale
     /// translation, which faults at the physical entry address.
-    func reset(to entry: UInt64, x0: UInt64) {
+    func reset(to entry: UInt64, x0: UInt64) throws {
         for register in 0 ... 30 {
-            writeRegister(vcpu, generalRegister(UInt64(register)), register == 0 ? x0 : 0)
+            try writeRegister(vcpu, try generalRegister(UInt64(register)), register == 0 ? x0 : 0)
         }
-        writeRegister(vcpu, HV_REG_PC, entry)
-        writeRegister(vcpu, HV_REG_CPSR, initialCPSR)
+        try writeRegister(vcpu, HV_REG_PC, entry)
+        try writeRegister(vcpu, HV_REG_CPSR, initialCPSR)
 
         for (which, value) in resetSystemRegisters {
-            check("hv_vcpu_set_sys_reg(\(which))",
+            try check("hv_vcpu_set_sys_reg(\(which))",
                   hv_vcpu_set_sys_reg(vcpu, which, value))
         }
         // An exit reason of VTIMER_ACTIVATED sets the mask; a fresh or restarted
         // CPU must see its own timer expiry, so clear it again.
-        check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
+        try check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
         // A warm reset puts the PMU back to its reset values as well; the
         // registers live in the VMM, not in the vCPU, so HVF will not do it.
         pmu.reset()
@@ -2981,7 +2968,7 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     }
 
     if index == 0 {
-        reset(to: entryPC, x0: devices.firmwareMode ? 0 : dtbAddress)
+        try reset(to: entryPC, x0: devices.firmwareMode ? 0 : dtbAddress)
         if devices.firmwareMode {
             print("[v2] vCPU 0: PC=\(hex(entryPC)) x0..x3=0 CPSR=\(hex(initialCPSR))")
         } else {
@@ -2997,7 +2984,7 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         waiting: while true {
             switch control.waitForStart(index) {
             case .start(let entry, let context):
-                reset(to: entry, x0: context)
+                try reset(to: entry, x0: context)
                 print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
                 control.markRunning(index)
                 break waiting
@@ -3010,7 +2997,7 @@ private func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         }
     }
 
-    return runVirtualCPUBoots(index: index, entryPC: entryPC, dtbAddress: dtbAddress,
+    return try runVirtualCPUBoots(index: index, entryPC: entryPC, dtbAddress: dtbAddress,
                               vcpu: vcpu, exitInfo: exitInfo, devices: devices,
                               pmu: pmu, placeRegisters: reset)
 }
@@ -3028,7 +3015,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                                 exitInfo: UnsafeMutablePointer<hv_vcpu_exit_t>,
                                 devices: Devices,
                                 pmu: VirtualPMU,
-                                placeRegisters: (UInt64, UInt64) -> Void) -> Int32 {
+                                placeRegisters: (UInt64, UInt64) throws -> Void) throws -> Int32 {
     var lastReason = "none"
     var lastPC = entryPC
     var lastESR: UInt64 = 0
@@ -3052,7 +3039,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
             // of the vCPU, before the guest runs again; a parked dump holds the
             // vCPU in report() until the RAM has been written.
             if let round = stateRound, let generation = round.pending(for: index) {
-                let text = collectVCPUState(vcpu, index: index, lastReason: lastReason,
+                let text = try collectVCPUState(vcpu, index: index, lastReason: lastReason,
                                             lastPC: lastPC, lastESR: lastESR,
                                             lastFAR: lastFAR, lastIPA: lastIPA)
                 round.report(index: index, generation: generation, text: text)
@@ -3062,8 +3049,8 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 if control.shouldExit || signalReceived != 0 {
                     break boot
                 }
-                fail("hv_vcpu_run failed with \(hex32(UInt32(bitPattern: result)))"
-                     + " on vCPU \(index) at PC=\(hex(readRegister(vcpu, HV_REG_PC)))")
+                throw SecantMachineError.failed("hv_vcpu_run failed with \(hex32(UInt32(bitPattern: result)))"
+                     + " on vCPU \(index) at PC=\(hex(try readRegister(vcpu, HV_REG_PC)))")
             }
 
             let exit = exitInfo.pointee
@@ -3074,10 +3061,10 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
             switch exit.reason {
             case HV_EXIT_REASON_EXCEPTION:
                 consecutiveVTimerExits = 0
-                let outcome = handleException(index, vcpu, syndrome: lastESR,
+                let outcome = try handleException(index, vcpu, syndrome: lastESR,
                                               virtualAddress: lastFAR, physicalAddress: lastIPA,
                                               devices: devices, pmu: pmu)
-                lastPC = readRegister(vcpu, HV_REG_PC)
+                lastPC = try readRegister(vcpu, HV_REG_PC)
                 switch outcome {
                 case .stop:
                     break runLoop
@@ -3092,7 +3079,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                     control.markOff(index)
                     switch control.waitForStart(index) {
                     case .start(let entry, let context):
-                        placeRegisters(entry, context)
+                        try placeRegisters(entry, context)
                         print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry))"
                               + " context=\(hex(context))")
                         control.markRunning(index)
@@ -3119,7 +3106,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 if consecutiveVTimerExits > 1000 {
                     print("[v2] virtual timer kept activating for 1000 consecutive exits;"
                           + " the guest never reprogrammed CNTV_CVAL_EL0, giving up")
-                    lastPC = readRegister(vcpu, HV_REG_PC)
+                    lastPC = try readRegister(vcpu, HV_REG_PC)
                     exitCode = 1
                     break runLoop
                 }
@@ -3128,8 +3115,8 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 // device the interrupt is delivered by the GIC itself, so the mask is
                 // cleared again right away and the guest reprograms CNTV_CVAL_EL0
                 // when it services the interrupt.
-                check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
-                lastPC = readRegister(vcpu, HV_REG_PC)
+                try check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
+                lastPC = try readRegister(vcpu, HV_REG_PC)
 
             case HV_EXIT_REASON_CANCELED:
                 if control.shouldExit || signalReceived != 0 {
@@ -3145,7 +3132,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 continue
 
             default:
-                lastPC = readRegister(vcpu, HV_REG_PC)
+                lastPC = try readRegister(vcpu, HV_REG_PC)
                 print("[v2] unexpected exit on vCPU \(index): reason=\(lastReason)"
                       + " esr=\(hex(lastESR)) far=\(hex(lastFAR)) ipa=\(hex(lastIPA))"
                       + " pc=\(hex(lastPC))")
@@ -3160,7 +3147,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         guard control.awaitResetBarrier(index) else { break boot }
 
         if index == 0 {
-            placeRegisters(entryPC, devices.firmwareMode ? 0 : dtbAddress)
+            try placeRegisters(entryPC, devices.firmwareMode ? 0 : dtbAddress)
             print("[v4e] vCPU 0: restarted at PC=\(hex(entryPC))"
                   + (devices.firmwareMode ? " (reset vector)" : " (kernel entry)"))
             control.markRunning(0)
@@ -3177,7 +3164,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         awaitingStart: while true {
             switch control.waitForStart(index) {
             case .start(let entry, let context):
-                placeRegisters(entry, context)
+                try placeRegisters(entry, context)
                 print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
                 control.markRunning(index)
                 lastReason = "none"
@@ -3226,21 +3213,21 @@ private func vCpuIndex(forMPIDR mpidr: UInt64) -> Int? {
 
 private func handleException(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
                              virtualAddress: UInt64, physicalAddress: UInt64,
-                             devices: Devices, pmu: VirtualPMU) -> RunOutcome {
+                             devices: Devices, pmu: VirtualPMU) throws -> RunOutcome {
     let exceptionClass = (syndrome >> 26) & 0x3f
 
     switch exceptionClass {
     case 0x24:
-        return handleDataAbort(index, vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
+        return try handleDataAbort(index, vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
                                devices: devices)
     case 0x16:
-        return handleHVC(index, vcpu, firmwareMode: devices.firmwareMode)
+        return try handleHVC(index, vcpu, firmwareMode: devices.firmwareMode)
     case 0x18:
-        return handleSystemRegisterTrap(index, vcpu, syndrome: syndrome, pmu: pmu)
+        return try handleSystemRegisterTrap(index, vcpu, syndrome: syndrome, pmu: pmu)
     case 0x01:
-        return handleWaitForInterrupt(index, vcpu)
+        return try handleWaitForInterrupt(index, vcpu)
     default:
-        let pc = readRegister(vcpu, HV_REG_PC)
+        let pc = try readRegister(vcpu, HV_REG_PC)
         print("[v2] unhandled exception on vCPU \(index): EC="
               + String(format: "0x%llx", exceptionClass)
               + " esr=\(hex(syndrome)) far=\(hex(virtualAddress)) ipa=\(hex(physicalAddress))"
@@ -3256,20 +3243,20 @@ private func handleException(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
 /// Dispatch order: PL011, PL031, the two flash banks, then PCIe (ECAM and the
 /// BARs inside the MMIO window), then anything else.
 private func handleDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
-                             physicalAddress: UInt64, devices: Devices) -> RunOutcome {
+                             physicalAddress: UInt64, devices: Devices) throws -> RunOutcome {
     control.countDataAbort(index)
 
     // The device models are not reentrant and, with several vCPUs, two threads
     // can fault on the same device at once. One lock around the whole path is
     // the simplest correct answer; performance can come later.
-    return dataAbortLock.withLock {
-        applyDataAbort(index, vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
+    return try dataAbortLock.withLock {
+        try applyDataAbort(index, vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
                        devices: devices)
     }
 }
 
 private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
-                            physicalAddress: UInt64, devices: Devices) -> RunOutcome {
+                            physicalAddress: UInt64, devices: Devices) throws -> RunOutcome {
     let isValid = (syndrome >> 24) & 0x1
     let sizeAccess = (syndrome >> 22) & 0x3
     let transferRegister = (syndrome >> 16) & 0x1f
@@ -3279,8 +3266,14 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     let address = physicalAddress
 
     defer {
-        let pc = readRegister(vcpu, HV_REG_PC)
-        writeRegister(vcpu, HV_REG_PC, pc &+ 4)
+        // A defer cannot throw. A failed register access here ends the process,
+        // as it always did. TEMPORARY, until S7.
+        do {
+            let pc = try readRegister(vcpu, HV_REG_PC)
+            try writeRegister(vcpu, HV_REG_PC, pc &+ 4)
+        } catch {
+            exitOnThreadError(error)
+        }
     }
 
     guard isValid == 1 else {
@@ -3298,17 +3291,17 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
 
     let valueMask: UInt64 = width >= 8 ? ~0 : (UInt64(1) << (8 * width)) - 1
 
-    func storeResult(_ value: UInt64) {
+    func storeResult(_ value: UInt64) throws {
         guard isWrite == 0, transferRegister != 31 else { return }
         let registerValue = is64Bit == 1 ? value : (value & 0xffff_ffff)
-        writeRegister(vcpu, generalRegister(transferRegister), registerValue)
+        try writeRegister(vcpu, try generalRegister(transferRegister), registerValue)
     }
 
-    func transferValue() -> UInt64 {
+    func transferValue() throws -> UInt64 {
         if transferRegister == 31 {
             return 0  // XZR as the transfer register: writing zero
         }
-        return readRegister(vcpu, generalRegister(transferRegister)) & valueMask
+        return try readRegister(vcpu, try generalRegister(transferRegister)) & valueMask
     }
 
     // -- PL011 ------------------------------------------------------------
@@ -3316,9 +3309,9 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         mmioStatistics.record(address, isWrite: isWrite == 1)
         let offset = address - uartBase
         if isWrite == 1 {
-            devices.pl011.write(offset: offset, size: width, value: transferValue())
+            devices.pl011.write(offset: offset, size: width, value: try transferValue())
         } else {
-            storeResult(devices.pl011.read(offset: offset, size: width) & valueMask)
+            try storeResult(devices.pl011.read(offset: offset, size: width) & valueMask)
         }
         return .keepRunning
     }
@@ -3328,9 +3321,9 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         mmioStatistics.record(address, isWrite: isWrite == 1)
         let offset = address - rtcBase
         if isWrite == 1 {
-            rtc.write(offset: offset, size: width, value: transferValue())
+            rtc.write(offset: offset, size: width, value: try transferValue())
         } else {
-            storeResult(rtc.read(offset: offset, size: width) & valueMask)
+            try storeResult(rtc.read(offset: offset, size: width) & valueMask)
         }
         return .keepRunning
     }
@@ -3340,7 +3333,7 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         mmioStatistics.record(address, isWrite: isWrite == 1)
         let offset = address - fwCfgBase
         if isWrite == 1 {
-            let value = transferValue()
+            let value = try transferValue()
             if fwCfgTrace {
                 traceFwCfgWrite(offset: offset, size: width, value: value,
                                 memory: devices.memory)
@@ -3354,7 +3347,7 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
             if fwCfgTrace {
                 print("[v2] fw_cfg read +\(hex(offset)) size=\(width) -> \(hex(value))")
             }
-            storeResult(value & valueMask)
+            try storeResult(value & valueMask)
         }
         return .keepRunning
     }
@@ -3368,9 +3361,9 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         let direction = isWrite == 1 ? "write" : "read"
         print("[v2] MSI frame \(direction): address=\(hex(address))"
               + " (frame+\(hex(address - msiFrameBase))) \(width) byte\(width == 1 ? "" : "s")"
-              + " value=\(hex(isWrite == 1 ? transferValue() : 0))"
+              + " value=\(hex(isWrite == 1 ? try transferValue() : 0))"
               + " offset=\(hex(address - msiFrameBase))")
-        storeResult(0)
+        try storeResult(0)
         return .keepRunning
     }
 
@@ -3385,11 +3378,11 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         varsFlashMapping?.noteDataAbort(isWrite: isWrite == 1, validSyndrome: isValid == 1)
         let offset = address - flashBank1Base
         if isWrite == 1 {
-            if let changed = flash.write(offset: offset, size: width, value: transferValue()) {
+            if let changed = flash.write(offset: offset, size: width, value: try transferValue()) {
                 devices.variableStore?.commit(range: changed, contents: flash.contents)
             }
         } else {
-            storeResult(flash.read(offset: offset, size: width) & valueMask)
+            try storeResult(flash.read(offset: offset, size: width) & valueMask)
         }
         return .keepRunning
     }
@@ -3417,28 +3410,28 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
             if xhciTraceEnabled,
                address == pcieECAMBase + (3 << 15) + 0x10,
                width == 4,
-               let base = xhciBARAddress(from: transferValue()) {
+               let base = xhciBARAddress(from: try transferValue()) {
                 xhciTraceBase = base
                 print("[v2] xhci BAR assigned at \(hex(base))..\(hex(base + XHCIController.barSize))")
             }
             if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
                 FileHandle.standardError.write(Data(("[xhci] W \(hex(address - base)) w\(width)"
-                    + " v=\(hex(transferValue()))\n").utf8))
+                    + " v=\(hex(try transferValue()))\n").utf8))
             }
             // A write to the configuration space of an unimplemented function
             // has no effect (PCI Express Base Specification, configuration
             // mechanisms); the bridge reports it by returning false.
-            _ = devices.pci.mmioWrite(address: address, size: width, value: transferValue())
+            _ = devices.pci.mmioWrite(address: address, size: width, value: try transferValue())
         } else if let value = devices.pci.mmioRead(address: address, size: width) {
             if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
                 FileHandle.standardError.write(Data(("[xhci] R \(hex(address - base)) w\(width)"
                     + " -> \(hex(value & valueMask))\n").utf8))
             }
-            storeResult(value & valueMask)
+            try storeResult(value & valueMask)
         } else {
             // A configuration read from an unimplemented function and a read
             // from an unassigned part of the MMIO window both return all ones.
-            storeResult(~0 & valueMask)
+            try storeResult(~0 & valueMask)
         }
         return .keepRunning
     }
@@ -3450,42 +3443,42 @@ private func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         print("[v2] unhandled MMIO \(direction) at \(hex(address)) (\(width) byte\(width == 1 ? "" : "s"),"
               + " x\(transferRegister)); reads return 0 from now on")
     }
-    storeResult(0)
+    try storeResult(0)
     return .keepRunning
 }
 
 /// EC 0x16: HVC from a lower exception level. Used as the PSCI conduit.
-private func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) -> RunOutcome {
+private func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) throws -> RunOutcome {
     control.countHVC(index)
 
-    let function = readRegister(vcpu, HV_REG_X0)
-    let argument1 = readRegister(vcpu, HV_REG_X1)
-    let pc = readRegister(vcpu, HV_REG_PC)
+    let function = try readRegister(vcpu, HV_REG_X0)
+    let argument1 = try readRegister(vcpu, HV_REG_X1)
+    let pc = try readRegister(vcpu, HV_REG_PC)
 
     switch function {
     case psciVersion:
-        writeRegister(vcpu, HV_REG_X0, 0x0001_0000)  // PSCI 1.0
+        try writeRegister(vcpu, HV_REG_X0, 0x0001_0000)  // PSCI 1.0
     case psciCpuSuspend:
-        writeRegister(vcpu, HV_REG_X0, 0)  // accepted, nothing to do
+        try writeRegister(vcpu, HV_REG_X0, 0)  // accepted, nothing to do
     case psciCpuOff:
         // The caller stops until the next CPU_ON. Returning .park makes its
         // thread wait on the same condition the OFF vCPUs use.
         print("[v2] vCPU \(index): PSCI CPU_OFF at pc=\(hex(pc))")
         return .park
     case psciCpuOn, psciCpuOn32:
-        writeRegister(vcpu, HV_REG_X0, cpuOn(index, vcpu, pc: pc))
+        try writeRegister(vcpu, HV_REG_X0, try cpuOn(index, vcpu, pc: pc))
     case psciAffinityInfo, psciAffinityInfo32:
         // Only level 0 is implemented: the affinity of one vCPU.
-        let level = readRegister(vcpu, HV_REG_X2)
+        let level = try readRegister(vcpu, HV_REG_X2)
         if level != 0 {
-            writeRegister(vcpu, HV_REG_X0, psciInvalidParameters)
+            try writeRegister(vcpu, HV_REG_X0, psciInvalidParameters)
         } else if let target = vCpuIndex(forMPIDR: argument1) {
-            writeRegister(vcpu, HV_REG_X0, control.phaseCode(target))
+            try writeRegister(vcpu, HV_REG_X0, control.phaseCode(target))
         } else {
-            writeRegister(vcpu, HV_REG_X0, psciInvalidParameters)
+            try writeRegister(vcpu, HV_REG_X0, psciInvalidParameters)
         }
     case psciMigrateInfoType:
-        writeRegister(vcpu, HV_REG_X0, 2)  // not required
+        try writeRegister(vcpu, HV_REG_X0, 2)  // not required
     case psciSystemOff:
         print("[v2] vCPU \(index): PSCI SYSTEM_OFF at pc=\(hex(pc))")
         stopEveryVCpu()
@@ -3522,21 +3515,21 @@ private func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) -> R
                 psciAffinityInfo, psciAffinityInfo32,
                 psciSystemOff, psciSystemReset, psciFeatures,
             ]
-            writeRegister(vcpu, HV_REG_X0, known.contains(argument1) ? 0 : psciNotSupported)
+            try writeRegister(vcpu, HV_REG_X0, known.contains(argument1) ? 0 : psciNotSupported)
         } else {
-            writeRegister(vcpu, HV_REG_X0, psciImplementedFunctions.contains(argument1) ? 0 : psciNotSupported)
+            try writeRegister(vcpu, HV_REG_X0, psciImplementedFunctions.contains(argument1) ? 0 : psciNotSupported)
         }
     case let value where psciTRNGRange.contains(value) || psciTRNGRange64.contains(value):
-        writeRegister(vcpu, HV_REG_X0, psciNotSupported)
+        try writeRegister(vcpu, HV_REG_X0, psciNotSupported)
     case smcccVersion:
         // SMCCC_VERSION (DEN 0028): edk2 probes once per boot. Answering
         // NOT_SUPPORTED keeps it on the PSCI 0.2 function identifiers.
-        writeRegister(vcpu, HV_REG_X0, psciNotSupported)
+        try writeRegister(vcpu, HV_REG_X0, psciNotSupported)
     default:
         if firmwareMode {
             print("[v2] unknown PSCI function \(hex(function)) at pc=\(hex(pc)); returning NOT_SUPPORTED")
         }
-        writeRegister(vcpu, HV_REG_X0, psciNotSupported)
+        try writeRegister(vcpu, HV_REG_X0, psciNotSupported)
     }
 
     // HVC leaves PC on the following instruction already.
@@ -3545,10 +3538,10 @@ private func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) -> R
 
 /// PSCI CPU_ON (DEN 0022 §5.4): x1 = target MPIDR, x2 = entry, x3 = context.
 /// Returns the PSCI status for x0.
-private func cpuOn(_ index: Int, _ vcpu: hv_vcpu_t, pc: UInt64) -> UInt64 {
-    let target = readRegister(vcpu, HV_REG_X1)
-    let entry = readRegister(vcpu, HV_REG_X2)
-    let context = readRegister(vcpu, HV_REG_X3)
+private func cpuOn(_ index: Int, _ vcpu: hv_vcpu_t, pc: UInt64) throws -> UInt64 {
+    let target = try readRegister(vcpu, HV_REG_X1)
+    let entry = try readRegister(vcpu, HV_REG_X2)
+    let context = try readRegister(vcpu, HV_REG_X3)
 
     guard let targetIndex = vCpuIndex(forMPIDR: target) else {
         print("[v2] vCPU \(index): PSCI CPU_ON for unknown MPIDR \(hex(target)) at pc=\(hex(pc))")
@@ -3577,7 +3570,7 @@ private func stopEveryVCpu() {
 /// any PMU register the model leaves out — keeps the V2 behaviour: reads return
 /// 0 and writes are ignored.
 private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
-                                     pmu: VirtualPMU) -> RunOutcome {
+                                     pmu: VirtualPMU) throws -> RunOutcome {
     control.countSystemRegisterTrap(index)
 
     // ISS: Op0[21:20] Op2[19:17] Op1[16:14] CRn[13:10] Rt[9:5] CRm[4:1] Direction[0]
@@ -3592,7 +3585,7 @@ private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
     let register = VirtualPMURegister(op0: op0, op1: op1, crn: crn, crm: crm, op2: op2)
 
     if isWrite == 1 {
-        let value = rt == 31 ? UInt64(0) : readRegister(vcpu, generalRegister(rt))
+        let value = rt == 31 ? UInt64(0) : try readRegister(vcpu, try generalRegister(rt))
         if pmu.write(register, value: value) {
             if let line = control.notePerformanceMonitorRegister(register, handled: true) {
                 print(line)
@@ -3604,7 +3597,7 @@ private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
         }
     } else if let value = pmu.read(register) {
         if rt != 31 {
-            writeRegister(vcpu, generalRegister(rt), value)
+            try writeRegister(vcpu, try generalRegister(rt), value)
         }
         if let line = control.notePerformanceMonitorRegister(register, handled: true) {
             print(line)
@@ -3612,7 +3605,7 @@ private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
     } else {
         // Not the PMU's: the V2 answer, a read of zero.
         if rt != 31 {
-            writeRegister(vcpu, generalRegister(rt), 0)
+            try writeRegister(vcpu, try generalRegister(rt), 0)
         }
         if control.firstSystemRegisterTrap() {
             print(String(format: "[v2] trapped system register %@ (x%d, read); reads return 0",
@@ -3620,21 +3613,21 @@ private func handleSystemRegisterTrap(_ index: Int, _ vcpu: hv_vcpu_t, syndrome:
         }
     }
 
-    let pc = readRegister(vcpu, HV_REG_PC)
-    writeRegister(vcpu, HV_REG_PC, pc &+ 4)
+    let pc = try readRegister(vcpu, HV_REG_PC)
+    try writeRegister(vcpu, HV_REG_PC, pc &+ 4)
     return .keepRunning
 }
 
 /// EC 0x01: WFI or WFE. Sleep until the virtual timer expires (at most 10 ms)
 /// or input arrives, so that an idle guest still makes progress and the host
 /// does not spin.
-private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) -> RunOutcome {
+private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) throws -> RunOutcome {
     control.countWFI(index)
 
-    let controlRegister = readSystemRegister(vcpu, HV_SYS_REG_CNTV_CTL_EL0)
-    let compareValue = readSystemRegister(vcpu, HV_SYS_REG_CNTV_CVAL_EL0)
+    let controlRegister = try readSystemRegister(vcpu, HV_SYS_REG_CNTV_CTL_EL0)
+    let compareValue = try readSystemRegister(vcpu, HV_SYS_REG_CNTV_CVAL_EL0)
     var offset: UInt64 = 0
-    check("hv_vcpu_get_vtimer_offset", hv_vcpu_get_vtimer_offset(vcpu, &offset))
+    try check("hv_vcpu_get_vtimer_offset", hv_vcpu_get_vtimer_offset(vcpu, &offset))
     let counter = mach_absolute_time() &- offset
 
     let enabled = (controlRegister & 0x1) != 0
@@ -3657,12 +3650,21 @@ private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) -> RunOutco
         }
     }
 
-    let pc = readRegister(vcpu, HV_REG_PC)
-    writeRegister(vcpu, HV_REG_PC, pc &+ 4)
+    let pc = try readRegister(vcpu, HV_REG_PC)
+    try writeRegister(vcpu, HV_REG_PC, pc &+ 4)
     return .keepRunning
 }
 
 // MARK: - Entry point
+
+/// Runs the VMM. This is the only place where a set-up error from main() ends the process.
+private func runCommandLine(_ options: Options) {
+    do {
+        try main(options: options)
+    } catch {
+        exitWithError(error)
+    }
+}
 
 private let parsedOptions = parseOptions()
 if parsedOptions.window {
@@ -3675,8 +3677,12 @@ if parsedOptions.window {
     // control loop) runs on a secondary thread and this thread runs the
     // application loop. The VMM ends the process itself with exit().
     runDisplayApplication {
-        _ = startThread { main(options: parsedOptions) }
+        do {
+            _ = try startThread { runCommandLine(parsedOptions) }
+        } catch {
+            exitOnThreadError(error)
+        }
     }
 } else {
-    main(options: parsedOptions)
+    runCommandLine(parsedOptions)
 }

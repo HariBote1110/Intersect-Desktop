@@ -11,10 +11,10 @@ package final class Mutex: @unchecked Sendable {
         pthread_mutex_destroy(&raw)
     }
 
-    package func withLock<T>(_ body: () -> T) -> T {
+    package func withLock<T>(_ body: () throws -> T) rethrows -> T {
         pthread_mutex_lock(&raw)
         defer { pthread_mutex_unlock(&raw) }
-        return body()
+        return try body()
     }
 }
 

@@ -28,3 +28,33 @@ package struct ImageHeader {
         self.flags = flags
     }
 }
+
+/// Reads a whole file. Throws `.failed` with the CLI text when it cannot be read.
+package func readFile(_ path: String) throws -> Data {
+    guard let data = FileManager.default.contents(atPath: path) else {
+        throw SecantMachineError.failed("cannot read \(path)")
+    }
+    return data
+}
+
+/// Checks the arm64 Linux Image header and returns the fields the loader needs.
+package func inspectImageHeader(_ data: Data) throws -> ImageHeader {
+    guard data.count >= 64 else {
+        throw SecantMachineError.failed("kernel image is only \(data.count) bytes; an arm64 Image header needs 64")
+    }
+    let magic = littleEndianU32(data, 56)
+    // "ARMd" stored little endian, i.e. bytes 'A' 'R' 'M' 0x64.
+    guard magic == 0x644d_5241 else {
+        throw SecantMachineError.failed("bad arm64 Image magic \(hex32(magic)) at offset 56 (expected 0x644d5241 \"ARMd\")")
+    }
+    let header = ImageHeader(textOffset: littleEndianU64(data, 8),
+                             imageSize: littleEndianU64(data, 16),
+                             flags: littleEndianU64(data, 48))
+    guard header.imageSize > 0 else {
+        throw SecantMachineError.failed("arm64 Image header reports image_size 0")
+    }
+    guard header.imageSize <= UInt64(data.count) else {
+        throw SecantMachineError.failed("arm64 Image header reports image_size \(header.imageSize) but the file is \(data.count) bytes")
+    }
+    return header
+}
