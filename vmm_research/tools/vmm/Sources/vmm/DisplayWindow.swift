@@ -107,12 +107,27 @@ final class DisplayView: NSView {
         self.keyboard = keyboard
         self.tablet = tablet
         super.init(frame: frame)
-        // The frame is shown by the layer: AppKit scales the image with the view and
-        // keeps it centred with its aspect ratio, as ViewportMapping does for input.
+        // The frame is shown by a sublayer whose frame is exactly the rectangle
+        // ViewportMapping computes for input, so drawing and pointer mapping share one
+        // formula. The image layer is stretched to that frame (`.resize`), not fitted.
         wantsLayer = true
         layer?.backgroundColor = CGColor(gray: 0, alpha: 1)
-        layer?.contentsGravity = .resizeAspect
-        layer?.magnificationFilter = .linear
+        imageLayer.contentsGravity = .resize
+        imageLayer.magnificationFilter = .linear
+        layer?.addSublayer(imageLayer)
+    }
+
+    /// Holds the guest image. Its frame is set by `layoutImageLayer()`.
+    private let imageLayer = CALayer()
+
+    /// Places the image layer on the aspect-fit rectangle of the current frame size.
+    /// Implicit animations are off, so a resize does not slide the image.
+    private func layoutImageLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.frame = imageRectInView() ?? .zero
+        imageLayer.contentsScale = window?.backingScaleFactor ?? imageLayer.contentsScale
+        CATransaction.commit()
     }
 
     required init?(coder: NSCoder) {
@@ -149,8 +164,9 @@ final class DisplayView: NSView {
     fileprivate func present(_ packet: FrameImage) {
         let sizeChanged = frameSize.map { $0.width != packet.width || $0.height != packet.height } ?? true
         frameSize = (width: packet.width, height: packet.height)
-        layer?.contents = packet.image
+        imageLayer.contents = packet.image
         if sizeChanged {
+            layoutImageLayer()
             window?.title = DisplayWindowController.windowTitle(width: packet.width, height: packet.height)
             window?.invalidateCursorRects(for: self)
         }
@@ -185,6 +201,7 @@ final class DisplayView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        layoutImageLayer()
         window?.invalidateCursorRects(for: self)
     }
 
@@ -306,13 +323,23 @@ final class DisplayView: NSView {
     }
 
     override func keyUp(with event: NSEvent) {
-        guard let usage = MacKeyCodeMap.usage(forKeyCode: event.keyCode),
-              pressedKeys.remove(usage) != nil else {
+        guard let usage = MacKeyCodeMap.usage(forKeyCode: event.keyCode) else {
             traceKey("keyUp", event, usages: [])
             return
         }
-        traceKey("keyUp", event, usages: [usage])
-        keyboard?.keyUp(usage: usage)
+        let wasHeld = pressedKeys.remove(usage) != nil
+        switch LanguageKeyPolicy.keyUpAction(keyCode: event.keyCode, wasHeld: wasHeld) {
+        case .release:
+            traceKey("keyUp", event, usages: [usage])
+            keyboard?.keyUp(usage: usage)
+        case .tap:
+            // macOS swallowed the keyDown (input-source switch): send the tap here.
+            traceKey("keyUp tap", event, usages: [usage])
+            keyboard?.keyDown(usage: usage)
+            keyboard?.keyUp(usage: usage)
+        case .none:
+            traceKey("keyUp", event, usages: [])
+        }
     }
 
     override func flagsChanged(with event: NSEvent) {
