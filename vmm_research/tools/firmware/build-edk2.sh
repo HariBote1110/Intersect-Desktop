@@ -19,9 +19,16 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VMM="$(cd "$HERE/../.." && pwd)"
 SRC="$VMM/external/edk2-stable202608"
-WORK="$VMM/external/edk2-build/edk2"
-SHIM="$VMM/external/edk2-build/shims"
-OUT="$VMM/firmware"
+# Overrides (for side builds; the defaults are the Secant firmware paths):
+#   EDK2_WORK  work copy of the edk2 tree (default $VMM/external/edk2-build/edk2)
+#   FW_OUT     output directory           (default $VMM/firmware)
+#   FW_NAME    image file name            (default SECANT_EFI.fd)
+# The tool shims sit beside the work copy, so a side build writes nothing
+# under external/edk2-build.
+WORK="${EDK2_WORK:-$VMM/external/edk2-build/edk2}"
+SHIM="$(dirname "$WORK")/shims"
+OUT="${FW_OUT:-$VMM/firmware}"
+FW_NAME="${FW_NAME:-SECANT_EFI.fd}"
 BUILD_TARGET="${BUILD_TARGET:-RELEASE}"
 LLVM_BIN="${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
@@ -90,11 +97,11 @@ FD="$WORK/Build/ArmVirtQemu-AARCH64/${BUILD_TARGET}_CLANGDWARF/FV/QEMU_EFI.fd"
 
 # 6. Place the image, its licence texts and its build record.
 mkdir -p "$OUT/licenses"
-cp "$FD" "$OUT/SECANT_EFI.fd"
+cp "$FD" "$OUT/$FW_NAME"
 cp "$SRC/License.txt" "$OUT/licenses/edk2-License.txt"
 cp "$SRC/CryptoPkg/Library/OpensslLib/openssl/LICENSE.txt" "$OUT/licenses/openssl-LICENSE.txt"
 cp "$SRC/MdePkg/Library/BaseFdtLib/libfdt/BSD-2-Clause" "$OUT/licenses/libfdt-BSD-2-Clause.txt"
-SUM="$(shasum -a 256 "$OUT/SECANT_EFI.fd" | cut -d' ' -f1)"
+SUM="$(shasum -a 256 "$OUT/$FW_NAME" | cut -d' ' -f1)"
 {
     echo "Secant firmware build record"
     echo "generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -114,9 +121,9 @@ SUM="$(shasum -a 256 "$OUT/SECANT_EFI.fd" | cut -d' ' -f1)"
     echo "  $(python3 --version 2>&1)"
     echo "  $(make --version | head -1)"
     echo "build: build -a AARCH64 -t CLANGDWARF -b $BUILD_TARGET -p ArmVirtPkg/ArmVirtQemu.dsc -D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=FALSE"
-    echo "image: firmware/SECANT_EFI.fd"
-    echo "size: $(stat -f %z "$OUT/SECANT_EFI.fd") bytes"
+    echo "image: firmware/$FW_NAME"
+    echo "size: $(stat -f %z "$OUT/$FW_NAME") bytes"
     echo "sha256: $SUM"
 } > "$OUT/BUILD-INFO.txt"
 
-echo "build-edk2: wrote $OUT/SECANT_EFI.fd (sha256 $SUM)"
+echo "build-edk2: wrote $OUT/$FW_NAME (sha256 $SUM)"
