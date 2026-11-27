@@ -92,3 +92,7 @@
 - 実行: VM が他にないときだけ、次を手で実行する。
   `.build/release/secant-restart-check --kernel <Image> --initrd <initramfs> [--seconds N]`
   512 MiB・vCPU 1 の Linux を、各回 N 秒（既定 5 秒）動かして止め、`round 1: exit=…` と `round 2: exit=…` を出す。両方が起動・停止できたときだけ 0 で終わる。
+
+### S7 の実機確認（2026-11-28）
+
+- `secant-restart-check --kernel alpine-3.24.4-netboot/Image --initrd initramfs-virt --seconds 8` を実機で実行した。同じプロセスで 2 回とも Linux 6.18.60 が `/init` まで起動し、8.00 s で止まった（`round 1: exit=0`、`round 2: exit=0`、終了コード 0）。`hv_vm_destroy` の後に `hv_vm_create` し直せることを確かめた。
