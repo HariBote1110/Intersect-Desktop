@@ -40,16 +40,6 @@ import SecantCore
 import SecantMachine
 import SecantNAT
 
-/// V4d integration aid. When the environment variable `VMM_TRACE_XHCI` is set,
-/// every access to the xHCI controller's 16 KiB BAR is logged. The BAR address
-/// is not configured here: the guest assigns it, so the address is captured
-/// from the guest's write to the slot 3 BAR register (see `traceXHCIConfigWrite`).
-/// Both Linux's `xhci-hcd` and edk2's `XhciDxe` drive the controller through
-/// this window, so one window is enough to watch either guest.
-nonisolated(unsafe) private var xhciTraceBase: UInt64?
-/// Set once from the environment so the hot MMIO path only reads a `Bool`.
-nonisolated(unsafe) private var xhciTraceEnabled = false
-
 // MARK: - Diagnostics
 
 /// Decodes a guest write to the xHCI controller's BAR register.
@@ -94,423 +84,6 @@ private func makeTerminalRaw() {
 }
 
 // MARK: - Shared control block
-
-/// Where a vCPU is in the PSCI state machine: parked until CPU_ON, asked to
-/// start but not yet running, or running.
-private enum VCpuPhase {
-    case off
-    case onPending
-    case on
-}
-
-/// Why an OFF vCPU stopped waiting: the machine starts it, stops, or begins a
-/// warm reset and needs it at the barrier.
-private enum ParkOutcome {
-    case start(entry: UInt64, context: UInt64)
-    case reset
-    case exit
-}
-
-/// State shared between the orchestrator, the stdin thread and the vCPU threads.
-private final class Control: @unchecked Sendable {
-    private let mutex = Mutex()
-    private let condition = Condition()
-
-    /// Everything known about one vCPU. Guarded by `mutex`.
-    fileprivate struct Slot {
-        var id: hv_vcpu_t?
-        var phase: VCpuPhase = .off
-        var startPC: UInt64 = 0
-        var context: UInt64 = 0
-        var dataAborts = 0
-        var hvc = 0
-        var systemRegisterTraps = 0
-        var vtimer = 0
-        var wfi = 0
-        var lastReason = "none"
-        var lastPC: UInt64 = 0
-        var lastESR: UInt64 = 0
-        var lastFAR: UInt64 = 0
-        var lastIPA: UInt64 = 0
-        var exitCode: Int32 = 0
-        /// The warm-reset barrier this vCPU has already joined, so that a vCPU
-        /// which is still leaving one barrier cannot be counted twice for it.
-        var joinedResetEpoch = 0
-    }
-
-    private var slots = [Slot()]
-    /// V4f: per vCPU, true while the vCPU waits in PSCI for CPU_ON (or for the
-    /// CPU_OFF restart). Such a vCPU never reaches the top of its run loop, so a
-    /// state dump reads this flag instead of waiting for a report. Guarded by
-    /// `mutex`, which the waiter holds except while it sleeps on `condition`.
-    private var waitingForStart = [false]
-    private var exitRequested = false
-    private var inputPending = false
-    private var exitCode: Int32 = 0
-    /// V4e: a warm reset is being coordinated. Set by `requestReset()`, cleared
-    /// by `finishReset()` once the machine has been put back.
-    private var resetRequested = false
-    /// Which vCPUs have reached the barrier of the reset in progress, and which
-    /// have stopped for good. The decisions live in `ResetBarrier`, so the
-    /// barrier's outcome (waiting, satisfied, or failed because a vCPU is gone)
-    /// is a tested value rather than a loop that happens not to hang.
-    private var resetBarrier = ResetBarrier(vcpuCount: 1)
-    /// Bumped by every `requestReset()`. A barrier belongs to one epoch, so a
-    /// reset asked for while a vCPU is still leaving the previous barrier gets
-    /// its own count of arrivals instead of reusing the old one.
-    private var resetEpoch = 0
-
-    private var loggedVTimer = false
-    private var loggedUnknownMMIO = false
-    private var loggedSystemRegister = false
-    private var loggedCodeWrite = false
-
-    var cpuCount: Int {
-        mutex.withLock { slots.count }
-    }
-
-    /// Sizes the per-vCPU table. Called once, before any vCPU thread exists.
-    func configure(cpuCount: Int) {
-        mutex.withLock {
-            precondition(cpuCount >= 1)
-            slots = (0 ..< cpuCount).map { _ in Slot() }
-            waitingForStart = Array(repeating: false, count: cpuCount)
-            resetBarrier = ResetBarrier(vcpuCount: cpuCount)
-        }
-    }
-
-    var shouldExit: Bool {
-        mutex.withLock { exitRequested }
-    }
-
-    func requestExit() {
-        mutex.withLock {
-            exitRequested = true
-            condition.broadcast()
-        }
-    }
-
-    func setVCpu(_ index: Int, id: hv_vcpu_t) {
-        mutex.withLock { slots[index].id = id }
-    }
-
-    /// Ask every running vCPU to leave hv_vcpu_run as soon as possible. vCPUs
-    /// that are still OFF are woken so that their threads can return too.
-    func kickAllVCpus() {
-        let ids = mutex.withLock { slots.compactMap(\.id) }
-        condition.broadcast()
-        guard !ids.isEmpty else { return }
-        var list = ids
-        _ = hv_vcpus_exit(&list, UInt32(list.count))
-    }
-
-    // MARK: PSCI state
-
-    /// Asks vCPU `index` to start at `entry` with `context` in x0. Returns
-    /// false when the vCPU is already on (or on its way on).
-    func requestStart(index: Int, entry: UInt64, context: UInt64) -> Bool {
-        mutex.withLock {
-            guard slots[index].phase == .off else { return false }
-            slots[index].phase = .onPending
-            slots[index].startPC = entry
-            slots[index].context = context
-            condition.broadcast()
-            return true
-        }
-    }
-
-    /// Parks the calling thread until CPU_ON names vCPU `index`. The phase
-    /// moves to ON_PENDING on entry and to ON once the vCPU has its registers.
-    func waitForStart(_ index: Int) -> ParkOutcome {
-        mutex.withLock {
-            waitingForStart[index] = true
-            defer { waitingForStart[index] = false }
-            while slots[index].phase == .off, !exitRequested, !resetRequested {
-                condition.wait(mutex)
-            }
-            if exitRequested { return .exit }
-            if resetRequested { return .reset }
-            guard slots[index].phase == .onPending else { return .exit }
-            return .start(entry: slots[index].startPC, context: slots[index].context)
-        }
-    }
-
-    // MARK: Warm reset (V4e)
-
-    /// V4f: whether vCPU `index` is parked in `waitForStart`, i.e. powered off.
-    func isWaitingForStart(_ index: Int) -> Bool {
-        mutex.withLock { waitingForStart[index] }
-    }
-
-    /// True while a warm reset is being coordinated. A vCPU that sees it must
-    /// leave `hv_vcpu_run` and go to the barrier instead of re-entering the
-    /// guest, so that no vCPU is running while the machine is put back.
-    var isResetRequested: Bool {
-        mutex.withLock { resetRequested }
-    }
-
-    /// Called by the vCPU that took PSCI SYSTEM_RESET. Every thread is woken so
-    /// that the parked ones return to the barrier as well. Returns false when a
-    /// reset is already in progress or the machine is stopping, in which case
-    /// the caller has nothing left to do but leave.
-    @discardableResult
-    func requestReset() -> Bool {
-        let accepted = mutex.withLock { () -> Bool in
-            guard !exitRequested, !resetRequested else { return false }
-            resetRequested = true
-            resetEpoch += 1
-            resetBarrier.beginReset()
-            condition.broadcast()
-            return true
-        }
-        guard accepted else { return false }
-        kickAllVCpus()
-        return true
-    }
-
-    /// Whether the barrier of the reset in progress has been met. The
-    /// orchestrator polls this, so that a signal can still end the run while it
-    /// waits: a vCPU that sees the signal leaves without joining the barrier.
-    var resetBarrierOutcome: ResetBarrierOutcome {
-        mutex.withLock { resetBarrier.outcome }
-    }
-
-    /// Records that vCPU `index` stopped for good. A reset barrier that was
-    /// waiting for it can never be met, so the orchestrator stops the machine
-    /// as a failure instead of polling for a thread that is gone.
-    func noteVCpuFailure(_ index: Int) {
-        mutex.withLock {
-            resetBarrier.fail(index)
-            condition.broadcast()
-        }
-    }
-
-    /// Called by a vCPU thread: joins the barrier of the reset in progress and
-    /// waits there until the orchestrator has put the machine back. Returns
-    /// false when the thread should end instead of restarting.
-    ///
-    /// A vCPU counts once per epoch, and returns as soon as a *new* reset takes
-    /// over (the caller then simply joins that barrier too).
-    func awaitResetBarrier(_ index: Int) -> Bool {
-        mutex.withLock {
-            let epoch = resetEpoch
-            if slots[index].joinedResetEpoch != epoch {
-                slots[index].joinedResetEpoch = epoch
-                resetBarrier.join(index)
-                condition.broadcast()
-            }
-            while !exitRequested, resetRequested, slots[index].joinedResetEpoch == resetEpoch {
-                condition.wait(mutex)
-            }
-            return !exitRequested
-        }
-    }
-
-    /// Warm reset: every vCPU goes back to OFF, so the guest brings the
-    /// secondaries up with PSCI CPU_ON, exactly as it does on a cold boot. The
-    /// boot vCPU marks itself running again.
-    func resetPhases() {
-        mutex.withLock {
-            for index in slots.indices {
-                slots[index].phase = .off
-                slots[index].startPC = 0
-                slots[index].context = 0
-            }
-        }
-    }
-
-    /// Releases the barrier: the vCPUs re-initialise their registers and run
-    /// again, or end when the machine is stopping.
-    func finishReset() {
-        mutex.withLock {
-            resetRequested = false
-            resetBarrier.beginReset()
-            condition.broadcast()
-        }
-    }
-
-    func markRunning(_ index: Int) {
-        mutex.withLock { slots[index].phase = .on }
-    }
-
-    /// PSCI CPU_OFF: the vCPU stops running and waits for the next CPU_ON.
-    func markOff(_ index: Int) {
-        mutex.withLock {
-            slots[index].phase = .off
-            slots[index].startPC = 0
-            slots[index].context = 0
-        }
-    }
-
-    /// ON = 0, OFF = 1, ON_PENDING = 2 (DEN 0022 AFFINITY_INFO return values).
-    func phaseCode(_ index: Int) -> UInt64 {
-        mutex.withLock {
-            switch slots[index].phase {
-            case .on: return 0
-            case .off: return 1
-            case .onPending: return 2
-            }
-        }
-    }
-
-    func noteInput() {
-        mutex.withLock { inputPending = true }
-    }
-
-    func consumeInputPending() -> Bool {
-        mutex.withLock {
-            let pending = inputPending
-            inputPending = false
-            return pending
-        }
-    }
-
-    func firstVTimerExit() -> Bool {
-        mutex.withLock {
-            if loggedVTimer { return false }
-            loggedVTimer = true
-            return true
-        }
-    }
-
-    func firstUnknownMMIO() -> Bool {
-        mutex.withLock {
-            if loggedUnknownMMIO { return false }
-            loggedUnknownMMIO = true
-            return true
-        }
-    }
-
-    func firstSystemRegisterTrap() -> Bool {
-        mutex.withLock {
-            if loggedSystemRegister { return false }
-            loggedSystemRegister = true
-            return true
-        }
-    }
-
-    /// System registers already reported by the PMU trace, with their access
-    /// counts. Guarded by `mutex`.
-    private var performanceMonitorRegisters: [String: Int] = [:]
-
-    /// Records one trapped PMU register. Returns the line to print when this
-    /// is the first access to that register, nil otherwise.
-    ///
-    /// `handled` says whether the vCPU's `VirtualPMU` implemented the access;
-    /// a register the model leaves out is still counted, so the summary can
-    /// point at the next piece of the PMU a guest expects.
-    func notePerformanceMonitorRegister(_ register: VirtualPMURegister,
-                                        handled: Bool) -> String? {
-        let key = register.description
-        return mutex.withLock {
-            performanceMonitorRegisters[key, default: 0] += 1
-            guard performanceMonitorRegisters[key] == 1 else { return nil }
-            return "[v2] trapped performance monitor register \(key)"
-                + (handled ? " (handled by VirtualPMU)" : " (not modelled; reads return 0)")
-        }
-    }
-
-    /// One line per distinct PMU register that trapped, for the summary.
-    func performanceMonitorSummary() -> String? {
-        mutex.withLock {
-            guard !performanceMonitorRegisters.isEmpty else { return nil }
-            let registers = performanceMonitorRegisters
-                .sorted { $0.key < $1.key }
-                .map { "\($0.key) x\($0.value)" }
-                .joined(separator: ", ")
-            return "PMU register traps: \(performanceMonitorRegisters.reduce(0) { $0 + $1.value })"
-                + " in \(performanceMonitorRegisters.count) register(s): \(registers)"
-        }
-    }
-
-    /// True the first time the guest writes to the read-only code flash.
-    func firstCodeWrite() -> Bool {
-        mutex.withLock {
-            if loggedCodeWrite { return false }
-            loggedCodeWrite = true
-            return true
-        }
-    }
-
-    /// Records the exit code of one vCPU. The first non-zero code wins, so a
-    /// clean SYSTEM_RESET from another vCPU cannot hide a failure.
-    func recordExit(index: Int, code: Int32) {
-        mutex.withLock {
-            slots[index].exitCode = code
-            if code != 0, exitCode == 0 { exitCode = code }
-        }
-    }
-
-    func setExitCode(_ code: Int32) {
-        mutex.withLock {
-            if code != 0, exitCode == 0 { exitCode = code }
-        }
-    }
-
-    func currentExitCode() -> Int32 {
-        mutex.withLock { exitCode }
-    }
-
-    func noteLastExit(index: Int, reason: String, pc: UInt64, esr: UInt64,
-                      far: UInt64, ipa: UInt64) {
-        mutex.withLock {
-            slots[index].lastReason = reason
-            slots[index].lastPC = pc
-            slots[index].lastESR = esr
-            slots[index].lastFAR = far
-            slots[index].lastIPA = ipa
-        }
-    }
-
-    func countDataAbort(_ index: Int) { mutex.withLock { slots[index].dataAborts += 1 } }
-    func countHVC(_ index: Int) { mutex.withLock { slots[index].hvc += 1 } }
-    func countSystemRegisterTrap(_ index: Int) { mutex.withLock { slots[index].systemRegisterTraps += 1 } }
-    func countVTimer(_ index: Int) { mutex.withLock { slots[index].vtimer += 1 } }
-    func countWFI(_ index: Int) { mutex.withLock { slots[index].wfi += 1 } }
-
-    /// This vCPU's exit counters, for a state dump.
-    func exitCounts(_ index: Int) -> [(name: String, value: Int)] {
-        mutex.withLock {
-            let slot = slots[index]
-            return [("data_aborts", slot.dataAborts), ("hvc", slot.hvc),
-                    ("sysreg_traps", slot.systemRegisterTraps), ("vtimer_exits", slot.vtimer),
-                    ("wfi_wfe", slot.wfi)]
-        }
-    }
-
-    /// Totals over every vCPU, for the one-line end-of-run summary.
-    func summary() -> String {
-        mutex.withLock {
-            let dataAborts = slots.reduce(0) { $0 + $1.dataAborts }
-            let hvc = slots.reduce(0) { $0 + $1.hvc }
-            let traps = slots.reduce(0) { $0 + $1.systemRegisterTraps }
-            let vtimer = slots.reduce(0) { $0 + $1.vtimer }
-            let wfi = slots.reduce(0) { $0 + $1.wfi }
-            return "data aborts=\(dataAborts) hvc=\(hvc) sysreg traps=\(traps)"
-                + " vtimer=\(vtimer) wfi/wfe=\(wfi)"
-        }
-    }
-
-    /// The per-vCPU breakdown printed when the VMM stops.
-    func perVCpuSummary() -> [String] {
-        mutex.withLock {
-            slots.enumerated().map { index, slot in
-                "vCPU \(index) (MPIDR \(hex(0x8000_0000 | UInt64(index)))):"
-                    + " data aborts=\(slot.dataAborts) hvc=\(slot.hvc)"
-                    + " sysreg traps=\(slot.systemRegisterTraps) vtimer=\(slot.vtimer)"
-                    + " wfi/wfe=\(slot.wfi) exit=\(slot.exitCode)"
-                    + " last=\(slot.lastReason) pc=\(hex(slot.lastPC))"
-            }
-        }
-    }
-}
-
-private let control = Control()
-private let mmioStatistics = MMIOStatistics()
-
-/// Serialises the whole data-abort path: the device models are not reentrant
-/// and, with more than one vCPU, two threads can fault on the same device.
-private let dataAbortLock = Mutex()
 
 // MARK: - Thread helper
 
@@ -815,24 +388,6 @@ private func parseOptions() -> Options {
 
 // MARK: - Firmware boot support
 
-nonisolated(unsafe) private var firmwareBootMode = false
-/// True when the machine presents fw_cfg, the ACPI/SMBIOS tables and the MSI
-/// frame, i.e. firmware mode without `--no-acpi`. Used by the diagnostics that
-/// classify a stray guest physical address.
-nonisolated(unsafe) private var fwCfgBootMode = false
-/// Size of the GIC MSI region as HVF reports it, for the data-abort diagnostics.
-nonisolated(unsafe) private var msiRegionSizeValue: UInt64 = 0
-
-/// V4e: whether a PSCI SYSTEM_RESET reboots the machine in place. `--no-reboot`
-/// turns that off and keeps the V3 behaviour, where the reset ends the VMM (CI
-/// relies on it to tell "the guest asked for a reset" from "the guest crashed").
-nonisolated(unsafe) private var rebootOnReset = true
-
-/// `--trace-fw-cfg`: log every fw_cfg select, data access, DMA request and the
-/// completion word the device wrote back. Off by default; it is the only way to
-/// see what the firmware asked for when a boot stalls at a fw_cfg access.
-nonisolated(unsafe) private var fwCfgTrace = false
-
 /// Offsets of the fw_cfg registers the trace decodes (QEMU `docs/specs/fw_cfg.rst`).
 private enum FwCfgRegister {
     static let data: UInt64 = 0x00
@@ -841,10 +396,7 @@ private enum FwCfgRegister {
     static let dmaAddressLower: UInt64 = 0x14
 }
 
-/// Guest physical address of the DMA access structure the last store described,
-/// so the trace can read back the completion word after the model has run.
-nonisolated(unsafe) private var lastDMATraceAddress: UInt64 = 0
-
+extension SecantMachine {
 /// Logs one fw_cfg register write, decoding the selector and the DMA structure
 /// when the write is one of those. Only called with `--trace-fw-cfg`.
 private func traceFwCfgWrite(offset: UInt64, size: Int, value: UInt64, memory: GuestMemory) {
@@ -906,6 +458,7 @@ private func traceFwCfgCompletion(address: UInt64, memory: GuestMemory) {
         print("[v2]   target \(hex(target)): \(bytes.map { String(format: "%02x", $0) }.joined())")
     }
 }
+}
 
 /// Opens (or creates) the variable store. A missing or empty file is filled
 /// with 0xFF, which is what an erased NOR flash reads as.
@@ -955,7 +508,6 @@ private func openVariableStore(_ path: String) throws -> (store: VariableStore, 
 
 // MARK: - Screenshot (V4b ramfb)
 
-private let screenshot = ScreenshotRequest()
 // Initialised before main() installs the SIGUSR1 handler.
 private let pendingScreenshot = PendingSignalFlag()
 
@@ -963,18 +515,8 @@ private let pendingScreenshot = PendingSignalFlag()
 
 /// Set by SIGUSR2. The dump itself is written on the orchestrator thread.
 private let pendingStateDump = PendingSignalFlag()
-/// The round the vCPU threads answer. Created before they start.
-nonisolated(unsafe) private var stateRound: StateSnapshotRound?
-/// `--state-dump-dir`, or nil when no dump was asked for.
-nonisolated(unsafe) private var stateDumpDirectory: String?
-/// The monotonic clock at start-up, so dumps can say how long the VMM has run.
-nonisolated(unsafe) private var stateDumpOriginNanos: UInt64 = 0
-/// Dumps taken so far. Only the orchestrator thread touches it.
-nonisolated(unsafe) private var stateDumpCount = 0
 
 // MARK: - vars flash direct mapping (V4a follow-up)
-
-nonisolated(unsafe) private var varsFlashMapping: VarsFlashMapping?
 
 /// Everything the exception handlers need to reach.
 private struct Devices: @unchecked Sendable {
@@ -1012,6 +554,7 @@ private struct Devices: @unchecked Sendable {
 
 // MARK: - Register helpers
 
+extension SecantMachine {
 private func readRegister(_ vcpu: hv_vcpu_t, _ which: hv_reg_t) throws -> UInt64 {
     var value: UInt64 = 0
     try check("hv_vcpu_get_reg", hv_vcpu_get_reg(vcpu, which, &value))
@@ -1232,6 +775,7 @@ private func printMMIOStatistics() {
                      item.entry.total, classifyMMIO(item.address)))
     }
 }
+}
 
 // MARK: - Warm reset (V4e)
 
@@ -1246,6 +790,7 @@ private struct BootImages {
     let initrdAddress: UInt64?
 }
 
+extension SecantMachine {
 /// Puts the machine back for a warm reboot. Called by the orchestrator while
 /// every vCPU waits at the reset barrier, so no device is in use.
 ///
@@ -1366,13 +911,21 @@ private func performWarmReset(devices: Devices, images: BootImages) throws {
         }
     }
 }
+}
 
 // MARK: - Main
 
 private func main(options: Options) throws {
+    let machine = SecantMachine(configuration: options.machine)
+    try machine.boot(options: options)
+}
+
+extension SecantMachine {
+    fileprivate func boot(options: Options) throws {
     // Diagnostics and the guest console share stdout; keep the ordering and do
     // not lose lines when stdout is a file or a pipe.
     setvbuf(stdout, nil, _IONBF, 0)
+    stopRequestedByHost = { signalReceived != 0 }
 
     do {
         try options.machine.validate()
@@ -2090,7 +1643,7 @@ private func main(options: Options) throws {
         // does nothing.
         controller.retryScheduler = { body in
             DispatchQueue.global().asyncAfter(deadline: .now() + .microseconds(200)) {
-                dataAbortLock.withLock { body() }
+                self.dataAbortLock.withLock { body() }
             }
         }
         pciBridge.attach(controller, slot: 3)
@@ -2139,7 +1692,7 @@ private func main(options: Options) throws {
                 // one without deadlocking on itself.
                 bot.notificationExecutor = { body in
                     DispatchQueue.global().async {
-                        dataAbortLock.withLock { body() }
+                        self.dataAbortLock.withLock { body() }
                     }
                 }
                 controller.attach(bot, port: port)
@@ -2174,7 +1727,7 @@ private func main(options: Options) throws {
             // it back.
             device.notificationExecutor = { body in
                 DispatchQueue.global().async {
-                    dataAbortLock.withLock { body() }
+                    self.dataAbortLock.withLock { body() }
                 }
             }
             controller.attach(device, port: port)
@@ -2306,12 +1859,12 @@ private func main(options: Options) throws {
         let thread = try startThread {
             let code: Int32
             do {
-                code = try runVirtualCPU(index: index, entryPC: entryPC,
+                code = try self.runVirtualCPU(index: index, entryPC: entryPC,
                                          dtbAddress: dtbEntryAddress, devices: devices)
             } catch {
                 exitOnThreadError(error)
             }
-            control.recordExit(index: index, code: code)
+            self.control.recordExit(index: index, code: code)
             // A vCPU that stopped on its own (SYSTEM_OFF, a fatal fault) takes the
             // whole machine down; the others leave hv_vcpu_run through the kick.
             //
@@ -2319,14 +1872,14 @@ private func main(options: Options) throws {
             // another vCPU asks for before the exit request is seen must not wait
             // for a thread that is gone.
             if code != 0 {
-                control.noteVCpuFailure(index)
+                self.control.noteVCpuFailure(index)
             }
-            control.requestExit()
+            self.control.requestExit()
         }
         vcpuThreads.append(thread)
     }
     let stdinThreadID = try startThread {
-        readStandardInput(pl011: pl011, keyboard: devices.usbKeyboard)
+        self.readStandardInput(pl011: pl011, keyboard: devices.usbKeyboard)
     }
     // `--control-fifo` needs the USB devices, so it only starts with `--usb-input`.
     var controlThreadID: pthread_t?
@@ -2335,7 +1888,7 @@ private func main(options: Options) throws {
             let descriptor = try openControlFIFO(path: path)
             let ramFB = devices.ramFB
             controlThreadID = try startThread {
-                readControlFIFO(descriptor: descriptor, keyboard: keyboard,
+                self.readControlFIFO(descriptor: descriptor, keyboard: keyboard,
                                 tablet: tablet, ramFB: ramFB)
             }
             print("[ctl] control FIFO \(path)")
@@ -2350,7 +1903,7 @@ private func main(options: Options) throws {
     let displayFrames: DisplayFrameGate? = options.window
         ? DisplayFrameGate(ramFB: devices.ramFB, gpu: virtioGPUBackend,
                            bootFramebuffer: devices.bootFramebuffer,
-                           isPaused: { control.isResetRequested })
+                           isPaused: { self.control.isResetRequested })
         : nil
     if let displayFrames {
         DispatchQueue.main.sync {
@@ -2358,7 +1911,7 @@ private func main(options: Options) throws {
                 DisplayWindowController.open(
                     captureSource: { displayFrames.capture(into: $0) },
                     keyboard: devices.usbKeyboard, tablet: devices.usbTablet,
-                    onStop: { control.requestExit() })
+                    onStop: { self.control.requestExit() })
             }
         }
         print("[ui] --window: display window open, input \(devices.usbKeyboard == nil ? "off" : "on")")
@@ -2405,7 +1958,7 @@ private func main(options: Options) throws {
     let bootImages = BootImages(deviceTree: deviceTree, dtbAddress: dtbAddress,
                                 kernel: kernelData, kernelAddress: kernelData == nil ? nil : kernelEntryAddress,
                                 initrd: initrdData, initrdAddress: initrdAddress)
-    orchestrate: while !control.shouldExit && signalReceived == 0 {
+    orchestrate: while !control.shouldExit && !externalStopRequested() {
         if control.isResetRequested {
             // Drop a screenshot that was asked for during the reset: the frame
             // buffer is about to be released, so a frame written now would be
@@ -2431,7 +1984,7 @@ private func main(options: Options) throws {
                 case .satisfied:
                     break barrier
                 case .waiting:
-                    if control.shouldExit || signalReceived != 0 {
+                    if control.shouldExit || externalStopRequested() {
                         break orchestrate
                     }
                 }
@@ -2551,6 +2104,7 @@ private func main(options: Options) throws {
     }
     exit(exitCode)
 }
+}
 
 // MARK: - Signals
 
@@ -2592,6 +2146,7 @@ private func installSignalHandlers() {
 
 // MARK: - Standard input
 
+extension SecantMachine {
 /// Terminal input thread: raw byte stream into the PL011 receive FIFO.
 /// Ctrl-] (0x1D) asks the VMM to stop.
 ///
@@ -3028,7 +2583,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         var resetReady = false
 
         runLoop: while true {
-            if control.shouldExit || signalReceived != 0 {
+            if control.shouldExit || externalStopRequested() {
                 break boot
             }
             if control.isResetRequested {
@@ -3046,7 +2601,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
             }
             let result = hv_vcpu_run(vcpu)
             guard result == 0 else {
-                if control.shouldExit || signalReceived != 0 {
+                if control.shouldExit || externalStopRequested() {
                     break boot
                 }
                 throw SecantMachineError.failed("hv_vcpu_run failed with \(hex32(UInt32(bitPattern: result)))"
@@ -3119,7 +2674,7 @@ private func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 lastPC = try readRegister(vcpu, HV_REG_PC)
 
             case HV_EXIT_REASON_CANCELED:
-                if control.shouldExit || signalReceived != 0 {
+                if control.shouldExit || externalStopRequested() {
                     break boot
                 }
                 // kickAllVCpus() also cancels a vCPU that is about to start a
@@ -3642,7 +3197,7 @@ private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) throws -> R
 
     if sleepTicks > 0 {
         let deadline = monotonicNanos() &+ ticksToNanos(sleepTicks)
-        while !control.shouldExit, signalReceived == 0, monotonicNanos() < deadline {
+        while !control.shouldExit, !externalStopRequested(), monotonicNanos() < deadline {
             if control.consumeInputPending() {
                 break
             }
@@ -3653,6 +3208,7 @@ private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) throws -> R
     let pc = try readRegister(vcpu, HV_REG_PC)
     try writeRegister(vcpu, HV_REG_PC, pc &+ 4)
     return .keepRunning
+}
 }
 
 // MARK: - Entry point
