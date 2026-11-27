@@ -126,6 +126,8 @@ private func printUsage() {
       --nvme <file>        raw image exposed as an NVMe namespace (/dev/nvme0n1) in
                            PCI slot 2, MSI-X with an INTx fallback
       --nvme-readonly      open the NVMe image read only
+      --tpm-state <file>   give the machine a TPM 2.0 (CRB) whose state is kept in
+                           <file>, created on first use; needs --firmware, not --no-acpi
       --usb-cdrom <iso>    expose a read only ISO image as a USB CD-ROM
                            (/dev/sr0) on PCI slot 3, MSI-X with an INTx fallback
                            (DT boots, which publish no MSI frame, use INTx)
@@ -266,6 +268,8 @@ private func parseOptions() -> Options {
             options.machine.nvmePath = value()
         case "--nvme-readonly":
             options.machine.nvmeReadOnly = true
+        case "--tpm-state":
+            options.machine.tpmStateURL = URL(fileURLWithPath: value())
         case "--usb-cdrom":
             options.machine.usbCDROMPath = value()
         case "--usb-input":
