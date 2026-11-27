@@ -26,6 +26,6 @@ Flags: -std=gnu11 -O2 -g -Wall -Werror -Wformat-security -fstack-protector-all -
        -Wno-error=deprecated-declarations
 
 Library:         Vendor/SecantTPMCore.xcframework/macos-arm64/libSecantTPMCore.a
-                 11962840 bytes, sha256 9e7cfbcff53d513cd8aa78a6400eac9b25215e44cef024dcc998b33fa4052f04
+                 11962840 bytes, sha256 6f160516cc65bc3fe67b577f9adddb40f9dacb664ff2241c4167a74b96498b21
 Headers:         secant_tpm.h, module.modulemap (module SecantTPMCore)
 Licences:        Vendor/licenses/ms-tpm-20-ref-LICENSE.txt, Vendor/licenses/openssl-LICENSE.txt

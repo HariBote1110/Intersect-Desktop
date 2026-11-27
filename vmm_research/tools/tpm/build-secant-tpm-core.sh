@@ -27,6 +27,8 @@ STAGE="$WORK/stage"
 VENDOR="$REPO/Vendor"
 XCF="$VENDOR/SecantTPMCore.xcframework"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
+# Zero the archive member timestamps so the library bytes do not change from build to build.
+export ZERO_AR_DATE=1
 
 for tool in clang libtool xcodebuild shasum; do
     if ! command -v "$tool" >/dev/null; then
