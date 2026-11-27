@@ -1399,3 +1399,167 @@ struct XHCIEndToEndTests {
         #expect(statusOnly.events.allSatisfy { $0.completionCode == XHCICompletionCode.success })
     }
 }
+
+// MARK: - Immediate data (IDT)
+
+/// A control device that records the host-to-device data stages it receives.
+/// Its descriptors are enough for `Driver.enumerate`.
+private final class ControlOutSink: USBDevice, @unchecked Sendable {
+    let speed: USBSpeed = .highSpeed
+
+    private let lock = NSLock()
+    private var controlOuts: [[UInt8]] = []
+
+    let deviceDescriptor: [UInt8] = [
+        0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x40,
+        0x27, 0x06, 0x01, 0x00, 0x00, 0x01, 0x01, 0x02,
+        0x00, 0x01,
+    ]
+
+    let configurationBundle: [UInt8] = [
+        0x09, 0x02, 0x12, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32,
+        0x09, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+    ]
+
+    var dataEndpoints: [USBEndpoint] { [] }
+
+    /// The data bytes of every class OUT control request, in arrival order.
+    var received: [[UInt8]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return controlOuts
+    }
+
+    func configurationDescriptor(_ index: UInt8) -> [UInt8]? {
+        index == 0 ? configurationBundle : nil
+    }
+
+    func stringDescriptor(_ index: UInt8, language: UInt16) -> [UInt8]? { nil }
+
+    func controlTransfer(
+        setup: USBSetup, dataOut: [UInt8], dataInCapacity: Int
+    ) -> USBControlResponse {
+        switch (setup.requestType, setup.request) {
+        case (0x80, 0x06):
+            switch UInt8(truncatingIfNeeded: setup.value >> 8) {
+            case 1: return .dataIn(deviceDescriptor)
+            case 2: return .dataIn(configurationBundle)
+            default: return .stall
+            }
+        case (0x21, _):
+            lock.lock()
+            controlOuts.append(dataOut)
+            lock.unlock()
+            return .none
+        default:
+            return .none
+        }
+    }
+
+    func endpointOut(address: UInt8, data: [UInt8]) -> USBOutResult { .stalled }
+
+    func endpointIn(address: UInt8) -> USBInResult { .noData }
+
+    func reset() {}
+
+    func setDataReady(_ callback: (@Sendable (USBDevice) -> Void)?) {}
+}
+
+/// A Normal or Data Stage TRB with IDT set: `parameter` is the payload itself.
+private func immediateTRB(type: UInt8, parameter: UInt64, length: Int) -> XHCITRB {
+    var trb = XHCITRB(parameter: parameter, status: 0, control: 0)
+    trb.transferLength = UInt32(length)
+    trb.type = type
+    trb.immediateData = true
+    trb.interruptOnCompletion = true
+    return trb
+}
+
+private extension Driver {
+    /// A host-to-device control transfer whose Data Stage carries its bytes as
+    /// Immediate Data. Returns the Transfer Event for the EP0 ring.
+    func immediateControlOut(
+        slot: Int, setup: USBSetup, parameter: UInt64, length: Int
+    ) -> XHCITRB? {
+        publish(XHCITRB.setupStage(setup: setup), slot: slot, dci: 1)
+        publish(
+            immediateTRB(type: XHCITRBType.dataStage, parameter: parameter, length: length),
+            slot: slot, dci: 1
+        )
+        publish(XHCITRB.statusStage(directionIn: true), slot: slot, dci: 1)
+        write32(0x2000 + UInt64(slot) * 4, 1)
+        return drainEvents().first { $0.type == 32 && $0.eventEndpointID == 1 }
+    }
+
+    /// A bulk OUT Normal TRB whose bytes are Immediate Data on `dci`.
+    func immediateNormalOut(
+        slot: Int, dci: Int, parameter: UInt64, length: Int
+    ) -> XHCITRB? {
+        publish(
+            immediateTRB(type: XHCITRBType.normal, parameter: parameter, length: length),
+            slot: slot, dci: dci
+        )
+        write32(0x2000 + UInt64(slot) * 4, UInt32(dci))
+        return drainEvents().first { $0.type == 32 && $0.eventEndpointID == UInt8(dci) }
+    }
+}
+
+@Suite("xHCI immediate data")
+struct XHCIImmediateDataTests {
+    /// Windows' 1-byte HID SET_REPORT(Feature) that the tablet receives empty.
+    private static let setReport = USBSetup(
+        requestType: 0x21, request: 0x09, value: 0x0300, index: 0, length: 1
+    )
+
+    @Test("A control Data Stage with IDT delivers its one parameter byte to the device")
+    func controlOutOneByte() {
+        let driver = Driver()
+        let sink = ControlOutSink()
+        driver.start()
+        guard let slot = driver.enumerate(sink, port: 1, ringBase: Driver.bulkRing) else {
+            Issue.record("enumeration failed")
+            return
+        }
+
+        let event = driver.immediateControlOut(
+            slot: slot, setup: Self.setReport, parameter: 0x05, length: 1
+        )
+        #expect(event?.completionCode == 1)
+        #expect(sink.received == [[0x05]])
+    }
+
+    @Test("A control Data Stage with IDT delivers eight little-endian bytes")
+    func controlOutEightBytes() {
+        let driver = Driver()
+        let sink = ControlOutSink()
+        driver.start()
+        guard let slot = driver.enumerate(sink, port: 1, ringBase: Driver.bulkRing) else {
+            Issue.record("enumeration failed")
+            return
+        }
+
+        let setup = USBSetup(requestType: 0x21, request: 0x09, value: 0x0300, index: 0, length: 8)
+        let event = driver.immediateControlOut(
+            slot: slot, setup: setup, parameter: 0x0807_0605_0403_0201, length: 8
+        )
+        #expect(event?.completionCode == 1)
+        #expect(sink.received == [[1, 2, 3, 4, 5, 6, 7, 8]])
+    }
+
+    @Test("A bulk OUT Normal TRB with IDT delivers its parameter bytes, not guest memory")
+    func bulkOutImmediate() {
+        let driver = Driver()
+        let disk = FakeMassStorage(media: [])
+        driver.start()
+        guard let slot = driver.enumerate(disk, port: 3, ringBase: Driver.bulkRing) else {
+            Issue.record("enumeration failed")
+            return
+        }
+
+        let event = driver.immediateNormalOut(
+            slot: slot, dci: 2, parameter: 0x0403_0201, length: 4
+        )
+        #expect(event?.completionCode == 1)
+        #expect(disk.received == [[1, 2, 3, 4]])
+    }
+}
