@@ -261,4 +261,34 @@ public final class BootFramebuffer: @unchecked Sendable {
         configuration = nil
         lock.unlock()
     }
+
+    /// Copies the frame into `frame` as BGRX, row by row, and returns the rows that
+    /// changed (see ``BGRXFrame/update(from:width:height:stride:)``). Returns `nil`
+    /// while no record is accepted or when no row changed. The host buffer is read
+    /// directly; the guest's pixels are never converted.
+    public func captureFrame(into frame: BGRXFrame) -> ClosedRange<Int>? {
+        guard let config = config else { return nil }
+        return frame.update(from: UnsafeRawPointer(storage), width: Int(config.width),
+                            height: Int(config.height), stride: Int(config.stride))
+    }
+
+    /// The current frame as RGBA8, `width × height × 4` bytes, top row first, or
+    /// `nil` while no record is accepted.
+    public func snapshotRGBA() -> (width: Int, height: Int, pixels: [UInt8])? {
+        guard let config = config else { return nil }
+        let width = Int(config.width)
+        let height = Int(config.height)
+        let stride = Int(config.stride)
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        for row in 0..<height {
+            for column in 0..<width {
+                let source = storage + row * stride + column * 4
+                let destination = (row * width + column) * 4
+                pixels[destination] = source.load(fromByteOffset: 2, as: UInt8.self)
+                pixels[destination + 1] = source.load(fromByteOffset: 1, as: UInt8.self)
+                pixels[destination + 2] = source.load(fromByteOffset: 0, as: UInt8.self)
+            }
+        }
+        return (width: width, height: height, pixels: pixels)
+    }
 }
