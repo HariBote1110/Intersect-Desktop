@@ -93,6 +93,6 @@ let package = Package(
         .binaryTarget(name: "SecantTPMCore", path: "Vendor/SecantTPMCore.xcframework"),
         // Swift face of the Secant TPM engine (T2): one engine per process, state saved atomically.
         .target(name: "SecantTPM", dependencies: ["SecantTPMCore"]),
-        .testTarget(name: "SecantTPMTests", dependencies: ["SecantTPM"])
+        .testTarget(name: "SecantTPMTests", dependencies: ["SecantTPM", "SecantCore"])
     ]
 )
