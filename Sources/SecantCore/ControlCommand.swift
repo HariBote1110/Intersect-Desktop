@@ -44,6 +44,8 @@ public enum ControlCommand: Equatable, Sendable {
     case click(button: PointerButton, at: PointerPosition?)
     /// Optionally move, then click the left button twice in quick succession.
     case doubleClick(at: PointerPosition?)
+    /// Press the virtual power button: the guest gets an ACPI power-down event.
+    case powerButton
 
     /// The longest `hold` the parser accepts.
     public static let maximumHoldMilliseconds = 10_000
@@ -87,6 +89,8 @@ public enum ControlCommand: Equatable, Sendable {
         case "dblclick":
             guard let position = parseOptionalPosition(tokens) else { return nil }
             return .doubleClick(at: position)
+        case "power":
+            return tokens.isEmpty ? .powerButton : nil
         default:
             return nil
         }

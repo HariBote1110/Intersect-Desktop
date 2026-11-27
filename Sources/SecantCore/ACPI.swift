@@ -30,6 +30,8 @@ public struct ACPIPlatform: Sendable, Equatable {
     public var mmio32Size: UInt64
     /// INTID of the INTx line for slot 0, pin A.
     public var intxINTIDBase: UInt32
+    /// The Generic Event Device and the power button under it, or nil for neither.
+    public var eventDevice: ACPIEventDevice?
 
     public init(cpuCount: Int, gicDistributorBase: UInt64 = 0x0800_0000,
                 gicRedistributorBase: UInt64 = 0x0A00_0000,
@@ -37,7 +39,7 @@ public struct ACPIPlatform: Sendable, Equatable {
                 msiSPIBase: UInt32 = 80, msiSPICount: UInt32 = 64, uartBase: UInt64 = 0x0900_0000,
                 uartINTID: UInt32 = 33, ecamBase: UInt64 = 0x3F00_0000, busCount: Int = 16,
                 mmio32Base: UInt64 = 0x1000_0000, mmio32Size: UInt64 = 0x2F00_0000,
-                intxINTIDBase: UInt32 = 35) {
+                intxINTIDBase: UInt32 = 35, eventDevice: ACPIEventDevice? = nil) {
         self.cpuCount = cpuCount
         self.gicDistributorBase = gicDistributorBase
         self.gicRedistributorBase = gicRedistributorBase
@@ -52,6 +54,20 @@ public struct ACPIPlatform: Sendable, Equatable {
         self.mmio32Base = mmio32Base
         self.mmio32Size = mmio32Size
         self.intxINTIDBase = intxINTIDBase
+        self.eventDevice = eventDevice
+    }
+}
+
+/// The Generic Event Device the power button hangs off.
+public struct ACPIEventDevice: Sendable, Equatable {
+    /// Base of the device's 4 KiB MMIO page; the event selector is at offset 0.
+    public var base: UInt64
+    /// INTID of the edge-triggered event interrupt.
+    public var interruptINTID: UInt32
+
+    public init(base: UInt64, interruptINTID: UInt32) {
+        self.base = base
+        self.interruptINTID = interruptINTID
     }
 }
 

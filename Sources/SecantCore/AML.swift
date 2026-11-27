@@ -146,15 +146,68 @@ enum AML {
         [0x08] + nameSeg(name) + data
     }
 
-    /// Encodes `Method(name, argumentCount, NotSerialized, SyncLevel 0) { body }`.
+    /// Encodes `Method(name, argumentCount, serialized, SyncLevel 0) { body }`.
     ///
     /// ACPI 6.5 §20.2.5.2: MethodOp, PkgLength, NameString, MethodFlags, then
     /// the term list. MethodFlags bits 0-2 hold the argument count, bit 3 marks
-    /// the method serialised (clear here) and bits 4-6 the SyncLevel (zero).
-    static func method(_ name: String, argumentCount: UInt8, _ body: [UInt8]) -> [UInt8] {
+    /// the method serialised and bits 4-6 the SyncLevel (zero).
+    static func method(_ name: String, argumentCount: UInt8, serialized: Bool = false,
+                       _ body: [UInt8]) -> [UInt8] {
         precondition(argumentCount <= 7, "a method takes at most seven arguments")
-        let payload = nameSeg(name) + [argumentCount] + body
+        let flags = argumentCount | (serialized ? 0x08 : 0x00)
+        let payload = nameSeg(name) + [flags] + body
         return [0x14] + packageLength(bodyLength: payload.count) + payload
+    }
+
+    // MARK: - Operation regions, fields and control flow
+    //
+    // ACPI 6.5 §20.2.5.2 (regions and fields), §20.2.3 (data and control terms).
+
+    /// Encodes `OperationRegion(name, space, offset, length)`. Offset and length
+    /// are integers, encoded in their narrowest form.
+    static func operationRegion(_ name: String, space: UInt8, offset: UInt64, length: UInt64) -> [UInt8] {
+        [0x5B, 0x80] + nameSeg(name) + [space] + integer(offset) + integer(length)
+    }
+
+    /// Encodes `Field(region, flags) { name, bits, ... }` with named elements only.
+    ///
+    /// FieldFlags: AccessType in bits 0-3 (DWordAcc is 4), LockRule in bit 4
+    /// (NoLock is 0), UpdateRule in bits 5-6 (Preserve is 0). A NamedField holds
+    /// its bit count in PkgLength form, which is a single byte below 64.
+    static func field(region: String, flags: UInt8, _ fields: [(name: String, bits: Int)]) -> [UInt8] {
+        let elements = fields.flatMap { field -> [UInt8] in
+            precondition((0...0x3F).contains(field.bits), "only short field lengths are encoded")
+            return nameSeg(field.name) + [UInt8(field.bits)]
+        }
+        let body = nameSeg(region) + [flags] + elements
+        return [0x5B, 0x81] + packageLength(bodyLength: body.count) + body
+    }
+
+    /// Encodes Local0 to Local7.
+    static func localObject(_ index: Int) -> [UInt8] {
+        precondition((0...7).contains(index), "there are eight local objects")
+        return [UInt8(0x60 + index)]
+    }
+
+    /// Encodes `Store(source, target)`.
+    static func store(_ source: [UInt8], to target: [UInt8]) -> [UInt8] {
+        [0x70] + source + target
+    }
+
+    /// Encodes `And(lhs, rhs, target)`. A NullName target (0x00) stores nothing.
+    static func and(_ lhs: [UInt8], _ rhs: [UInt8], target: [UInt8]) -> [UInt8] {
+        [0x7B] + lhs + rhs + target
+    }
+
+    /// Encodes `If (predicate) { terms }`. PkgLength covers the predicate and the terms.
+    static func ifThen(_ predicate: [UInt8], _ terms: [[UInt8]]) -> [UInt8] {
+        let body = predicate + terms.flatMap { $0 }
+        return [0xA0] + packageLength(bodyLength: body.count) + body
+    }
+
+    /// Encodes `Notify(object, value)`.
+    static func notify(_ object: String, _ value: UInt64) -> [UInt8] {
+        [0x86] + nameString(object) + integer(value)
     }
 
     // MARK: - Resource descriptors
@@ -185,9 +238,15 @@ enum AML {
         return [0x86] + largeDescriptorLength(body.count) + body
     }
 
-    /// Extended interrupt, consumer, level triggered, active high, exclusive.
-    static func interrupt(_ gsi: UInt32) -> [UInt8] {
-        let body = [0x01, 0x01]                             // flags, count
+    /// Extended interrupt, consumer, active high, exclusive; level triggered unless
+    /// `edge` is set.
+    ///
+    /// Flags byte: bit 0 ResourceConsumer (1), bit 1 Edge (1 when `edge`, else 0
+    /// meaning Level), bit 2 ActiveLow (0), bit 3 Shared (0). So level is 0x01 and
+    /// edge is 0x03.
+    static func interrupt(_ gsi: UInt32, edge: Bool = false) -> [UInt8] {
+        let flags: UInt8 = edge ? 0x03 : 0x01
+        let body = [flags, 0x01]                            // flags, count
             + littleEndian(UInt64(gsi), width: 4)
         return [0x89] + largeDescriptorLength(body.count) + body
     }
@@ -268,6 +327,30 @@ public func buildDSDT(_ platform: ACPIPlatform) -> [UInt8] {
             AML.memory32Fixed(base: platform.ecamBase, length: ecamLength)
         ]))
     ]))
+
+    if let eventDevice = platform.eventDevice {
+        // Generic Event Device (ACPI0013) with the power button (PNP0C0C) below it.
+        // The event selector is a DWord at the device's MMIO base; a power-down
+        // request sets bit 1 (value 2), which `_EVT` turns into a Notify on PWRB.
+        terms.append(AML.device("GED_", [
+            AML.name("_HID", AML.string("ACPI0013")),
+            AML.name("_UID", AML.string("GED")),
+            AML.name("_CRS", AML.resourceTemplate([
+                AML.interrupt(eventDevice.interruptINTID, edge: true)
+            ])),
+            AML.operationRegion("GEDR", space: 0x00, offset: eventDevice.base, length: 0x1000),
+            AML.field(region: "GEDR", flags: 0x04, [(name: "ESEL", bits: 32)]),
+            AML.method("_EVT", argumentCount: 1, serialized: true,
+                       AML.store(AML.nameString("ESEL"), to: AML.localObject(0))
+                + AML.ifThen(AML.and(AML.localObject(0), AML.integer(2), target: [0x00]), [
+                    AML.notify("PWRB", 0x80)
+                ]))
+        ]))
+        terms.append(AML.device("PWRB", [
+            AML.name("_HID", AML.eisaID("PNP0C0C")),
+            AML.name("_UID", AML.integer(0))
+        ]))
+    }
 
     let body = AML.scope("\\_SB_", terms)
     let length = 36 + body.count
