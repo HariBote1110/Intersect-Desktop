@@ -175,7 +175,7 @@ extension SecantMachine {
     /// with exit code 1. The teardown then runs as for any other stop.
     package func failRun(_ error: Error) {
         if recordRunFailure(error) {
-            FileHandle.standardError.write(Data(("ERROR: \(error)\n").utf8))
+            logError("ERROR: \(error)\n")
         }
         control.setExitCode(1)
         control.requestExit()
@@ -263,7 +263,7 @@ extension SecantMachine {
                 barrier: while true {
                     switch control.resetBarrierOutcome {
                     case .failed:
-                        print("[v4e] warm reset abandoned: a vCPU stopped for good before the"
+                        log("[v4e] warm reset abandoned: a vCPU stopped for good before the"
                               + " barrier, so the machine cannot be put back")
                         control.setExitCode(1)
                         break loop
@@ -281,7 +281,7 @@ extension SecantMachine {
                 // resets in a loop ends the run instead of restarting for ever.
                 let mayReboot = resetGuard.allowReset(at: monotonicNanos())
                 guard mayReboot else {
-                    print("[v4e] warm reset refused: \(resetGuard.resetsInWindow) resets"
+                    log("[v4e] warm reset refused: \(resetGuard.resetsInWindow) resets"
                           + " within \(resetGuard.window / 1_000_000_000) s, treating this as a"
                           + " reset loop and stopping the VMM")
                     control.setExitCode(1)
@@ -289,7 +289,7 @@ extension SecantMachine {
                 }
 
                 resetCount += 1
-                print("[v4e] warm reset #\(resetCount)")
+                log("[v4e] warm reset #\(resetCount)")
 
                 do {
                     try dataAbortLock.withLock {
@@ -309,7 +309,7 @@ extension SecantMachine {
             // the handler, so that ImageIO never runs inside it.
             if takeScreenshotRequest() {
                 if let line = screenshot.writeFrame(reason: "SIGUSR1") {
-                    print(line)
+                    log(line)
                 }
             }
             if takeStateDumpRequest() {
@@ -341,32 +341,32 @@ extension SecantMachine {
         releaseResources()
 
         if let summary = screenshot.summary() {
-            print("[v2] screenshot: \(summary)")
+            log("[v2] screenshot: \(summary)")
         }
         if let gpuBackend = virtioGPUBackend {
-            print("[v2] \(gpuBackend.summary())")
+            log("[v2] \(gpuBackend.summary())")
         }
         if let console = clipboardConsole {
-            print("[v4f] \(console.summary())")
+            log("[v4f] \(console.summary())")
         }
         if let fsBackend = virtioFSBackend {
-            print("[v4f] \(fsBackend.summary())")
+            log("[v4f] \(fsBackend.summary())")
         }
         if let mapping = varsFlashMapping {
-            print("[v2] vars flash mapping: \(mapping.summary())")
+            log("[v2] vars flash mapping: \(mapping.summary())")
         }
 
         let exitCode = control.currentExitCode()
-        print("")
-        print("[v2] stopped after \(String(format: "%.2f", Double(elapsed) / 1e9)) s: \(control.summary())")
+        log("")
+        log("[v2] stopped after \(String(format: "%.2f", Double(elapsed) / 1e9)) s: \(control.summary())")
         for line in control.perVCpuSummary() {
-            print("[v2] \(line)")
+            log("[v2] \(line)")
         }
         if let store = variableStore {
-            print("[v2] variable store: \(store.summary())")
+            log("[v2] variable store: \(store.summary())")
         }
         if let pmu = control.performanceMonitorSummary() {
-            print("[v2] \(pmu)")
+            log("[v2] \(pmu)")
         }
         printMMIOStatistics()
 
