@@ -6,7 +6,7 @@ import IntersectAppModel
 import IntersectCore
 import IntersectRuntime
 
-@main
+// The entry point is main.swift, which runs the Secant helper mode before this app starts.
 struct IntersectApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
 
@@ -130,7 +130,8 @@ struct LibraryContainer: View {
         let sessions = VMSessionFactory.live(environment: .live) { bundle in
             AppSecantDisplay(name: bundle.definition.name)
         }
-        let model = LibraryModel(store: store, sessions: sessions)
+        let helperSessions = Bundle.main.executableURL.map { SecantHelperSessionFactory.live(executable: $0) }
+        let model = LibraryModel(store: store, sessions: sessions, helperSessions: helperSessions)
         model.displayPresenter = { name in SecantDisplayRegistry.shared.show(name) }
         return model
     }

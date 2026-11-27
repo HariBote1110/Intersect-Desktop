@@ -75,6 +75,33 @@ public struct VMSessionFactory: Sendable {
     }
 }
 
+/// How the second and later Secant VMs are made: each runs in a helper process (I4).
+public struct SecantHelperSessionFactory: Sendable {
+    /// `request` names the VM and its install media, `root` is the store it lives in.
+    /// The session is not started.
+    public var make: @Sendable (_ request: VMLaunchRequest, _ root: URL) -> any SecantHelperSession
+
+    public init(make: @escaping @Sendable (_ request: VMLaunchRequest, _ root: URL) -> any SecantHelperSession) {
+        self.make = make
+    }
+
+    /// Helpers are this app's own executable started with `--secant-helper`.
+    public static func live(executable: URL) -> SecantHelperSessionFactory {
+        SecantHelperSessionFactory { request, root in
+            HelperVMSession(
+                name: request.name,
+                executable: executable,
+                arguments: SecantHelperArguments(
+                    rootPath: root.path,
+                    name: request.name,
+                    installMedia: request.installMedia.map(\.path)
+                ).commandLineArguments,
+                launcher: FoundationSecantHelperProcessLauncher()
+            )
+        }
+    }
+}
+
 extension VMBackend {
     /// The name shown on screen.
     public var displayName: String {
@@ -88,9 +115,10 @@ extension VMBackend {
 
 @MainActor @Observable
 public final class LibraryModel {
-    public init(store: VMStore, sessions: VMSessionFactory) {
+    public init(store: VMStore, sessions: VMSessionFactory, helperSessions: SecantHelperSessionFactory? = nil) {
         self.store = store
         self.sessions = sessions
+        self.helperSessions = helperSessions
     }
 
     public private(set) var items: [VMItem] = []
@@ -103,6 +131,7 @@ public final class LibraryModel {
 
     private let store: VMStore
     private let sessions: VMSessionFactory
+    private let helperSessions: SecantHelperSessionFactory?
 
     /// Sessions that are alive (created and not yet released), by VM name.
     private var liveSessions: [VMItem.ID: any VMSession] = [:]
@@ -252,19 +281,24 @@ public final class LibraryModel {
             return
         }
 
-        // Secant runs one VM per process until the helper process stage (I4).
-        if item.backend == .intersect,
-           items.contains(where: { $0.backend == .intersect && $0.name != id && !Self.isQuiescent($0.state) }) {
-            presentedError = String(localized: "Only one Secant VM can run at a time for now.")
-            return
-        }
-
+        // Hypervisor.framework allows one VM per process: the first Secant VM runs in this
+        // process, and any other runs in a helper process (I4).
+        let usesHelper = item.backend == .intersect && hasInProcessSecantSession(except: id)
         let request = VMLaunchRequest(name: id, installMedia: installMedia)
         let session: any VMSession
         do {
-            let made = try sessions.make(request, store)
-            session = made.session
-            lastWarnings = made.warnings
+            if usesHelper {
+                guard let helperSessions else {
+                    presentedError = String(localized: "The Secant helper process is not available.")
+                    return
+                }
+                session = helperSessions.make(request, store.rootDirectory)
+                lastWarnings = []
+            } else {
+                let made = try sessions.make(request, store)
+                session = made.session
+                lastWarnings = made.warnings
+            }
         } catch {
             presentedError = VMLaunchMessages.describe(error, name: id)
             return
@@ -295,7 +329,11 @@ public final class LibraryModel {
 
     /// Asks the app to show the display of a running VM.
     public func showDisplay(_ id: VMItem.ID) {
-        displayPresenter?(id)
+        if let helper = liveSessions[id] as? any SecantHelperSession {
+            helper.showDisplay()
+        } else {
+            displayPresenter?(id)
+        }
     }
 
     public func requestPowerOff(_ id: VMItem.ID) {
@@ -343,6 +381,17 @@ public final class LibraryModel {
             apply(session.state, for: id, from: session)
         } else {
             apply(.failed(VMLaunchMessages.describe(error, name: id)), for: id, from: session)
+        }
+    }
+
+    /// True when a Secant VM other than `id` runs in this process. Helper sessions do not count.
+    /// The list's states are used, not the sessions': they change at once in `start`, while
+    /// a session's own state changes only once its start has run.
+    private func hasInProcessSecantSession(except id: VMItem.ID) -> Bool {
+        items.contains { item in
+            guard item.name != id, item.backend == .intersect, !Self.isQuiescent(item.state) else { return false }
+            guard let session = liveSessions[item.name] else { return false }
+            return !(session is any SecantHelperSession)
         }
     }
 
