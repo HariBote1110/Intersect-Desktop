@@ -1,0 +1,31 @@
+SecantTPMCore build info
+========================
+
+TPM reference:   Microsoft ms-tpm-20-ref, tag v1.83r1, commit ee21db0a941decd3cac67925ea3310873af60ab3
+                 (TCG TPM 2.0 Library 1.83, Platform 1.83 r1)
+OpenSSL:         3.5.7 (the copy vendored by edk2 stable202608)
+Toolchain:       Apple clang version 21.0.0 (clang-2100.1.1.101)
+                 Xcode 26.5
+                 macOS 26.6.2 (25G83), arch arm64
+
+Patches (applied to a work copy, the reference tree is not written):
+  tools/tpm/bnossl-openssl-3.5.patch  sha256 70fa05f1e30e7a34300da87d6a9743b3c955835f2653192eb650e23742c85180
+    raises the OpenSSL version guard in BnToOsslMath.h from 3.1 to 3.6 (struct layout checked).
+
+Own sources (replace reference files, which are not compiled):
+  Platform/src/NVMem.c    replaced by secant_tpm_glue.c (memory-only NV, no NVChip file)
+  Platform/src/Entropy.c  replaced by secant_tpm_glue.c (arc4random_buf)
+  tools/tpm/secant_tpm_glue.c  sha256 d51ef9815f1c713d3739f5c5fd0a6af32484e3c28bb664d6caf8998e26f93bd8
+  tools/tpm/secant_tpm.h       sha256 1307b1ac3d7ccb022744fd5677fb6469fb75b1355f231655a60a4a741d4cc13e
+
+Defines:
+  HASH_LIB=Ossl SYM_LIB=Ossl MATH_LIB=TpmBigNum BN_MATH_LIB=Ossl
+  SIMULATION=YES (reference default), RUNTIME_SIZE_CHECKS=YES, ACT_SUPPORT=YES,
+  NV_MEMORY_SIZE=16384, VTPM=YES
+Flags: -std=gnu11 -O2 -g -Wall -Werror -Wformat-security -fstack-protector-all -fPIC -fno-common
+       -Wno-error=deprecated-declarations
+
+Library:         Vendor/SecantTPMCore.xcframework/macos-arm64/libSecantTPMCore.a
+                 11962840 bytes, sha256 9e7cfbcff53d513cd8aa78a6400eac9b25215e44cef024dcc998b33fa4052f04
+Headers:         secant_tpm.h, module.modulemap (module SecantTPMCore)
+Licences:        Vendor/licenses/ms-tpm-20-ref-LICENSE.txt, Vendor/licenses/openssl-LICENSE.txt

@@ -88,6 +88,10 @@ let package = Package(
         .testTarget(name: "SecantCoreTests", dependencies: ["SecantCore"]),
         .testTarget(name: "SecantNATTests", dependencies: ["SecantNAT"]),
         .testTarget(name: "SecantMachineTests", dependencies: ["SecantMachine"]),
-        .testTarget(name: "SecantDisplayTests", dependencies: ["SecantDisplay", "SecantCore"])
+        .testTarget(name: "SecantDisplayTests", dependencies: ["SecantDisplay", "SecantCore"]),
+        // Vendored TPM 2.0 reference (v1.83r1) with OpenSSL, built by tools/tpm/build-secant-tpm-core.sh.
+        .binaryTarget(name: "SecantTPMCore", path: "Vendor/SecantTPMCore.xcframework"),
+        // Swift face of the Secant TPM engine (T2): one engine per process, state saved atomically.
+        .target(name: "SecantTPM", dependencies: ["SecantTPMCore"])
     ]
 )

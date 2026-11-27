@@ -24,7 +24,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 VMM="$(cd "$HERE/../.." && pwd)"
 REF="$VMM/external/ms-tpm-20-ref-v1.83r1/TPMCmd"
 OSSL="$VMM/external/openssl-3.5.7-build/src/install"
-OUT="$VMM/external/tpm-build"
+OUT="${TPM_OUT:-$VMM/external/tpm-build}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
 
 for tool in clang ar ranlib; do
@@ -56,6 +56,18 @@ for f in BnToOsslMath TpmToOsslSupport; do
     SOURCES+=("tpm/cryptolibs/Ossl/$f.c")
 done
 while IFS= read -r f; do SOURCES+=("${f#"$REF/"}"); done < <(ls "$REF"/Platform/src/*.c)
+
+# TPM_SKIP_PLATFORM: space-separated Platform/src basenames replaced by our own code
+# (build-secant-tpm-core.sh skips NVMem and Entropy and links secant_tpm_glue.c instead).
+FILTERED=()
+for s in "${SOURCES[@]}"; do
+    skip=0
+    for x in ${TPM_SKIP_PLATFORM:-}; do
+        if [ "$s" = "Platform/src/$x.c" ]; then skip=1; fi
+    done
+    if [ "$skip" -eq 0 ]; then FILTERED+=("$s"); fi
+done
+SOURCES=("${FILTERED[@]}")
 
 # --- overlay: one header patched for OpenSSL 3.5 ---------------------------
 # BnToOsslMath.h refuses OpenSSL >= 3.1 (its bignum_st copy is only checked up to

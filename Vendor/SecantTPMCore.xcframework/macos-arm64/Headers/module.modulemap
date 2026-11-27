@@ -1,0 +1,4 @@
+module SecantTPMCore {
+    header "secant_tpm.h"
+    export *
+}
