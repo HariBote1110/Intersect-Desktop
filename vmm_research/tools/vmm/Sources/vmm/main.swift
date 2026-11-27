@@ -2479,21 +2479,14 @@ private func main(options: Options) {
         bootFramebuffer = BootFramebuffer(
             window: pcieMMIOBase ..< (pcieMMIOBase + pcieMMIOSize),
             map: { base, host, size in
-                let result = hv_vm_map(host, base, size, framebufferFlags)
-                if result != 0 {
-                    FileHandle.standardError.write(Data(("ERROR: hv_vm_map of the boot framebuffer at "
-                        + "\(hex(base)) failed with \(hex32(UInt32(bitPattern: result)))\n").utf8))
-                    return false
-                }
-                return true
+                hv_vm_map(host, base, size, framebufferFlags)
             },
             unmap: { base, size in
-                let result = hv_vm_unmap(base, size)
-                if result != 0 {
-                    FileHandle.standardError.write(Data(("ERROR: hv_vm_unmap of the boot framebuffer at "
-                        + "\(hex(base)) failed with \(hex32(UInt32(bitPattern: result)))\n").utf8))
-                }
+                hv_vm_unmap(base, size)
             })
+        bootFramebuffer?.onEvent = { line in
+            print("[v2] \(line)")
+        }
     }
 
     // -- 6c. fw_cfg (V4a): ACPI and SMBIOS tables -------------------------

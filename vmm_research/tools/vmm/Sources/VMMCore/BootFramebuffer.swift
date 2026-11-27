@@ -26,6 +26,23 @@ public struct BootFramebufferMapping: Sendable {
         self.size = size
     }
 
+    /// Forgets the mapped base, after the host refused to map it, so that the
+    /// next update maps it again.
+    public mutating func forgetMapping() {
+        mappedBase = nil
+    }
+
+    /// Why a BAR at this address with this Memory Space Enable state is not
+    /// mapped, or `nil` when it is mapped.
+    public func unusableReason(barAddress: UInt64, memoryEnabled: Bool) -> String? {
+        if !memoryEnabled { return "decode disabled" }
+        if barAddress == 0 { return "address 0" }
+        if size == 0 || barAddress % size != 0 { return "not aligned to the BAR size" }
+        let fits = window.upperBound >= size && barAddress >= window.lowerBound
+            && barAddress <= window.upperBound - size
+        return fits ? nil : "outside the MMIO window"
+    }
+
     /// Records the BAR address and Memory Space Enable, and returns the host
     /// mapping work needed to follow them, unmap before map.
     public mutating func update(barAddress: UInt64, memoryEnabled: Bool) -> [Action] {
@@ -44,10 +61,7 @@ public struct BootFramebufferMapping: Sendable {
     }
 
     private func isUsable(_ address: UInt64, memoryEnabled: Bool) -> Bool {
-        guard memoryEnabled, address != 0, size > 0 else { return false }
-        guard address % size == 0 else { return false }
-        guard window.upperBound >= size else { return false }
-        return address >= window.lowerBound && address <= window.upperBound - size
+        unusableReason(barAddress: address, memoryEnabled: memoryEnabled) == nil
     }
 }
 
@@ -156,9 +170,10 @@ public final class BootFramebuffer: @unchecked Sendable {
     public static let size: UInt64 = 16 << 20
 
     /// Maps `size` bytes of host memory at a guest address with read and write access.
-    public typealias MapHandler = (_ guestBase: UInt64, _ host: UnsafeMutableRawPointer, _ size: Int) -> Bool
-    /// Removes a mapping made by a ``MapHandler``.
-    public typealias UnmapHandler = (_ guestBase: UInt64, _ size: Int) -> Void
+    /// The return value is the hypervisor status, zero on success.
+    public typealias MapHandler = (_ guestBase: UInt64, _ host: UnsafeMutableRawPointer, _ size: Int) -> Int32
+    /// Removes a mapping made by a ``MapHandler``. The return value is the hypervisor status.
+    public typealias UnmapHandler = (_ guestBase: UInt64, _ size: Int) -> Int32
 
     /// The host buffer. The guest sees it at the BAR address while mapped.
     public let storage: UnsafeMutableRawPointer
@@ -170,6 +185,9 @@ public final class BootFramebuffer: @unchecked Sendable {
     private var barAddress: UInt64 = 0
     private var configuration: RamFBConfig?
     private var warningHandler: ((String) -> Void)?
+    private var eventHandler: ((String) -> Void)?
+    /// The last BAR state reported, so a skipped mapping is logged once per change.
+    private var lastReported: (address: UInt64, enabled: Bool)?
 
     /// Creates the buffer. `window` is the MMIO window the BAR is assigned from.
     public init(window: Range<UInt64>, map: @escaping MapHandler, unmap: @escaping UnmapHandler) {
@@ -201,6 +219,21 @@ public final class BootFramebuffer: @unchecked Sendable {
         }
     }
 
+    /// Receives a diagnostic line for every BAR 0 notification, host mapping,
+    /// skipped mapping and accepted record. Called outside the lock.
+    public var onEvent: ((String) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return eventHandler
+        }
+        set {
+            lock.lock()
+            eventHandler = newValue
+            lock.unlock()
+        }
+    }
+
     /// The base address currently mapped into the guest, or `nil`.
     public var mappedBase: UInt64? {
         lock.lock()
@@ -217,17 +250,37 @@ public final class BootFramebuffer: @unchecked Sendable {
 
     /// Called by the PCI function when BAR 0 moves or Memory Space Enable changes.
     /// Performs the mapping work under the lock, so two updates never interleave.
+    /// A mapping the host refuses is forgotten, so the next notification retries it.
     public func barDecodeChanged(address: UInt64, memoryEnabled: Bool) {
+        var events: [String] = []
         lock.lock()
-        defer { lock.unlock() }
+        let changed = lastReported.map { $0.address != address || $0.enabled != memoryEnabled } ?? true
+        lastReported = (address, memoryEnabled)
         barAddress = address
-        for action in mapping.update(barAddress: address, memoryEnabled: memoryEnabled) {
+        events.append("BAR 0 at \(hexString(address)), decoding \(memoryEnabled ? "on" : "off")")
+
+        let actions = mapping.update(barAddress: address, memoryEnabled: memoryEnabled)
+        if mapping.mappedBase == nil, changed,
+           let reason = mapping.unusableReason(barAddress: address, memoryEnabled: memoryEnabled) {
+            events.append("not mapped at \(hexString(address)): \(reason)")
+        }
+        for action in actions {
             switch action {
             case .map(let base):
-                _ = mapHandler(base, storage, Int(Self.size))
+                let status = mapHandler(base, storage, Int(Self.size))
+                events.append("hv_vm_map \(hexString(base)) size \(hexString(Self.size)) -> rc \(hexString(UInt32(bitPattern: status)))")
+                if status != 0 {
+                    mapping.forgetMapping()
+                }
             case .unmap(let base):
-                unmapHandler(base, Int(Self.size))
+                let status = unmapHandler(base, Int(Self.size))
+                events.append("hv_vm_unmap \(hexString(base)) size \(hexString(Self.size)) -> rc \(hexString(UInt32(bitPattern: status)))")
             }
+        }
+        let handler = eventHandler
+        lock.unlock()
+        for event in events {
+            handler?("boot framebuffer: " + event)
         }
     }
 
@@ -237,16 +290,23 @@ public final class BootFramebuffer: @unchecked Sendable {
         lock.lock()
         let result = BootFramebufferConfig.parse(bytes, barAddress: barAddress, size: Self.size)
         var warning: String?
+        var event: String?
         switch result {
         case .success(let config):
             configuration = config
+            event = "gpu-fb accepted at \(hexString(config.address)), \(config.width)x\(config.height),"
+                + " stride \(config.stride)"
         case .failure(let error):
             warning = error.description
         }
         let handler = warningHandler
+        let eventSink = eventHandler
         lock.unlock()
         if let warning {
             handler?(warning)
+        }
+        if let event {
+            eventSink?("boot framebuffer: " + event)
         }
     }
 
@@ -293,4 +353,9 @@ public final class BootFramebuffer: @unchecked Sendable {
         }
         return (width: width, height: height, pixels: pixels)
     }
+}
+
+/// `0x`-prefixed lower case hexadecimal.
+private func hexString<T: BinaryInteger>(_ value: T) -> String {
+    "0x" + String(value, radix: 16)
 }
