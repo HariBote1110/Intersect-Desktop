@@ -133,4 +133,143 @@ struct ScrollAccumulatorTests {
         accumulator.reset()
         #expect(accumulator.add(deltaX: 1, deltaY: 1, isPrecise: true, isMomentum: false) == .none)
     }
+
+    /// Twenty events of (dx 1, dy -3) in units mode: the vertical total is the
+    /// formula Σdy / 12 * 120, the horizontal drift is dropped.
+    @Test("A vertical gesture locks to the vertical rail and sends no horizontal")
+    func verticalGestureLocks() {
+        var accumulator = ScrollAccumulator()
+        var vertical = 0
+        var horizontal = 0
+        for index in 0..<20 {
+            let units = accumulator.add(deltaX: 1, deltaY: -3, isPrecise: true, isMomentum: false,
+                                        horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120,
+                                        gestureBegan: index == 0)
+            vertical += units.vertical
+            horizontal += units.horizontal
+        }
+        let expected = Int((20 * -3 / ScrollAccumulator.pointsPerDetent * 120).rounded())
+        #expect(expected == -600)
+        #expect(vertical == expected)
+        #expect(horizontal == 0)
+        #expect(accumulator.rail == .vertical)
+    }
+
+    @Test("A horizontal gesture locks to the horizontal rail and sends no vertical")
+    func horizontalGestureLocks() {
+        var accumulator = ScrollAccumulator()
+        var vertical = 0
+        var horizontal = 0
+        for index in 0..<20 {
+            let units = accumulator.add(deltaX: 3, deltaY: -1, isPrecise: true, isMomentum: false,
+                                        horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120,
+                                        gestureBegan: index == 0)
+            vertical += units.vertical
+            horizontal += units.horizontal
+        }
+        let expected = Int((20 * 3 / ScrollAccumulator.pointsPerDetent * 120).rounded())
+        #expect(expected == 600)
+        #expect(horizontal == expected)
+        #expect(vertical == 0)
+        #expect(accumulator.rail == .horizontal)
+    }
+
+    @Test("A diagonal gesture stays free and passes both axes")
+    func diagonalStaysFree() {
+        var accumulator = ScrollAccumulator()
+        var vertical = 0
+        var horizontal = 0
+        for index in 0..<20 {
+            let units = accumulator.add(deltaX: 2, deltaY: -3, isPrecise: true, isMomentum: false,
+                                        horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120,
+                                        gestureBegan: index == 0)
+            vertical += units.vertical
+            horizontal += units.horizontal
+        }
+        #expect(vertical == Int((20 * -3 / ScrollAccumulator.pointsPerDetent * 120).rounded()))
+        #expect(horizontal == Int((20 * 2 / ScrollAccumulator.pointsPerDetent * 120).rounded()))
+        #expect(accumulator.rail == .free)
+    }
+
+    /// Before the gesture is decided only the larger axis passes. Here dy is
+    /// larger after the first event (travel 3, undecided), so dx is dropped.
+    /// The second event brings travel to 4 with equal axes, which is free.
+    @Test("Before the gesture is decided only the larger axis passes")
+    func undecidedPassesDominantAxis() {
+        var accumulator = ScrollAccumulator()
+        let first = accumulator.add(deltaX: 1, deltaY: -2, isPrecise: true, isMomentum: false,
+                                    horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120,
+                                    gestureBegan: true)
+        #expect(first == ScrollAccumulator.Detents(vertical: -20, horizontal: 0))
+        #expect(accumulator.rail == .undecided)
+
+        let second = accumulator.add(deltaX: 1, deltaY: 0, isPrecise: true, isMomentum: false,
+                                     horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120)
+        #expect(second == ScrollAccumulator.Detents(vertical: 0, horizontal: 10))
+        #expect(accumulator.rail == .free)
+    }
+
+    @Test("Momentum after a vertical lock carries no horizontal")
+    func momentumFollowsRail() {
+        var accumulator = ScrollAccumulator()
+        _ = accumulator.add(deltaX: 1, deltaY: -3, isPrecise: true, isMomentum: false,
+                            horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120,
+                            gestureBegan: true)
+        let momentum = accumulator.add(deltaX: 5, deltaY: -5, isPrecise: true, isMomentum: true,
+                                       horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120)
+        #expect(momentum == ScrollAccumulator.Detents(vertical: -50, horizontal: 0))
+    }
+
+    @Test("A new gesture began resets the rail")
+    func gestureBeganResetsRail() {
+        var accumulator = ScrollAccumulator()
+        _ = accumulator.add(deltaX: 1, deltaY: -3, isPrecise: true, isMomentum: false,
+                            horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120,
+                            gestureBegan: true)
+        #expect(accumulator.rail == .vertical)
+        let units = accumulator.add(deltaX: 3, deltaY: -1, isPrecise: true, isMomentum: false,
+                                    horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120,
+                                    gestureBegan: true)
+        #expect(units == ScrollAccumulator.Detents(vertical: 0, horizontal: 30))
+        #expect(accumulator.rail == .horizontal)
+    }
+
+    /// A remainder of 11 points is kept. A new gesture drops it, so 1 more point
+    /// is not a detent (12 would be).
+    @Test("A new gesture began drops both remainders")
+    func gestureBeganDropsRemainders() {
+        var accumulator = ScrollAccumulator()
+        #expect(accumulator.add(deltaX: 0, deltaY: 11, isPrecise: true, isMomentum: false,
+                                gestureBegan: true).vertical == 0)
+        #expect(accumulator.add(deltaX: 0, deltaY: 1, isPrecise: true, isMomentum: false,
+                                gestureBegan: true).vertical == 0)
+    }
+
+    @Test("Mouse wheel line events ignore the rail")
+    func lineEventsIgnoreRail() {
+        var accumulator = ScrollAccumulator()
+        _ = accumulator.add(deltaX: 1, deltaY: -3, isPrecise: true, isMomentum: false,
+                            horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120,
+                            gestureBegan: true)
+        let units = accumulator.add(deltaX: 1, deltaY: 0, isPrecise: false, isMomentum: false,
+                                    horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120)
+        #expect(units == ScrollAccumulator.Detents(vertical: 0, horizontal: 120))
+    }
+
+    /// Without `gestureBegan` the rail stays free, so both axes pass as before.
+    @Test("Without a gesture signal both axes pass as before")
+    func noGestureSignalKeepsBothAxes() {
+        var accumulator = ScrollAccumulator()
+        var vertical = 0
+        var horizontal = 0
+        for _ in 0..<20 {
+            let units = accumulator.add(deltaX: 1, deltaY: -3, isPrecise: true, isMomentum: false,
+                                        horizontalUnitsPerDetent: 120, verticalUnitsPerDetent: 120)
+            vertical += units.vertical
+            horizontal += units.horizontal
+        }
+        #expect(vertical == Int((20 * -3 / ScrollAccumulator.pointsPerDetent * 120).rounded()))
+        #expect(horizontal == Int((20 * 1 / ScrollAccumulator.pointsPerDetent * 120).rounded()))
+        #expect(accumulator.rail == .free)
+    }
 }
