@@ -27,10 +27,10 @@ index 80eac08..ea80d67 100644
  
    return Status;
 diff --git a/OvmfPkg/VirtioGpuDxe/Gop.c b/OvmfPkg/VirtioGpuDxe/Gop.c
-index 4282b8d..d0bc031 100644
+index 4282b8d..b495d5f 100644
 --- a/OvmfPkg/VirtioGpuDxe/Gop.c
 +++ b/OvmfPkg/VirtioGpuDxe/Gop.c
-@@ -8,11 +8,474 @@
+@@ -8,11 +8,483 @@
  
  **/
  
@@ -380,6 +380,13 @@ index 4282b8d..d0bc031 100644
 +  VgpuGop->GopMode.Info       = &VgpuGop->GopModeInfo;
 +  VgpuGop->GopMode.SizeOfInfo = sizeof VgpuGop->GopModeInfo;
 +
++  //
++  // The frame is directly accessible, so describe it to consumers of the GOP
++  // mode (as QemuRamfbDxe does for ramfb).
++  //
++  VgpuGop->GopMode.FrameBufferBase = VgpuGop->LinearBase;
++  VgpuGop->GopMode.FrameBufferSize = VgpuGop->LinearSize;
++
 +  VgpuGop->GopModeInfo.HorizontalResolution = VgpuGop->LinearXRes;
 +  VgpuGop->GopModeInfo.VerticalResolution   = VgpuGop->LinearYRes;
 +  VgpuGop->GopModeInfo.PixelsPerScanLine    = VgpuGop->LinearXRes;
@@ -477,7 +484,9 @@ index 4282b8d..d0bc031 100644
 +  QemuFwCfgSelectItem (VgpuGop->LinearFwCfgItem);
 +  QemuFwCfgWriteBytes (sizeof Config, &Config);
 +
-+  VgpuGop->GopMode.Mode = ModeNumber;
++  VgpuGop->GopMode.Mode            = ModeNumber;
++  VgpuGop->GopMode.FrameBufferBase = VgpuGop->LinearBase;
++  VgpuGop->GopMode.FrameBufferSize = VgpuGop->LinearSize;
 +
 +  //
 +  // Clear the screen.
@@ -505,7 +514,7 @@ index 4282b8d..d0bc031 100644
  /**
    Release guest-side and host-side resources that are related to an initialized
    VGPU_GOP.Gop.
-@@ -44,6 +507,20 @@ ReleaseGopResources (
+@@ -44,6 +516,20 @@ ReleaseGopResources (
  {
    EFI_STATUS  Status;
  
@@ -526,7 +535,7 @@ index 4282b8d..d0bc031 100644
    ASSERT (VgpuGop->ResourceId != 0);
    ASSERT (VgpuGop->BackingStore != NULL);
  
-@@ -247,6 +724,11 @@ GopInitialize (
+@@ -247,6 +733,11 @@ GopInitialize (
  
    VgpuGop = VGPU_GOP_FROM_GOP (This);
  
@@ -538,7 +547,7 @@ index 4282b8d..d0bc031 100644
    //
    // Set up the Gop -> GopMode -> GopModeInfo pointer chain, and the other
    // (nonzero) constant fields.
-@@ -312,6 +794,7 @@ GopQueryMode (
+@@ -312,6 +803,7 @@ GopQueryMode (
    )
  {
    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *GopModeInfo;
@@ -546,7 +555,7 @@ index 4282b8d..d0bc031 100644
  
    if ((Info == NULL) ||
        (SizeOfInfo == NULL) ||
-@@ -325,16 +808,24 @@ GopQueryMode (
+@@ -325,16 +817,24 @@ GopQueryMode (
      return EFI_OUT_OF_RESOURCES;
    }
  
@@ -574,7 +583,7 @@ index 4282b8d..d0bc031 100644
    GopModeInfo->PixelsPerScanLine = GopModeInfo->HorizontalResolution;
  
    *SizeOfInfo = sizeof *GopModeInfo;
-@@ -368,6 +859,11 @@ GopSetMode (
+@@ -368,6 +868,11 @@ GopSetMode (
      GopInitialize (This);
    }
  
@@ -586,7 +595,7 @@ index 4282b8d..d0bc031 100644
    Status = GopQueryMode (This, ModeNumber, &SizeOfInfo, &GopModeInfo);
    if (Status != EFI_SUCCESS) {
      return Status;
-@@ -572,6 +1068,26 @@ GopBlt (
+@@ -572,6 +1077,26 @@ GopBlt (
    EFI_STATUS  Status;
  
    VgpuGop           = VGPU_GOP_FROM_GOP (This);
