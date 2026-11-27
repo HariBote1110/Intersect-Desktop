@@ -1591,6 +1591,10 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
 
         if !dataIn && !dataEntries.isEmpty {
             for entry in dataEntries {
+                if entry.trb.immediateData {
+                    collectedOut.append(contentsOf: entry.trb.immediateBytes)
+                    continue
+                }
                 let length = Int(entry.trb.transferLength)
                 collectedOut.append(contentsOf: readGuestBytes(address: entry.trb.parameter, length: length))
             }
@@ -2053,22 +2057,28 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     continue
 
                 } else {
-                    // Bulk or interrupt OUT.
-                    guard let source = memory.pointer(at: buffer, length: length) else {
-                        endpoint.walker.consume(trb)
-                        endpoint.resetDescriptor()
-                        enqueueEventLocked(
-                            XHCITRB.transferEvent(
-                                slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
-                                trbAddress: address, code: XHCICompletionCode.dataBufferError
-                            ),
-                            effects: &effects
+                    // Bulk or interrupt OUT. With IDT the parameter is the
+                    // payload itself, not a buffer address.
+                    let bytes: [UInt8]
+                    if trb.immediateData {
+                        bytes = trb.immediateBytes
+                    } else {
+                        guard let source = memory.pointer(at: buffer, length: length) else {
+                            endpoint.walker.consume(trb)
+                            endpoint.resetDescriptor()
+                            enqueueEventLocked(
+                                XHCITRB.transferEvent(
+                                    slot: UInt8(slotID), endpoint: UInt8(endpoint.dci),
+                                    trbAddress: address, code: XHCICompletionCode.dataBufferError
+                                ),
+                                effects: &effects
+                            )
+                            return
+                        }
+                        bytes = Array(
+                            UnsafeRawBufferPointer(start: source, count: length)
                         )
-                        return
                     }
-                    let bytes = Array(
-                        UnsafeRawBufferPointer(start: source, count: length)
-                    )
                     let result = device.endpointOut(address: endpointAddress, data: bytes)
                     switch result {
                     case .accepted:
