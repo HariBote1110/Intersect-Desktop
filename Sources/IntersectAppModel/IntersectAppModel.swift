@@ -38,15 +38,23 @@ public struct VMSessionFactory: Sendable {
         self.make = make
     }
 
-    public static func live(environment: VMLaunchEnvironment) -> VMSessionFactory {
+    /// `secantDisplay` supplies the display for a Secant VM's bundle, or nil for none.
+    public static func live(
+        environment: VMLaunchEnvironment,
+        secantDisplay: @escaping @Sendable (VMBundle) -> (any SecantSessionDisplay)? = { _ in nil }
+    ) -> VMSessionFactory {
         VMSessionFactory { request, store in
             let preparation = try VMLauncher.prepare(request, store: store, environment: environment)
             switch preparation.plan {
             case .qemu:
                 return (QEMUVMSession(preparation: preparation), preparation.warnings)
-            case .secant:
-                // The app's window for Secant VMs comes in stage I3.
-                throw VMLaunchError.unavailable("Secant VMs cannot be started from the app yet")
+            case .secant(let plan):
+                let session = SecantVMSession(
+                    bundle: preparation.bundle,
+                    plan: plan,
+                    display: secantDisplay(preparation.bundle)
+                )
+                return (session, preparation.warnings)
             }
         }
     }
@@ -75,6 +83,8 @@ public final class LibraryModel {
     public var selection: VMItem.ID?
     public var presentedError: String?
     public private(set) var lastWarnings: [String] = []
+    /// Shows or reopens the display window of a running VM. Set by the app, which owns the windows.
+    public var displayPresenter: (@MainActor (VMItem.ID) -> Void)?
 
     private let store: VMStore
     private let sessions: VMSessionFactory
@@ -156,9 +166,16 @@ public final class LibraryModel {
         guard let item = items.first(where: { $0.name == id }) else { return }
 
         guard item.canStart else {
-            presentedError = item.backend == .qemu
+            presentedError = item.backend == .qemu || item.backend == .intersect
                 ? String(localized: "'\(id)' is already running.")
                 : String(localized: "\(item.backend.displayName) is not available yet.")
+            return
+        }
+
+        // Secant runs one VM per process until the helper process stage (I4).
+        if item.backend == .intersect,
+           items.contains(where: { $0.backend == .intersect && $0.name != id && !Self.isQuiescent($0.state) }) {
+            presentedError = String(localized: "Only one Secant VM can run at a time for now.")
             return
         }
 
@@ -194,6 +211,11 @@ public final class LibraryModel {
                 onFailure(error)
             }
         }
+    }
+
+    /// Asks the app to show the display of a running VM.
+    public func showDisplay(_ id: VMItem.ID) {
+        displayPresenter?(id)
     }
 
     public func requestPowerOff(_ id: VMItem.ID) {
@@ -266,7 +288,7 @@ public final class LibraryModel {
     }
 
     private static func canStart(backend: VMBackend, state: VMSessionState) -> Bool {
-        guard backend == .qemu else { return false }
+        guard backend == .qemu || backend == .intersect else { return false }
         switch state {
         case .stopped, .exited, .failed: return true
         case .starting, .running, .paused, .stopping: return false

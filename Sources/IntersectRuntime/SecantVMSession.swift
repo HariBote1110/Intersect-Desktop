@@ -6,8 +6,19 @@ import IntersectCore
 import IntersectSecant
 import SecantMachine
 
+/// The display an app attaches to a Secant machine. The session calls `attach` after the
+/// machine is built and before it starts, and `detach` once the machine has stopped.
+/// Both run on the session's background threads: an implementation must not wait for
+/// the main thread.
+public protocol SecantSessionDisplay: AnyObject, Sendable {
+    func attach(_ machine: SecantMachine)
+    func detach()
+}
+
 /// What `SecantVMSession` needs from a machine, so tests can supply a fake.
 protocol SecantMachineControllable: AnyObject, Sendable {
+    /// The machine object the display receives. It is valid before `build`.
+    var machine: SecantMachine { get }
     /// Sets up the machine. Its console output goes to `logSink` from now on.
     func build(logSink: SecantLogSink) throws
     func start() throws
@@ -18,7 +29,7 @@ protocol SecantMachineControllable: AnyObject, Sendable {
 
 /// The real machine, adapted to `SecantMachineControllable`.
 final class SecantMachineAdapter: SecantMachineControllable, @unchecked Sendable {
-    private let machine: SecantMachine
+    let machine: SecantMachine
 
     init(configuration: SecantMachineConfiguration) {
         machine = SecantMachine(configuration: configuration)
@@ -75,6 +86,7 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
 
     private let bundle: VMBundle
     private let machine: any SecantMachineControllable
+    private let display: (any SecantSessionDisplay)?
 
     /// Guards the fields below.
     private let lock = NSLock()
@@ -86,14 +98,22 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
     private var hasStarted = false
     private var stopRequested = false
     private var logFile: SecantLogFile?
+    /// True from `attach` until the matching `detach`, so `detach` runs once.
+    private var isDisplayAttached = false
 
     public convenience init(bundle: VMBundle, plan: SecantLaunchPlan) {
-        self.init(bundle: bundle, machine: SecantMachineAdapter(configuration: plan.configuration))
+        self.init(bundle: bundle, plan: plan, display: nil)
     }
 
-    init(bundle: VMBundle, machine: any SecantMachineControllable) {
+    /// `display` receives the machine between build and start. Nil means no display.
+    public convenience init(bundle: VMBundle, plan: SecantLaunchPlan, display: (any SecantSessionDisplay)?) {
+        self.init(bundle: bundle, machine: SecantMachineAdapter(configuration: plan.configuration), display: display)
+    }
+
+    init(bundle: VMBundle, machine: any SecantMachineControllable, display: (any SecantSessionDisplay)? = nil) {
         self.bundle = bundle
         self.machine = machine
+        self.display = display
     }
 
     public var name: String { bundle.definition.name }
@@ -127,8 +147,10 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
             logFile = log
             lock.unlock()
             try machine.build(logSink: SecantLogSink { _, text in log.write(text) })
+            attachDisplay()
             try machine.start()
         } catch {
+            detachDisplay()
             let message = describe(error)
             setState(.failed(message))
             throw VMLaunchError.failed(message)
@@ -152,6 +174,7 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
 
         machine.stop()
         _ = machine.waitUntilStopped()
+        detachDisplay()
         setState(.stopped)
     }
 
@@ -169,6 +192,7 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
 
     /// Records the machine's own end. A stop requested by `stop()` keeps its `.stopped` state.
     private func machineEnded(_ code: Int32) {
+        detachDisplay()
         lock.lock()
         let log = logFile
         logFile = nil
@@ -178,6 +202,27 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
         log?.close()
         guard !stopped else { return }
         setState(.exited(code))
+    }
+
+    // MARK: - Display
+
+    /// Hands the built machine to the display. Called before the machine starts.
+    private func attachDisplay() {
+        guard let display else { return }
+        lock.lock()
+        isDisplayAttached = true
+        lock.unlock()
+        display.attach(machine.machine)
+    }
+
+    /// Releases the display once. Safe to call when nothing is attached.
+    private func detachDisplay() {
+        lock.lock()
+        let wasAttached = isDisplayAttached
+        isDisplayAttached = false
+        lock.unlock()
+        guard wasAttached, let display else { return }
+        display.detach()
     }
 
     // MARK: - State
