@@ -2,14 +2,16 @@ import Foundation
 
 /// A memory mapped window requested by a PCI function.
 ///
-/// The V2 host bridge only implements 32 bit, non-prefetchable memory BARs, so
-/// the size is the only attribute a device can state. The size must be a power
-/// of two and at least 4096 bytes.
+/// The V2 host bridge implements 32 bit memory BARs only. A device states the
+/// size and whether the window is prefetchable (bit 3 of the BAR, reported
+/// read only). The size must be a power of two and at least 4096 bytes.
 public struct PCIBar: Equatable, Sendable {
     public var size: UInt64
+    public var prefetchable: Bool
 
-    public init(size: UInt64) {
+    public init(size: UInt64, prefetchable: Bool = false) {
         self.size = size
+        self.prefetchable = prefetchable
     }
 }
 
@@ -106,16 +108,24 @@ public final class PCIHostBridge: @unchecked Sendable {
     private static let slotCount = 32
     private static let commandMemorySpace: UInt16 = 1 << 1
     private static let statusCapabilityList: UInt16 = 1 << 4
-    /// 32 bit, non-prefetchable memory BAR: the low four bits always read as zero.
+    /// The address bits of a 32 bit memory BAR: the low four bits are type bits.
     private static let barAddressMask: UInt64 = 0xFFFF_FFF0
 
     private final class BarState {
         let size: UInt64
+        let prefetchable: Bool
         var address: UInt64 = 0
         var probing = false
 
-        init(size: UInt64) {
+        init(size: UInt64, prefetchable: Bool) {
             self.size = size
+            self.prefetchable = prefetchable
+        }
+
+        /// Bit 3 of a 32 bit memory BAR marks it prefetchable; bits 1 and 2 (the
+        /// type) stay zero.
+        var typeBits: UInt64 {
+            prefetchable ? 0x8 : 0
         }
 
         var mask: UInt64 {
@@ -154,7 +164,7 @@ public final class PCIHostBridge: @unchecked Sendable {
             self.device = device
             self.interruptSPI = interruptSPI
 
-            var bars = device.bars.map { $0.map { BarState(size: $0.size) } }
+            var bars = device.bars.map { $0.map { BarState(size: $0.size, prefetchable: $0.prefetchable) } }
             if bars.count < 6 {
                 bars.append(contentsOf: [BarState?](repeating: nil, count: 6 - bars.count))
             }
@@ -492,9 +502,9 @@ public final class PCIHostBridge: @unchecked Sendable {
     private func barValue(_ bar: BarState?) -> UInt32 {
         guard let bar else { return 0 }
         if bar.probing {
-            return UInt32(truncatingIfNeeded: bar.mask & Self.barAddressMask)
+            return UInt32(truncatingIfNeeded: (bar.mask & Self.barAddressMask) | bar.typeBits)
         }
-        return UInt32(truncatingIfNeeded: bar.address)
+        return UInt32(truncatingIfNeeded: bar.address | bar.typeBits)
     }
 
     private func configurationBytes(_ slot: Slot) -> [UInt8] {
