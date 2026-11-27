@@ -14,13 +14,16 @@ private let tabletDeviceDescriptor: [UInt8] = [
 private let tabletConfigurationDescriptor: [UInt8] = [
     0x09, 0x02, 0x22, 0x00, 0x01, 0x01, 0x00, 0xA0, 0x32,
     0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
-    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x56, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x8C, 0x00,
     0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x08
 ]
 
-/// 71 bytes: three button bits with five bits of constant padding, absolute
-/// 16-bit X and Y (0...0x7FFF), a signed 8-bit wheel and two constant padding
-/// bytes, so one report fills the eight-byte interrupt packet.
+/// 140 bytes. The pointer collection holds three button bits with five bits of
+/// constant padding and absolute 16-bit X and Y (0...0x7FFF). The wheel and AC
+/// Pan each sit in a logical collection that first declares a 2-bit Resolution
+/// Multiplier feature (physical 1...120) and then the relative input item. A
+/// 4-bit constant feature pad completes the one-byte feature report, and one
+/// constant input byte completes the eight-byte input report.
 private let tabletReportDescriptor: [UInt8] = [
     0x05, 0x01,
     0x09, 0x02,
@@ -46,13 +49,38 @@ private let tabletReportDescriptor: [UInt8] = [
     0x75, 0x10,
     0x95, 0x02,
     0x81, 0x02,
+    0xC0,
+    0xA1, 0x02,
     0x05, 0x01,
+    0x09, 0x48,
+    0x15, 0x00,
+    0x25, 0x01,
+    0x35, 0x01,
+    0x45, 0x78,
+    0x75, 0x02,
+    0x95, 0x01,
+    0xB1, 0x02,
+    0x35, 0x00,
+    0x45, 0x00,
     0x09, 0x38,
     0x15, 0x81,
     0x25, 0x7F,
     0x75, 0x08,
     0x95, 0x01,
     0x81, 0x06,
+    0xC0,
+    0xA1, 0x02,
+    0x05, 0x01,
+    0x09, 0x48,
+    0x15, 0x00,
+    0x25, 0x01,
+    0x35, 0x01,
+    0x45, 0x78,
+    0x75, 0x02,
+    0x95, 0x01,
+    0xB1, 0x02,
+    0x35, 0x00,
+    0x45, 0x00,
     0x05, 0x0C,
     0x0A, 0x38, 0x02,
     0x15, 0x81,
@@ -60,12 +88,45 @@ private let tabletReportDescriptor: [UInt8] = [
     0x75, 0x08,
     0x95, 0x01,
     0x81, 0x06,
+    0xC0,
+    0x75, 0x04,
+    0x95, 0x01,
+    0xB1, 0x03,
     0x95, 0x01,
     0x75, 0x08,
     0x81, 0x03,
-    0xC0,
     0xC0
 ]
+
+/// The HID item layout of a report descriptor: for every Main item with the
+/// given tag (8 = Input, 11 = Feature), `[bit offset, bit count]` in declaration
+/// order. Only the global Report Size and Report Count are tracked, which is all
+/// the layout needs.
+private func mainItemLayout(_ descriptor: [UInt8], tag wanted: UInt8) -> [[Int]] {
+    var items: [[Int]] = []
+    var reportSize = 0
+    var reportCount = 0
+    var position = 0
+    var index = 0
+    while index < descriptor.count {
+        let prefix = descriptor[index]
+        let dataLength = [0, 1, 2, 4][Int(prefix & 0x03)]
+        let type = (prefix >> 2) & 0x03
+        let tag = prefix >> 4
+        var value = 0
+        for offset in 0..<dataLength {
+            value |= Int(descriptor[index + 1 + offset]) << (8 * offset)
+        }
+        if type == 1 && tag == 7 { reportSize = value }
+        if type == 1 && tag == 9 { reportCount = value }
+        if type == 0 && tag == wanted {
+            items.append([position, reportSize * reportCount])
+            position += reportSize * reportCount
+        }
+        index += 1 + dataLength
+    }
+    return items
+}
 
 /// Builds the expected 8-byte report for the tablet's layout.
 private func tabletReport(x: UInt16, y: UInt16, buttons: UInt8, wheel: Int8, pan: Int8 = 0) -> [UInt8] {
@@ -229,10 +290,10 @@ struct USBTabletTests {
         #expect(Array(descriptor[(buttonInput + 6)..<(buttonInput + 8)]) == [0x81, 0x01])
     }
 
-    @Test("Report descriptor is 86 bytes as declared in the HID descriptor")
+    @Test("Report descriptor is 140 bytes as declared in the HID descriptor")
     func reportDescriptorBytes() {
         let tablet = USBTablet()
-        #expect(tabletReportDescriptor.count == 0x56)
+        #expect(tabletReportDescriptor.count == 0x8C)
 
         let response = tablet.controlTransfer(
             setup: tabletGetDescriptor(0x2200, requestType: 0x81),
@@ -240,6 +301,44 @@ struct USBTabletTests {
             dataInCapacity: 255
         )
         #expect(response == .dataIn(tabletReportDescriptor))
+    }
+
+    /// The input report stays eight bytes: buttons, X, Y, wheel at byte 5, AC
+    /// Pan at byte 6 and one constant byte.
+    @Test("The input report is still eight bytes with the wheel at byte 5 and AC Pan at byte 6")
+    func inputReportLayout() {
+        let items = mainItemLayout(tabletReportDescriptor, tag: 8)
+        #expect(items == [[0, 3], [3, 5], [8, 32], [40, 8], [48, 8], [56, 8]])
+        #expect(items.reduce(0) { $0 + $1[1] } == 64)
+        #expect(items[3][0] / 8 == 5)
+        #expect(items[4][0] / 8 == 6)
+    }
+
+    /// Bits 0-1 hold the wheel's multiplier, bits 2-3 the pan's, bits 4-7 are
+    /// constant, so the feature report is exactly one byte.
+    @Test("The feature report is one byte: two 2-bit multipliers and 4 bits of padding")
+    func featureReportLayout() {
+        let items = mainItemLayout(tabletReportDescriptor, tag: 11)
+        #expect(items == [[0, 2], [2, 2], [4, 4]])
+        #expect(items.reduce(0) { $0 + $1[1] } == 8)
+    }
+
+    /// Each multiplier is declared in its own logical collection with explicit
+    /// ranges, so neither depends on globals left by the other item.
+    @Test("Both resolution multipliers declare their own logical collection and range")
+    func multiplierCollections() {
+        let multiplier: [UInt8] = [
+            0x05, 0x01, 0x09, 0x48, 0x15, 0x00, 0x25, 0x01,
+            0x35, 0x01, 0x45, 0x78, 0x75, 0x02, 0x95, 0x01, 0xB1, 0x02
+        ]
+        let descriptor = tabletReportDescriptor
+        var found = 0
+        for start in 0...(descriptor.count - multiplier.count)
+        where Array(descriptor[start..<(start + multiplier.count)]) == multiplier {
+            found += 1
+            #expect(descriptor[start - 2] == 0xA1 && descriptor[start - 1] == 0x02)
+        }
+        #expect(found == 2)
     }
 
     @Test("String descriptors name the tablet")
@@ -372,6 +471,36 @@ struct USBTabletTests {
                 setup: tabletRequest(0x80, 0x00, length: 2), dataOut: [], dataInCapacity: 2
             ) == .dataIn([0x00, 0x00])
         )
+    }
+
+    /// The feature report is one byte: bits 0-1 the wheel's resolution
+    /// multiplier, bits 2-3 the pan's. Logical 1 means 120 units per detent.
+    @Test("The feature report stores the multipliers and the units per detent follow it")
+    func featureReportControl() {
+        let tablet = USBTablet()
+        let getFeature = tabletRequest(0xA1, 0x01, value: 0x0300, length: 1)
+        let setFeature = tabletRequest(0x21, 0x09, value: 0x0300, length: 1)
+
+        #expect(tablet.controlTransfer(setup: getFeature, dataOut: [], dataInCapacity: 1) == .dataIn([0x00]))
+        #expect(tablet.wheelUnitsPerDetent == 1)
+        #expect(tablet.panUnitsPerDetent == 1)
+
+        #expect(
+            tablet.controlTransfer(setup: setFeature, dataOut: [0x05], dataInCapacity: 0) == .dataAccepted(count: 1)
+        )
+        #expect(tablet.controlTransfer(setup: getFeature, dataOut: [], dataInCapacity: 1) == .dataIn([0x05]))
+        #expect(tablet.wheelUnitsPerDetent == 120)
+        #expect(tablet.panUnitsPerDetent == 120)
+
+        _ = tablet.controlTransfer(setup: setFeature, dataOut: [0x01], dataInCapacity: 0)
+        #expect(tablet.controlTransfer(setup: getFeature, dataOut: [], dataInCapacity: 1) == .dataIn([0x01]))
+        #expect(tablet.wheelUnitsPerDetent == 120)
+        #expect(tablet.panUnitsPerDetent == 1)
+
+        tablet.reset()
+        #expect(tablet.controlTransfer(setup: getFeature, dataOut: [], dataInCapacity: 1) == .dataIn([0x00]))
+        #expect(tablet.wheelUnitsPerDetent == 1)
+        #expect(tablet.panUnitsPerDetent == 1)
     }
 
     @Test("Unknown requests stall the control pipe")
@@ -587,12 +716,12 @@ struct USBTabletTests {
         #expect(response == .dataAccepted(count: 1))
     }
 
-    /// The report descriptor defines an input report only, so GET_REPORT of an
-    /// output or feature report stalls.
-    @Test("GET_REPORT of a non-input report type stalls")
-    func getReportOfANonInputTypeStalls() {
+    /// The tablet has no output report, so GET_REPORT of one stalls. The feature
+    /// report answers (see featureReportControl).
+    @Test("GET_REPORT of the output report type stalls")
+    func getReportOfAnOutputTypeStalls() {
         let tablet = USBTablet()
-        for type: UInt16 in [0x0200, 0x0300] {
+        for type: UInt16 in [0x0200] {
             let response = tablet.controlTransfer(
                 setup: tabletRequest(0xA1, 0x01, value: type, length: 8),
                 dataOut: [],

@@ -557,6 +557,19 @@ struct USBKeyboardTests {
         #expect(leds == .dataIn([0x01]))
     }
 
+    /// The keyboard has no feature report, so GET_REPORT of that type still stalls.
+    @Test("GET_REPORT of the feature type stalls on the keyboard")
+    func getFeatureReportStalls() {
+        let keyboard = USBKeyboard()
+        #expect(
+            keyboard.controlTransfer(
+                setup: keyboardRequest(0xA1, 0x01, value: 0x0300, length: 1),
+                dataOut: [],
+                dataInCapacity: 1
+            ) == .stall
+        )
+    }
+
     @Test("SET_IDLE and GET_IDLE latch the duration")
     func idleRequests() {
         let keyboard = USBKeyboard()
