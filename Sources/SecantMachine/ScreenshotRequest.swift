@@ -10,6 +10,8 @@ package final class ScreenshotRequest: @unchecked Sendable {
     private var pathValue: URL?
     private var writtenCount = 0
     private let sourceLog = FrameSourceLog()
+    /// Where the "frame source changed" line goes. The machine sets it (SecantMachine.logSink).
+    package var log: SecantLogSink = .standard
 
     package init() {}
 
@@ -73,7 +75,7 @@ package final class ScreenshotRequest: @unchecked Sendable {
     /// Prints a line when the screenshot's frame source changes.
     private func noteSource(_ source: FrameSource) {
         if let line = sourceLog.record(source) {
-            print(line)
+            log.writeLine(line)
         }
     }
 
