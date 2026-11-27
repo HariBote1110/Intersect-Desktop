@@ -38,6 +38,20 @@ private final class FakePCIDevice: PCIDevice, @unchecked Sendable {
         return writes
     }
 
+    private var decodes: [(bar: Int, address: UInt64, enabled: Bool)] = []
+
+    var decodeReports: [(bar: Int, address: UInt64, enabled: Bool)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return decodes
+    }
+
+    func barDecodeChanged(bar: Int, address: UInt64, memoryEnabled: Bool) {
+        lock.lock()
+        decodes.append((bar, address, memoryEnabled))
+        lock.unlock()
+    }
+
     var hasInterruptHandler: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -332,6 +346,26 @@ struct PCITests {
 
         #expect(harness.write(device: 1, register: Register.bar0, value: 0x1000_0000))
         #expect(harness.read(device: 1, register: Register.bar0) == 0x1000_0008)
+    }
+
+    @Test("The function hears the BAR address and Memory Space Enable after each change, and after reset")
+    func decodeReports() {
+        let harness = Harness()
+        let device = FakePCIDevice()
+        device.bars[0] = PCIBar(size: 0x4000)
+        harness.bridge.attach(device, slot: 1)
+
+        #expect(harness.write(device: 1, register: Register.bar0, value: 0x1000_0000))
+        #expect(device.decodeReports.last?.address == 0x1000_0000)
+        #expect(device.decodeReports.last?.enabled == false)
+
+        #expect(harness.write(device: 1, register: Register.command, size: 2, value: Self.memorySpaceEnable))
+        #expect(device.decodeReports.last?.address == 0x1000_0000)
+        #expect(device.decodeReports.last?.enabled == true)
+
+        harness.bridge.reset()
+        #expect(device.decodeReports.last?.address == 0)
+        #expect(device.decodeReports.last?.enabled == false)
     }
 
     @Test("A BAR keeps the address assigned by the guest")
