@@ -336,3 +336,10 @@
 - Windows がこの GED と PWRB を受け入れて、電源ボタンでシャットダウンするかは、仕様書に記述がないため実機でしか分からない。
 - Windows は PSCI SYSTEM_OFF で電源を切るので、_S5 やスリープのレジスタは足していない。
 - ウォームリセットで保留中の ESEL ビットは消していない。
+
+### 電源ボタンの実機確認（2026-11-28）
+
+- Windows 11 ARM64（win-user）は GED_（ACPI0013）と PWRB（PNP0C0C）を受け入れ、電源ボタンで正しくシャットダウンした。追加のドライバーは要らない。
+  - `secant` の制御 FIFO の `power`: `[v2] power button pressed` の 8 秒後に、Windows が PSCI SYSTEM_OFF を呼んで止まった。
+  - アプリの「Shut Down」（SecantVMSession.requestPowerOff）: ユーザーが押し、同じく `power button pressed` → SYSTEM_OFF で止まった（起動から 63 s）。
+- 調査の時点では Windows が GED を扱うかは文書で確かめられなかった。実機で確かめたので、ここに記録する。
