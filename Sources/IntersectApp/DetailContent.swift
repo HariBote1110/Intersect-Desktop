@@ -13,6 +13,7 @@ struct DetailContent: View {
     let onStartWithISO: () -> Void
     let onRequestPowerOff: () -> Void
     let onForceStop: () -> Void
+    let onShowDisplay: () -> Void
     let onCreateSnapshot: () -> Void
     let onRestoreSnapshot: (String) -> Void
     let onDeleteSnapshot: (String) -> Void
@@ -42,7 +43,8 @@ struct DetailContent: View {
                     onStart: onStart,
                     onStartWithISO: onStartWithISO,
                     onRequestPowerOff: onRequestPowerOff,
-                    onForceStop: onForceStop
+                    onForceStop: onForceStop,
+                    onShowDisplay: onShowDisplay
                 )
                 ConfigurationSection(item: item)
                 SnapshotSection(
@@ -102,6 +104,7 @@ private struct ActionButtons: View {
     let onStartWithISO: () -> Void
     let onRequestPowerOff: () -> Void
     let onForceStop: () -> Void
+    let onShowDisplay: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -110,6 +113,10 @@ private struct ActionButtons: View {
             Button("Start with ISO…", action: onStartWithISO)
                 .disabled(!item.canStart)
             Spacer()
+            if item.backend == .intersect {
+                Button("Show Display", action: onShowDisplay)
+                    .disabled(!isRunning)
+            }
             Button("Shut Down", action: onRequestPowerOff)
                 .disabled(!isRunning)
             Button("Force Stop", action: onForceStop)
@@ -267,6 +274,7 @@ private let previewSnapshots = [
         onStartWithISO: {},
         onRequestPowerOff: {},
         onForceStop: {},
+        onShowDisplay: {},
         onCreateSnapshot: {},
         onRestoreSnapshot: { _ in },
         onDeleteSnapshot: { _ in }
@@ -285,6 +293,7 @@ private let previewSnapshots = [
         onStartWithISO: {},
         onRequestPowerOff: {},
         onForceStop: {},
+        onShowDisplay: {},
         onCreateSnapshot: {},
         onRestoreSnapshot: { _ in },
         onDeleteSnapshot: { _ in }

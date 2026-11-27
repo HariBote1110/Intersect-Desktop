@@ -127,7 +127,11 @@ struct LibraryContainer: View {
         let environment = ProcessInfo.processInfo.environment
         let rootURL = defaultStoreRootURL(environment: environment)
         let store = VMStore(rootDirectory: rootURL)
-        let sessions = VMSessionFactory.live(environment: .live)
-        return LibraryModel(store: store, sessions: sessions)
+        let sessions = VMSessionFactory.live(environment: .live) { bundle in
+            AppSecantDisplay(name: bundle.definition.name)
+        }
+        let model = LibraryModel(store: store, sessions: sessions)
+        model.displayPresenter = { name in SecantDisplayRegistry.shared.show(name) }
+        return model
     }
 }

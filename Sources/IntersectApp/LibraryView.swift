@@ -106,7 +106,8 @@ struct LibraryView: View {
             onStart: { model.start(item.id) },
             onStartWithISO: { selectISO(for: item.id) },
             onRequestPowerOff: { model.requestPowerOff(item.id) },
-            onForceStop: { model.forceStop(item.id) }
+            onForceStop: { model.forceStop(item.id) },
+            onShowDisplay: { model.showDisplay(item.id) }
         )
     }
 
@@ -191,6 +192,7 @@ private struct DetailContainer: View {
     let onStartWithISO: () -> Void
     let onRequestPowerOff: () -> Void
     let onForceStop: () -> Void
+    let onShowDisplay: () -> Void
 
     init(
         model: LibraryModel,
@@ -202,7 +204,8 @@ private struct DetailContainer: View {
         onStart: @escaping () -> Void,
         onStartWithISO: @escaping () -> Void,
         onRequestPowerOff: @escaping () -> Void,
-        onForceStop: @escaping () -> Void
+        onForceStop: @escaping () -> Void,
+        onShowDisplay: @escaping () -> Void
     ) {
         self.model = model
         self.item = item
@@ -214,6 +217,7 @@ private struct DetailContainer: View {
         self.onStartWithISO = onStartWithISO
         self.onRequestPowerOff = onRequestPowerOff
         self.onForceStop = onForceStop
+        self.onShowDisplay = onShowDisplay
     }
 
     var body: some View {
@@ -225,6 +229,7 @@ private struct DetailContainer: View {
             onStartWithISO: onStartWithISO,
             onRequestPowerOff: onRequestPowerOff,
             onForceStop: onForceStop,
+            onShowDisplay: onShowDisplay,
             onCreateSnapshot: { snapshotCreateTarget = item },
             onRestoreSnapshot: { id in
                 restoreTarget = (snapshotID: id, name: snapshotName(for: id) ?? id)

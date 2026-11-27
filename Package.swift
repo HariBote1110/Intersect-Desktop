@@ -34,7 +34,10 @@ let package = Package(
         // Plans Secant launches from a VM bundle (I1), used by IntersectRuntime (I2).
         .target(name: "IntersectSecant", dependencies: ["IntersectCore", "SecantMachine"]),
         .target(name: "IntersectCLI", dependencies: ["IntersectCore", "IntersectQEMU", "IntersectRuntime", "IntersectSecant"]),
-        .executableTarget(name: "IntersectApp", dependencies: ["IntersectAppModel", "IntersectRuntime", "IntersectCore"]),
+        .executableTarget(
+            name: "IntersectApp",
+            dependencies: ["IntersectAppModel", "IntersectRuntime", "IntersectCore", "SecantDisplay", "SecantMachine"]
+        ),
         .executableTarget(name: "intersect", dependencies: ["IntersectCLI"]),
         // Secant Engine: our own VMM. Pure Swift parts are testable without Hypervisor.framework.
         .target(name: "SecantCore"),
