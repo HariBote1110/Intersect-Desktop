@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "IntersectDesktop",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v15)],
     products: [
         .library(name: "IntersectCore", targets: ["IntersectCore"]),
         .library(name: "IntersectVZ", targets: ["IntersectVZ"]),
@@ -11,8 +11,11 @@ let package = Package(
         .library(name: "IntersectAgent", targets: ["IntersectAgent"]),
         .library(name: "IntersectRuntime", targets: ["IntersectRuntime"]),
         .library(name: "IntersectAppModel", targets: ["IntersectAppModel"]),
+        .library(name: "SecantCore", targets: ["SecantCore"]),
+        .library(name: "SecantNAT", targets: ["SecantNAT"]),
         .executable(name: "intersect", targets: ["intersect"]),
-        .executable(name: "IntersectApp", targets: ["IntersectApp"])
+        .executable(name: "IntersectApp", targets: ["IntersectApp"]),
+        .executable(name: "secant", targets: ["secant"])
     ],
     targets: [
         .target(name: "IntersectCore"),
@@ -24,6 +27,15 @@ let package = Package(
         .target(name: "IntersectCLI", dependencies: ["IntersectCore", "IntersectQEMU", "IntersectRuntime"]),
         .executableTarget(name: "IntersectApp", dependencies: ["IntersectAppModel", "IntersectRuntime", "IntersectCore"]),
         .executableTarget(name: "intersect", dependencies: ["IntersectCLI"]),
+        // Secant Engine: our own VMM. Pure Swift parts are testable without Hypervisor.framework.
+        .target(name: "SecantCore"),
+        // User-mode NAT written in Swift, replacing libslirp (no external dependency).
+        .target(name: "SecantNAT"),
+        .executableTarget(
+            name: "secant",
+            dependencies: ["SecantCore", "SecantNAT"],
+            linkerSettings: [.linkedFramework("Hypervisor")]
+        ),
         .testTarget(name: "IntersectCoreTests", dependencies: ["IntersectCore"]),
         .testTarget(name: "IntersectAgentTests", dependencies: ["IntersectAgent"]),
         .testTarget(name: "IntersectVZTests", dependencies: ["IntersectVZ", "IntersectCore"]),
@@ -39,6 +51,8 @@ let package = Package(
         .testTarget(
             name: "IntersectCLITests",
             dependencies: ["IntersectCLI", "IntersectCore", "IntersectQEMU"]
-        )
+        ),
+        .testTarget(name: "SecantCoreTests", dependencies: ["SecantCore"]),
+        .testTarget(name: "SecantNATTests", dependencies: ["SecantNAT"])
     ]
 )
