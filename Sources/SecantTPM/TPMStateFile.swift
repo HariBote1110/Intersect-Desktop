@@ -50,7 +50,7 @@ public struct TPMStateFile: Sendable {
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
         try handle.write(contentsOf: data)
-        try handle.synchronize()
+        try flushToDisk(handle.fileDescriptor)
     }
 
     /// Flushes the directory entry, so that a rename made in it survives a crash.
@@ -60,8 +60,16 @@ public struct TPMStateFile: Sendable {
             throw posixError()
         }
         defer { close(descriptor) }
-        guard fsync(descriptor) == 0 else {
-            throw posixError()
+        try flushToDisk(descriptor)
+    }
+
+    /// Flushes `descriptor` through to the drive. F_FULLFSYNC is stronger than fsync on macOS;
+    /// where a file system refuses it, fsync is the fallback.
+    private static func flushToDisk(_ descriptor: Int32) throws {
+        if fcntl(descriptor, F_FULLFSYNC) == -1 {
+            guard fsync(descriptor) == 0 else {
+                throw posixError()
+            }
         }
     }
 
