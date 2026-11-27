@@ -1,5 +1,6 @@
 # progress 索引
 
+- [secant-integration.md](secant-integration.md) — Secant Engine の本体への統合（ライブラリ化して 1 台目はアプリ内、2 台目から補助プロセス。段階 S0〜S9・I1〜I4）
 - [gui-app.md](gui-app.md) — GUI アプリ G1（VM の一覧・作成・削除・起動・停止・スナップショット、qemu だけ起動可）。SwiftPM の 3 target（IntersectRuntime / IntersectAppModel / IntersectApp）と固定のインターフェース、Swift 6 の並行性の規則、--render-previews での見た目の確認、並列の分け方
 - [vdagent-clipboard.md](vdagent-clipboard.md) — VD_AGENT のホスト側（IntersectAgent。チャンクの組み立てとクリップボードの状態機械）
 - [research-windows-clipboard.md](research-windows-clipboard.md) — 調査: Windows のクリップボード（Phase A は qemu-vdagent + Cocoa、その先は VD_AGENT のホスト側を自前で）

@@ -97,6 +97,7 @@ QEMU の代わりに Hypervisor.framework 上の自作 VMM で Windows 11 ARM �
 
 ## 9. 改訂履歴
 
+- 2026-11-28: Secant Engine（自作 VMM）を本体に統合する方針を決めた。ライブラリにして 1 台目はアプリのプロセス内、2 台目からは補助プロセスで動かす（Hypervisor.framework は 1 プロセス 1 VM）。既定のバックエンドは切り替え基準を満たすまで QEMU のまま（`progress/secant-integration.md`）。
 - 2026-11-17: 自作 VMM を Windows のメインバックエンドの目標にした。QEMU は選べる形で残し、切り替え基準を §3 に定めた（ユーザー決定）。
 - 2026-11-17: 実験トラック V（自作 VMM）を追加（§7）。
 - 2026-11-17: Windows 11 ARM ゲストを VZ から QEMU（HVF）バックエンドへ移した（§3, §4）。VZ の公開 API では起動できないことを調査で確認したため。
@@ -104,5 +105,4 @@ QEMU の代わりに Hypervisor.framework 上の自作 VMM で Windows 11 ARM �
 ## 10. 未決定事項
 
 - リリース形態（署名・公証の要否、配布方法）
-- VM 定義のバックエンド指定（`backend: qemu | intersect` 等）の形と既定値。スキーマ v2 で入れる
 - Windows ゲストの共有フォルダ方式（QEMU 上で virtio-fs が使えるか、代替に何を使うか）
