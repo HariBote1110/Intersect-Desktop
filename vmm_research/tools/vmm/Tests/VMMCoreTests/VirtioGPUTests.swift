@@ -314,6 +314,17 @@ struct VirtioGPUTests {
 
     // MARK: - Capture for the display window
 
+    @Test("hasScanout is true only while scanout 0 shows a resource")
+    func hasScanoutFollowsSetScanout() {
+        let harness = GPUHarness()
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        #expect(harness.gpu.hasScanout == false)
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
+        #expect(harness.gpu.hasScanout == true)
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 0))
+        #expect(harness.gpu.hasScanout == false)
+    }
+
     @Test("captureScanout copies the scanout as BGRX and reports only the rows a transfer changed")
     func captureScanoutReportsChangedRows() {
         let harness = GPUHarness()
