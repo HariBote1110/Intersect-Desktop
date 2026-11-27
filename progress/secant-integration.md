@@ -300,3 +300,37 @@
 
 - `scripts/make-app.sh` で作った `build/Intersect.app`（Resources に SECANT_EFI.fd、署名に hypervisor と virtualization）で、VM 置き場の `win-user`（backend intersect、viogpudo 入り 1920x1080）を Start した。ファームウェアは Resources から見つかった。
 - Windows のカーネルまで進み、4 つの vCPU がすべて動いた。表示の窓が開き、ユーザーが画面・キーボード・マウス・窓を閉じてから「Show Display」で開き直す動きを確かめた（問題なし）。
+
+## 電源ボタン（Generic Event Device）
+
+### 仕組み
+
+- QEMU virt の Generic Event Device（`hw/acpi/generic_event_device.c`）と同じ形にした。ゲストの ACPI に `GED_`（_HID "ACPI0013"、_UID "GED"）と `PWRB`（_HID "PNP0C0C"、_UID 0）を置く。
+- `GED_` の `_EVT` は ESEL を読んで、ビット 1（値 2）が立っていれば `Notify(PWRB, 0x80)` を出す。Windows はこれを電源ボタンの押下として受け取り、自分でシャットダウンを始める。
+- ホストは `SecantMachine.requestPowerButton()` で ESEL のビット 1 を立て、SPI を true にしてから false にする（エッジ）。
+- ACPI モードだけに付く。`--no-acpi` とカーネル直起動（DT）には付かない。
+
+### 番号と配置
+
+- SPI 7（INTID 39）。既存の割り当ては UART が SPI 1、PL031 が SPI 2、INTx が SPI 3〜6（INTID 35〜38）、MSI が INTID 80〜143。SPI 7 は最も若い空き番号。起動時に HVF の SPI 範囲に入るかを確かめる。
+- MMIO は 0x0908_0000、4 KiB。UART（0x0900_0000）、PL031（0x0901_0000）、fw_cfg（0x0902_0000）と重ならない。QEMU と同じ番地。
+- 割り込みの記述子はエッジ（フラグ 0x03）。既存の COM0 などのレベル割り込み（0x01）は変えていない。
+
+### ESEL の意味
+
+- 4 バイト読みは保留中のイベントビットを返し、同時に 0 に戻す（read-to-clear）。
+- 書き込みは無視する。他のオフセットや他の幅は 0 を返し、ビットには触れない。
+- `requestPowerDown` は、前の押下が未読のままなら割り込みを送り直さず false を返す。
+
+### 入口
+
+- `SecantMachine.requestPowerButton()`。走行中でなければ throw し、ACPI がなければ throw する。
+- アプリの「Shut Down」（`SecantVMSession.requestPowerOff`）。電源ボタンを押して `.stopping` にする。
+- `intersect start` の 1 回目の Ctrl-C。QEMU と同じ「requesting shutdown; press Ctrl-C again to force」を出す。
+- `secant` の制御 FIFO の `power` 行。`[ctl] power button` を出す。
+
+### 未確認（親が実機で確かめる）
+
+- Windows がこの GED と PWRB を受け入れて、電源ボタンでシャットダウンするかは、仕様書に記述がないため実機でしか分からない。
+- Windows は PSCI SYSTEM_OFF で電源を切るので、_S5 やスリープのレジスタは足していない。
+- ウォームリセットで保留中の ESEL ビットは消していない。
