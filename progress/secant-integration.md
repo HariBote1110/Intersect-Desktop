@@ -295,3 +295,8 @@
 - Red（`1c835c0`、`eaedf23`）: 表示の順序（attach は build の後・start の前、detach は停止後・ゲスト終了後、ビルド失敗では attach しない、開始失敗では detach、表示なし）、アプリの開始・二重起動の拒否・showDisplay・ファクトリー。
 - Green（`4f019b4`、`4b3ecf0`、`f8a4ce7`、`770f336`）: 全件 1918 件が通る（I2 までの 1908 件に 10 件追加）。
 - `SecantMachineDisplay` と窓は単体テストしない（Hypervisor の機械と AppKit が要るため）。
+
+### I3 の実機確認（2026-11-28）
+
+- `scripts/make-app.sh` で作った `build/Intersect.app`（Resources に SECANT_EFI.fd、署名に hypervisor と virtualization）で、VM 置き場の `win-user`（backend intersect、viogpudo 入り 1920x1080）を Start した。ファームウェアは Resources から見つかった。
+- Windows のカーネルまで進み、4 つの vCPU がすべて動いた。表示の窓が開き、ユーザーが画面・キーボード・マウス・窓を閉じてから「Show Display」で開き直す動きを確かめた（問題なし）。
