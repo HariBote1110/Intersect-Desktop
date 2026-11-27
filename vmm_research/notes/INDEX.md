@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [t1-tpm-reference-build.md](t1-tpm-reference-build.md) — T1 結果: ms-tpm-20-ref v1.83r1 を macOS arm64 の静的ライブラリ（libsecanttpm.a 3.3 MB）にし、OpenSSL 3.5.7 で、ホストの harness から製造・電源投入・Startup・GetRandom・GetCapability（PCRS の SHA-1/256/384）が TPM_RC_SUCCESS。参照のソースは変えず、OpenSSL 3.1 以降の検査 1 件だけを overlay で緩めた。NV は NVChip（16384 B）に残る。乱数（rand()）と NV の書き方は T2 で差し替え
 - [v4g-secant-vs-qemu.md](v4g-secant-vs-qemu.md) — V4g 結果: 同じ Mac・同じ Windows で Secant と QEMU を比べた。基準 2〜4 はまだ満たさない。大きな差は 2 つ: SecantNAT がホストからの 1 GiB の取得で止まる（0.2 %）、NVMe の書きが並ばない（連続 8 %）。4K のランダムな読みとインターネットの取得は Secant が速い。起動は 129 %。QEMU は HVF で TPM を付けると起動しない
 - [v4f-share-clip-nodeps.md](v4f-share-clip-nodeps.md) — V4f 結果: 共有フォルダー（virtio-fs、Z:）とクリップボード（virtio-console と PowerShell エージェント）が Windows で動いた。edk2 を自前でビルドして同梱し、`--display-size` と Windows の設定で 1920×1080。libslirp を Swift の自作 NAT に替え、25 MB の取得は libslirp より速い。Qwen 3.8 Flash Next と GPT-6 Luna の評価
 - [v4f-virtio-gpu.md](v4f-virtio-gpu.md) — V4f 結果: virtio-gpu・MSI-X・4 GiB 超の queue アドレスを実装。viogpudo は入るが、OS の present が約 60 秒に 1 回になり画面が固まる。VMM 側の仮説 7 件を棄却、ドライバー側の既知の問題の可能性。当面は ramfb
