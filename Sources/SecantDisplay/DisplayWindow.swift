@@ -69,6 +69,15 @@ private final class ViewBox: @unchecked Sendable {
 /// devices take their own locks.
 @MainActor
 final class DisplayView: NSView {
+    /// When set, the window title is this name followed by the frame size, not the default.
+    var titlePrefix: String?
+
+    /// The window title for a frame of this size.
+    func frameWindowTitle(width: Int, height: Int) -> String {
+        guard let titlePrefix else { return DisplayWindowController.windowTitle(width: width, height: height) }
+        return "\(titlePrefix) — \(width)×\(height)"
+    }
+
     /// Copies the current guest frame into a `BGRXFrame` and returns the changed rows,
     /// or nil when nothing changed or there is no frame, in which case the last image
     /// stays on screen. Called on the capture queue, and once on the main thread
@@ -177,7 +186,7 @@ final class DisplayView: NSView {
         CATransaction.commit()
         if sizeChanged {
             layoutImageLayer()
-            window?.title = DisplayWindowController.windowTitle(width: packet.width, height: packet.height)
+            window?.title = frameWindowTitle(width: packet.width, height: packet.height)
             window?.invalidateCursorRects(for: self)
         }
     }
@@ -447,8 +456,11 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
     /// scaled down when it is more than 90% of the screen, and 1024 by 768 is
     /// used until the first frame arrives.
     @discardableResult
+    /// `title` names the window instead of "Secant Engine", and `installsMenu: false` leaves
+    /// the application's menu bar alone (the app has its own).
     public static func open(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
                             keyboard: USBKeyboard?, tablet: USBTablet?,
+                            title: String? = nil, installsMenu: Bool = true,
                             onStop: @escaping () -> Void) -> DisplayWindowController {
         let probe = BGRXFrame()
         _ = captureSource(probe)
@@ -472,17 +484,19 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
         window.contentMinSize = NSSize(width: 320, height: 240)
         UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
         window.acceptsMouseMovedEvents = true
-        window.title = windowTitle(width: width, height: height)
-
         let view = DisplayView(frame: NSRect(origin: .zero, size: contentSize),
                                keyboard: keyboard, tablet: tablet)
         view.captureSource = captureSource
+        view.titlePrefix = title
+        window.title = view.frameWindowTitle(width: width, height: height)
 
         let controller = DisplayWindowController(window: window, view: view, onStop: onStop)
         current = controller
         window.delegate = controller
         window.contentView = view
-        installMenu(target: controller)
+        if installsMenu {
+            installMenu(target: controller)
+        }
         window.makeFirstResponder(view)
         window.makeKeyAndOrderFront(nil)
         // Set the size again once the window is on screen, then centre it, so
@@ -526,6 +540,12 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
 
     @objc private func quitRequested(_ sender: Any?) {
         window.performClose(nil)
+    }
+
+    /// Brings the window to the front and makes it key.
+    public func bringToFront() {
+        NSApplication.shared.activate()
+        window.makeKeyAndOrderFront(nil)
     }
 
     /// Closes the window from the VMM's side. Input is released and the frame pump
