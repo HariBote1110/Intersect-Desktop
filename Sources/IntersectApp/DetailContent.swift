@@ -17,6 +17,10 @@ struct DetailContent: View {
     let onCreateSnapshot: () -> Void
     let onRestoreSnapshot: (String) -> Void
     let onDeleteSnapshot: (String) -> Void
+    /// Saves a stopped VM's configuration; returns false when the change is refused.
+    let onUpdateConfiguration: (Int, Int, Int, (width: Int, height: Int)?) -> Bool
+
+    @State private var isEditingConfiguration = false
 
     private var isStopped: Bool {
         switch item.state {
@@ -46,7 +50,11 @@ struct DetailContent: View {
                     onForceStop: onForceStop,
                     onShowDisplay: onShowDisplay
                 )
-                ConfigurationSection(item: item)
+                ConfigurationSection(
+                    item: item,
+                    canEdit: isStopped,
+                    onEdit: { isEditingConfiguration = true }
+                )
                 SnapshotSection(
                     snapshots: snapshots,
                     isStopped: isStopped,
@@ -60,6 +68,14 @@ struct DetailContent: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .navigationTitle(item.name)
+        .sheet(isPresented: $isEditingConfiguration) {
+            EditConfigurationSheet(
+                item: item,
+                limits: VMDraftLimits.host(),
+                onSave: onUpdateConfiguration,
+                onDismiss: { isEditingConfiguration = false }
+            )
+        }
     }
 }
 
@@ -128,14 +144,25 @@ private struct ActionButtons: View {
 
 private struct ConfigurationSection: View {
     let item: VMItem
+    let canEdit: Bool
+    let onEdit: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Configuration")
-                .font(.headline)
+            HStack {
+                Text("Configuration")
+                    .font(.headline)
+                Spacer()
+                Button("Edit…", action: onEdit)
+                    .disabled(!canEdit)
+            }
             LabeledContent("CPU", value: "\(item.cpuCount) cores")
             LabeledContent("Memory", value: "\(item.memoryMiB) MiB")
             LabeledContent("Disk", value: "\(item.diskSizeGiB) GiB")
+            if item.backend == .intersect {
+                let display = item.display ?? DisplayDefinition.defaultFrame
+                LabeledContent("Display", value: "\(display.width) × \(display.height)")
+            }
             LabeledContent("Network", value: "NAT")
             LabeledContent("Backend", value: item.backend.displayName)
         }
@@ -277,7 +304,8 @@ private let previewSnapshots = [
         onShowDisplay: {},
         onCreateSnapshot: {},
         onRestoreSnapshot: { _ in },
-        onDeleteSnapshot: { _ in }
+        onDeleteSnapshot: { _ in },
+        onUpdateConfiguration: { _, _, _, _ in true }
     )
     .frame(width: 500, height: 500)
 }
@@ -296,7 +324,8 @@ private let previewSnapshots = [
         onShowDisplay: {},
         onCreateSnapshot: {},
         onRestoreSnapshot: { _ in },
-        onDeleteSnapshot: { _ in }
+        onDeleteSnapshot: { _ in },
+        onUpdateConfiguration: { _, _, _, _ in true }
     )
     .frame(width: 500, height: 500)
 }

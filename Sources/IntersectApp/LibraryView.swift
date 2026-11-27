@@ -236,6 +236,15 @@ private struct DetailContainer: View {
             },
             onDeleteSnapshot: { id in
                 snapshotDeleteTarget = (snapshotID: id, name: snapshotName(for: id) ?? id)
+            },
+            onUpdateConfiguration: { cpuCount, memoryMiB, diskGiB, display in
+                model.updateConfiguration(
+                    item.id,
+                    cpuCount: cpuCount,
+                    memoryMiB: memoryMiB,
+                    diskGiB: diskGiB,
+                    display: display
+                )
             }
         )
         .alert("Create Snapshot", isPresented: createSnapshotPresentation) {
