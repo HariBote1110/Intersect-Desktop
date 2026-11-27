@@ -61,13 +61,13 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     let address = physicalAddress
 
     defer {
-        // A defer cannot throw. A failed register access here ends the process,
-        // as it always did. TEMPORARY, until S7.
+        // A defer cannot throw. A failed register access stops the run: the failure is
+        // recorded and the exit is requested, so this vCPU does not re-enter the guest.
         do {
             let pc = try readRegister(vcpu, HV_REG_PC)
             try writeRegister(vcpu, HV_REG_PC, pc &+ 4)
         } catch {
-            exitOnThreadError(error)
+            failRun(error)
         }
     }
 

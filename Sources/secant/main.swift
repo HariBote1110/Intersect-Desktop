@@ -66,31 +66,6 @@ private func makeTerminalRaw() {
 
 // MARK: - Shared control block
 
-// MARK: - Thread helper
-
-private final class ThreadBox: @unchecked Sendable {
-    let body: @Sendable () -> Void
-
-    init(_ body: @escaping @Sendable () -> Void) {
-        self.body = body
-    }
-}
-
-private func startThread(_ body: @escaping @Sendable () -> Void) throws -> pthread_t {
-    let box = Unmanaged.passRetained(ThreadBox(body))
-    var thread: pthread_t?
-    let result = pthread_create(&thread, nil, { rawPointer in
-        let box = Unmanaged<ThreadBox>.fromOpaque(rawPointer).takeRetainedValue()
-        box.body()
-        return nil
-    }, box.toOpaque())
-    guard result == 0, let thread else {
-        if result != 0 { box.release() }
-        throw SecantMachineError.failed("pthread_create failed with errno \(result)")
-    }
-    return thread
-}
-
 // MARK: - Command line
 
 private struct Options {
@@ -199,18 +174,12 @@ private func printUsage() {
 
 /// Prints `ERROR: <description>` on stderr, restores the terminal and exits with
 /// status 1. Only the CLI entry point, the refused-configuration path and the
-/// thread-level catches (through `exitOnThreadError`) call it.
+/// thread-level catches in the window path call it.
 private func exitWithError(_ error: Error) -> Never {
     let description = (error as? CustomStringConvertible)?.description ?? "\(error)"
     FileHandle.standardError.write(Data(("ERROR: " + description + "\n").utf8))
     restoreTerminal()
     exit(1)
-}
-
-/// TEMPORARY, until S7: a background thread cannot hand an error back to main(),
-/// so it ends the process exactly as the CLI always has. S7 removes this.
-private func exitOnThreadError(_ error: Error) -> Never {
-    exitWithError(error)
 }
 
 /// Reports a refused configuration the way the CLI always has, then exits.
@@ -385,12 +354,15 @@ private func main(options: Options) throws {
 }
 
 extension SecantMachine {
+    /// Runs the machine as the CLI does: set-up, start, the CLI's own threads (the
+    /// terminal, the control FIFO and the window), then waiting for the machine to stop.
+    /// The exit status is decided here, not in the library.
     fileprivate func boot(options: Options) throws {
     // Diagnostics and the guest console share stdout; keep the ordering and do
     // not lose lines when stdout is a file or a pipe.
     setvbuf(stdout, nil, _IONBF, 0)
     stopRequestedByHost = { signalReceived != 0 }
-    restoreHostTerminal = { restoreTerminal() }
+    onStopBegun = { restoreTerminal() }
 
     do {
         try options.machine.validate()
@@ -410,42 +382,26 @@ extension SecantMachine {
         _ = ClipboardBridge(console: console)
     }
     let devices: Devices = self.devices
-    let bootImages: BootImages = self.bootImages
 
-    // -- 8. Threads -------------------------------------------------------
+    // -- 8. Start. The machine runs on its own threads; this function keeps the
+    // terminal, the signals, the control FIFO, stdin and the window.
     makeTerminalRaw()
     installSignalHandlers()
+    takeScreenshotRequest = { pendingScreenshot.consume() }
+    takeStateDumpRequest = { pendingStateDump.consume() }
 
-    let entryPC = configuration.firmwarePath != nil ? 0 : kernelEntryAddress
-    let dtbEntryAddress = dtbAddress
+    // `--window`: the display window opens on the main thread, where AppKit runs.
+    // Its frames come through a gate that closes before guest RAM is unmapped at the
+    // end of the run (the library's teardown calls `onVCPUsStopped`).
+    let displayFrames: DisplayFrameGate? = options.window
+        ? DisplayFrameGate(ramFB: devices.ramFB, gpu: virtioGPUBackend,
+                           bootFramebuffer: devices.bootFramebuffer,
+                           isPaused: { self.control.isResetRequested })
+        : nil
+    onVCPUsStopped = { displayFrames?.close() }
 
-    // One thread per vCPU: hv_vcpu_create and hv_vcpu_run must run on the
-    // thread that owns the vCPU, so the whole life of a vCPU stays here.
-    var vcpuThreads: [pthread_t] = []
-    vcpuThreads.reserveCapacity(configuration.cpuCount)
-    for index in 0 ..< configuration.cpuCount {
-        let thread = try startThread {
-            let code: Int32
-            do {
-                code = try self.runVirtualCPU(index: index, entryPC: entryPC,
-                                         dtbAddress: dtbEntryAddress, devices: devices)
-            } catch {
-                self.exitOnThreadError(error)
-            }
-            self.control.recordExit(index: index, code: code)
-            // A vCPU that stopped on its own (SYSTEM_OFF, a fatal fault) takes the
-            // whole machine down; the others leave hv_vcpu_run through the kick.
-            //
-            // A failure is also recorded against the reset barrier: a reset that
-            // another vCPU asks for before the exit request is seen must not wait
-            // for a thread that is gone.
-            if code != 0 {
-                self.control.noteVCpuFailure(index)
-            }
-            self.control.requestExit()
-        }
-        vcpuThreads.append(thread)
-    }
+    try start()
+
     let stdinThreadID = try startThread {
         self.readStandardInput(pl011: devices.pl011, keyboard: devices.usbKeyboard)
     }
@@ -465,207 +421,32 @@ extension SecantMachine {
         }
     }
 
-    // `--window`: the display window opens on the main thread, where AppKit
-    // runs. Its frames come through a gate that closes before guest RAM is
-    // unmapped at the end of the run.
-    let displayFrames: DisplayFrameGate? = options.window
-        ? DisplayFrameGate(ramFB: devices.ramFB, gpu: virtioGPUBackend,
-                           bootFramebuffer: devices.bootFramebuffer,
-                           isPaused: { self.control.isResetRequested })
-        : nil
     if let displayFrames {
         DispatchQueue.main.sync {
             MainActor.assumeIsolated {
                 DisplayWindowController.open(
                     captureSource: { displayFrames.capture(into: $0) },
                     keyboard: devices.usbKeyboard, tablet: devices.usbTablet,
-                    onStop: { self.control.requestExit() })
+                    onStop: { self.stop() })
             }
         }
         print("[ui] --window: display window open, input \(devices.usbKeyboard == nil ? "off" : "on")")
     }
 
-    // -- 9. Orchestrate ----------------------------------------------------
-    //
-    // Two waiting states. Normally the loop only watches for the exit request
-    // (and SIGUSR1). A PSCI SYSTEM_RESET, however, sets the reset request and
-    // every vCPU leaves hv_vcpu_run; the loop then waits for the last arrival,
-    // puts the machine back on this thread and releases the barrier.
-    //
-    // The reset still runs under `dataAbortLock`, even though no vCPU is in a
-    // data abort at that point: it keeps the reset single-caller against the
-    // data-abort path, as the device models require.
-    //
-    // Two input paths run on their own threads and are *not* serialised by that
-    // lock, so each is safe through its own device locks instead:
-    //
-    // - The stdin thread calls `pl011.receive`, which takes only the PL011's
-    //   own lock, so a keystroke can land in the middle of the reset. What makes
-    //   that harmless is the order, not the lock. The GIC is reset first and
-    //   every step after it only settles state inside one device model, so the
-    //   line a late `receive` asserts is tracked by the PL011 itself and reaches
-    //   a GIC that is already fresh; the byte is either kept as input for the
-    //   new boot or dropped by `PL011.reset()` when that step comes after it.
-    //
-    // - The same thread can also call `pressOnKeyboard`, which queues reports on
-    //   `USBKeyboard` and lets the controller poll them. `USBKeyboard` guards
-    //   its queue with its own lock, and the poll (`XHCIController.pollDevice`)
-    //   runs under the controller's lock, so a report is either queued before
-    //   the xHCI reset and dropped by `USBKeyboard.reset()`/`XHCIController.reset()`,
-    //   or queued after it as input for the new boot. The device announces the
-    //   data from its own thread, but the VMM installs an executor that takes
-    //   `dataAbortLock` before polling, and an announcement overtaken by a reset
-    //   is dropped by the device's generation counter.
-    //
-    // Neither case can leave a device or RAM in a half-reset state.
-    let started = monotonicNanos()
-    var resetGuard = WarmResetLoopGuard()
-    var resetCount = 0
-    orchestrate: while !control.shouldExit && !externalStopRequested() {
-        if control.isResetRequested {
-            // Drop a screenshot that was asked for during the reset: the frame
-            // buffer is about to be released, so a frame written now would be
-            // the previous boot's, or nothing at all.
-            _ = pendingScreenshot.consume()
+    // -- 9. Wait. The machine's teardown ends the run; it joins its own threads and
+    // releases the VM before this returns.
+    let code = waitUntilStopped()
 
-            // No vCPU runs from here until finishReset(), so nothing can touch
-            // the devices or the GIC while they are being put back. The wait is
-            // polled rather than a condition wait: a vCPU that stops for the
-            // signal never arrives, and the run has to be able to end.
-            //
-            // A vCPU that stopped for good can never arrive either. Waiting for
-            // it would spin here for ever, so that case ends the run as a
-            // failure — the same rule as any other vCPU failure: one vCPU
-            // stopping takes the whole machine down.
-            barrier: while true {
-                switch control.resetBarrierOutcome {
-                case .failed:
-                    print("[v4e] warm reset abandoned: a vCPU stopped for good before the"
-                          + " barrier, so the machine cannot be put back")
-                    control.setExitCode(1)
-                    break orchestrate
-                case .satisfied:
-                    break barrier
-                case .waiting:
-                    if control.shouldExit || externalStopRequested() {
-                        break orchestrate
-                    }
-                }
-                usleep(1000)
-            }
-
-            // The guard is consulted before anything is put back, so a firmware
-            // that resets in a loop ends the run instead of restarting for ever.
-            let mayReboot = resetGuard.allowReset(at: monotonicNanos())
-            guard mayReboot else {
-                print("[v4e] warm reset refused: \(resetGuard.resetsInWindow) resets"
-                      + " within \(resetGuard.window / 1_000_000_000) s, treating this as a"
-                      + " reset loop and stopping the VMM")
-                control.setExitCode(1)
-                break orchestrate
-            }
-
-            resetCount += 1
-            print("[v4e] warm reset #\(resetCount)")
-
-            try dataAbortLock.withLock {
-                try performWarmReset(devices: devices, images: bootImages)
-            }
-            control.resetPhases()
-            control.finishReset()
-            continue orchestrate
-        }
-
-        usleep(10_000)
-        // SIGUSR1 only sets a flag; the frame is written here, off the signal
-        // handler, so that ImageIO never runs inside it.
-        if pendingScreenshot.consume() {
-            if let line = screenshot.writeFrame(reason: "SIGUSR1") {
-                print(line)
-            }
-        }
-        if pendingStateDump.consume() {
-            performStateDump(memory: devices.memory)
-        }
-    }
-    let elapsed = monotonicNanos() - started
-
-    control.requestExit()
-    control.kickAllVCpus()
-    restoreTerminal()
-
-    for thread in vcpuThreads {
-        pthread_join(thread, nil)
-    }
+    // The stdin and FIFO threads leave on their own once the machine has stopped.
     pthread_join(stdinThreadID, nil)
     if let controlThreadID {
         pthread_join(controlThreadID, nil)
     }
-    // The display window stops reading guest RAM here, before it is unmapped.
-    displayFrames?.close()
-
-    // The last frame is written once the vCPUs have stopped, while guest RAM
-    // is still mapped: the frame buffer lives in guest RAM, so this has to
-    // happen before the teardown below pulls it out from under ImageIO.
-    if screenshot.writeFrame(reason: "exit") != nil {
-        // The line is printed below, with the rest of the summary.
-    }
-
-    if nvmeDescriptor >= 0 {
-        close(nvmeDescriptor)
-    }
-    if usbCDROMDescriptor >= 0 {
-        close(usbCDROMDescriptor)
-    }
-    usbNetwork?.stop()
-
-    hv_vm_destroy()
-    munmap(ramPointer, Int(ramSize))
-    if let mapping = firmwareMapping {
-        // munmap needs the same length; it was rounded up to a page when mapped.
-        munmap(mapping, Int(firmwareMappedSize))
-    }
-    if diskDescriptor >= 0 {
-        close(diskDescriptor)
-    }
-    if let store = variableStore {
-        _ = fsync(store.descriptor)
-        close(store.descriptor)
-    }
-
-    if let summary = screenshot.summary() {
-        print("[v2] screenshot: \(summary)")
-    }
-    if let gpuBackend = virtioGPUBackend {
-        print("[v2] \(gpuBackend.summary())")
-    }
-    if let console = clipboardConsole {
-        print("[v4f] \(console.summary())")
-    }
-    if let fsBackend = virtioFSBackend {
-        print("[v4f] \(fsBackend.summary())")
-    }
-    if let mapping = varsFlashMapping {
-        print("[v2] vars flash mapping: \(mapping.summary())")
-    }
-
-    let exitCode = control.currentExitCode()
-    print("")
-    print("[v2] stopped after \(String(format: "%.2f", Double(elapsed) / 1e9)) s: \(control.summary())")
-    for line in control.perVCpuSummary() {
-        print("[v2] \(line)")
-    }
-    if let store = variableStore {
-        print("[v2] variable store: \(store.summary())")
-    }
-    if let pmu = control.performanceMonitorSummary() {
-        print("[v2] \(pmu)")
-    }
-    printMMIOStatistics()
+    restoreTerminal()
     if signalReceived != 0 {
         exit(128 + signalReceived)
     }
-    exit(exitCode)
+    exit(code)
 }
 }
 
@@ -975,7 +756,7 @@ if parsedOptions.window {
         do {
             _ = try startThread { runCommandLine(parsedOptions) }
         } catch {
-            exitOnThreadError(error)
+            exitWithError(error)
         }
     }
 } else {

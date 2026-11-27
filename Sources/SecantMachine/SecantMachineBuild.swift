@@ -15,23 +15,37 @@ extension SecantMachine {
     /// Sets the machine up: checks the layout, loads the boot images, creates the VM,
     /// the GIC and guest RAM, writes the boot images, maps the flash and creates every
     /// device. Nothing runs until the caller starts the vCPUs.
+    /// A failure part-way releases what was made (the VM included), so that the process
+    /// can build another machine. Call once per machine, and not while `stop()` runs.
     package func build(diagnostics: SecantDiagnostics) throws {
-        try configuration.validate()
-        try prepareMachine(diagnostics: diagnostics)
-        try loadBootImages()
-        try openDisk()
-        try checkGICGeometry()
-        try checkMSIFrame()
-        try layOutMemory()
-        try createVirtualMachine()
-        try writeBootImages()
-        try mapFlash()
-        try attachPlatformDevices()
-        try attachFwCfg(diagnostics: diagnostics)
-        try attachNVMe()
-        try attachUSBDevices()
-        try attachVirtioDevices()
-        assembleDevices()
+        try lifecycleMutex.withLock {
+            guard lifecycle == .idle else {
+                throw SecantMachineError.failed("build() runs once per machine")
+            }
+        }
+        do {
+            try configuration.validate()
+            try prepareMachine(diagnostics: diagnostics)
+            try loadBootImages()
+            try openDisk()
+            try checkGICGeometry()
+            try checkMSIFrame()
+            try layOutMemory()
+            try createVirtualMachine()
+            try writeBootImages()
+            try mapFlash()
+            try attachPlatformDevices()
+            try attachFwCfg(diagnostics: diagnostics)
+            try attachNVMe()
+            try attachUSBDevices()
+            try attachVirtioDevices()
+            assembleDevices()
+        } catch {
+            releaseResources()
+            variableStore = nil
+            throw error
+        }
+        lifecycleMutex.withLock { lifecycle = .built }
     }
 
     /// The guest RAM address as a host pointer.
@@ -357,6 +371,7 @@ extension SecantMachine {
     private func createVirtualMachine() throws {
         let acpiEnabled = fwCfgBootMode
         try check("hv_vm_create", hv_vm_create(nil))
+        virtualMachineCreated = true
 
         let gicConfig = hv_gic_config_create()
         try check("hv_gic_config_set_distributor_base",

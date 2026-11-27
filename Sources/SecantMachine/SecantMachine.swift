@@ -71,18 +71,48 @@ public final class SecantMachine: @unchecked Sendable {
     /// and, with more than one vCPU, two threads can fault on the same device.
     package let dataAbortLock = Mutex()
 
+    // MARK: Host hooks (S7)
+    //
+    // The host sets these before `start()`. The run calls them from its own threads,
+    // so each must be cheap and thread-safe. The defaults do nothing.
+
     /// Reports whether the host has asked the run to stop (SIGINT, SIGTERM and the like).
-    /// The CLI sets `stopRequestedByHost` before the machine starts; it is read through
-    /// `externalStopRequested()` so that the library does not depend on the signal state.
-    package var stopRequestedByHost: @Sendable () -> Bool = { false }
+    /// The CLI reads its signal flag through this, so the library does not depend on it.
+    public var stopRequestedByHost: @Sendable () -> Bool = { false }
+
+    /// Asked once per orchestrator poll. Returns true (and clears the request) when the
+    /// host wants a screenshot written to the frame path.
+    public var takeScreenshotRequest: @Sendable () -> Bool = { false }
+
+    /// Asked once per orchestrator poll. Returns true (and clears the request) when the
+    /// host wants a vCPU state dump.
+    public var takeStateDumpRequest: @Sendable () -> Bool = { false }
+
+    /// Called by the teardown as soon as the stop is under way, before the vCPU threads
+    /// are joined. The CLI restores the host terminal here.
+    public var onStopBegun: @Sendable () -> Void = {}
+
+    /// Called by the teardown after the vCPU threads have stopped and before guest RAM
+    /// is released. The CLI closes the display gate here, which reads guest RAM.
+    public var onVCPUsStopped: @Sendable () -> Void = {}
 
     package func externalStopRequested() -> Bool {
         stopRequestedByHost()
     }
 
-    /// Restores the host terminal before a thread error ends the process. The terminal
-    /// state belongs to the CLI, so it is read through this hook; the default does nothing.
-    package var restoreHostTerminal: @Sendable () -> Void = {}
+    // MARK: Lifecycle (S7)
+
+    /// Guards `lifecycle`, `runFailureStorage` and `finalExitCode`.
+    package let lifecycleMutex = Mutex()
+    /// Broadcast when the teardown has finished, for `waitUntilStopped()`.
+    package let lifecycleCondition = Condition()
+    package var lifecycle: MachineLifecycle = .idle
+    /// The first failure of the run, kept for the caller. Later failures are not kept.
+    package var runFailureStorage: Error?
+    /// The exit code `waitUntilStopped()` returns, set once the machine has stopped.
+    package var finalExitCode: Int32 = 0
+    /// True between a successful `hv_vm_create` and `hv_vm_destroy`.
+    package var virtualMachineCreated = false
 
     // MARK: Set-up results (S6)
     //

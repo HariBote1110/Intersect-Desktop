@@ -103,6 +103,19 @@ package final class Control: @unchecked Sendable {
         mutex.withLock { slots[index].id = id }
     }
 
+    /// The identifiers of the vCPUs that have been created and not yet released.
+    package var registeredVCpuIDs: [hv_vcpu_t] {
+        mutex.withLock { slots.compactMap(\.id) }
+    }
+
+    /// Forgets every vCPU identifier. The teardown calls it once the vCPU threads have
+    /// destroyed their vCPUs, so that a later kick cannot name a destroyed one.
+    package func clearVCpuIDs() {
+        mutex.withLock {
+            for index in slots.indices { slots[index].id = nil }
+        }
+    }
+
     /// Ask every running vCPU to leave hv_vcpu_run as soon as possible. vCPUs
     /// that are still OFF are woken so that their threads can return too.
     package func kickAllVCpus() {
