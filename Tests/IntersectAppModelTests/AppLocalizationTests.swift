@@ -180,6 +180,14 @@ private func sourceLiterals() -> [(file: String, literal: String)] {
     #expect(japanese("Move it to the Bin, or delete it permanently. Permanent deletion cannot be undone.") == "ゴミ箱に入れるか、完全に削除します。完全に削除すると元に戻せません。")
 }
 
+@Test func blankDiskAlertIsTranslated() {
+    let name = "W11"
+    #expect(japanese("\"\(name)\" has no operating system yet") == "「W11」にはまだ OS が入っていません")
+    #expect(japanese("Its disk is empty, so there is nothing to start. Choose the installation ISO to install an operating system.") == "ディスクが空なので、起動できるものがありません。インストール用の ISO を選んで OS を入れてください。")
+    #expect(japanese("Choose ISO…") == "ISO を選ぶ…")
+    #expect(japanese("Start Anyway") == "このまま起動")
+}
+
 @Test func countsWithUnitsAreTranslated() {
     let cores = 4
     #expect(japanese("\(cores) cores") == "4 コア")

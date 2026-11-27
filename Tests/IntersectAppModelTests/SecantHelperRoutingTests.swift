@@ -159,7 +159,7 @@ struct SecantHelperRoutingTests {
         )
         model.refresh()
 
-        model.start("first")
+        model.start("first", allowBlankDisk: true)
 
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
         #expect(record.helperSessions.isEmpty)
@@ -180,13 +180,13 @@ struct SecantHelperRoutingTests {
         )
         model.refresh()
 
-        model.start("first")
+        model.start("first", allowBlankDisk: true)
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
         #expect(await waitForCondition { record.inProcessSessions.first?.startCount == 1 })
         record.inProcessSessions.first?.advance(to: .running)
         #expect(await waitForCondition { model.items.first { $0.name == "first" }?.state == .running })
 
-        model.start("second")
+        model.start("second", allowBlankDisk: true)
 
         #expect(model.presentedError == nil)
         #expect(record.inProcessSessions.count == 1)
@@ -211,7 +211,7 @@ struct SecantHelperRoutingTests {
         model.refresh()
         let iso = root.appendingPathComponent("Windows.iso")
 
-        model.start("first")
+        model.start("first", allowBlankDisk: true)
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
         model.start("second", installMedia: [iso])
 
@@ -233,13 +233,13 @@ struct SecantHelperRoutingTests {
         )
         model.refresh()
 
-        model.start("first")
+        model.start("first", allowBlankDisk: true)
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
         #expect(await waitForCondition { record.inProcessSessions.first?.startCount == 1 })
         record.inProcessSessions.first?.advance(to: .stopped)
         #expect(await waitForCondition { model.items.first { $0.name == "first" }?.canStart == true })
 
-        model.start("second")
+        model.start("second", allowBlankDisk: true)
 
         #expect(record.inProcessSessions.count == 2)
         #expect(record.helperSessions.isEmpty)
@@ -262,9 +262,9 @@ struct SecantHelperRoutingTests {
         var presented: [String] = []
         model.displayPresenter = { presented.append($0) }
 
-        model.start("first")
+        model.start("first", allowBlankDisk: true)
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
-        model.start("second")
+        model.start("second", allowBlankDisk: true)
         #expect(await waitForCondition { record.helperSessions.first?.startCount == 1 })
 
         model.showDisplay("second")
@@ -289,9 +289,9 @@ struct SecantHelperRoutingTests {
         )
         model.refresh()
 
-        model.start("first")
+        model.start("first", allowBlankDisk: true)
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
-        model.start("second")
+        model.start("second", allowBlankDisk: true)
         #expect(await waitForCondition { record.helperSessions.first?.startCount == 1 })
 
         record.helperSessions.first?.advance(to: .running)
@@ -311,13 +311,13 @@ struct SecantHelperRoutingTests {
         let model = LibraryModel(store: store, sessions: makeInProcessFactory(record))
         model.refresh()
 
-        model.start("first")
+        model.start("first", allowBlankDisk: true)
         #expect(await waitForCondition { record.inProcessSessions.count == 1 })
         #expect(await waitForCondition { record.inProcessSessions.first?.startCount == 1 })
         record.inProcessSessions.first?.advance(to: .running)
         #expect(await waitForCondition { model.items.first { $0.name == "first" }?.state == .running })
 
-        model.start("second")
+        model.start("second", allowBlankDisk: true)
 
         #expect(model.presentedError == "The Secant helper process is not available.")
         #expect(record.inProcessSessions.count == 1)

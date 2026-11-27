@@ -322,7 +322,7 @@ struct LibraryCreateDeleteTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("busy")
+        model.start("busy", allowBlankDisk: true)
         #expect(await waitUntil { recorder.latest != nil })
         recorder.latest?.advance(to: .running)
         #expect(await waitUntil { model.items.first?.state == .running })
@@ -419,7 +419,7 @@ struct LibraryStartStopTests {
         model.refresh()
         #expect(model.items.first?.canStart == true)
 
-        model.start("win")
+        model.start("win", allowBlankDisk: true)
         #expect(model.presentedError == nil)
         #expect(await waitUntil { recorder.sessions.count == 1 })
     }
@@ -452,7 +452,7 @@ struct LibraryStartStopTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("win")
+        model.start("win", allowBlankDisk: true)
         #expect(await waitUntil { model.lastWarnings == ["firmware is missing"] })
         #expect(await waitUntil { model.hasRunningVMs })
         #expect(await waitUntil { recorder.latest != nil })
@@ -483,12 +483,12 @@ struct LibraryStartStopTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("twice")
+        model.start("twice", allowBlankDisk: true)
         #expect(await waitUntil { recorder.sessions.count == 1 })
         recorder.latest?.advance(to: .running)
         #expect(await waitUntil { model.items.first?.state == .running })
 
-        model.start("twice")
+        model.start("twice", allowBlankDisk: true)
         #expect(model.presentedError == "'twice' is already running.")
         #expect(await waitUntil { recorder.sessions.count == 1 })
     }
@@ -504,7 +504,7 @@ struct LibraryStartStopTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("broken")
+        model.start("broken", allowBlankDisk: true)
         #expect(await waitUntil { recorder.latest != nil })
         recorder.latest?.advance(to: .failed("qemu: could not start"))
 
@@ -525,7 +525,7 @@ struct LibraryStartStopTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("again")
+        model.start("again", allowBlankDisk: true)
         #expect(await waitUntil { recorder.latest != nil })
         recorder.latest?.advance(to: .running)
         #expect(await waitUntil { model.items.first?.state == .running })
@@ -535,7 +535,7 @@ struct LibraryStartStopTests {
         #expect(model.items.first?.canStart == true)
         #expect(model.hasRunningVMs == false)
 
-        model.start("again")
+        model.start("again", allowBlankDisk: true)
         #expect(await waitUntil { recorder.sessions.count == 2 })
         #expect(model.items.first?.state == .starting)
     }
@@ -570,7 +570,7 @@ struct LibraryStartStopTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("ctl")
+        model.start("ctl", allowBlankDisk: true)
         #expect(await waitUntil { recorder.latest != nil })
         let session = try #require(recorder.latest)
         session.advance(to: .running)
@@ -597,8 +597,8 @@ struct LibraryStartStopTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("one")
-        model.start("two")
+        model.start("one", allowBlankDisk: true)
+        model.start("two", allowBlankDisk: true)
         #expect(await waitUntil { recorder.sessions.count == 2 })
         for session in recorder.sessions { session.advance(to: .running) }
         #expect(await waitUntil { model.items.allSatisfy { $0.state == .running } })
@@ -619,7 +619,7 @@ struct LibraryStartStopTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("hold")
+        model.start("hold", allowBlankDisk: true)
         #expect(await waitUntil { recorder.latest != nil })
         recorder.latest?.advance(to: .running)
         #expect(await waitUntil { model.items.first?.state == .running })
@@ -1069,7 +1069,7 @@ struct LibraryModelConfigurationTests {
         let model = LibraryModel(store: store, sessions: makeFactory(recorder))
         model.refresh()
 
-        model.start("busy")
+        model.start("busy", allowBlankDisk: true)
         #expect(await waitUntil { recorder.latest != nil })
         recorder.latest?.advance(to: .running)
         #expect(await waitUntil { model.items.first?.state == .running })
@@ -1160,5 +1160,88 @@ struct LibraryModelConfigurationTests {
         #expect(!saved)
         #expect(model.presentedError != nil)
         #expect(try store.load(named: "multi").definition.disks.map(\.sizeGiB) == [16, 16])
+    }
+}
+
+// MARK: - LibraryModel blank disk
+
+@Suite("LibraryModel blank disk")
+@MainActor
+struct LibraryBlankDiskTests {
+
+    @Test("starting a VM with a blank disk and no media asks first and makes no session")
+    func blankDiskAsksFirst() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "blank"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("blank")
+
+        #expect(model.blankDiskPrompt == "blank")
+        #expect(model.presentedError == nil)
+        #expect(recorder.sessions.isEmpty)
+        #expect(model.items.first?.state == .stopped)
+    }
+
+    @Test("starting a blank VM with install media starts normally")
+    func blankDiskWithMediaStarts() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "iso"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("iso", installMedia: [URL(fileURLWithPath: "/tmp/installer.iso")])
+
+        #expect(model.blankDiskPrompt == nil)
+        #expect(await waitUntil { recorder.sessions.count == 1 })
+    }
+
+    @Test("allowBlankDisk starts a blank VM without asking")
+    func allowBlankDiskStarts() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "blank"))
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("blank", allowBlankDisk: true)
+
+        #expect(model.blankDiskPrompt == nil)
+        #expect(await waitUntil { recorder.sessions.count == 1 })
+    }
+
+    @Test("a disk with a boot signature starts without asking")
+    func signedDiskStarts() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        let bundle = try store.create(makeDefinition(name: "signed"))
+        let diskURL = bundle.diskURL(for: bundle.definition.disks[0])
+        let handle = try FileHandle(forWritingTo: diskURL)
+        try handle.seek(toOffset: 510)
+        try handle.write(contentsOf: Data([0x55, 0xAA]))
+        try handle.close()
+
+        let recorder = SessionRecorder()
+        let model = LibraryModel(store: store, sessions: makeFactory(recorder))
+        model.refresh()
+
+        model.start("signed")
+
+        #expect(model.blankDiskPrompt == nil)
+        #expect(await waitUntil { recorder.sessions.count == 1 })
     }
 }
