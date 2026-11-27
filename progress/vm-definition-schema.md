@@ -113,3 +113,10 @@ v2（2026-11-17）は v1 に `backend`（どの仮想化の仕組みで動かす
 - **`backend` を Optional のまま持つ**: 使う側が毎回既定値を解決することになるので見送り。v1 で書き戻すときに困らないよう、v1 の間は既定値以外を許さないことで「省略」と「既定値」を区別しなくて済むようにした。
 - **v1 に `backend` を黙って足す**: 古い版のアプリが知らないキーを読み飛ばすかどうかに依存する。版を上げて明示する。
 - **`intersect` を Linux に許さない**: 研究用 VMM は既に Linux を起動できる。許しておいて、使う側で「まだ使えない」と言えばよい。
+
+## 表示解像度 display（2026-11-28）
+
+- 任意の `display: { "width": Int, "height": Int }` を足した（`DisplayDefinition`）。スキーマ版は 2 のまま。`nil` のときは JSON に書かないので、既存の `vm.json` は再書き出しても同じバイト列になる（テストあり）。
+- 範囲は ramfb の枠に合わせる: 幅 320...7680 かつ 8 の倍数、高さ 240...4320。Secant の virtio-gpu の範囲（各辺 1...16384）はこれより広いので、ramfb の範囲を使えば両方で通る。違反は `VMDefinitionError.invalidDisplaySize`。
+- Secant だけが読む。QEMU などは無視する。Secant の planner は `display` があれば枠サイズとして `--display-size` の既定値より優先する。
+- 既定値（`DisplayDefinition.defaultFrame`）は 1920x1080。
