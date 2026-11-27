@@ -27,6 +27,8 @@ let package = Package(
         .target(name: "IntersectQEMU", dependencies: ["IntersectCore"]),
         .target(name: "IntersectRuntime", dependencies: ["IntersectCore", "IntersectQEMU"]),
         .target(name: "IntersectAppModel", dependencies: ["IntersectCore", "IntersectRuntime"]),
+        // Plans Secant launches from a VM bundle (I1). Not yet wired into the runtime or the CLI.
+        .target(name: "IntersectSecant", dependencies: ["IntersectCore", "SecantMachine"]),
         .target(name: "IntersectCLI", dependencies: ["IntersectCore", "IntersectQEMU", "IntersectRuntime"]),
         .executableTarget(name: "IntersectApp", dependencies: ["IntersectAppModel", "IntersectRuntime", "IntersectCore"]),
         .executableTarget(name: "intersect", dependencies: ["IntersectCLI"]),
@@ -71,6 +73,10 @@ let package = Package(
         .testTarget(
             name: "IntersectCLITests",
             dependencies: ["IntersectCLI", "IntersectCore", "IntersectQEMU"]
+        ),
+        .testTarget(
+            name: "IntersectSecantTests",
+            dependencies: ["IntersectSecant", "IntersectCore", "SecantMachine"]
         ),
         .testTarget(name: "SecantCoreTests", dependencies: ["SecantCore"]),
         .testTarget(name: "SecantNATTests", dependencies: ["SecantNAT"]),
