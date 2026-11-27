@@ -103,6 +103,8 @@ public enum SecantLaunchPlanner {
         var configuration = SecantMachineConfiguration()
         configuration.firmwarePath = firmware.path
         configuration.varsPath = secantDirectory.appendingPathComponent("efi-vars.fd").path
+        // Every launch has a TPM. A missing file means Secant manufactures one on first start.
+        configuration.tpmStateURL = secantDirectory.appendingPathComponent("tpm-state.bin")
         configuration.memoryMiB = UInt64(definition.memoryMiB)
         configuration.cpuCount = definition.cpuCount
         configuration.nvmePath = bundle.diskURL(for: disk).path
