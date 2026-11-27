@@ -256,3 +256,11 @@
 
 3. `scripts/build-intersect.sh` で署名済みの `intersect` を作る。
 4. `intersect create win-secant.json`、続けて `INTERSECT_SECANT_FIRMWARE=/path/to/SECANT_EFI.fd intersect start win-secant`。
+
+### I2 の実機確認（2026-11-28）
+
+- `win-desktop-base-nvme.img` の `cp -c` 複製を、ディスク 1 台の `backend: intersect` の VM として `intersect create` で登録し、`INTERSECT_SECANT_FIRMWARE=vmm_research/firmware/SECANT_EFI.fd intersect start i2win` で起動した（cpu 4、8 GiB、NAT）。
+  - vars は新しく作られた。UEFI は NVMe の Boot0002 から Windows を起動し、4 つの vCPU が PSCI CPU_ON で動いた。Windows の HID ドライバーが tablet の resolution multiplier を設定した（wheel=120 pan=120）。
+  - 90 秒後に Ctrl-C を 2 回送った。1 回目は電源ボタンがない旨の案内、2 回目で停止した。`[v2] stopped after 91.24 s`、終了コード 0。
+- 気づいた点: UEFI と PL011 のシリアル出力は `secant.log` ではなく、`intersect` の標準出力に出る（PL011 の出力先は SecantCore 側にあり、S8 の sink を通らない）。
+- まだないもの: 正しく電源を切る手段（ACPI の電源ボタン）。いまは Windows の中からシャットダウンするしかない。
