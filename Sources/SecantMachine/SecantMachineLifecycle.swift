@@ -382,6 +382,13 @@ extension SecantMachine {
     /// has been joined, so `hv_vm_destroy` never meets a live vCPU. Each step is skipped
     /// when it was never done, so this also serves a `build` that failed half-way.
     package func releaseResources() {
+        // The TPM first: save any state that changed, then let go of the engine, which
+        // frees the process-wide claim a restart needs.
+        tpmDevice = nil
+        if let host = tpmHost {
+            host.persistIfChanged()
+            tpmHost = nil
+        }
         if nvmeDescriptor >= 0 {
             close(nvmeDescriptor)
             nvmeDescriptor = -1

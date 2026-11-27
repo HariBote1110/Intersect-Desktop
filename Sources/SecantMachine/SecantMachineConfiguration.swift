@@ -1,3 +1,4 @@
+import Foundation
 import SecantCore
 
 /// A frame size in pixels, for the virtio-gpu preferred size and the ramfb frame.
@@ -24,6 +25,7 @@ public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible 
     case gpuBootFramebufferNeedsVirtioGPU
     case cpuCountOutOfRange(Int)
     case memoryBelowMinimum
+    case tpmRequiresFirmwareWithACPI
 
     public var description: String {
         switch self {
@@ -43,6 +45,8 @@ public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible 
             return "--cpus expects 1...\(SecantMachineConfiguration.maximumCPUCount), got \(count)"
         case .memoryBelowMinimum:
             return "--memory-mib must be at least 64"
+        case .tpmRequiresFirmwareWithACPI:
+            return "--tpm-state requires --firmware and cannot be combined with --no-acpi"
         }
     }
 }
@@ -106,6 +110,9 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
     public var sharePath: String?
     /// `--share-readonly`: every write to the share fails with EROFS.
     public var shareReadOnly = false
+    /// `--tpm-state <file>`: give the machine a TPM 2.0 (CRB) whose state is kept in this
+    /// file. Nil means no TPM at all: no device tree node, no ACPI entries, nothing mapped.
+    public var tpmStateURL: URL?
     /// `--boot-menu-wait-ms <n>`: firmware boot-menu wait in milliseconds
     /// (default 0, boot at once); 5000 gives time to press Esc for the setup.
     public var bootMenuWaitMs: UInt16 = BootMenuWait.defaultMilliseconds
@@ -141,6 +148,11 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
         }
         guard memoryMiB >= 64 else {
             throw .memoryBelowMinimum
+        }
+        if tpmStateURL != nil {
+            guard firmwarePath != nil, !noACPI else {
+                throw .tpmRequiresFirmwareWithACPI
+            }
         }
     }
 

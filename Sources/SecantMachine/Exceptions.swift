@@ -159,6 +159,18 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         return .keepRunning
     }
 
+    // -- TPM CRB (V5, only with --tpm-state) -------------------------------
+    if let tpm = devices.tpm, address >= tpmBase, address + UInt64(width) <= tpmBase + tpmSize {
+        mmioStatistics.record(address, isWrite: isWrite == 1)
+        let offset = address - tpmBase
+        if isWrite == 1 {
+            tpm.write(offset: offset, width: width, value: try transferValue())
+        } else {
+            try storeResult(tpm.read(offset: offset, width: width) & valueMask)
+        }
+        return .keepRunning
+    }
+
     // -- GIC MSI frame (V4a) ----------------------------------------------
     // The hypervisor normally consumes writes to the MSI frame itself, so an
     // access that reaches here means it did not: record the address and the

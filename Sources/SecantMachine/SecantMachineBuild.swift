@@ -35,6 +35,7 @@ extension SecantMachine {
             try writeBootImages()
             try mapFlash()
             try attachPlatformDevices()
+            try attachTPM()
             try attachFwCfg(diagnostics: diagnostics)
             try attachNVMe()
             try attachUSBDevices()
@@ -236,6 +237,10 @@ extension SecantMachine {
                  + " reaches the PCI MMIO window at \(hex(pcieMMIOBase))")
         }
 
+        if configuration.tpmStateURL != nil, let problem = tpmPlacementProblem(redistributorEnd: redistributorEnd) {
+            throw SecantMachineError.failed(problem)
+        }
+
         gicDistributorSize = distributorSize
         gicRedistributorRegionSize = redistributorRegionSize
         gicPerVCpuRedistributorSize = perVCpuSize
@@ -428,7 +433,7 @@ extension SecantMachine {
             }
         }
 
-        let layout = MachineLayout(
+        var layout = MachineLayout(
             ramBase: ramBase,
             ramSize: ramSize,
             gicDistributorBase: gicDistributorBase,
@@ -457,6 +462,10 @@ extension SecantMachine {
             fwCfgBase: acpiEnabled ? fwCfgBase : nil,
             fwCfgSize: fwCfgSize
         )
+        if configuration.tpmStateURL != nil {
+            layout.tpmBase = tpmBase
+            layout.tpmSize = tpmSize
+        }
         let deviceTree = buildDeviceTree(layout)
         let dtbLimit = firmwareMode ? firmwareDTBLimit : dtbRegionSize
         guard UInt64(deviceTree.count) <= dtbLimit else {
@@ -599,6 +608,24 @@ extension SecantMachine {
         }
     }
 
+    // MARK: Phase: TPM (V5, only with --tpm-state)
+
+    /// Loads or manufactures the TPM state, powers the engine on and makes the CRB device
+    /// that fronts it. The state is saved to the file as it changes, and again on release.
+    private func attachTPM() throws {
+        guard let stateURL = configuration.tpmStateURL else { return }
+        let host = try TPMHost(stateURL: stateURL, onWarning: { [weak self] message in
+            self?.log("[v2] \(message)")
+        })
+        let device = TPMCRBDevice(base: tpmBase, executor: { [weak host] command in
+            host?.execute(command) ?? []
+        })
+        log("[v2] TPM 2.0 CRB at \(hex(tpmBase))..\(hex(tpmBase + tpmSize)),"
+              + " state \(stateURL.path) (\(host.loadedFromFile ? "loaded" : "new"))")
+        tpmHost = host
+        tpmDevice = device
+    }
+
     // MARK: Phase: fw_cfg (V4a): ACPI and SMBIOS tables, ramfb
 
     private func attachFwCfg(diagnostics: SecantDiagnostics) throws {
@@ -625,7 +652,8 @@ extension SecantMachine {
             mmio32Size: pcieMMIOSize,
             intxINTIDBase: 32 + pcieINTxSPIBase,
             eventDevice: ACPIEventDevice(base: genericEventDeviceBase,
-                                         interruptINTID: 32 + genericEventDeviceSPI))
+                                         interruptINTID: 32 + genericEventDeviceSPI),
+            tpm: tpmDevice == nil ? nil : ACPITPM(base: tpmBase, size: tpmSize))
         let acpi = buildACPI(acpiPlatform)
         device.addFile("etc/acpi/rsdp", contents: acpi.rsdp)
         device.addFile("etc/acpi/tables", contents: acpi.tables)
@@ -999,6 +1027,7 @@ extension SecantMachine {
                           virtioConsolePCI: virtioConsolePCIDevice,
                           virtioFSPCI: virtioFSPCIDevice,
                           bootFramebuffer: bootFramebuffer,
-                          genericEventDevice: genericEventDevice)
+                          genericEventDevice: genericEventDevice,
+                          tpm: tpmDevice)
     }
 }

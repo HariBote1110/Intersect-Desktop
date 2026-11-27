@@ -37,6 +37,9 @@ package func classifyMMIO(_ address: UInt64) -> String {
     if address >= pcieMMIOBase, address < pcieMMIOBase + pcieMMIOSize {
         return "PCI MMIO window+\(hex(address - pcieMMIOBase))"
     }
+    if tpmDevice != nil, address >= tpmBase, address < tpmBase + tpmSize {
+        return "tpm CRB+\(hex(address - tpmBase))"
+    }
     return "unknown"
 }
 

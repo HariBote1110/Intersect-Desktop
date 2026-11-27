@@ -35,6 +35,8 @@ package struct Devices: @unchecked Sendable {
     package let bootFramebuffer: BootFramebuffer?
     /// The power button's event device, present only with ACPI.
     package let genericEventDevice: GenericEventDevice?
+    /// `--tpm-state`: the CRB device the guest's TPM accesses go to, nil without a TPM.
+    package let tpm: TPMCRBDevice?
 
     /// The memberwise initialiser, spelled out so that the CLI (a separate module) can build it.
     package init(pl011: PL011, pci: PCIHostBridge, blockBackend: VirtioBlockBackend?,
@@ -44,7 +46,7 @@ package struct Devices: @unchecked Sendable {
                  ramFB: RamFB?, virtioPCI: VirtioPCIDevice?, nvme: NVMeController?,
                  virtioGPUPCI: VirtioPCIDevice?, virtioConsolePCI: VirtioPCIDevice?,
                  virtioFSPCI: VirtioPCIDevice?, bootFramebuffer: BootFramebuffer?,
-                 genericEventDevice: GenericEventDevice? = nil) {
+                 genericEventDevice: GenericEventDevice? = nil, tpm: TPMCRBDevice? = nil) {
         self.pl011 = pl011
         self.pci = pci
         self.blockBackend = blockBackend
@@ -66,5 +68,6 @@ package struct Devices: @unchecked Sendable {
         self.virtioFSPCI = virtioFSPCI
         self.bootFramebuffer = bootFramebuffer
         self.genericEventDevice = genericEventDevice
+        self.tpm = tpm
     }
 }
