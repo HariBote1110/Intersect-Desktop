@@ -16,7 +16,8 @@ let package = Package(
         .library(name: "SecantMachine", targets: ["SecantMachine"]),
         .executable(name: "intersect", targets: ["intersect"]),
         .executable(name: "IntersectApp", targets: ["IntersectApp"]),
-        .executable(name: "secant", targets: ["secant"])
+        .executable(name: "secant", targets: ["secant"]),
+        .executable(name: "secant-restart-check", targets: ["secant-restart-check"])
     ],
     targets: [
         .target(name: "IntersectCore"),
@@ -41,6 +42,12 @@ let package = Package(
         .executableTarget(
             name: "secant",
             dependencies: ["SecantCore", "SecantNAT", "SecantMachine"],
+            linkerSettings: [.linkedFramework("Hypervisor")]
+        ),
+        // Builds, starts and stops two machines in one process (S7). Run by hand only.
+        .executableTarget(
+            name: "secant-restart-check",
+            dependencies: ["SecantMachine"],
             linkerSettings: [.linkedFramework("Hypervisor")]
         ),
         .testTarget(name: "IntersectCoreTests", dependencies: ["IntersectCore"]),
