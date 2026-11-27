@@ -13,6 +13,8 @@ package final class VarsFlashMapping: @unchecked Sendable {
     private let lock = NSLock()
     private let flash: CFIFlash
     private let guestBase: UInt64
+    /// Where the hv_vm_map and hv_vm_unmap failures are reported (the machine's sink).
+    private let log: SecantLogSink
     private var mapped = false
     private var transitionsWrongOrder = 0
     private var mapCount = 0
@@ -21,9 +23,10 @@ package final class VarsFlashMapping: @unchecked Sendable {
     private var bank1WriteAborts = 0
     private var bank1WriteAbortsWithValidSyndrome = 0
 
-    package init(flash: CFIFlash, guestBase: UInt64) {
+    package init(flash: CFIFlash, guestBase: UInt64, log: SecantLogSink) {
         self.flash = flash
         self.guestBase = guestBase
+        self.log = log
     }
 
     /// Maps the bank read-only while the model is in read-array mode.
@@ -47,8 +50,8 @@ package final class VarsFlashMapping: @unchecked Sendable {
             if result != 0 {
                 mapped = false
                 lock.unlock()
-                FileHandle.standardError.write(Data(("ERROR: hv_vm_map of the vars flash failed"
-                    + " with \(hex32(UInt32(bitPattern: result)))\n").utf8))
+                log.writeError("ERROR: hv_vm_map of the vars flash failed"
+                    + " with \(hex32(UInt32(bitPattern: result)))\n")
                 return
             }
             lock.unlock()
@@ -57,8 +60,8 @@ package final class VarsFlashMapping: @unchecked Sendable {
             guard size > 0 else { return }
             let result = hv_vm_unmap(guestBase, size)
             if result != 0 {
-                FileHandle.standardError.write(Data(("ERROR: hv_vm_unmap of the vars flash failed"
-                    + " with \(hex32(UInt32(bitPattern: result)))\n").utf8))
+                log.writeError("ERROR: hv_vm_unmap of the vars flash failed"
+                    + " with \(hex32(UInt32(bitPattern: result)))\n")
             }
             lock.lock()
             unmapCount += 1

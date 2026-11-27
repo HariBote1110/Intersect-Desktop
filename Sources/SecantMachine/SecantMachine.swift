@@ -52,7 +52,7 @@ public final class SecantMachine: @unchecked Sendable {
 
     /// Where the machine's console output goes (S8). Set it before `build`; the vCPU
     /// and orchestrator threads read it. The default writes to the process's own
-    /// stdout and stderr, which is what the CLI wants.
+    /// console, which is what the CLI wants.
     public var logSink: SecantLogSink = .standard {
         didSet { screenshot.log = logSink }
     }

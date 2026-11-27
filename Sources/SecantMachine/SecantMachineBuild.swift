@@ -110,15 +110,15 @@ extension SecantMachine {
                      + " bank 0 of the flash is \(flashBankSize) bytes")
             }
             firmwareData = data
-            print("[v2] firmware: \(firmwarePath) \(data.count) bytes at \(hex(flashBase)) (read/execute)")
+            log("[v2] firmware: \(firmwarePath) \(data.count) bytes at \(hex(flashBase)) (read/execute)")
         } else if let kernelPath = configuration.kernelPath {
             let data = try readFile(kernelPath)
             let header = try inspectImageHeader(data)
             kernelData = data
             kernelEntryAddress = ramBase + kernelLoadOffset + header.textOffset
             kernelEndAddress = kernelEntryAddress + header.imageSize
-            print("[v2] kernel: \(kernelPath) \(data.count) bytes")
-            print("[v2]   text_offset=\(hex(header.textOffset)) image_size=\(hex(header.imageSize))"
+            log("[v2] kernel: \(kernelPath) \(data.count) bytes")
+            log("[v2]   text_offset=\(hex(header.textOffset)) image_size=\(hex(header.imageSize))"
                   + " flags=\(hex(header.flags))")
 
             if let initrdPath = configuration.initrdPath {
@@ -127,7 +127,7 @@ extension SecantMachine {
                     throw SecantMachineError.failed("initrd \(initrdPath) is empty")
                 }
                 initrdData = initrd
-                print("[v2] initrd: \(initrdPath) \(initrd.count) bytes")
+                log("[v2] initrd: \(initrdPath) \(initrd.count) bytes")
             }
         }
     }
@@ -155,7 +155,7 @@ extension SecantMachine {
                      + " it must be a non-zero multiple of 512")
             }
             diskDescriptor = descriptor
-            print("[v2] disk: \(diskPath) \(diskSize / 1024 / 1024) MiB"
+            log("[v2] disk: \(diskPath) \(diskSize / 1024 / 1024) MiB"
                   + " (\(diskSize / 512) sectors, \(configuration.diskReadOnly ? "read-only" : "read-write"))")
         }
     }
@@ -172,9 +172,9 @@ extension SecantMachine {
         try check("hv_gic_get_redistributor_region_size", hv_gic_get_redistributor_region_size(&redistributorRegionSize))
         try check("hv_gic_get_redistributor_base_alignment", hv_gic_get_redistributor_base_alignment(&redistributorAlignment))
 
-        print("[v2] GIC distributor: size=\(hex(UInt64(distributorSize)))"
+        log("[v2] GIC distributor: size=\(hex(UInt64(distributorSize)))"
               + " base_alignment=\(hex(UInt64(distributorAlignment)))")
-        print("[v2] GIC redistributor: region_size=\(hex(UInt64(redistributorRegionSize)))"
+        log("[v2] GIC redistributor: region_size=\(hex(UInt64(redistributorRegionSize)))"
               + " base_alignment=\(hex(UInt64(redistributorAlignment)))")
 
         guard distributorAlignment > 0, redistributorAlignment > 0 else {
@@ -205,9 +205,9 @@ extension SecantMachine {
         }
         let perVCpuSize = UInt64(redistributorSizePerVCpu)
         let redistributorsThatFit = Int(gicRedistributorMaximumSize / perVCpuSize)
-        print("[v2] GIC redistributor: one vCPU takes \(hex(perVCpuSize)) bytes;"
+        log("[v2] GIC redistributor: one vCPU takes \(hex(perVCpuSize)) bytes;"
               + " \(redistributorsThatFit) fit in \(hex(gicRedistributorMaximumSize))")
-        print("[v2] vCPUs: \(configuration.cpuCount)"
+        log("[v2] vCPUs: \(configuration.cpuCount)"
               + " (hypervisor maximum \(maximumVCpus), GIC room \(redistributorsThatFit))")
         guard configuration.cpuCount <= Int(maximumVCpus) else {
             throw SecantMachineError.failed("--cpus \(configuration.cpuCount) exceeds the hypervisor maximum of \(maximumVCpus)")
@@ -219,7 +219,7 @@ extension SecantMachine {
 
         let distributorEnd = gicDistributorBase + UInt64(distributorSize)
         let redistributorEnd = gicRedistributorBase + redistributorSize
-        print("[v2]   distributor \(hex(gicDistributorBase))..\(hex(distributorEnd))"
+        log("[v2]   distributor \(hex(gicDistributorBase))..\(hex(distributorEnd))"
               + " redistributor \(hex(gicRedistributorBase))..\(hex(redistributorEnd))")
 
         guard distributorEnd <= gicRedistributorBase else {
@@ -254,7 +254,7 @@ extension SecantMachine {
         var spiINTIDCount: UInt32 = 0
         try check("hv_gic_get_spi_interrupt_range", hv_gic_get_spi_interrupt_range(&spiINTIDBase, &spiINTIDCount))
 
-        print("[v2] GIC MSI region: size=\(hex(UInt64(msiRegionSize)))"
+        log("[v2] GIC MSI region: size=\(hex(UInt64(msiRegionSize)))"
               + " base_alignment=\(hex(UInt64(msiRegionAlignment)))"
               + " (HVF SPI range \(spiINTIDBase)..\(spiINTIDBase + spiINTIDCount - 1))")
         msiRegionSizeValue = UInt64(msiRegionSize)
@@ -285,10 +285,10 @@ extension SecantMachine {
                 throw SecantMachineError.failed("MSI INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1) are outside"
                      + " the HVF SPI range \(spiINTIDBase)..\(spiINTIDBase + spiINTIDCount - 1)")
             }
-            print("[v2] MSI frame at \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)),"
+            log("[v2] MSI frame at \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)),"
                   + " INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1)")
         } else {
-            print("[v2] MSI frame: disabled (--no-acpi)")
+            log("[v2] MSI frame: disabled (--no-acpi)")
         }
     }
 
@@ -302,14 +302,14 @@ extension SecantMachine {
             dtbAddress = alignUp(ramBase, 8)
             let ramEnd = ramBase + ramSize
 
-            print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(configuration.memoryMiB) MiB)")
-            print("[v2] firmware entry PC 0x0, DTB at \(hex(dtbAddress))")
-            print("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
+            log("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(configuration.memoryMiB) MiB)")
+            log("[v2] firmware entry PC 0x0, DTB at \(hex(dtbAddress))")
+            log("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
                   + " (\(pcieBusCount) buses), MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))")
-            print("[v2] flash bank 0 \(hex(flashBase))..\(hex(flashBase + flashBankSize)) (code, RX),"
+            log("[v2] flash bank 0 \(hex(flashBase))..\(hex(flashBase + flashBankSize)) (code, RX),"
                   + " bank 1 \(hex(flashBase + flashBankSize))..\(hex(flashBase + 2 * flashBankSize))"
                   + " (variables, MMIO)")
-            print("[v2] PL031 RTC at \(hex(rtcBase)) (SPI \(rtcSPI))")
+            log("[v2] PL031 RTC at \(hex(rtcBase)) (SPI \(rtcSPI))")
 
             // The two flash banks and the RTC must stay clear of everything else.
             guard flashBase + 2 * flashBankSize <= gicDistributorBase else {
@@ -327,10 +327,10 @@ extension SecantMachine {
                          + " does not fit between the PL031 (ends \(hex(rtcBase + rtcSize)))"
                          + " and the redistributors (\(hex(gicRedistributorBase)))")
                 }
-                print("[v2] fw_cfg at \(hex(fwCfgBase))..\(hex(fwCfgBase + fwCfgSize))"
+                log("[v2] fw_cfg at \(hex(fwCfgBase))..\(hex(fwCfgBase + fwCfgSize))"
                       + " (ACPI and SMBIOS tables)")
             } else {
-                print("[v2] fw_cfg: disabled (--no-acpi), the guest boots from the device tree")
+                log("[v2] fw_cfg: disabled (--no-acpi), the guest boots from the device tree")
             }
         } else {
             let kernelAddress = kernelEntryAddress
@@ -343,13 +343,13 @@ extension SecantMachine {
             dtbAddress = alignUp(ramBase + ramSize - dtbRegionSize, 8)
             let ramEnd = ramBase + ramSize
 
-            print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(configuration.memoryMiB) MiB)")
-            print("[v2] kernel at \(hex(kernelAddress))..\(hex(kernelEnd)), entry PC \(hex(kernelAddress))")
+            log("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(configuration.memoryMiB) MiB)")
+            log("[v2] kernel at \(hex(kernelAddress))..\(hex(kernelEnd)), entry PC \(hex(kernelAddress))")
             if let address = initrdAddress, let end = initrdEnd {
-                print("[v2] initrd at \(hex(address))..\(hex(end))")
+                log("[v2] initrd at \(hex(address))..\(hex(end))")
             }
-            print("[v2] DTB region at \(hex(dtbAddress)) (size \(hex(dtbRegionSize)))")
-            print("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
+            log("[v2] DTB region at \(hex(dtbAddress)) (size \(hex(dtbRegionSize)))")
+            log("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
                   + " (\(pcieBusCount) buses), MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))")
 
             guard kernelEnd <= dtbAddress else {
@@ -383,11 +383,11 @@ extension SecantMachine {
                   hv_gic_config_set_msi_region_base(gicConfig, msiFrameBase))
             try check("hv_gic_config_set_msi_interrupt_range",
                   hv_gic_config_set_msi_interrupt_range(gicConfig, msiINTIDBase, msiINTIDCount))
-            print("[v2] GIC MSI region configured: base \(hex(msiFrameBase)),"
+            log("[v2] GIC MSI region configured: base \(hex(msiFrameBase)),"
                   + " INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1)")
         }
         try check("hv_gic_create", hv_gic_create(gicConfig))
-        print("[v2] GICv3 created")
+        log("[v2] GICv3 created")
 
         let mapped = mmap(nil, Int(ramSize), PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANON, -1, 0)
@@ -402,7 +402,7 @@ extension SecantMachine {
             hv_memory_flags_t(HV_MEMORY_WRITE) |
             hv_memory_flags_t(HV_MEMORY_EXEC)
         try check("hv_vm_map", hv_vm_map(mapped, ramBase, Int(ramSize), memoryFlags))
-        print("[v2] mapped \(configuration.memoryMiB) MiB at \(hex(ramBase)) (RWX)")
+        log("[v2] mapped \(configuration.memoryMiB) MiB at \(hex(ramBase)) (RWX)")
     }
 
     // MARK: Phase: kernel, initrd and device tree into RAM
@@ -460,12 +460,12 @@ extension SecantMachine {
         _ = deviceTree.withUnsafeBytes { bytes in
             memcpy(guestPointer(dtbAddress), bytes.baseAddress!, bytes.count)
         }
-        print("[v2] device tree: \(deviceTree.count) bytes at \(hex(dtbAddress))")
+        log("[v2] device tree: \(deviceTree.count) bytes at \(hex(dtbAddress))")
         if firmwareMode {
-            print("[v2] boot mode: firmware (x0..x3 = 0; the DTB at \(hex(dtbAddress)) is found"
+            log("[v2] boot mode: firmware (x0..x3 = 0; the DTB at \(hex(dtbAddress)) is found"
                   + " at the start of RAM)")
         } else {
-            print("[v2] bootargs: \(configuration.append)")
+            log("[v2] bootargs: \(configuration.append)")
         }
 
         // Everything a boot loader wrote, kept so that a warm reset can put it back.
@@ -497,7 +497,7 @@ extension SecantMachine {
             try check("hv_vm_map(firmware)", hv_vm_map(pointer, flashBase, Int(rounded), codeFlags))
             firmwareMapping = pointer
             firmwareMappedSize = rounded
-            print("[v2] mapped firmware at \(hex(flashBase))..\(hex(flashBase + rounded)) (RX)")
+            log("[v2] mapped firmware at \(hex(flashBase))..\(hex(flashBase + rounded)) (RX)")
 
             // In read-array mode the bank reads like ordinary memory, so it is
             // mapped read-only for the guest whenever the model is in that mode;
@@ -506,21 +506,21 @@ extension SecantMachine {
             guard let varsPath = configuration.varsPath else {
                 throw SecantMachineError.failed("--firmware requires --vars")
             }
-            let (store, contents) = try openVariableStore(varsPath)
+            let (store, contents) = try openVariableStore(varsPath, log: logSink)
             variableStore = store
             let model = CFIFlash(contents: contents, windowSize: flashBankSize)
             model.onWarning = { message in
-                print("[v2] \(message)")
+                self.log("[v2] \(message)")
             }
             flash = model
             let bank1Base = flashBase + flashBankSize
-            let mapping = VarsFlashMapping(flash: model, guestBase: bank1Base)
+            let mapping = VarsFlashMapping(flash: model, guestBase: bank1Base, log: logSink)
             // VMM_FLASH_DIRECT_MAP=0 leaves the bank unmapped so that every
             // access is emulated: the before/after measurement for this change,
             // and the documented fallback if a read-only mapping ever proves
             // unusable on some host.
             if ProcessInfo.processInfo.environment["VMM_FLASH_DIRECT_MAP"] == "0" {
-                print("[v2] CFI flash bank 1 direct map disabled (VMM_FLASH_DIRECT_MAP=0)")
+                log("[v2] CFI flash bank 1 direct map disabled (VMM_FLASH_DIRECT_MAP=0)")
             } else {
                 model.onReadArrayModeChange = { entered in
                     mapping.notification(entered)
@@ -528,7 +528,7 @@ extension SecantMachine {
                 mapping.install()
                 varsFlashMapping = mapping
             }
-            print("[v2] CFI flash bank 1 at \(hex(bank1Base))"
+            log("[v2] CFI flash bank 1 at \(hex(bank1Base))"
                   + "..\(hex(flashBase + 2 * flashBankSize)) (window \(flashBankSize)),"
                   + " read-only direct map \(model.mappableSize) bytes while in read-array mode")
         }
@@ -541,8 +541,8 @@ extension SecantMachine {
         pl011 = PL011(raiseInterrupt: { level in
             let result = hv_gic_set_spi(32 + uartSPI, level)
             if result != 0 {
-                FileHandle.standardError.write(Data(("ERROR: hv_gic_set_spi failed with "
-                    + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+                self.logError("ERROR: hv_gic_set_spi failed with "
+                    + hex32(UInt32(bitPattern: result)) + "\n")
             }
         }, transmit: { byte in
             var value = byte
@@ -559,12 +559,12 @@ extension SecantMachine {
             raiseSPI: { spi, level in
                 let result = hv_gic_set_spi(32 + spi, level)
                 if result != 0 {
-                    FileHandle.standardError.write(Data(("ERROR: hv_gic_set_spi("
+                    self.logError("ERROR: hv_gic_set_spi("
                         + String(32 + spi) + ") failed with "
-                        + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+                        + hex32(UInt32(bitPattern: result)) + "\n")
                 }
             })
-        print("[v2] PCIe host bridge: class 0x060000 in slot 0")
+        log("[v2] PCIe host bridge: class 0x060000 in slot 0")
 
         memory = GuestMemory(base: ramBase, pointer: ramPointer, size: Int(ramSize))
 
@@ -584,7 +584,7 @@ extension SecantMachine {
                     hv_vm_unmap(base, size)
                 })
             bootFramebuffer?.onEvent = { line in
-                print("[v2] \(line)")
+                self.log("[v2] \(line)")
             }
         }
     }
@@ -618,7 +618,7 @@ extension SecantMachine {
         device.addFile("etc/acpi/rsdp", contents: acpi.rsdp)
         device.addFile("etc/acpi/tables", contents: acpi.tables)
         device.addFile("etc/table-loader", contents: acpi.loader)
-        print("[v2] fw_cfg: etc/acpi/rsdp \(acpi.rsdp.count) bytes,"
+        log("[v2] fw_cfg: etc/acpi/rsdp \(acpi.rsdp.count) bytes,"
               + " etc/acpi/tables \(acpi.tables.count) bytes,"
               + " etc/table-loader \(acpi.loader.count) bytes (\(configuration.cpuCount) CPUs)")
 
@@ -631,7 +631,7 @@ extension SecantMachine {
         }
         device.addFile(BootMenuWait.fileName,
                        contents: BootMenuWait.contents(configuration.bootMenuWaitMs))
-        print("[v2] fw_cfg: \(BootMenuWait.fileName) \(configuration.bootMenuWaitMs) ms")
+        log("[v2] fw_cfg: \(BootMenuWait.fileName) \(configuration.bootMenuWaitMs) ms")
 
         // SMBIOS. The UUID is fresh on every boot, which is what a real machine
         // does when it is not keeping one in NVRAM.
@@ -640,7 +640,7 @@ extension SecantMachine {
             cpuCount: configuration.cpuCount, ramBase: ramBase, ramSize: ramSize, uuid: uuid))
         device.addFile("etc/smbios/smbios-anchor", contents: smbios.anchor)
         device.addFile("etc/smbios/smbios-tables", contents: smbios.tables)
-        print("[v2] fw_cfg: etc/smbios/smbios-anchor \(smbios.anchor.count) bytes,"
+        log("[v2] fw_cfg: etc/smbios/smbios-anchor \(smbios.anchor.count) bytes,"
               + " etc/smbios/smbios-tables \(smbios.tables.count) bytes (UUID \(uuid.uuidString))")
 
         // V4b ramfb. The record is writable, so QemuRamfbDxe can publish the
@@ -653,7 +653,7 @@ extension SecantMachine {
             // opt/org.secant/gpu-fb, and the model accepts it only at BAR 0.
             // etc/ramfb is not published, so the firmware sees one display.
             framebuffer.onWarning = { message in
-                print("[v2] \(message)")
+                self.log("[v2] \(message)")
             }
             device.addFile(BootFramebufferConfig.fwCfgName,
                            contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
@@ -661,12 +661,12 @@ extension SecantMachine {
                            onWrite: { contents in
                                framebuffer.configure(contents)
                            })
-            print("[v2] fw_cfg: \(BootFramebufferConfig.fwCfgName) \(RamFBConfig.byteCount) bytes"
+            log("[v2] fw_cfg: \(BootFramebufferConfig.fwCfgName) \(RamFBConfig.byteCount) bytes"
                   + " (writable, XR24, BAR 0)")
         } else {
             let ramfb = RamFB(memory: memory)
             ramfb.onWarning = { message in
-                print("[v2] \(message)")
+                self.log("[v2] \(message)")
             }
             device.addFile("etc/ramfb",
                            contents: [UInt8](repeating: 0, count: RamFBConfig.byteCount),
@@ -674,13 +674,13 @@ extension SecantMachine {
                            onWrite: { contents in
                                ramfb.configure(contents)
                            })
-            print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
+            log("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
             ramFB = ramfb
         }
         if let size = configuration.displaySize {
             device.addFile(RamFBDisplaySize.fwCfgName,
                            contents: RamFBDisplaySize.fwCfgContents(of: (width: size.width, height: size.height)))
-            print("[v2] fw_cfg: \(RamFBDisplaySize.fwCfgName) \(size.width)x\(size.height)")
+            log("[v2] fw_cfg: \(RamFBDisplaySize.fwCfgName) \(size.width)x\(size.height)")
         }
         screenshot.configure(ramfb: ramFB, path: diagnostics.screenshotPath)
         fwCfg = device
@@ -723,18 +723,18 @@ extension SecantMachine {
             controller.connectMSI { address, intid in
                 if tracedMSIMessages < 8 {
                     tracedMSIMessages += 1
-                    print("[v2] nvme MSI: address=\(hex(address)) data(=INTID)=\(intid)")
+                    self.log("[v2] nvme MSI: address=\(hex(address)) data(=INTID)=\(intid)")
                 }
                 let result = hv_gic_send_msi(address, intid)
                 if result != 0 {
-                    FileHandle.standardError.write(Data(("ERROR: hv_gic_send_msi(address "
+                    self.logError("ERROR: hv_gic_send_msi(address "
                         + hex(address) + ", intid \(intid)) failed with "
-                        + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+                        + hex32(UInt32(bitPattern: result)) + "\n")
                 }
             }
             pciBridge.attach(controller, slot: 2)
             nvmeController = controller
-            print("[v2] nvme: \(nvmePath) \(status.st_size / 1024 / 1024) MiB"
+            log("[v2] nvme: \(nvmePath) \(status.st_size / 1024 / 1024) MiB"
                   + " (\(status.st_size / 512) blocks, serial \(serial),"
                   + " \(configuration.nvmeReadOnly ? "read-only" : "read-write")), slot 2, MSI-X")
         } catch {
@@ -758,9 +758,9 @@ extension SecantMachine {
             controller.connectMSI { address, data in
                 let result = hv_gic_send_msi(address, data)
                 if result != 0 {
-                    FileHandle.standardError.write(Data(("ERROR: hv_gic_send_msi(address "
+                    self.logError("ERROR: hv_gic_send_msi(address "
                         + hex(address) + ", intid \(data)) failed with "
-                        + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+                        + hex32(UInt32(bitPattern: result)) + "\n")
                 }
             }
 
@@ -794,7 +794,7 @@ extension SecantMachine {
                 usbKeyboard = keyboard
                 usbTablet = tablet
                 port = 3
-                print("[v2] usb: keyboard on port 1 (full speed), absolute pointer"
+                log("[v2] usb: keyboard on port 1 (full speed), absolute pointer"
                       + " tablet on port 2 (full speed), HID")
             }
             if let isoPath = configuration.usbCDROMPath {
@@ -829,7 +829,7 @@ extension SecantMachine {
                     }
                     controller.attach(bot, port: port)
                     usbCDROMDescriptor = descriptor
-                    print("[v2] usb-cdrom: \(isoPath) \(status.st_size / 1024) KiB"
+                    log("[v2] usb-cdrom: \(isoPath) \(status.st_size / 1024) KiB"
                           + " (\(status.st_size / Int64(SCSICDROM.sectorSize)) sectors of"
                           + " \(SCSICDROM.sectorSize) bytes, read-only), port \(port)")
                     port += 1
@@ -864,11 +864,11 @@ extension SecantMachine {
                 }
                 controller.attach(device, port: port)
                 port += 1
-                print("[v2] usb-net: USB CDC-NCM on port \(port - 1) (full speed),"
+                log("[v2] usb-net: USB CDC-NCM on port \(port - 1) (full speed),"
                       + " guest MAC 52:54:00:12:34:56, SecantNAT on 10.0.2.0/24")
             }
             usbController = controller
-            print("[v2] xhci: PCI slot 3, one \(XHCIController.barSize) byte BAR,"
+            log("[v2] xhci: PCI slot 3, one \(XHCIController.barSize) byte BAR,"
                   + " MSI-X (expected vector \(vector), INTID \(intid); the guest"
                   + " chooses the table entry),"
                   + " \(XHCIController.portCount) USB 2 ports")
@@ -876,7 +876,7 @@ extension SecantMachine {
 
         if ProcessInfo.processInfo.environment["VMM_TRACE_XHCI"] != nil {
             xhciTraceEnabled = true
-            print("[v2] tracing the xHCI BAR: the guest's BAR assignment is logged,"
+            log("[v2] tracing the xHCI BAR: the guest's BAR assignment is logged,"
                   + " then every access to the \(hex(XHCIController.barSize)) byte window")
         }
     }
@@ -889,9 +889,9 @@ extension SecantMachine {
         let virtioMSISink: (UInt64, UInt32) -> Void = { address, data in
             let result = hv_gic_send_msi(address, data)
             if result != 0 {
-                FileHandle.standardError.write(Data(("ERROR: hv_gic_send_msi(address "
+                self.logError("ERROR: hv_gic_send_msi(address "
                     + hex(address) + ", intid \(data)) failed with "
-                    + hex32(UInt32(bitPattern: result)) + "\n").utf8))
+                    + hex32(UInt32(bitPattern: result)) + "\n")
             }
         }
 
@@ -905,7 +905,7 @@ extension SecantMachine {
                 pciBridge.attach(device, slot: 1)
                 blockBackend = backend
                 virtioPCIDevice = device
-                print("[v2] virtio-blk: slot 1, INTx pin A -> SPI"
+                log("[v2] virtio-blk: slot 1, INTx pin A -> SPI"
                       + " \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 1, pin: 1))"
                       + " (INTID \(32 + pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 1, pin: 1)))")
             } catch {
@@ -926,10 +926,10 @@ extension SecantMachine {
             // Slot 4 shares the swizzle of slot 0, so pin A lands on SPI 3 (INTID 35), the
             // same line the ACPI _PRT and the device tree name for it.
             let spi = pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 4, pin: 1)
-            print("[v2] virtio-gpu: slot 4, preferred \(size.width)x\(size.height),"
+            log("[v2] virtio-gpu: slot 4, preferred \(size.width)x\(size.height),"
                   + " INTx pin A -> SPI \(spi) (INTID \(32 + spi))")
             if bootFramebuffer != nil {
-                print("[v2] virtio-gpu: BAR 0 is the 16 MiB boot framebuffer (prefetchable),"
+                log("[v2] virtio-gpu: BAR 0 is the 16 MiB boot framebuffer (prefetchable),"
                       + " registers on BAR 2")
             }
         }
@@ -947,8 +947,8 @@ extension SecantMachine {
             clipboardConsole = backend
             virtioConsolePCIDevice = device
             let spi = pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 6, pin: 1)
-            print("[v4f] virtio-console: clipboard port slot 6")
-            print("[v4f] virtio-console: INTx pin A -> SPI \(spi) (INTID \(32 + spi))")
+            log("[v4f] virtio-console: clipboard port slot 6")
+            log("[v4f] virtio-console: INTx pin A -> SPI \(spi) (INTID \(32 + spi))")
         }
 
         // virtio-fs (V4f): a host directory on PCI slot 5.
@@ -965,7 +965,7 @@ extension SecantMachine {
             }
             // Slot 5 has the swizzle of slot 1 (the same four-slot cycle), so pin A
             // shares an SPI with virtio-blk; the _PRT and the interrupt map cover slot 5 the same way.
-            print("[v4f] virtio-fs: \(sharePath) tag=share slot 5"
+            log("[v4f] virtio-fs: \(sharePath) tag=share slot 5"
                   + (configuration.shareReadOnly ? " read-only" : "")
                   + " INTx pin A -> SPI \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 5, pin: 1))")
         } else if configuration.shareReadOnly {

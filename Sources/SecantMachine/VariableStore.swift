@@ -10,14 +10,17 @@ package let variableStoreSize: UInt64 = 0x000C_0000
 package final class VariableStore: @unchecked Sendable {
     package let descriptor: Int32
     private let path: String
+    /// Where the pwrite failure is reported (the machine's sink).
+    private let log: SecantLogSink
     private let lock = NSLock()
     private var commitCount = 0
     private var eraseCount = 0
     private var writtenBytes = 0
 
-    package init(descriptor: Int32, path: String) {
+    package init(descriptor: Int32, path: String, log: SecantLogSink) {
         self.descriptor = descriptor
         self.path = path
+        self.log = log
     }
 
     /// Writes `bytes` back at `offset`.
@@ -30,8 +33,8 @@ package final class VariableStore: @unchecked Sendable {
                 let result = pwrite(descriptor, base + written, count - written, off_t(offset + written))
                 if result < 0 {
                     if errno == EINTR { continue }
-                    FileHandle.standardError.write(Data(("ERROR: pwrite to \(path) failed:"
-                        + " errno \(errno)\n").utf8))
+                    log.writeError("ERROR: pwrite to \(path) failed:"
+                        + " errno \(errno)\n")
                     return
                 }
                 written += result
