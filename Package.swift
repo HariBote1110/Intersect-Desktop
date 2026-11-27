@@ -13,6 +13,7 @@ let package = Package(
         .library(name: "IntersectAppModel", targets: ["IntersectAppModel"]),
         .library(name: "SecantCore", targets: ["SecantCore"]),
         .library(name: "SecantNAT", targets: ["SecantNAT"]),
+        .library(name: "SecantMachine", targets: ["SecantMachine"]),
         .executable(name: "intersect", targets: ["intersect"]),
         .executable(name: "IntersectApp", targets: ["IntersectApp"]),
         .executable(name: "secant", targets: ["secant"])
@@ -31,9 +32,15 @@ let package = Package(
         .target(name: "SecantCore"),
         // User-mode NAT written in Swift, replacing libslirp (no external dependency).
         .target(name: "SecantNAT"),
+        // Machine options as a value type, shared by the CLI and later by the app.
+        .target(
+            name: "SecantMachine",
+            dependencies: ["SecantCore", "SecantNAT"],
+            linkerSettings: [.linkedFramework("Hypervisor")]
+        ),
         .executableTarget(
             name: "secant",
-            dependencies: ["SecantCore", "SecantNAT"],
+            dependencies: ["SecantCore", "SecantNAT", "SecantMachine"],
             linkerSettings: [.linkedFramework("Hypervisor")]
         ),
         .testTarget(name: "IntersectCoreTests", dependencies: ["IntersectCore"]),
@@ -53,6 +60,7 @@ let package = Package(
             dependencies: ["IntersectCLI", "IntersectCore", "IntersectQEMU"]
         ),
         .testTarget(name: "SecantCoreTests", dependencies: ["SecantCore"]),
-        .testTarget(name: "SecantNATTests", dependencies: ["SecantNAT"])
+        .testTarget(name: "SecantNATTests", dependencies: ["SecantNAT"]),
+        .testTarget(name: "SecantMachineTests", dependencies: ["SecantMachine"])
     ]
 )
