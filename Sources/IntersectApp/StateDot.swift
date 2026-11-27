@@ -29,12 +29,12 @@ struct StateDot: View {
 
     private func text(for state: VMSessionState) -> String {
         switch state {
-        case .starting: return "Starting"
-        case .running: return "Running"
-        case .paused: return "Paused"
-        case .stopping: return "Stopping"
-        case .stopped, .exited: return "Stopped"
-        case .failed: return "Failed"
+        case .starting: return String(localized: "Starting")
+        case .running: return String(localized: "Running")
+        case .paused: return String(localized: "Paused")
+        case .stopping: return String(localized: "Stopping")
+        case .stopped, .exited: return String(localized: "Stopped")
+        case .failed: return String(localized: "Failed")
         }
     }
 }

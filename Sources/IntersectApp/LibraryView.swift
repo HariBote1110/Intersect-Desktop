@@ -75,8 +75,8 @@ struct LibraryView: View {
         } message: {
             Text(
                 deletePermanently
-                    ? "This virtual machine will be permanently deleted."
-                    : "This virtual machine will be moved to the Bin."
+                    ? String(localized: "This virtual machine will be permanently deleted.")
+                    : String(localized: "This virtual machine will be moved to the Bin.")
             )
         }
     }

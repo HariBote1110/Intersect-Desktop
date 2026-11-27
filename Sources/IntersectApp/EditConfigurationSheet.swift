@@ -60,7 +60,7 @@ struct EditConfigurationSheet: View {
                 .foregroundStyle(.primary)
 
             Stepper(value: $cpuCount, in: limits.cpu, step: 1) {
-                LabeledContent("CPU", value: "\(cpuCount) cores")
+                LabeledContent("CPU", value: String(localized: "\(cpuCount) cores"))
                     .foregroundStyle(.primary)
             }
 

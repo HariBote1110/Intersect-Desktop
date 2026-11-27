@@ -156,7 +156,7 @@ private struct ConfigurationSection: View {
                 Button("Edit…", action: onEdit)
                     .disabled(!canEdit)
             }
-            LabeledContent("CPU", value: "\(item.cpuCount) cores")
+            LabeledContent("CPU", value: String(localized: "\(item.cpuCount) cores"))
             LabeledContent("Memory", value: "\(item.memoryMiB) MiB")
             LabeledContent("Disk", value: "\(item.diskSizeGiB) GiB")
             if item.backend == .intersect {
@@ -235,7 +235,7 @@ extension VMSnapshot: Identifiable {}
 
 private func snapshotDate(_ date: Date) -> String {
     let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "en_US")
+    formatter.locale = .current
     formatter.dateStyle = .medium
     formatter.timeStyle = .short
     return formatter.string(from: date)
@@ -243,13 +243,13 @@ private func snapshotDate(_ date: Date) -> String {
 
 private func stateLabel(for state: VMSessionState) -> String {
     switch state {
-    case .starting: return "Starting"
-    case .running: return "Running"
-    case .paused: return "Paused"
-    case .stopping: return "Stopping"
-    case .stopped: return "Stopped"
-    case .exited: return "Exited"
-    case .failed: return "Failed"
+    case .starting: return String(localized: "Starting")
+    case .running: return String(localized: "Running")
+    case .paused: return String(localized: "Paused")
+    case .stopping: return String(localized: "Stopping")
+    case .stopped: return String(localized: "Stopped")
+    case .exited: return String(localized: "Exited")
+    case .failed: return String(localized: "Failed")
     }
 }
 

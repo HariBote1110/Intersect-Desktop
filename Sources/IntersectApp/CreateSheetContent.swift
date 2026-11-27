@@ -32,7 +32,7 @@ struct CreateSheetContent: View {
                 .foregroundStyle(.primary)
 
             Stepper(value: $draft.cpuCount, in: draft.limits.cpu, step: 1) {
-                LabeledContent("CPU", value: "\(draft.cpuCount) cores")
+                LabeledContent("CPU", value: String(localized: "\(draft.cpuCount) cores"))
                     .foregroundStyle(.primary)
             }
 
@@ -83,19 +83,19 @@ struct CreateSheetContent: View {
     private func issueText(for issue: VMDraftIssue) -> String {
         switch issue {
         case .emptyName:
-            return "Name is required."
+            return String(localized: "Name is required.")
         case .invalidName(let reason):
-            return "Invalid name: \(reason)"
+            return String(localized: "Invalid name: \(reason)")
         case .duplicateName:
-            return "A virtual machine with this name already exists."
+            return String(localized: "A virtual machine with this name already exists.")
         case .cpuOutOfRange(let range):
-            return "CPU must be between \(range.lowerBound) and \(range.upperBound)."
+            return String(localized: "CPU must be between \(range.lowerBound) and \(range.upperBound).")
         case .memoryOutOfRange(let range):
-            return "Memory must be between \(range.lowerBound / 1024) and \(range.upperBound / 1024) GiB."
+            return String(localized: "Memory must be between \(range.lowerBound / 1024) and \(range.upperBound / 1024) GiB.")
         case .diskOutOfRange(let range):
-            return "Disk size must be between \(range.lowerBound) and \(range.upperBound) GiB."
+            return String(localized: "Disk size must be between \(range.lowerBound) and \(range.upperBound) GiB.")
         case .backendNotAllowed(let backend, let guest):
-            return "\(backend.displayName) is not available for \(guest.rawValue)."
+            return String(localized: "\(backend.displayName) is not available for \(guest.rawValue).")
         }
     }
 }

@@ -57,12 +57,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         }
 
         let alert = NSAlert()
-        alert.messageText = "Shut down running virtual machines?"
-        alert.informativeText = "Intersect will ask every running VM to shut down before quitting."
+        alert.messageText = String(localized: "Shut down running virtual machines?")
+        alert.informativeText = String(localized: "Intersect will ask every running VM to shut down before quitting.")
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Shut Down and Quit")
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Force Stop and Quit")
+        alert.addButton(withTitle: String(localized: "Shut Down and Quit"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        alert.addButton(withTitle: String(localized: "Force Stop and Quit"))
         if #available(macOS 15.0, *) {
             alert.buttons[2].hasDestructiveAction = true
         }
