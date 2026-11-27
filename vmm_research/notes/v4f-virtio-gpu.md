@@ -129,3 +129,10 @@ viogpudo を入れても、Windows は起動時の画面（ramfb、GOP の frame
 ### 残像
 - 原因: 5777ded で画像を手で作った子の CALayer に移した結果、`contents` を差し替えるたびに暗黙の 0.25 秒のクロスフェードがかかっていた。
 - 対処（gpu-bootfb の d72430a〜455d3e9）: `DisplayImageLayer.make()` で actions を NSNull にした。代入も setDisableActions で囲んだ。`LatestFrameSlot` で、メインキューに積むフレームを最新の 1 枚にまとめた。ユーザーが窓で確かめ、残像は消えた。
+
+### スクロール（11-27）
+- 高解像度ホイール: タブレットのレポート記述子に Resolution Multiplier（Physical Max 120）を、縦（GD Wheel）と横（AC Pan）に一つずつ足した（記述子は 140 バイト。入力レポートは 8 バイトのまま）。Windows は起動時に GET_REPORT(Feature)、続いて SET_REPORT(Feature) で 0x05 を書く。
+- 落とし穴: Windows はこの 1 バイトを **IDT（Immediate Data）** の Data Stage TRB で送る。xHCI が IDT を見ずに parameter をアドレスとして読んでいたので、データ段が空になっていた。Normal TRB の OUT にも同じ誤りがあった。直した後は `[v2] usb tablet: resolution multiplier wheel=120 pan=120` が出る。
+- 送る量: 12 pt で 1 ノッチ（120 単位）。倍率が有効なときは慣性スクロールも通す。
+- 反発: 縦のジェスチャーに横の量が 25〜60% 混ざっていた（例: 縦 -1460 単位に対し横 +420 単位）。ホストからは逆向きの量を送っていなかった。動き始めの 4 pt で向きを決めて縦または横に固定する（2 倍の比で判定）と、反発は消えた（ユーザーが確認）。
+- 診断用の環境変数: `VMM_TRACE_SCROLL=1`（イベントごとの段階・量・送った単位・レール）、`VMM_TRACE_TABLET=1`（タブレットへの制御要求）。
