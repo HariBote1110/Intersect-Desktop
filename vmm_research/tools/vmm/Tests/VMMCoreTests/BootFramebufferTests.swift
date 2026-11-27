@@ -167,3 +167,97 @@ struct BootFramebufferConfigTests {
             == .failure(.malformedRecord(count: 27)))
     }
 }
+
+@Suite("Boot framebuffer capture")
+struct BootFramebufferCaptureTests {
+    static let base: UInt64 = 0x1000_0000
+
+    /// A framebuffer whose BAR is assigned and which holds a valid 16x16 record.
+    private func configuredFramebuffer(stride: UInt32 = 0) -> BootFramebuffer {
+        let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
+                                          map: { _, _, _ in true }, unmap: { _, _ in })
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+        framebuffer.configure(gpuFBRecord(address: Self.base, width: 16, height: 16, stride: stride))
+        return framebuffer
+    }
+
+    private func setBGRX(_ framebuffer: BootFramebuffer, offset: Int, _ b: UInt8, _ g: UInt8, _ r: UInt8) {
+        framebuffer.storage.storeBytes(of: b, toByteOffset: offset, as: UInt8.self)
+        framebuffer.storage.storeBytes(of: g, toByteOffset: offset + 1, as: UInt8.self)
+        framebuffer.storage.storeBytes(of: r, toByteOffset: offset + 2, as: UInt8.self)
+    }
+
+    @Test("Nothing is captured before the firmware writes a valid record")
+    func nothingBeforeRecord() {
+        let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
+                                          map: { _, _, _ in true }, unmap: { _, _ in })
+        let frame = BGRXFrame()
+
+        #expect(framebuffer.captureFrame(into: frame) == nil)
+        #expect(framebuffer.snapshotRGBA() == nil)
+    }
+
+    @Test("The frame is read from the host buffer as BGRX and reports only the rows that changed")
+    func capturesChangedRows() {
+        let framebuffer = configuredFramebuffer()
+        let frame = BGRXFrame()
+
+        #expect(framebuffer.captureFrame(into: frame) == 0...15)
+        #expect(framebuffer.captureFrame(into: frame) == nil)
+
+        setBGRX(framebuffer, offset: 5 * 64, 1, 2, 3)
+        #expect(framebuffer.captureFrame(into: frame) == 5...5)
+        #expect(frame.width == 16)
+        #expect(frame.height == 16)
+    }
+
+    @Test("A stride wider than a row is honoured and its padding is ignored")
+    func honoursStride() {
+        let framebuffer = configuredFramebuffer(stride: 256)
+        let frame = BGRXFrame()
+        _ = framebuffer.captureFrame(into: frame)
+
+        // Padding bytes after the first row's pixels are not visible.
+        setBGRX(framebuffer, offset: 64, 9, 9, 9)
+        #expect(framebuffer.captureFrame(into: frame) == nil)
+
+        setBGRX(framebuffer, offset: 2 * 256, 4, 5, 6)
+        #expect(framebuffer.captureFrame(into: frame) == 2...2)
+    }
+
+    @Test("snapshotRGBA converts the frame to RGBA with the top row first")
+    func snapshotRGBA() throws {
+        let framebuffer = configuredFramebuffer()
+        setBGRX(framebuffer, offset: 0, 10, 20, 30)
+        setBGRX(framebuffer, offset: 15 * 64 + 4, 1, 2, 3)
+
+        let snapshot = try #require(framebuffer.snapshotRGBA())
+        #expect(snapshot.width == 16)
+        #expect(snapshot.height == 16)
+        #expect(snapshot.pixels.count == 16 * 16 * 4)
+        #expect(Array(snapshot.pixels[0..<4]) == [30, 20, 10, 255])
+        let lastRow = 15 * 16 * 4
+        #expect(Array(snapshot.pixels[(lastRow + 4)..<(lastRow + 8)]) == [3, 2, 1, 255])
+    }
+
+    @Test("Reset forgets the configuration, so nothing is captured until the guest configures again")
+    func resetForgets() {
+        let framebuffer = configuredFramebuffer()
+        framebuffer.reset()
+
+        #expect(framebuffer.config == nil)
+        #expect(framebuffer.captureFrame(into: BGRXFrame()) == nil)
+    }
+
+    @Test("A refused record is reported and keeps the previous configuration")
+    func refusedRecordWarns() {
+        let framebuffer = configuredFramebuffer()
+        var warnings: [String] = []
+        framebuffer.onWarning = { warnings.append($0) }
+
+        framebuffer.configure(gpuFBRecord(address: 0x2000_0000, width: 16, height: 16, stride: 0))
+
+        #expect(warnings.count == 1)
+        #expect(framebuffer.config?.address == Self.base)
+    }
+}
