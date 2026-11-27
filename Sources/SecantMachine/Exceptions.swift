@@ -147,6 +147,18 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         return .keepRunning
     }
 
+    // -- Generic Event Device (ACPI mode only) ----------------------------
+    // The event selector is read-to-clear, so a write must not reach the read path.
+    if let eventDevice = devices.genericEventDevice, address >= genericEventDeviceBase,
+       address + UInt64(width) <= genericEventDeviceBase + genericEventDeviceSize {
+        mmioStatistics.record(address, isWrite: isWrite == 1)
+        if isWrite != 1 {
+            let offset = address - genericEventDeviceBase
+            try storeResult(eventDevice.read(offset: offset, width: width) & valueMask)
+        }
+        return .keepRunning
+    }
+
     // -- GIC MSI frame (V4a) ----------------------------------------------
     // The hypervisor normally consumes writes to the MSI frame itself, so an
     // access that reaches here means it did not: record the address and the

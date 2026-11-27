@@ -29,6 +29,14 @@ package let msiFrameBase: UInt64 = 0x0802_0000
 package let msiINTIDBase: UInt32 = 80
 package let msiINTIDCount: UInt32 = 64
 
+// Generic Event Device (ACPI mode only), which carries the power button. One 4 KiB
+// page in the platform device area, clear of the UART (0x0900_0000), the PL031
+// (0x0901_0000) and fw_cfg (0x0902_0000). SPI 7 (INTID 39) is the lowest SPI not
+// in use: 1 UART, 2 PL031, 3...6 INTx, and the MSI INTIDs 80...143 above.
+package let genericEventDeviceBase: UInt64 = 0x0908_0000
+package let genericEventDeviceSize: UInt64 = 0x1000
+package let genericEventDeviceSPI: UInt32 = 7
+
 // PCIe. The ECAM window is one 1 MiB configuration space per bus.
 package let pcieECAMBase: UInt64 = 0x3f00_0000
 package let pcieECAMSize: UInt64 = 0x0100_0000

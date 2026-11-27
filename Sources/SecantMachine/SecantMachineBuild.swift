@@ -285,6 +285,11 @@ extension SecantMachine {
                 throw SecantMachineError.failed("MSI INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1) are outside"
                      + " the HVF SPI range \(spiINTIDBase)..\(spiINTIDBase + spiINTIDCount - 1)")
             }
+            let eventINTID = 32 + genericEventDeviceSPI
+            guard eventINTID >= spiINTIDBase, eventINTID < spiINTIDBase + spiINTIDCount else {
+                throw SecantMachineError.failed("the event device INTID \(eventINTID) is outside"
+                     + " the HVF SPI range \(spiINTIDBase)..\(spiINTIDBase + spiINTIDCount - 1)")
+            }
             log("[v2] MSI frame at \(hex(msiFrameBase))..\(hex(msiFrameBase + msiSize)),"
                   + " INTIDs \(msiINTIDBase)..\(msiINTIDBase + msiINTIDCount - 1)")
         } else {
@@ -538,6 +543,11 @@ extension SecantMachine {
 
     private func attachPlatformDevices() throws {
         let acpiEnabled = fwCfgBootMode
+        if acpiEnabled {
+            genericEventDevice = GenericEventDevice()
+            log("[v2] Generic Event Device at \(hex(genericEventDeviceBase))..\(hex(genericEventDeviceBase + genericEventDeviceSize))"
+                  + " (SPI \(genericEventDeviceSPI), INTID \(32 + genericEventDeviceSPI), power button)")
+        }
         pl011 = PL011(raiseInterrupt: { level in
             let result = hv_gic_set_spi(32 + uartSPI, level)
             if result != 0 {
@@ -613,7 +623,9 @@ extension SecantMachine {
             busCount: pcieBusCount,
             mmio32Base: pcieMMIOBase,
             mmio32Size: pcieMMIOSize,
-            intxINTIDBase: 32 + pcieINTxSPIBase)
+            intxINTIDBase: 32 + pcieINTxSPIBase,
+            eventDevice: ACPIEventDevice(base: genericEventDeviceBase,
+                                         interruptINTID: 32 + genericEventDeviceSPI))
         let acpi = buildACPI(acpiPlatform)
         device.addFile("etc/acpi/rsdp", contents: acpi.rsdp)
         device.addFile("etc/acpi/tables", contents: acpi.tables)
@@ -986,6 +998,7 @@ extension SecantMachine {
                           virtioGPUPCI: virtioGPUPCIDevice,
                           virtioConsolePCI: virtioConsolePCIDevice,
                           virtioFSPCI: virtioFSPCIDevice,
-                          bootFramebuffer: bootFramebuffer)
+                          bootFramebuffer: bootFramebuffer,
+                          genericEventDevice: genericEventDevice)
     }
 }

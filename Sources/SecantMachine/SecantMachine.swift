@@ -174,6 +174,8 @@ public final class SecantMachine: @unchecked Sendable {
     package var memory: GuestMemory!
     package var bootFramebuffer: BootFramebuffer?
     package var fwCfg: FwCfg?
+    /// The power button's event device; nil unless ACPI is presented.
+    package var genericEventDevice: GenericEventDevice?
     package var ramFB: RamFB?
     package var nvmeController: NVMeController?
     package var blockBackend: VirtioBlockBackend?
