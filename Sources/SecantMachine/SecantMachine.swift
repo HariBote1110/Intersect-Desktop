@@ -1,4 +1,6 @@
+import Foundation
 import SecantCore
+import SecantNAT
 
 /// One Secant machine: the state that used to live in file-scope globals of the CLI.
 /// Each instance is independent, so two machines in one process do not share anything.
@@ -81,4 +83,68 @@ public final class SecantMachine: @unchecked Sendable {
     /// Restores the host terminal before a thread error ends the process. The terminal
     /// state belongs to the CLI, so it is read through this hook; the default does nothing.
     package var restoreHostTerminal: @Sendable () -> Void = {}
+
+    // MARK: Set-up results (S6)
+    //
+    // Written by `build(diagnostics:)` (SecantMachineBuild.swift). The thread start,
+    // the run loop and the teardown read them. The implicitly unwrapped ones are
+    // nil only before `build` has run.
+
+    /// Host address of guest RAM, and its size.
+    package var ramPointer: UnsafeMutableRawPointer!
+    package var ramSize: UInt64 = 0
+    /// Guest address of the device tree, and the kernel entry point in `--kernel` mode.
+    package var dtbAddress: UInt64 = 0
+    package var kernelEntryAddress: UInt64 = 0
+    /// What a warm reset puts back into RAM.
+    package var bootImages: BootImages!
+    /// Every device the exception handlers and the warm reset reach.
+    package var devices: Devices!
+    /// The read/execute mapping of the firmware image, and its page-rounded size.
+    package var firmwareMapping: UnsafeMutableRawPointer?
+    package var firmwareMappedSize: UInt64 = 0
+    /// Host file descriptors that the teardown closes; -1 when not open.
+    package var diskDescriptor: Int32 = -1
+    package var nvmeDescriptor: Int32 = -1
+    package var usbCDROMDescriptor: Int32 = -1
+    /// The host side of the USB network (SecantNAT), stopped at the teardown.
+    package var usbNetwork: SecantNetwork?
+    /// The UEFI variable store, synced and closed at the teardown.
+    package var variableStore: VariableStore?
+    /// The back ends whose summaries the teardown prints, and the display gate reads.
+    package var virtioGPUBackend: VirtioGPU?
+    /// The virtio-console back end that carries the clipboard. The CLI creates the
+    /// ClipboardBridge on it after `build` returns.
+    package var clipboardConsole: VirtioConsole?
+    package var virtioFSBackend: VirtioFS?
+
+    // Set-up intermediates: read by a later phase of `build`, not by the run.
+
+    package var firmwareData: Data?
+    package var kernelData: Data?
+    package var kernelEndAddress: UInt64 = 0
+    package var initrdData: Data?
+    package var initrdAddress: UInt64?
+    package var initrdEnd: UInt64?
+    /// GIC region sizes as HVF reports them, and the size one vCPU's redistributor takes.
+    package var gicDistributorSize = 0
+    package var gicRedistributorRegionSize = 0
+    package var gicPerVCpuRedistributorSize: UInt64 = 0
+    package var rtc: PL031?
+    package var flash: CFIFlash?
+    package var pl011: PL011!
+    package var pciBridge: PCIHostBridge!
+    package var memory: GuestMemory!
+    package var bootFramebuffer: BootFramebuffer?
+    package var fwCfg: FwCfg?
+    package var ramFB: RamFB?
+    package var nvmeController: NVMeController?
+    package var blockBackend: VirtioBlockBackend?
+    package var virtioPCIDevice: VirtioPCIDevice?
+    package var usbController: XHCIController?
+    package var usbKeyboard: USBKeyboard?
+    package var usbTablet: USBTablet?
+    package var virtioGPUPCIDevice: VirtioPCIDevice?
+    package var virtioConsolePCIDevice: VirtioPCIDevice?
+    package var virtioFSPCIDevice: VirtioPCIDevice?
 }
