@@ -31,10 +31,10 @@
 
 ## Constraints / Gotchas
 
-- `main.swift` の `DispatchQueue.main.sync`（窓を開く処理）は、アプリがメインスレッドから呼ぶとデッドロックする（S9 で外す）。
+- `DispatchQueue.main.sync` は `SecantMachine` と `SecantDisplay` に無い。CLI の `main.swift`（窓を開く処理）に 1 か所だけ残る。CLI の boot は背景スレッドで動くため。アプリはメインスレッドから `DisplayWindowController.open` を直接呼ぶ（S9）。
 - `hv_vm_destroy` は、正常に終わるときの 1 か所でしか呼んでいない。そのすぐ後に `exit` するので、いまは同じプロセスで VM を作り直したことがない。作り直せるかは、S7 で実機で確かめる。
 - vCPU の ID は `hv_vcpu_destroy` の後も消えずに残る（S7 で消す）。
-- ClipboardBridge は、作ったものを保持していない。循環参照があるので、たまたま生き続けている。止める手段もない（S9 で直す）。
+- ClipboardBridge は、呼び出し側が保持し、`stop()` で止める（S9 で直した）。手放せば解放される（タイマーとコンソールの受信口は weak 参照）。
 - 本体のテストの数と Secant のテストの数（移す時点で 1279 件）は、S0 で合計が合うかを確かめる。
 
 ## S4 の実施メモ
@@ -108,3 +108,44 @@
 - 残った環境変数の読み取り（副作用ではないので残す）: `SecantMachineBuild.swift` の 2 箇所（`VMM_FLASH_DIRECT_MAP`、`VMM_TRACE_XHCI`）。
 - 注意: `.discard` にしても、`build` の失敗の値と `runFailure` は記録される。消えるのは出力だけ。
 - 注意: sink への書き込みは vCPU のスレッドからも呼ばれる。`.standard` は stdio の lock で守られている（`print` と同じ）。ホストが自分の sink を使うときは、スレッドで安全にすること。
+
+## S9 の実施メモ
+
+- 新しいターゲット `SecantDisplay`（`Sources/SecantDisplay`、テストは `Tests/SecantDisplayTests`）。依存は SecantCore と SecantMachine（決定どおり。SecantDisplay の中では SecantMachine の型を使っていない）。`secant` は SecantDisplay に依存する。
+- 移したもの（`git mv`）: `DisplayWindow.swift`（FrameImage・FramePump・DisplayView は内部のまま）と `ClipboardBridge.swift`。
+- CLI に残したもの: `runDisplayApplication`（NSApplication の実行は CLI の処理）は `Sources/secant/DisplayApplication.swift` に戻した。
+
+### SecantDisplay の公開 API
+
+- `DisplayFrameGate`: `public init(ramFB:gpu:bootFramebuffer:isPaused:)`、`capture(into:)`、`close()`。`close()` の後の `capture` は nil。ゲストの RAM を解放する前に `close()` を呼ぶ。
+- `DisplayWindowController`（`@MainActor`）: `open(captureSource:keyboard:tablet:onStop:) -> DisplayWindowController`（`@discardableResult`）、`close()`、`windowTitle(width:height:)`。`close()` は入力を解放し、フレームのポンプを止め、窓を閉じる。`onStop` は呼ばない（ユーザーが窓を閉じたときだけ `onStop` が呼ばれる）。
+- `ClipboardBridge`: `public init(console:environment:)`、`stop()`（冪等）、`pasteboardVariable`。呼び出し側が保持する。
+
+### アプリがメインスレッドから使う形
+
+- 窓を開くのも閉じるのもメインスレッドで行う（`@MainActor`）。`DispatchQueue.main.sync` は使わない。
+- `open` はすぐ戻る。フレームは `captureSource` が背景のキャプチャキューから取る。`DisplayFrameGate` は `open` より前に作る。
+- 機械を止めるときは、`onVCPUsStopped` で `gate.close()`、その後で窓の `close()`。
+
+### クリップボードの所有
+
+- CLI は `let clipboard = clipboardConsole.map { ClipboardBridge(console: $0) }` で保持し、`waitUntilStopped()` の直後に `clipboard?.stop()` を呼ぶ。出力は変わらない。
+- 循環参照を解消した: タイマーの handler と `console.onReceive` は weak 参照。`deinit` でタイマーを止める。`stop()` は `queue.sync` で `isStopped` を立て、以後の読み取り・書き込み・出力を止める。
+
+### テスト
+
+- Red（`5e1f6c4`）: テストはコンパイルで失敗する（型が無い）。
+- Green（`86a625e`）: 移動、公開、`stop()`、循環参照の解消。タイマーの handler を強参照に戻すと「手放すと解放される」テストが失敗することを確かめた（確認のため一時的に戻して、元に戻した）。
+- CLI の所有（`6ce3b4a`）。
+- テストは 6 件（`DisplayFrameGateTests` 2、`DisplayWindowTitleTests` 2、`ClipboardBridgeTests` 2）。全体は 1853 件（S8 の 1847 + 6）。
+
+### 出力の比較（S8 のバイナリ `.build/release/secant` と）
+
+- 6 通り（`--help`、引数なし、`--kernel a --firmware b`、存在しない firmware と vars、`--kernel Package.swift`、`--firmware Package.swift --vars <ディレクトリ>`）で stdout・stderr・終了コードが一致した。
+- 窓は開いていない。ゲストも起動していない。
+
+### 注意
+
+- `DisplayFrameGate` の「capture が nil」のテストは、ソースが無い場合だけを確かめる。実際のソース（RamFB など）を使うテストは、ゲストのメモリが要るので書いていない。
+- `--window` の実機確認はまだ（アプリの I3 で行う）。
+- SecantDisplay の出力（`print`）はそのまま。アプリに出すときは、ログの注入（S8 の `SecantLogSink`）をこの層にも通す。今は CLI の出力を変えないことを優先した。
