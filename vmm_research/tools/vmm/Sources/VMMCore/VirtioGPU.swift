@@ -243,6 +243,15 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     // MARK: - Frame access
 
+    /// Whether scanout 0 is set to a resource. `captureScanout(into:)` answers `nil`
+    /// both when this is false and when no row changed, so a caller that must tell
+    /// them apart asks this first.
+    public var hasScanout: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return scanout != nil
+    }
+
     /// Whether the scanout has been given pixels by a transfer to its resource since
     /// it was set. `snapshotRGBA()` answers with the scanout whether or not this holds.
     public var hasScanoutContent: Bool {
