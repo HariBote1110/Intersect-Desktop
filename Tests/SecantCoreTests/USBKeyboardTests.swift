@@ -697,12 +697,14 @@ struct USBKeyboardTests {
         }
 
         let finished = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        // A dedicated thread rather than the GCD pool, which a loaded test run can saturate.
+        // The bound is only an upper limit: the wait returns as soon as keyDown returns.
+        Thread {
             keyboard.keyDown(usage: 0x04)
             finished.signal()
-        }
+        }.start()
 
-        #expect(finished.wait(timeout: .now() + 5) == .success)
+        #expect(finished.wait(timeout: .now() + 30) == .success)
         #expect(recorder.calls == 1)
         #expect(recorder.popped == [.data([0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])])
         #expect(keyboard.endpointIn(address: 0x81) == .noData)

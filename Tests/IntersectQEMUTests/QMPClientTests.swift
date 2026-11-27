@@ -107,19 +107,31 @@ private struct SocketLineReader {
 
 /// Records the request lines the fake server received, from any thread.
 private final class RequestLog: @unchecked Sendable {
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var entries: [String] = []
 
     func append(_ line: String) {
-        lock.lock()
+        condition.lock()
         entries.append(line)
-        lock.unlock()
+        condition.broadcast()
+        condition.unlock()
     }
 
     var lines: [String] {
-        lock.lock()
-        defer { lock.unlock() }
+        condition.lock()
+        defer { condition.unlock() }
         return entries
+    }
+
+    /// Waits until at least `count` lines have arrived, or `timeout` passes.
+    func waitForCount(_ count: Int, timeout: TimeInterval) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        condition.lock()
+        defer { condition.unlock() }
+        while entries.count < count {
+            if !condition.wait(until: deadline) { break }
+        }
+        return entries.count >= count
     }
 }
 
@@ -191,29 +203,55 @@ private struct FakeSession {
     }
 }
 
+/// Tells a fake server's accept loop to finish.
+private final class StopSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requested = false
+
+    func request() {
+        lock.lock()
+        requested = true
+        lock.unlock()
+    }
+
+    var isRequested: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return requested
+    }
+}
+
 /// A UNIX-socket QMP stand-in that runs on its own thread.
 private final class FakeQMPServer: @unchecked Sendable {
-    private let listenFD: Int32
+    private let stopSignal: StopSignal
     private let thread: Thread
 
     init(path: String, handler: @escaping @Sendable (Int32) -> Void) throws {
         try? FileManager.default.removeItem(atPath: path)
         let descriptor = try openListeningSocket(path: path)
-        self.listenFD = descriptor
+        let signal = StopSignal()
+        self.stopSignal = signal
+        // The loop polls with a timeout instead of blocking in accept(): closing or shutting
+        // down a listening socket does not reliably wake a blocked accept() on macOS, so a
+        // stopped server's thread could go on serving a later test's connections. The thread
+        // closes the listening socket itself, once it has stopped accepting.
         self.thread = Thread {
-            while true {
+            while !signal.isRequested {
+                var watched = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+                guard poll(&watched, 1, 50) > 0 else { continue }
                 let connection = accept(descriptor, nil, nil)
-                if connection < 0 { break }
+                if connection < 0 { continue }
                 disableSigPipe(fd: connection)
                 handler(connection)
                 Darwin.close(connection)
             }
+            Darwin.close(descriptor)
         }
         thread.start()
     }
 
     func stop() {
-        Darwin.close(listenFD)
+        stopSignal.request()
     }
 }
 
@@ -808,7 +846,9 @@ struct QMPClientNonFiniteArgumentTests {
             }
 
             #expect((thrown as? QMPError) == .protocolViolation("non-finite number"))
-            // Only the capabilities negotiation reached the server.
+            // Only the capabilities negotiation reached the server. The server logs each
+            // request before it replies, but wait (bounded) for its log rather than assume.
+            #expect(requests.waitForCount(1, timeout: 30))
             #expect(requests.lines.count == 1)
         }
     }
