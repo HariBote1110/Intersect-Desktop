@@ -28,6 +28,8 @@
 - **モードを増やすと副作用がある（棄却済み）:** 一覧に 7 モードを足すと edk2 の既定が 1280×800 に変わった。なので一覧は元の 3 つのまま。
 - **Windows の解像度は Windows 自身の表示設定が決める:** 元の Alpine のファームウェアでも、この base イメージの Windows は 800×600 を枠いっぱいに拡大していた（Screen.Bounds 800×600）。ファームウェアが 1 モードしか見せなくても同じ。`--display-size 1920x1080` で起動し、設定 → ディスプレイで 1920×1080 を選ぶと、全画面がくっきりし、再起動後も残る。
 
+- **起動ロゴ（UEFI と BGRT）:** `vmm_research/tools/firmware/logo/make-logo.py` が黒背景に「Intersect」（太字、大文字の高さ 64 px）と「Secant Engine」（通常、22 px、#B0B0B0）の `Logo.bmp` を作る。383×134、8bit グレー・非圧縮 BMP で、stock の Logo.bmp と同じ形式（BaseBmpSupportLib の 8bit 経路）。描画は Helvetica（太字と通常）で、同じ入力から同じバイト列になる。`build-edk2.sh` はパッチ適用後の work tree の `MdeModulePkg/Logo/Logo.bmp` を差し替え、`BUILD-INFO.txt` に `logo:` の sha256 を残す。ロゴが無いときは stock のまま進み、その旨をログと記録に出す。LogoDxe の中に新しい画素が入ることは確認済み。Windows の起動画面（BGRT）での見え方は、VM を起動していないため未確認。
+
 ## 自作の NAT（SecantNAT、libslirp の置き換え）
 - Swift のみ、依存なし。ARP・DHCP・ping・UDP・DNS の中継（/etc/resolv.conf の最初の IPv4）・TCP（ゲストからの接続だけ。再送・窓・終了）。テストは 59 件。
 - 専用のスレッド 1 本が poll でソケットを回す。NAT からの指示はいったん列に積み、NAT の呼び出しの外で処理する（コールバックの中で処理すると、同じ状態への入り直しで Swift の排他チェックが落ちた）。
