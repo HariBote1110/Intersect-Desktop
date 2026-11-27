@@ -34,7 +34,7 @@ package func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) thro
     case psciCpuOff:
         // The caller stops until the next CPU_ON. Returning .park makes its
         // thread wait on the same condition the OFF vCPUs use.
-        print("[v2] vCPU \(index): PSCI CPU_OFF at pc=\(hex(pc))")
+        log("[v2] vCPU \(index): PSCI CPU_OFF at pc=\(hex(pc))")
         return .park
     case psciCpuOn, psciCpuOn32:
         try writeRegister(vcpu, HV_REG_X0, try cpuOn(index, vcpu, pc: pc))
@@ -51,7 +51,7 @@ package func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) thro
     case psciMigrateInfoType:
         try writeRegister(vcpu, HV_REG_X0, 2)  // not required
     case psciSystemOff:
-        print("[v2] vCPU \(index): PSCI SYSTEM_OFF at pc=\(hex(pc))")
+        log("[v2] vCPU \(index): PSCI SYSTEM_OFF at pc=\(hex(pc))")
         stopEveryVCpu()
         return .stop
     case psciSystemReset:
@@ -59,17 +59,17 @@ package func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) thro
             // V3 behaviour, kept for `--no-reboot` and for CI: the guest asked
             // for a reset and the VMM says so by exiting with status 0.
             if firmwareMode {
-                print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset requested; stopping)")
+                log("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset requested; stopping)")
                 control.setExitCode(0)
             } else {
-                print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
+                log("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (reset)")
             }
             stopEveryVCpu()
             return .stop
         }
         // Warm reset: no exit code, and every vCPU is asked out of hv_vcpu_run
         // so that the orchestrator can put the machine back.
-        print("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (resetting)")
+        log("[v2] vCPU \(index): PSCI SYSTEM_RESET at pc=\(hex(pc)) (resetting)")
         if control.requestReset() {
             return .reset
         }
@@ -98,7 +98,7 @@ package func handleHVC(_ index: Int, _ vcpu: hv_vcpu_t, firmwareMode: Bool) thro
         try writeRegister(vcpu, HV_REG_X0, psciNotSupported)
     default:
         if firmwareMode {
-            print("[v2] unknown PSCI function \(hex(function)) at pc=\(hex(pc)); returning NOT_SUPPORTED")
+            log("[v2] unknown PSCI function \(hex(function)) at pc=\(hex(pc)); returning NOT_SUPPORTED")
         }
         try writeRegister(vcpu, HV_REG_X0, psciNotSupported)
     }
@@ -115,14 +115,14 @@ package func cpuOn(_ index: Int, _ vcpu: hv_vcpu_t, pc: UInt64) throws -> UInt64
     let context = try readRegister(vcpu, HV_REG_X3)
 
     guard let targetIndex = vCpuIndex(forMPIDR: target) else {
-        print("[v2] vCPU \(index): PSCI CPU_ON for unknown MPIDR \(hex(target)) at pc=\(hex(pc))")
+        log("[v2] vCPU \(index): PSCI CPU_ON for unknown MPIDR \(hex(target)) at pc=\(hex(pc))")
         return psciInvalidParameters
     }
     guard control.requestStart(index: targetIndex, entry: entry, context: context) else {
-        print("[v2] vCPU \(index): PSCI CPU_ON for MPIDR \(hex(target)): already on")
+        log("[v2] vCPU \(index): PSCI CPU_ON for MPIDR \(hex(target)): already on")
         return psciAlreadyOn
     }
-    print("[v2] vCPU \(index): PSCI CPU_ON MPIDR \(hex(target)) -> vCPU \(targetIndex),"
+    log("[v2] vCPU \(index): PSCI CPU_ON MPIDR \(hex(target)) -> vCPU \(targetIndex),"
           + " PC=\(hex(entry)) context=\(hex(context))")
     return psciSuccess
 }
