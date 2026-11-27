@@ -3,6 +3,7 @@
 import SwiftUI
 import IntersectAppModel
 import IntersectCore
+import IntersectRuntime
 import AppKit
 
 struct SidebarContent: View {
@@ -10,6 +11,7 @@ struct SidebarContent: View {
     let brokenBundles: [URL]
     @Binding var selection: String?
     let onCreate: () -> Void
+    let onDelete: (VMItem) -> Void
     let onDeleteBroken: (URL) -> Void
 
     var body: some View {
@@ -20,8 +22,9 @@ struct SidebarContent: View {
                         .tag(item.id)
                         .contextMenu {
                             Button("Delete…") {
-                                // Deleting is handled by the container via an alert.
+                                onDelete(item)
                             }
+                            .disabled(!isQuiescent(item.state))
                         }
                 }
             } header: {
@@ -43,6 +46,11 @@ struct SidebarContent: View {
             }
         }
         .listStyle(.sidebar)
+        .onDeleteCommand {
+            guard let id = selection, let item = items.first(where: { $0.id == id }),
+                  isQuiescent(item.state) else { return }
+            onDelete(item)
+        }
         .background(Color(nsColor: .windowBackgroundColor))
         .safeAreaInset(edge: .bottom) {
             HStack {
@@ -57,6 +65,14 @@ struct SidebarContent: View {
             .padding(.vertical, 4)
             .background(.ultraThickMaterial)
         }
+    }
+}
+
+/// A VM can be deleted only once its session has come to rest. Mirrors the model's refusal.
+private func isQuiescent(_ state: VMSessionState) -> Bool {
+    switch state {
+    case .stopped, .exited, .failed: return true
+    case .starting, .running, .paused, .stopping: return false
     }
 }
 
@@ -117,6 +133,7 @@ struct BrokenBundleRow: View {
         brokenBundles: [],
         selection: .constant(nil),
         onCreate: {},
+        onDelete: { _ in },
         onDeleteBroken: { _ in }
     )
     .frame(width: 260, height: 400)
@@ -128,6 +145,7 @@ struct BrokenBundleRow: View {
         brokenBundles: [],
         selection: .constant(previewItems()[1].id),
         onCreate: {},
+        onDelete: { _ in },
         onDeleteBroken: { _ in }
     )
     .frame(width: 260, height: 400)

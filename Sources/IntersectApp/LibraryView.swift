@@ -24,6 +24,7 @@ struct LibraryView: View {
                 brokenBundles: model.brokenBundles,
                 selection: $model.selection,
                 onCreate: { createSheetPresented = true },
+                onDelete: { deleteTarget = $0 },
                 onDeleteBroken: { url in
                     deleteBrokenBundle(url)
                 }
