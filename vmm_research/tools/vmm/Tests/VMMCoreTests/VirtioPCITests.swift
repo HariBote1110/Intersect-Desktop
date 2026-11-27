@@ -309,7 +309,7 @@ struct VirtioPCITests {
     func bootFramebufferLayout() {
         let owner = MemoryOwner(base: Harness.ramBase, size: 0x1_0000)
         let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
-                                          map: { _, _, _ in true }, unmap: { _, _ in })
+                                          map: { _, _, _ in 0 }, unmap: { _, _ in 0 })
         let device = VirtioPCIDevice(backend: FakeBackend(), memory: owner.memory,
                                      bootFramebuffer: framebuffer)
 
@@ -336,7 +336,7 @@ struct VirtioPCITests {
     func bootFramebufferRegisters() {
         let owner = MemoryOwner(base: Harness.ramBase, size: 0x1_0000)
         let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
-                                          map: { _, _, _ in true }, unmap: { _, _ in })
+                                          map: { _, _, _ in 0 }, unmap: { _, _ in 0 })
         let device = VirtioPCIDevice(backend: FakeBackend(), memory: owner.memory,
                                      bootFramebuffer: framebuffer)
 
@@ -353,8 +353,8 @@ struct VirtioPCITests {
         var unmapped: [UInt64] = []
         let framebuffer = BootFramebuffer(
             window: 0x1000_0000..<0x3F00_0000,
-            map: { base, _, _ in mapped.append(base); return true },
-            unmap: { base, _ in unmapped.append(base) })
+            map: { base, _, _ in mapped.append(base); return 0 },
+            unmap: { base, _ in unmapped.append(base); return 0 })
         let device = VirtioPCIDevice(backend: FakeBackend(), memory: owner.memory,
                                      bootFramebuffer: framebuffer)
 

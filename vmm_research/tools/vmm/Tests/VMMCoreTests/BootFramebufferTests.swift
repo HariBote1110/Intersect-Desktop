@@ -175,7 +175,7 @@ struct BootFramebufferCaptureTests {
     /// A framebuffer whose BAR is assigned and which holds a valid 16x16 record.
     private func configuredFramebuffer(stride: UInt32 = 0) -> BootFramebuffer {
         let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
-                                          map: { _, _, _ in true }, unmap: { _, _ in })
+                                          map: { _, _, _ in 0 }, unmap: { _, _ in 0 })
         framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
         framebuffer.configure(gpuFBRecord(address: Self.base, width: 16, height: 16, stride: stride))
         return framebuffer
@@ -190,7 +190,7 @@ struct BootFramebufferCaptureTests {
     @Test("Nothing is captured before the firmware writes a valid record")
     func nothingBeforeRecord() {
         let framebuffer = BootFramebuffer(window: 0x1000_0000..<0x3F00_0000,
-                                          map: { _, _, _ in true }, unmap: { _, _ in })
+                                          map: { _, _, _ in 0 }, unmap: { _, _ in 0 })
         let frame = BGRXFrame()
 
         #expect(framebuffer.captureFrame(into: frame) == nil)
@@ -259,5 +259,104 @@ struct BootFramebufferCaptureTests {
 
         #expect(warnings.count == 1)
         #expect(framebuffer.config?.address == Self.base)
+    }
+}
+
+@Suite("Boot framebuffer diagnostics")
+struct BootFramebufferDiagnosticsTests {
+    static let base: UInt64 = 0x1000_0000
+
+    /// Records the events and the host calls of a framebuffer.
+    private final class Recorder: @unchecked Sendable {
+        var events: [String] = []
+        var maps: [UInt64] = []
+        var unmaps: [UInt64] = []
+        var mapResults: [Int32] = []
+    }
+
+    private func make(_ recorder: Recorder) -> BootFramebuffer {
+        let framebuffer = BootFramebuffer(
+            window: 0x1000_0000..<0x3F00_0000,
+            map: { base, _, _ in
+                recorder.maps.append(base)
+                return recorder.mapResults.isEmpty ? 0 : recorder.mapResults.removeFirst()
+            },
+            unmap: { base, _ in recorder.unmaps.append(base); return 0 })
+        framebuffer.onEvent = { recorder.events.append($0) }
+        return framebuffer
+    }
+
+    @Test("A map is logged with its base, size and hv_vm_map return code in hex")
+    func logsMapWithReturnCode() {
+        let recorder = Recorder()
+        let framebuffer = make(recorder)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+
+        #expect(recorder.events.contains { $0.contains("hv_vm_map 0x10000000 size 0x1000000 -> rc 0x0") })
+        #expect(recorder.events.contains { $0.contains("BAR 0 at 0x10000000, decoding on") })
+    }
+
+    @Test("A failed map is logged, and the next notification with the same state maps again")
+    func failedMapRetries() {
+        let recorder = Recorder()
+        recorder.mapResults = [-1]
+        let framebuffer = make(recorder)
+
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+        #expect(framebuffer.mappedBase == nil)
+        #expect(recorder.events.contains { $0.contains("-> rc 0xffffffff") })
+
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+        #expect(recorder.maps == [Self.base, Self.base])
+        #expect(framebuffer.mappedBase == Self.base)
+    }
+
+    @Test("An unmap is logged with its return code")
+    func logsUnmap() {
+        let recorder = Recorder()
+        let framebuffer = make(recorder)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: false)
+
+        #expect(recorder.unmaps == [Self.base])
+        #expect(recorder.events.contains { $0.contains("hv_vm_unmap 0x10000000 size 0x1000000 -> rc 0x0") })
+    }
+
+    @Test("A skipped mapping names its reason once per change of state")
+    func skipReasons() {
+        let recorder = Recorder()
+        let framebuffer = make(recorder)
+
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: false)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: false)
+        framebuffer.barDecodeChanged(address: 0x0800_0000, memoryEnabled: true)
+        framebuffer.barDecodeChanged(address: 0x1000_4000, memoryEnabled: true)
+        framebuffer.barDecodeChanged(address: 0, memoryEnabled: true)
+
+        #expect(recorder.maps.isEmpty)
+        #expect(recorder.events.filter { $0.contains("not mapped") && $0.contains("decode disabled") }.count == 1)
+        #expect(recorder.events.contains { $0.contains("not mapped at 0x8000000: outside the MMIO window") })
+        #expect(recorder.events.contains { $0.contains("not mapped at 0x10004000: not aligned") })
+        #expect(recorder.events.contains { $0.contains("not mapped at 0x0: address 0") })
+    }
+
+    @Test("Every BAR 0 notification is logged with its address and Memory Space Enable")
+    func logsEveryNotification() {
+        let recorder = Recorder()
+        let framebuffer = make(recorder)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+
+        #expect(recorder.events.filter { $0.contains("BAR 0 at 0x10000000, decoding on") }.count == 2)
+    }
+
+    @Test("An accepted gpu-fb record is logged with its address, size and stride")
+    func logsAcceptedRecord() {
+        let recorder = Recorder()
+        let framebuffer = make(recorder)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+        framebuffer.configure(gpuFBRecord(address: Self.base, width: 16, height: 16, stride: 0))
+
+        #expect(recorder.events.contains { $0.contains("gpu-fb accepted at 0x10000000, 16x16, stride 64") })
     }
 }
