@@ -42,13 +42,33 @@ private func containsSequence(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
 
 // MARK: - Field
 
+@Test func fieldAccessTypesHaveTheSpecValues() {
+    // ACPI 6.5 Table 20.x, FieldFlags AccessType (bits 0-3).
+    #expect(AML.FieldAccess.anyAcc.rawValue == 0)
+    #expect(AML.FieldAccess.byteAcc.rawValue == 1)
+    #expect(AML.FieldAccess.wordAcc.rawValue == 2)
+    #expect(AML.FieldAccess.dWordAcc.rawValue == 3)
+    #expect(AML.FieldAccess.qWordAcc.rawValue == 4)
+    #expect(AML.FieldAccess.bufferAcc.rawValue == 5)
+}
+
+@Test func fieldFlagsPackAccessLockAndUpdate() {
+    // AccessType bits 0-3, LockRule bit 4, UpdateRule bits 5-6 (Preserve 0, WriteAsOnes 1, WriteAsZeros 2).
+    #expect(AML.fieldFlags(access: .dWordAcc) == 0x03)
+    #expect(AML.fieldFlags(access: .qWordAcc) == 0x04)
+    #expect(AML.fieldFlags(access: .dWordAcc, lockRule: true) == 0x13)
+    #expect(AML.fieldFlags(access: .dWordAcc, update: .writeAsOnes) == 0x23)
+    #expect(AML.fieldFlags(access: .dWordAcc, update: .writeAsZeros) == 0x43)
+}
+
 @Test func dwordFieldESEL() {
-    let encoded = AML.field(region: "GEDR", flags: 0x04, [(name: "ESEL", bits: 32)])
+    let encoded = AML.field(region: "GEDR", flags: AML.fieldFlags(access: .dWordAcc),
+                            [(name: "ESEL", bits: 32)])
     #expect(encoded == [
         0x5B, 0x81,                 // ExtOpPrefix, FieldOp
         0x0B,                       // PkgLength: body 10 bytes + this byte = 11
         0x47, 0x45, 0x44, 0x52,     // RegionName "GEDR"
-        0x04,                       // FieldFlags: AccessType DWordAcc (4), LockRule NoLock (0), UpdateRule Preserve (0)
+        0x03,                       // FieldFlags: AccessType DWordAcc (3), LockRule NoLock (0), UpdateRule Preserve (0)
         0x45, 0x53, 0x45, 0x4C,     // NamedField "ESEL"
         0x20                        // its length in bits: 32, one byte
     ])
@@ -145,7 +165,7 @@ private let eventDeviceMethod: [UInt8] = AML.method("_EVT", argumentCount: 1, se
     let dsdt = buildDSDT(eventDevicePlatform)
     #expect(containsSequence(dsdt, AML.operationRegion("GEDR", space: 0x00,
                                                        offset: 0x0908_0000, length: 0x1000)))
-    #expect(containsSequence(dsdt, [0x5B, 0x81, 0x0B, 0x47, 0x45, 0x44, 0x52, 0x04,
+    #expect(containsSequence(dsdt, [0x5B, 0x81, 0x0B, 0x47, 0x45, 0x44, 0x52, 0x03,
                                     0x45, 0x53, 0x45, 0x4C, 0x20]))
     #expect(containsSequence(dsdt, eventDeviceMethod))
 }

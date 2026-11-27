@@ -13,6 +13,15 @@ struct GenericEventDeviceTests {
         #expect(device.read(offset: 0, width: 4) == 0x0)
     }
 
+    /// A guest whose field is QWordAcc reads eight bytes. The selector answers with
+    /// the same pending bits, zero-extended, and clears them, so the event still fires.
+    @Test func eightByteReadAtOffsetZeroReturnsAndClearsESEL() {
+        let device = GenericEventDevice()
+        _ = device.requestPowerDown()
+        #expect(device.read(offset: 0, width: 8) == 0x2)
+        #expect(device.read(offset: 0, width: 8) == 0x0)
+    }
+
     @Test func writesAreIgnored() {
         let device = GenericEventDevice()
         _ = device.requestPowerDown()
