@@ -32,7 +32,7 @@ package func snapshotGICCPUInterface(vcpu: hv_vcpu_t, index: Int) -> GICCPUInter
         if result == 0 {
             snapshot[register] = value
         } else {
-            print("[v4f] vCPU \(index): ICC \(register.name) snapshot failed \(result)")
+            log("[v4f] vCPU \(index): ICC \(register.name) snapshot failed \(result)")
         }
     }
     return snapshot
@@ -45,7 +45,7 @@ package func restoreGICCPUInterface(vcpu: hv_vcpu_t, index: Int, snapshot: GICCP
         guard let value = snapshot[register] else { continue }
         let result = hv_gic_set_icc_reg(vcpu, hypervisorGICRegister(register), value)
         if result != 0 {
-            print("[v4f] vCPU \(index): ICC \(register.name) restore failed \(result)")
+            log("[v4f] vCPU \(index): ICC \(register.name) restore failed \(result)")
         }
     }
 }
@@ -88,11 +88,11 @@ package func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         try check("hv_vcpu_set_sys_reg(ID_AA64DFR0_EL1.PMUVer=1)",
               hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1, pmuVerOne))
         if index == 0 {
-            print("[v2] vCPU 0: ID_AA64DFR0_EL1 \(hex(dfr0)) -> \(hex(pmuVerOne))"
+            log("[v2] vCPU 0: ID_AA64DFR0_EL1 \(hex(dfr0)) -> \(hex(pmuVerOne))"
                   + " (PMUVer 1; EL2 stays disabled and PMU accesses trap to VirtualPMU)")
         }
     } else if index == 0 {
-        print("[v2] vCPU 0: ID_AA64DFR0_EL1 already reports PMUVer 1 (\(hex(dfr0)))")
+        log("[v2] vCPU 0: ID_AA64DFR0_EL1 already reports PMUVer 1 (\(hex(dfr0)))")
     }
 
     // hv_vcpu.h: while the VTimer mask is set the vCPU does not exit when the
@@ -101,7 +101,7 @@ package func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     var vtimerMasked = true
     try check("hv_vcpu_get_vtimer_mask", hv_vcpu_get_vtimer_mask(vcpu, &vtimerMasked))
     if index == 0 {
-        print("[v2] vtimer mask at start: \(vtimerMasked)")
+        log("[v2] vtimer mask at start: \(vtimerMasked)")
     }
     if vtimerMasked {
         try check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
@@ -144,22 +144,22 @@ package func runVirtualCPU(index: Int, entryPC: UInt64, dtbAddress: UInt64,
     if index == 0 {
         try reset(to: entryPC, x0: devices.firmwareMode ? 0 : dtbAddress)
         if devices.firmwareMode {
-            print("[v2] vCPU 0: PC=\(hex(entryPC)) x0..x3=0 CPSR=\(hex(initialCPSR))")
+            log("[v2] vCPU 0: PC=\(hex(entryPC)) x0..x3=0 CPSR=\(hex(initialCPSR))")
         } else {
-            print("[v2] vCPU 0: PC=\(hex(entryPC)) x0(dtb)=\(hex(dtbAddress)) CPSR=\(hex(initialCPSR))")
+            log("[v2] vCPU 0: PC=\(hex(entryPC)) x0(dtb)=\(hex(dtbAddress)) CPSR=\(hex(initialCPSR))")
         }
-        print("[v2] running (Ctrl-] stops the VMM)")
-        print("")
+        log("[v2] running (Ctrl-] stops the VMM)")
+        log("")
         control.markRunning(0)
     } else {
-        print("[v2] vCPU \(index): MPIDR=\(hex(mpidr)) waiting for PSCI CPU_ON")
+        log("[v2] vCPU \(index): MPIDR=\(hex(mpidr)) waiting for PSCI CPU_ON")
         // A reset can arrive before this vCPU was ever started, in which case it
         // joins that barrier and comes back to wait for CPU_ON of the new boot.
         waiting: while true {
             switch control.waitForStart(index) {
             case .start(let entry, let context):
                 try reset(to: entry, x0: context)
-                print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
+                log("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
                 control.markRunning(index)
                 break waiting
             case .reset:
@@ -254,7 +254,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                     switch control.waitForStart(index) {
                     case .start(let entry, let context):
                         try placeRegisters(entry, context)
-                        print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry))"
+                        log("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry))"
                               + " context=\(hex(context))")
                         control.markRunning(index)
                         lastReason = "none"
@@ -274,11 +274,11 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 control.countVTimer(index)
                 consecutiveVTimerExits += 1
                 if index == 0, control.firstVTimerExit() {
-                    print("[v2] virtual timer activated; the HVF GIC device delivers the"
+                    log("[v2] virtual timer activated; the HVF GIC device delivers the"
                           + " EL1 virtual timer interrupt, so the timer mask is cleared immediately")
                 }
                 if consecutiveVTimerExits > 1000 {
-                    print("[v2] virtual timer kept activating for 1000 consecutive exits;"
+                    log("[v2] virtual timer kept activating for 1000 consecutive exits;"
                           + " the guest never reprogrammed CNTV_CVAL_EL0, giving up")
                     lastPC = try readRegister(vcpu, HV_REG_PC)
                     exitCode = 1
@@ -307,7 +307,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
 
             default:
                 lastPC = try readRegister(vcpu, HV_REG_PC)
-                print("[v2] unexpected exit on vCPU \(index): reason=\(lastReason)"
+                log("[v2] unexpected exit on vCPU \(index): reason=\(lastReason)"
                       + " esr=\(hex(lastESR)) far=\(hex(lastFAR)) ipa=\(hex(lastIPA))"
                       + " pc=\(hex(lastPC))")
                 exitCode = 1
@@ -322,7 +322,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
 
         if index == 0 {
             try placeRegisters(entryPC, devices.firmwareMode ? 0 : dtbAddress)
-            print("[v4e] vCPU 0: restarted at PC=\(hex(entryPC))"
+            log("[v4e] vCPU 0: restarted at PC=\(hex(entryPC))"
                   + (devices.firmwareMode ? " (reset vector)" : " (kernel entry)"))
             control.markRunning(0)
             lastReason = "none"
@@ -339,7 +339,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
             switch control.waitForStart(index) {
             case .start(let entry, let context):
                 try placeRegisters(entry, context)
-                print("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
+                log("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
                 control.markRunning(index)
                 lastReason = "none"
                 lastPC = entry
@@ -361,8 +361,8 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         continue boot
     }
 
-    print("")
-    print("[v2] vCPU \(index) last exit: \(lastReason) pc=\(hex(lastPC)) esr=\(hex(lastESR))"
+    log("")
+    log("[v2] vCPU \(index) last exit: \(lastReason) pc=\(hex(lastPC)) esr=\(hex(lastESR))"
           + " far=\(hex(lastFAR)) ipa=\(hex(lastIPA))")
     control.noteLastExit(index: index, reason: lastReason, pc: lastPC,
                          esr: lastESR, far: lastFAR, ipa: lastIPA)
