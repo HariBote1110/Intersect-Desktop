@@ -32,6 +32,8 @@ public struct ACPIPlatform: Sendable, Equatable {
     public var intxINTIDBase: UInt32
     /// The Generic Event Device and the power button under it, or nil for neither.
     public var eventDevice: ACPIEventDevice?
+    /// The CRB TPM at `tpm.base`, or nil for no TPM. A TPM adds the TPM2 table and the TPM0 device.
+    public var tpm: ACPITPM?
 
     public init(cpuCount: Int, gicDistributorBase: UInt64 = 0x0800_0000,
                 gicRedistributorBase: UInt64 = 0x0A00_0000,
@@ -39,7 +41,8 @@ public struct ACPIPlatform: Sendable, Equatable {
                 msiSPIBase: UInt32 = 80, msiSPICount: UInt32 = 64, uartBase: UInt64 = 0x0900_0000,
                 uartINTID: UInt32 = 33, ecamBase: UInt64 = 0x3F00_0000, busCount: Int = 16,
                 mmio32Base: UInt64 = 0x1000_0000, mmio32Size: UInt64 = 0x2F00_0000,
-                intxINTIDBase: UInt32 = 35, eventDevice: ACPIEventDevice? = nil) {
+                intxINTIDBase: UInt32 = 35, eventDevice: ACPIEventDevice? = nil,
+                tpm: ACPITPM? = nil) {
         self.cpuCount = cpuCount
         self.gicDistributorBase = gicDistributorBase
         self.gicRedistributorBase = gicRedistributorBase
@@ -55,6 +58,20 @@ public struct ACPIPlatform: Sendable, Equatable {
         self.mmio32Size = mmio32Size
         self.intxINTIDBase = intxINTIDBase
         self.eventDevice = eventDevice
+        self.tpm = tpm
+    }
+}
+
+/// The CRB TPM the firmware description names.
+public struct ACPITPM: Sendable, Equatable {
+    /// Base of the locality 0 register block, which is also the CRB control area's start.
+    public var base: UInt64
+    /// Bytes the device occupies (all five localities).
+    public var size: UInt64
+
+    public init(base: UInt64, size: UInt64) {
+        self.base = base
+        self.size = size
     }
 }
 
@@ -356,6 +373,21 @@ private func ppttTable(cpuCount: Int) -> [UInt8] {
     return bytes
 }
 
+/// The TPM2 table (TCG ACPI Specification, revision 4) for a CRB device. The start
+/// method is CRB (7), and the control area is the CTRL_REQ block at base + 0x40.
+/// There is no log area, so LAML and LASA are zero.
+private func tpm2Table(_ tpm: ACPITPM) -> [UInt8] {
+    var bytes = table(signature: "TPM2", length: 76, revision: 4)
+    acpiStore16(0, at: 36, in: &bytes)                      // platform class: client
+    acpiStore16(0, at: 38, in: &bytes)                      // reserved
+    acpiStore64(tpm.base + 0x40, at: 40, in: &bytes)        // control area address
+    acpiStore32(7, at: 48, in: &bytes)                      // start method: CRB
+    // 52..<64: start method specific parameters, zero for CRB.
+    acpiStore32(0, at: 64, in: &bytes)                      // log area minimum length
+    acpiStore64(0, at: 68, in: &bytes)                      // log area start address
+    return bytes
+}
+
 /// The debug port table, in the shape QEMU emits: one PL011 entry naming the
 /// UART namespace and giving its 4 KiB register window.
 private func dbg2Table(_ platform: ACPIPlatform) -> [UInt8] {
@@ -422,10 +454,11 @@ private enum TableSlot: Int, CaseIterable {
     case iort = 7
     case pptt = 8
     case dbg2 = 9
+    case tpm2 = 10
 
-    /// The slots the XSDT points at, in the order it lists them.
+    /// The slots the XSDT points at, in the order it lists them, without the TPM2 table.
     /// The DSDT is reached through the FADT instead.
-    static let addressTables: [TableSlot] = [.fadt, .madt, .gtdt, .mcfg, .spcr, .iort, .pptt, .dbg2]
+    static let fixedAddressTables: [TableSlot] = [.fadt, .madt, .gtdt, .mcfg, .spcr, .iort, .pptt, .dbg2]
 }
 
 /// Builds the three files fw_cfg hands to edk2.
@@ -442,9 +475,13 @@ public func buildACPI(_ platform: ACPIPlatform) -> ACPIFiles {
     let iort = iortTable()
     let pptt = ppttTable(cpuCount: platform.cpuCount)
     let dbg2 = dbg2Table(platform)
+    let tpm2 = platform.tpm.map { tpm2Table($0) }
+
+    // The XSDT lists the TPM2 table only when there is one.
+    let addressTables = TableSlot.fixedAddressTables + (tpm2 == nil ? [] : [TableSlot.tpm2])
 
     // The XSDT only needs its own length, which follows from the entry count.
-    let entryCount = TableSlot.addressTables.count
+    let entryCount = addressTables.count
     let xsdtLength = acpiHeaderLength + entryCount * 8
     let fadtLength = 276
 
@@ -468,8 +505,11 @@ public func buildACPI(_ platform: ACPIPlatform) -> ACPIFiles {
     _ = place(.iort, length: iort.count)
     _ = place(.pptt, length: pptt.count)
     _ = place(.dbg2, length: dbg2.count)
+    if let tpm2 {
+        _ = place(.tpm2, length: tpm2.count)
+    }
 
-    let xsdt = xsdtTable(entryOffsets: TableSlot.addressTables.map {
+    let xsdt = xsdtTable(entryOffsets: addressTables.map {
         UInt64(offsets[$0]!)
     })
     let fadt = fadtTable(dsdtOffset: UInt64(dsdtOffset))
@@ -478,7 +518,7 @@ public func buildACPI(_ platform: ACPIPlatform) -> ACPIFiles {
         (.xsdt, xsdt), (.fadt, fadt), (.dsdt, dsdt), (.madt, madt),
         (.gtdt, gtdt), (.mcfg, mcfg), (.spcr, spcr),
         (.iort, iort), (.pptt, pptt), (.dbg2, dbg2)
-    ]
+    ] + (tpm2.map { [(slot: TableSlot.tpm2, bytes: $0)] } ?? [])
 
     var tables: [UInt8] = []
     for entry in ordered {

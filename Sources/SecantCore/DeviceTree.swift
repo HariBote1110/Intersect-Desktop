@@ -57,6 +57,12 @@ public struct MachineLayout: Sendable {
     public var fwCfgBase: UInt64? = nil
     public var fwCfgSize: UInt64 = 0x18
 
+    // V5 TPM. The CRB device's register block, present only when the machine has
+    // a TPM. The node's compatible is the TIS string edk2 looks for; the interface
+    // itself is found from the register at offset 0x30.
+    public var tpmBase: UInt64? = nil
+    public var tpmSize: UInt64 = 0x5000
+
     public init(ramBase: UInt64, ramSize: UInt64, gicDistributorBase: UInt64, gicDistributorSize: UInt64,
                 gicRedistributorBase: UInt64, gicRedistributorSize: UInt64, uartBase: UInt64, uartSize: UInt64,
                 uartSPI: UInt32, initrdStart: UInt64?, initrdEnd: UInt64?, bootArgs: String,
@@ -257,6 +263,14 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
     builder.property("interrupt-map", u32s: interruptMap)
     builder.flag("dma-coherent")
     builder.endNode()
+
+    // /tpm: the CRB device. edk2 finds the TPM only by this compatible string.
+    if let tpmBase = layout.tpmBase {
+        builder.beginNode("tpm@\(unitAddress(tpmBase))")
+        builder.property("compatible", string: "tcg,tpm-tis-mmio")
+        builder.property("reg", u64s: [tpmBase, layout.tpmSize])
+        builder.endNode()
+    }
 
     if layout.bootMode == .firmware {
         // /flash: two 64 MiB CFI banks. Bank 0 is the code FD and bank 1 the

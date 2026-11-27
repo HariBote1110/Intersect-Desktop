@@ -58,3 +58,17 @@ package let maximumIdleNanos: UInt64 = 10_000_000  // 10 ms cap for WFI/WFE
 /// smaller of this, the hypervisor's own maximum and the number of
 /// redistributors that fit the reserved window, so a smaller GIC lowers it.
 package let maximumVCpuCount = SecantMachineConfiguration.maximumCPUCount
+
+// V5. The CRB TPM (T3): five 4 KiB localities, in the hole between the
+// redistributors (which end at 0x0C00_0000 at most) and the rest of the map.
+package let tpmBase: UInt64 = 0x0C00_0000
+package let tpmSize: UInt64 = 0x5000
+
+/// Why the TPM window does not fit above the redistributor region, or nil when it does.
+package func tpmPlacementProblem(redistributorEnd: UInt64) -> String? {
+    guard redistributorEnd <= tpmBase else {
+        return "redistributor region ends at \(hex(redistributorEnd)), inside the TPM window"
+            + " \(hex(tpmBase))..\(hex(tpmBase + tpmSize))"
+    }
+    return nil
+}

@@ -367,6 +367,19 @@ public func buildDSDT(_ platform: ACPIPlatform) -> [UInt8] {
         ]))
     }
 
+    if let tpm = platform.tpm {
+        // The CRB TPM that Windows binds to (Microsoft's MSFT0101 identifier).
+        terms.append(AML.device("TPM0", [
+            AML.name("_HID", AML.string("MSFT0101")),
+            AML.name("_CID", AML.string("MSFT0101")),
+            AML.name("_UID", AML.integer(0)),
+            AML.name("_STA", AML.integer(0x0F)),
+            AML.name("_CRS", AML.resourceTemplate([
+                AML.memory32Fixed(base: tpm.base, length: tpm.size)
+            ]))
+        ]))
+    }
+
     let body = AML.scope("\\_SB_", terms)
     let length = 36 + body.count
 
