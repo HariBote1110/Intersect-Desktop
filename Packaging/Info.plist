@@ -17,6 +17,8 @@
     <string>Intersect</string>
     <key>CFBundleDisplayName</key>
     <string>Intersect</string>
+    <key>CFBundleIconFile</key>
+    <string>Intersect</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

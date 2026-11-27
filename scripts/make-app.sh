@@ -35,6 +35,9 @@ cp "${secant_firmware_dir}/SECANT_EFI.fd" "${secant_firmware_dir}/LICENSES.md" "
 mkdir -p "${resources_dir}/licenses"
 cp -R "${secant_firmware_dir}/licenses/" "${resources_dir}/licenses/"
 
+# App icon (Packaging/Intersect.icns, built from Packaging/Branding; CFBundleIconFile names it).
+cp "${root_dir}/Packaging/Intersect.icns" "${resources_dir}/"
+
 codesign --force --sign - --entitlements "${root_dir}/Packaging/Intersect.entitlements" "${app_dir}"
 codesign --verify --deep --strict "${app_dir}"
 
