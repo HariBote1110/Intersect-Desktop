@@ -69,13 +69,22 @@ public struct DiskDefinition: Codable, Equatable, Sendable {
 }
 
 /// The frame size a VM's display uses. Only the Secant backend reads it; other backends ignore it.
-public struct DisplayDefinition: Codable, Equatable, Sendable {
+public struct DisplayDefinition: Codable, Hashable, Sendable {
     public var width: Int
     public var height: Int
+
+    /// The frame Secant uses when a definition has no display: 1920 x 1080.
+    public static let defaultFrame = DisplayDefinition(width: 1920, height: 1080)
 
     public init(width: Int, height: Int) {
         self.width = width
         self.height = height
+    }
+
+    /// Whether the size lies in the frame limits: width 320...7680 in steps of 8, height 240...4320
+    /// (the ramfb range, the stricter of the two Secant frame sizes).
+    public var isWithinFrameLimits: Bool {
+        (320...7680).contains(width) && width % 8 == 0 && (240...4320).contains(height)
     }
 }
 
@@ -228,12 +237,6 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         return try encoder.encode(self)
     }
 
-    /// The frame limits: width 320...7680 in steps of 8, height 240...4320 (the ramfb range,
-    /// which is the stricter of the two Secant frame sizes).
-    static func isValidDisplay(width: Int, height: Int) -> Bool {
-        (320...7680).contains(width) && width % 8 == 0 && (240...4320).contains(height)
-    }
-
     /// Throws the first violated rule, in the order fixed by the schema.
     public func validate() throws {
         guard schemaVersion == 1 || schemaVersion == 2 else {
@@ -273,7 +276,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
             }
         }
 
-        if let display, !Self.isValidDisplay(width: display.width, height: display.height) {
+        if let display, !display.isWithinFrameLimits {
             throw VMDefinitionError.invalidDisplaySize(width: display.width, height: display.height)
         }
 
