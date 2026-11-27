@@ -92,6 +92,7 @@ let package = Package(
         // Vendored TPM 2.0 reference (v1.83r1) with OpenSSL, built by tools/tpm/build-secant-tpm-core.sh.
         .binaryTarget(name: "SecantTPMCore", path: "Vendor/SecantTPMCore.xcframework"),
         // Swift face of the Secant TPM engine (T2): one engine per process, state saved atomically.
-        .target(name: "SecantTPM", dependencies: ["SecantTPMCore"])
+        .target(name: "SecantTPM", dependencies: ["SecantTPMCore"]),
+        .testTarget(name: "SecantTPMTests", dependencies: ["SecantTPM"])
     ]
 )
