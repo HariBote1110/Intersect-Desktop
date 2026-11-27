@@ -169,11 +169,25 @@ enum AML {
         [0x5B, 0x80] + nameSeg(name) + [space] + integer(offset) + integer(length)
     }
 
+    /// AccessType of FieldFlags, bits 0-3 (ACPI 6.5, Field declaration).
+    enum FieldAccess: UInt8 {
+        case anyAcc = 0, byteAcc = 1, wordAcc = 2, dWordAcc = 3, qWordAcc = 4, bufferAcc = 5
+    }
+
+    /// UpdateRule of FieldFlags, bits 5-6.
+    enum FieldUpdate: UInt8 {
+        case preserve = 0, writeAsOnes = 1, writeAsZeros = 2
+    }
+
+    /// Packs FieldFlags: AccessType in bits 0-3, LockRule in bit 4 (1 is Lock), and
+    /// UpdateRule in bits 5-6.
+    static func fieldFlags(access: FieldAccess, lockRule: Bool = false,
+                           update: FieldUpdate = .preserve) -> UInt8 {
+        access.rawValue | (lockRule ? 0x10 : 0x00) | (update.rawValue << 5)
+    }
+
     /// Encodes `Field(region, flags) { name, bits, ... }` with named elements only.
-    ///
-    /// FieldFlags: AccessType in bits 0-3 (DWordAcc is 4), LockRule in bit 4
-    /// (NoLock is 0), UpdateRule in bits 5-6 (Preserve is 0). A NamedField holds
-    /// its bit count in PkgLength form, which is a single byte below 64.
+    /// A NamedField holds its bit count in PkgLength form, which is a single byte below 64.
     static func field(region: String, flags: UInt8, _ fields: [(name: String, bits: Int)]) -> [UInt8] {
         let elements = fields.flatMap { field -> [UInt8] in
             precondition((0...0x3F).contains(field.bits), "only short field lengths are encoded")
@@ -339,7 +353,8 @@ public func buildDSDT(_ platform: ACPIPlatform) -> [UInt8] {
                 AML.interrupt(eventDevice.interruptINTID, edge: true)
             ])),
             AML.operationRegion("GEDR", space: 0x00, offset: eventDevice.base, length: 0x1000),
-            AML.field(region: "GEDR", flags: 0x04, [(name: "ESEL", bits: 32)]),
+            AML.field(region: "GEDR", flags: AML.fieldFlags(access: .dWordAcc),
+                      [(name: "ESEL", bits: 32)]),
             AML.method("_EVT", argumentCount: 1, serialized: true,
                        AML.store(AML.nameString("ESEL"), to: AML.localObject(0))
                 + AML.ifThen(AML.and(AML.localObject(0), AML.integer(2), target: [0x00]), [

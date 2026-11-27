@@ -319,7 +319,9 @@
 ### ESEL の意味
 
 - 4 バイト読みは保留中のイベントビットを返し、同時に 0 に戻す（read-to-clear）。
+- 8 バイト読み（オフセット 0）も同じく保留ビットを返して消す（ゼロ拡張）。QWordAcc の Field を使うゲストに備えた二重の防御。
 - 書き込みは無視する。他のオフセットや他の幅は 0 を返し、ビットには触れない。
+- ESEL の Field の FieldFlags は DWordAcc（0x03）。ACPI 6.5 の AccessType は DWordAcc が 3、QWordAcc が 4 である。0x04 と書くと QWordAcc になる（過去に一度書き誤った）。
 - `requestPowerDown` は、前の押下が未読のままなら割り込みを送り直さず false を返す。
 
 ### 入口
