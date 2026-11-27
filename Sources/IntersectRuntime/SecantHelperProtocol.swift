@@ -125,15 +125,22 @@ public struct SecantHelperArguments: Equatable, Sendable {
     public var rootPath: String
     /// The VM to run.
     public var name: String
+    /// The install media paths, in the order the request gave them.
+    public var installMedia: [String]
 
-    public init(rootPath: String, name: String) {
+    public init(rootPath: String, name: String, installMedia: [String] = []) {
         self.rootPath = rootPath
         self.name = name
+        self.installMedia = installMedia
     }
 
     /// The arguments after the executable path.
     public var commandLineArguments: [String] {
-        [Self.flag, "--root", rootPath, "--name", name]
+        var arguments = [Self.flag, "--root", rootPath, "--name", name]
+        for path in installMedia {
+            arguments += ["--install-media", path]
+        }
+        return arguments
     }
 
     public enum Parse: Equatable, Sendable {
@@ -153,13 +160,27 @@ public struct SecantHelperArguments: Equatable, Sendable {
         guard let name = value(after: "--name", in: arguments) else {
             return .invalid("--name is missing")
         }
-        return .helper(SecantHelperArguments(rootPath: root, name: name))
+        var media: [String] = []
+        var index = arguments.startIndex
+        while let next = arguments[index...].firstIndex(of: "--install-media") {
+            guard let path = value(at: next + 1, in: arguments) else {
+                return .invalid("--install-media is missing its path")
+            }
+            media.append(path)
+            index = next + 2
+        }
+        return .helper(SecantHelperArguments(rootPath: root, name: name, installMedia: media))
     }
 
-    /// The item after `option`, unless it is missing, empty or another option.
+    /// The item after the first `option`, unless it is missing, empty or another option.
     private static func value(after option: String, in arguments: [String]) -> String? {
-        guard let index = arguments.firstIndex(of: option), index + 1 < arguments.count else { return nil }
-        let value = arguments[index + 1]
+        guard let index = arguments.firstIndex(of: option) else { return nil }
+        return value(at: index + 1, in: arguments)
+    }
+
+    private static func value(at index: Int, in arguments: [String]) -> String? {
+        guard index < arguments.count else { return nil }
+        let value = arguments[index]
         return value.isEmpty || value.hasPrefix("--") ? nil : value
     }
 }

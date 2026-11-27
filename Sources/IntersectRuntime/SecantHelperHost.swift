@@ -170,6 +170,7 @@ public enum SecantHelperSessions {
     public static func make(
         name: String,
         rootURL: URL,
+        installMedia: [URL],
         environment: VMLaunchEnvironment,
         display: @escaping @Sendable (VMBundle) -> (any SecantSessionDisplay)?
     ) throws -> (session: any VMSession, warnings: [String]) {
@@ -178,7 +179,8 @@ public enum SecantHelperSessions {
         guard bundle.definition.backend == .intersect else {
             throw VMLaunchError.failed("'\(name)' is not a Secant VM")
         }
-        let preparation = try VMLauncher.prepare(VMLaunchRequest(name: name), store: store, environment: environment)
+        let request = VMLaunchRequest(name: name, installMedia: installMedia)
+        let preparation = try VMLauncher.prepare(request, store: store, environment: environment)
         guard case .secant(let plan) = preparation.plan else {
             throw VMLaunchError.failed("'\(name)' is not a Secant VM")
         }

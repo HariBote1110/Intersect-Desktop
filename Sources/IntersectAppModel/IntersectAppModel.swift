@@ -62,20 +62,25 @@ public struct VMSessionFactory: Sendable {
 
 /// How the second and later Secant VMs are made: each runs in a helper process (I4).
 public struct SecantHelperSessionFactory: Sendable {
-    /// `name` is the VM to run, `root` the store it lives in. The session is not started.
-    public var make: @Sendable (_ name: String, _ root: URL) -> any SecantHelperSession
+    /// `request` names the VM and its install media, `root` is the store it lives in.
+    /// The session is not started.
+    public var make: @Sendable (_ request: VMLaunchRequest, _ root: URL) -> any SecantHelperSession
 
-    public init(make: @escaping @Sendable (_ name: String, _ root: URL) -> any SecantHelperSession) {
+    public init(make: @escaping @Sendable (_ request: VMLaunchRequest, _ root: URL) -> any SecantHelperSession) {
         self.make = make
     }
 
     /// Helpers are this app's own executable started with `--secant-helper`.
     public static func live(executable: URL) -> SecantHelperSessionFactory {
-        SecantHelperSessionFactory { name, root in
+        SecantHelperSessionFactory { request, root in
             HelperVMSession(
-                name: name,
+                name: request.name,
                 executable: executable,
-                arguments: SecantHelperArguments(rootPath: root.path, name: name).commandLineArguments,
+                arguments: SecantHelperArguments(
+                    rootPath: root.path,
+                    name: request.name,
+                    installMedia: request.installMedia.map(\.path)
+                ).commandLineArguments,
                 launcher: FoundationSecantHelperProcessLauncher()
             )
         }
@@ -207,7 +212,7 @@ public final class LibraryModel {
                     presentedError = String(localized: "The Secant helper process is not available.")
                     return
                 }
-                session = helperSessions.make(id, store.rootDirectory)
+                session = helperSessions.make(request, store.rootDirectory)
                 lastWarnings = []
             } else {
                 let made = try sessions.make(request, store)

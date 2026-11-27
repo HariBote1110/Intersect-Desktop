@@ -31,6 +31,7 @@ func runSecantHelper(_ arguments: SecantHelperArguments) -> Never {
         made = try SecantHelperSessions.make(
             name: name,
             rootURL: URL(fileURLWithPath: arguments.rootPath, isDirectory: true),
+            installMedia: arguments.installMedia.map { URL(fileURLWithPath: $0) },
             environment: .live,
             display: { _ in AppSecantDisplay(name: name) }
         )
