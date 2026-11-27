@@ -28,7 +28,7 @@ Windows 11 のインストールを LabConfig の回避なしで通す（Paralle
 | 段階 | 内容 | 終わりの条件 |
 | :--- | :--- | :--- |
 | T1 | ms-tpm-20-ref を取得し、macOS でライブラリとして作る方法を決める。暗号の分担（OpenSSL を全部使うか、ハッシュなどは CommonCrypto を使うか）、プラットフォーム側の関数（NV・時計・乱数・locality・取り消し）、入口（`_TPM_Init`、`TPM_Manufacture`、`ExecuteCommand`）を洗い出す | 研究ノートに手順を書き、ホスト上で `TPM2_Startup` と `TPM2_GetRandom` が通る |
-| T2 | Swift から呼べる TPM エンジン（SecantTPM）を作る。製造、起動、命令の実行、NV 状態の保存と読み込み（バンドルの `secant/tpm-state.bin`） | 単体テストで Startup・GetCapability・PCR_Extend・CreatePrimary が通り、保存後に読み直しても状態が残る |
+| T2 ✅ | Swift から呼べる TPM エンジン（SecantTPM）を作る。製造、起動、命令の実行、NV 状態の保存と読み込み（バンドルの `secant/tpm-state.bin`） | 単体テストで Startup・GetCapability・PCR_Extend・CreatePrimary が通り、保存後に読み直しても状態が残る |
 | T3 | CRB の MMIO 装置、DTB のノード、ACPI の TPM2 表と DSDT の `TPM0`（MSFT0101）を作る | ファームウェアが TPM を見つけ、計測付きの起動が終わる（Tcg2Dxe のログで確認） |
 | T4 | ファームウェアを `TPM2_ENABLE=TRUE` で作り直す。最小の PPI（`_DSM`）を用意する | Windows の tpm.msc で「TPM は使用する準備ができています」と出る |
 | T5 | Windows 11 のインストールを ISO から回避なしで通す | 「この PC では Windows 11 を実行できません」が出ない |
@@ -39,3 +39,9 @@ Windows 11 のインストールを LabConfig の回避なしで通す（Paralle
 - TPM の状態を失うと、BitLocker やデバイスの暗号化が回復キーを求める。保存は確実に（書き込みは一時ファイルに書いてから入れ替える）。
 - 0 を返す未割り当ての番地にしておくと、ファームウェアが「TPM あり」と誤判定するおそれがある。装置を置かないときは DTB のノードも出さない。
 - QEMU のソースは仕組みの理解のために読んでよいが、写さない（GPLv2 のファイルがある）。
+
+## T2 の結果（2026-11-28）
+
+- 参照実装のソースは変えず、NVMem.c と Entropy.c を外してグルー（`tools/tpm/secant_tpm_glue.c`）に替えた。NV はメモリだけ、乱数は arc4random_buf。
+- `Vendor/SecantTPMCore.xcframework`（11 MB、arm64）。`build-secant-tpm-core.sh` で再現できる（ZERO_AR_DATE=1 で同じ sha256）。
+- 詳細と未検証の項目は `vmm_research/notes/t2-tpm-swift-engine.md`。
