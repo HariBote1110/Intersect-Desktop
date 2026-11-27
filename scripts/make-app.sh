@@ -26,6 +26,12 @@ if [ -d "${package_access_resources}" ]; then
     cp -R "${package_access_resources}/" "${resources_dir}/"
 fi
 
+# Secant firmware and its licences, found by IntersectRuntime in Contents/Resources.
+secant_firmware_dir="${root_dir}/vmm_research/firmware"
+cp "${secant_firmware_dir}/SECANT_EFI.fd" "${secant_firmware_dir}/LICENSES.md" "${resources_dir}/"
+mkdir -p "${resources_dir}/licenses"
+cp -R "${secant_firmware_dir}/licenses/" "${resources_dir}/licenses/"
+
 codesign --force --sign - --entitlements "${root_dir}/Packaging/Intersect.entitlements" "${app_dir}"
 codesign --verify --deep --strict "${app_dir}"
 
