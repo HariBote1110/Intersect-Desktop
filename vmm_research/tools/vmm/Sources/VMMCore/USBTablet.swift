@@ -173,6 +173,9 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         [USBEndpoint(address: 0x81, transferType: 3, maxPacketSize: 8, interval: 0x08)]
     }
 
+    /// Diagnostic aid: when `VMM_TRACE_TABLET` is set, every control request is logged.
+    private static let traceControl = ProcessInfo.processInfo.environment["VMM_TRACE_TABLET"] != nil
+
     public func controlTransfer(
         setup: USBSetup,
         dataOut: [UInt8],
@@ -184,6 +187,9 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         let logLine = multiplierLogLocked(before: before)
         lock.unlock()
         if let logLine { print(logLine) }
+        if USBTablet.traceControl {
+            print("[v2] usb tablet: control type=0x\(String(setup.requestType, radix: 16)) req=0x\(String(setup.request, radix: 16)) value=0x\(String(setup.value, radix: 16)) index=\(setup.index) length=\(setup.length) out=\(dataOut) -> \(response)")
+        }
         return response
     }
 
