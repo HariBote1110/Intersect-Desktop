@@ -40,45 +40,6 @@ import SecantCore
 import SecantMachine
 import SecantNAT
 
-// MARK: - Machine layout (guest physical addresses)
-
-private let ramBase: UInt64 = 0x4000_0000
-private let gicDistributorBase: UInt64 = 0x0800_0000
-private let gicRedistributorBase: UInt64 = 0x0a00_0000
-/// Largest redistributor region the design allows: 0x0A00_0000..0x0C00_0000.
-private let gicRedistributorMaximumSize: UInt64 = 0x0200_0000
-private let uartBase: UInt64 = 0x0900_0000
-private let uartSize: UInt64 = 0x1000
-private let uartSPI: UInt32 = 1
-
-// V3 firmware boot. Bank 0 of the flash holds the code FD and is mapped at
-// address zero; bank 1, the variable store, is emulated over the --vars file.
-private let flashBase: UInt64 = 0
-private let flashBankSize: UInt64 = 0x0400_0000
-private let rtcBase: UInt64 = 0x0901_0000
-private let rtcSize: UInt64 = 0x1000
-private let rtcSPI: UInt32 = 2
-/// The firmware looks for the device tree at the start of RAM and keeps its SEC
-/// stack at RAM + 0x7C000, so the blob has to stay below that.
-private let firmwareDTBLimit: UInt64 = 0x7_C000
-
-// V4a. The fw_cfg MMIO window sits between the RTC and the UART; the GICv2m
-// style MSI frame sits just above the distributor. The MSI INTIDs (80...143)
-// must not collide with the wired SPIs (PL011 33, PL031 34, INTx 35...38).
-private let fwCfgBase: UInt64 = 0x0902_0000
-private let fwCfgSize: UInt64 = 0x18
-private let msiFrameBase: UInt64 = 0x0802_0000
-private let msiINTIDBase: UInt32 = 80
-private let msiINTIDCount: UInt32 = 64
-
-// PCIe. The ECAM window is one 1 MiB configuration space per bus.
-private let pcieECAMBase: UInt64 = 0x3f00_0000
-private let pcieECAMSize: UInt64 = 0x0100_0000
-private let pcieBusCount = 16
-private let pcieMMIOBase: UInt64 = 0x1000_0000
-private let pcieMMIOSize: UInt64 = 0x2f00_0000
-/// First SPI number used for INTx (INTID 35 for slot 0 pin A).
-private let pcieINTxSPIBase: UInt32 = 3
 /// V4d integration aid. When the environment variable `VMM_TRACE_XHCI` is set,
 /// every access to the xHCI controller's 16 KiB BAR is logged. The BAR address
 /// is not configured here: the guest assigns it, so the address is captured
@@ -89,33 +50,12 @@ nonisolated(unsafe) private var xhciTraceBase: UInt64?
 /// Set once from the environment so the hot MMIO path only reads a `Bool`.
 nonisolated(unsafe) private var xhciTraceEnabled = false
 
-private let kernelLoadOffset: UInt64 = 0x20_0000
-private let initrdAlignment: UInt64 = 0x20_0000
-private let dtbRegionSize: UInt64 = 0x20_0000
-
-private let initialCPSR: UInt64 = 0x3c5  // EL1h, D/A/I/F masked
-private let maximumIdleNanos: UInt64 = 10_000_000  // 10 ms cap for WFI/WFE
-
-/// Policy cap on `--cpus`, from the design note: Windows 11 wants two or more,
-/// and eight is the most that is worth running. The start-up check takes the
-/// smaller of this, the hypervisor's own maximum and the number of
-/// redistributors that fit the reserved window, so a smaller GIC lowers it.
-private let maximumVCpuCount = SecantMachineConfiguration.maximumCPUCount
-
 // MARK: - Diagnostics
 
 private func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data(("ERROR: " + message + "\n").utf8))
     restoreTerminal()
     exit(1)
-}
-
-private func hex(_ value: UInt64) -> String {
-    String(format: "0x%llx", value)
-}
-
-private func hex32(_ value: UInt32) -> String {
-    String(format: "0x%08x", value)
 }
 
 /// Decodes a guest write to the xHCI controller's BAR register.
@@ -133,44 +73,6 @@ private func check(_ name: String, _ result: hv_return_t) {
     guard result == 0 else {
         fail("\(name) failed with \(hex32(UInt32(bitPattern: result)))")
     }
-}
-
-private func alignUp(_ value: UInt64, _ alignment: UInt64) -> UInt64 {
-    precondition(alignment != 0)
-    return (value &+ (alignment &- 1)) & ~(alignment &- 1)
-}
-
-// MARK: - Monitor timebase
-
-/// CNTVCT_EL0 counts in mach absolute time units (hv_vcpu.h documents
-/// `CNTVCT_EL0 = mach_absolute_time() - vtimer_offset`), so the monitor
-/// frequency follows the host timebase.
-private let timebaseNumer: UInt32 = {
-    var info = mach_timebase_info_data_t(numer: 0, denom: 0)
-    mach_timebase_info(&info)
-    return info.numer == 0 ? 1 : info.numer
-}()
-
-private let timebaseDenom: UInt32 = {
-    var info = mach_timebase_info_data_t(numer: 0, denom: 0)
-    mach_timebase_info(&info)
-    return info.denom == 0 ? 1 : info.denom
-}()
-
-private func ticksToNanos(_ ticks: UInt64) -> UInt64 {
-    let product = Double(ticks) * Double(timebaseNumer)
-    return UInt64(product / Double(timebaseDenom))
-}
-
-private func nanosToTicks(_ nanos: UInt64) -> UInt64 {
-    let product = Double(nanos) * Double(timebaseDenom)
-    return UInt64(product / Double(timebaseNumer))
-}
-
-private func monotonicNanos() -> UInt64 {
-    var spec = timespec()
-    clock_gettime(CLOCK_MONOTONIC, &spec)
-    return UInt64(spec.tv_sec) * 1_000_000_000 &+ UInt64(spec.tv_nsec)
 }
 
 // MARK: - Terminal handling
@@ -198,102 +100,6 @@ private func makeTerminalRaw() {
 }
 
 // MARK: - Shared control block
-
-private final class Mutex: @unchecked Sendable {
-    fileprivate var raw = pthread_mutex_t()
-
-    init() {
-        pthread_mutex_init(&raw, nil)
-    }
-
-    deinit {
-        pthread_mutex_destroy(&raw)
-    }
-
-    func withLock<T>(_ body: () -> T) -> T {
-        pthread_mutex_lock(&raw)
-        defer { pthread_mutex_unlock(&raw) }
-        return body()
-    }
-}
-
-/// A condition variable paired with the `Mutex` it is waited on. Used to park
-/// vCPUs that PSCI has turned off, and to wake them when CPU_ON arrives.
-private final class Condition: @unchecked Sendable {
-    private var raw = pthread_cond_t()
-
-    init() {
-        pthread_cond_init(&raw, nil)
-    }
-
-    deinit {
-        pthread_cond_destroy(&raw)
-    }
-
-    /// Waits on `mutex`, which the caller holds. Spurious wake-ups are handled
-    /// by the waiters' loops, so no timed wait is needed.
-    func wait(_ mutex: Mutex) {
-        pthread_cond_wait(&raw, &mutex.raw)
-    }
-
-    func broadcast() {
-        pthread_cond_broadcast(&raw)
-    }
-}
-
-/// Per-address MMIO access counts, collected only when `--trace-mmio-stats` is
-/// given. One entry per guest physical address keeps the table small: the guest
-/// only exposes a handful of registers.
-private final class MMIOStatistics: @unchecked Sendable {
-    struct Entry {
-        var reads = 0
-        var writes = 0
-        var total: Int { reads + writes }
-    }
-
-    private let mutex = Mutex()
-    private var entries: [UInt64: Entry] = [:]
-    private var enabled = false
-
-    var isEnabled: Bool { mutex.withLock { enabled } }
-
-    func enable() { mutex.withLock { enabled = true } }
-
-    func record(_ address: UInt64, isWrite: Bool) {
-        mutex.withLock {
-            guard enabled else { return }
-            var entry = entries[address] ?? Entry()
-            if isWrite { entry.writes += 1 } else { entry.reads += 1 }
-            entries[address] = entry
-        }
-    }
-
-    /// The most frequently accessed addresses, highest count first.
-    func top(_ limit: Int) -> [(address: UInt64, entry: Entry)] {
-        mutex.withLock {
-            entries.sorted { first, second in
-                if first.value.total != second.value.total { return first.value.total > second.value.total }
-                return first.key < second.key
-            }
-            .prefix(limit)
-            .map { (address: $0.key, entry: $0.value) }
-        }
-    }
-
-    func totalAccesses() -> Int {
-        mutex.withLock { entries.values.reduce(0) { $0 + $1.total } }
-    }
-
-    func distinctAddresses() -> Int {
-        mutex.withLock { entries.count }
-    }
-
-    /// V4e: drops every counter at a warm-reset boundary, so the end-of-run
-    /// summary describes the boot that is running, not the sum of all of them.
-    func clear() {
-        mutex.withLock { entries.removeAll(keepingCapacity: true) }
-    }
-}
 
 /// Where a vCPU is in the PSCI state machine: parked until CPU_ON, asked to
 /// start but not yet running, or running.
@@ -1004,29 +810,6 @@ private func readFile(_ path: String) -> Data {
     return data
 }
 
-private func littleEndianU32(_ data: Data, _ offset: Int) -> UInt32 {
-    var value: UInt32 = 0
-    _ = withUnsafeMutableBytes(of: &value) { destination in
-        data.copyBytes(to: destination, from: offset ..< (offset + 4))
-    }
-    return UInt32(littleEndian: value)
-}
-
-private func littleEndianU64(_ data: Data, _ offset: Int) -> UInt64 {
-    var value: UInt64 = 0
-    _ = withUnsafeMutableBytes(of: &value) { destination in
-        data.copyBytes(to: destination, from: offset ..< (offset + 8))
-    }
-    return UInt64(littleEndian: value)
-}
-
-/// What the arm64 Linux boot protocol guarantees in the Image header.
-private struct ImageHeader {
-    var textOffset: UInt64
-    var imageSize: UInt64
-    var flags: UInt64
-}
-
 private func inspectImageHeader(_ data: Data) -> ImageHeader {
     guard data.count >= 64 else {
         fail("kernel image is only \(data.count) bytes; an arm64 Image header needs 64")
@@ -1049,10 +832,6 @@ private func inspectImageHeader(_ data: Data) -> ImageHeader {
 }
 
 // MARK: - Firmware boot support
-
-/// Size of the UEFI variable store the firmware expects: three 256 KiB blocks
-/// (the variable store, the fault tolerant write area and its spare).
-private let variableStoreSize: UInt64 = 0x000C_0000
 
 nonisolated(unsafe) private var firmwareBootMode = false
 /// True when the machine presents fw_cfg, the ACPI/SMBIOS tables and the MSI
@@ -1146,71 +925,6 @@ private func traceFwCfgCompletion(address: UInt64, memory: GuestMemory) {
     }
 }
 
-/// The `--vars` file, kept open so that every commit lands on disk.
-private final class VariableStore: @unchecked Sendable {
-    let descriptor: Int32
-    private let path: String
-    private let lock = NSLock()
-    private var commitCount = 0
-    private var eraseCount = 0
-    private var writtenBytes = 0
-
-    init(descriptor: Int32, path: String) {
-        self.descriptor = descriptor
-        self.path = path
-    }
-
-    /// Writes `bytes` back at `offset`.
-    private func write(bytes: ArraySlice<UInt8>, at offset: Int) {
-        var written = 0
-        let count = bytes.count
-        bytes.withUnsafeBufferPointer { buffer in
-            guard let base = buffer.baseAddress else { return }
-            while written < count {
-                let result = pwrite(descriptor, base + written, count - written, off_t(offset + written))
-                if result < 0 {
-                    if errno == EINTR { continue }
-                    FileHandle.standardError.write(Data(("ERROR: pwrite to \(path) failed:"
-                        + " errno \(errno)\n").utf8))
-                    return
-                }
-                written += result
-            }
-        }
-    }
-
-    /// Fills a brand-new store: the whole file is written and synced once, and
-    /// the initial fill is not counted as a guest commit.
-    func initialise(contents: [UInt8]) {
-        write(bytes: contents[0...], at: 0)
-        _ = fsync(descriptor)
-    }
-
-    /// Writes a changed range of the flash back to the file. A range that spans
-    /// a whole erase block is an erase, which is also synced.
-    func commit(range: Range<Int>, contents: [UInt8]) {
-        guard range.lowerBound >= 0, range.upperBound <= contents.count else { return }
-        write(bytes: contents[range], at: range.lowerBound)
-        let isErase = range.count >= CFIFlash.blockSize
-            && range.lowerBound % CFIFlash.blockSize == 0
-        if isErase {
-            _ = fsync(descriptor)
-        }
-        lock.lock()
-        commitCount += 1
-        writtenBytes += range.count
-        if isErase { eraseCount += 1 }
-        lock.unlock()
-    }
-
-    /// One line for the end-of-run summary.
-    func summary() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return "\(commitCount) commits (\(eraseCount) erases), \(writtenBytes) bytes written"
-    }
-}
-
 /// Opens (or creates) the variable store. A missing or empty file is filled
 /// with 0xFF, which is what an erased NOR flash reads as.
 private func openVariableStore(_ path: String) -> (store: VariableStore, contents: [UInt8]) {
@@ -1259,88 +973,6 @@ private func openVariableStore(_ path: String) -> (store: VariableStore, content
 
 // MARK: - Screenshot (V4b ramfb)
 
-/// The ramfb model, output path and frame count. Never used by a signal handler.
-private final class ScreenshotRequest: @unchecked Sendable {
-    private let lock = NSLock()
-    private var ramfbValue: RamFB?
-    private var gpuValue: VirtioGPU?
-    private var bootFramebufferValue: BootFramebuffer?
-    private var pathValue: URL?
-    private var writtenCount = 0
-    private let sourceLog = FrameSourceLog()
-
-    func configure(ramfb: RamFB?, path: String?) {
-        lock.lock()
-        ramfbValue = ramfb
-        pathValue = path.map { URL(fileURLWithPath: $0) }
-        lock.unlock()
-    }
-
-    /// The virtio-gpu whose scanout is shown while it has one. Without it, or while
-    /// no scanout is set, the frame is the ramfb one.
-    func attach(gpu: VirtioGPU?) {
-        lock.lock()
-        gpuValue = gpu
-        lock.unlock()
-    }
-
-    /// The boot framebuffer, shown after the virtio-gpu scanout and before ramfb.
-    func attach(bootFramebuffer: BootFramebuffer?) {
-        lock.lock()
-        bootFramebufferValue = bootFramebuffer
-        lock.unlock()
-    }
-
-    /// Writes one frame. Returns a short line for the console, or nil when
-    /// there was nothing to do.
-    @discardableResult
-    func writeFrame(reason: String) -> String? {
-        lock.lock()
-        let ramfb = ramfbValue
-        let gpu = gpuValue
-        let bootFramebuffer = bootFramebufferValue
-        let path = pathValue
-        lock.unlock()
-        guard let path else { return nil }
-        do {
-            if let gpu, gpu.hasScanoutContent, let frame = gpu.snapshotRGBA() {
-                noteSource(.virtioScanout)
-                try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: path)
-            } else if let bootFramebuffer, let frame = bootFramebuffer.snapshotRGBA() {
-                noteSource(.bootFramebuffer)
-                try PNGFile.write(width: frame.width, height: frame.height, pixels: frame.pixels, to: path)
-            } else if let ramfb {
-                noteSource(.ramFB)
-                try ramfb.writePNG(to: path)
-            } else {
-                noteSource(.none)
-                return nil
-            }
-            lock.lock()
-            writtenCount += 1
-            let number = writtenCount
-            lock.unlock()
-            return "[v2] screenshot \(number) (\(reason)): \(path.path)"
-        } catch {
-            return "[v2] screenshot (\(reason)) failed: \(error)"
-        }
-    }
-
-    /// Prints a line when the screenshot's frame source changes.
-    private func noteSource(_ source: FrameSource) {
-        if let line = sourceLog.record(source) {
-            print(line)
-        }
-    }
-
-    func summary() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard pathValue != nil else { return nil }
-        return "\(writtenCount) frame(s) written to \(pathValue!.path)"
-    }
-}
-
 private let screenshot = ScreenshotRequest()
 // Initialised before main() installs the SIGUSR1 handler.
 private let pendingScreenshot = PendingSignalFlag()
@@ -1360,113 +992,7 @@ nonisolated(unsafe) private var stateDumpCount = 0
 
 // MARK: - vars flash direct mapping (V4a follow-up)
 
-/// Keeps the vars flash bank (bank 1) mapped read-only while the CFI model is
-/// in read-array mode, so that edk2's variable reads do not leave the guest.
-///
-/// CFIFlash reports transitions outside its own lock, so two vCPUs can deliver
-/// "left" and "entered" in either order. The notification handler therefore
-/// re-reads `isInReadArrayMode` under this lock and trusts the state, never
-/// the argument (vmm_research/notes/v4-flash-direct-map.md, 実装メモ).
-private final class VarsFlashMapping: @unchecked Sendable {
-    private let lock = NSLock()
-    private let flash: CFIFlash
-    private let guestBase: UInt64
-    private var mapped = false
-    private var transitionsWrongOrder = 0
-    private var mapCount = 0
-    private var unmapCount = 0
-    private var bank1Aborts = 0
-    private var bank1WriteAborts = 0
-    private var bank1WriteAbortsWithValidSyndrome = 0
-
-    init(flash: CFIFlash, guestBase: UInt64) {
-        self.flash = flash
-        self.guestBase = guestBase
-    }
-
-    /// Maps the bank read-only while the model is in read-array mode.
-    private func setMapping(_ wanted: Bool) {
-        lock.lock()
-        if mapped == wanted {
-            if wanted { mapCount += 1 } else { unmapCount += 1 }
-            lock.unlock()
-            return
-        }
-        mapped = wanted
-        lock.unlock()
-
-        if wanted {
-            let pointer = flash.mappablePointer
-            let size = flash.mappableSize
-            guard size > 0 else { return }
-            let result = hv_vm_map(pointer, guestBase, size, hv_memory_flags_t(HV_MEMORY_READ))
-            lock.lock()
-            mapCount += 1
-            if result != 0 {
-                mapped = false
-                lock.unlock()
-                FileHandle.standardError.write(Data(("ERROR: hv_vm_map of the vars flash failed"
-                    + " with \(hex32(UInt32(bitPattern: result)))\n").utf8))
-                return
-            }
-            lock.unlock()
-        } else {
-            let size = flash.mappableSize
-            guard size > 0 else { return }
-            let result = hv_vm_unmap(guestBase, size)
-            if result != 0 {
-                FileHandle.standardError.write(Data(("ERROR: hv_vm_unmap of the vars flash failed"
-                    + " with \(hex32(UInt32(bitPattern: result)))\n").utf8))
-            }
-            lock.lock()
-            unmapCount += 1
-            lock.unlock()
-        }
-    }
-
-    /// Called on every transition notification: re-read the mode, then match
-    /// the mapping to it. A notification whose argument disagrees with the
-    /// re-read state is out of order; it is counted for the summary.
-    func notification(_ entered: Bool) {
-        lock.lock()
-        let actual = flash.isInReadArrayMode
-        if actual != entered { transitionsWrongOrder += 1 }
-        lock.unlock()
-        setMapping(actual)
-    }
-
-    /// The initial state (read-array) is never reported, so the bank is mapped
-    /// once before the vCPUs start.
-    func install() {
-        lock.lock()
-        let initial = flash.isInReadArrayMode
-        lock.unlock()
-        setMapping(initial)
-    }
-
-    /// Counts one data abort that the bank still produced in spite of the
-    /// mapping: writes while in read-array mode, everything while outside it.
-    func noteDataAbort(isWrite: Bool, validSyndrome: Bool) {
-        lock.lock()
-        bank1Aborts += 1
-        if isWrite {
-            bank1WriteAborts += 1
-            if validSyndrome { bank1WriteAbortsWithValidSyndrome += 1 }
-        }
-        lock.unlock()
-    }
-
-    func summary() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return "\(mapCount) map, \(unmapCount) unmap, \(transitionsWrongOrder)"
-            + " out-of-order notifications, \(bank1Aborts) aborts on the bank"
-            + " (\(bank1WriteAborts) writes, \(bank1WriteAbortsWithValidSyndrome) with ISV=1)"
-    }
-}
-
 nonisolated(unsafe) private var varsFlashMapping: VarsFlashMapping?
-
 
 /// Everything the exception handlers need to reach.
 private struct Devices: @unchecked Sendable {
@@ -1600,20 +1126,6 @@ private func collectVCPUState(_ vcpu: hv_vcpu_t, index: Int, lastReason: String,
     return text.text
 }
 
-/// Writes all of guest RAM to `path`. Returns the byte count, or nil on failure.
-private func writeGuestRAM(_ memory: GuestMemory, to path: String) -> Int? {
-    let descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
-    guard descriptor >= 0 else { return nil }
-    defer { close(descriptor) }
-    guard let start = memory.pointer(at: memory.base, length: memory.size) else { return nil }
-    // V4f: write(2) fails with EINVAL above INT_MAX, so a 4 GiB dump goes out
-    // in 1 GiB pieces (see ChunkedWrite.swift).
-    return writeInChunks(start: UnsafeRawPointer(start), count: memory.size,
-                         maxChunk: 1 << 30) { pointer, length in
-        write(descriptor, pointer, length)
-    }
-}
-
 /// Writes one state dump for the SIGUSR2 request. Runs on the orchestrator
 /// thread, which holds no device lock. With `park-and-dump-ram` present in the
 /// dump directory, the vCPUs that report stay parked while RAM is written out.
@@ -1688,60 +1200,6 @@ private func generalRegister(_ index: UInt64) -> hv_reg_t {
         fail("x\(index) is not a general purpose register")
     }
     return hv_reg_t(rawValue: HV_REG_X0.rawValue + UInt32(index))
-}
-
-private func exitReasonName(_ reason: hv_exit_reason_t) -> String {
-    switch reason {
-    case HV_EXIT_REASON_CANCELED: return "CANCELED"
-    case HV_EXIT_REASON_EXCEPTION: return "EXCEPTION"
-    case HV_EXIT_REASON_VTIMER_ACTIVATED: return "VTIMER_ACTIVATED"
-    case HV_EXIT_REASON_UNKNOWN: return "UNKNOWN"
-    default: return "unknown (\(reason.rawValue))"
-    }
-}
-
-// MARK: - PSCI (HVC), function IDs from DEN 0022
-
-private let psciVersion: UInt64 = 0x8400_0000
-private let psciCpuSuspend: UInt64 = 0xc400_0001
-private let psciCpuOff: UInt64 = 0x8400_0002
-private let psciCpuOn: UInt64 = 0xc400_0003
-private let psciCpuOn32: UInt64 = 0x8400_0003
-private let psciAffinityInfo: UInt64 = 0xc400_0004
-private let psciAffinityInfo32: UInt64 = 0x8400_0004
-private let psciMigrateInfoType: UInt64 = 0x8400_0006
-private let psciSystemOff: UInt64 = 0x8400_0008
-private let psciSystemReset: UInt64 = 0x8400_0009
-private let psciFeatures: UInt64 = 0x8400_000a
-/// SMCCC_VERSION (DEN 0028). edk2 probes it before asking for PSCI features;
-/// the machine has no monitor call interface to report, so it is answered with
-/// NOT_SUPPORTED like the TRNG calls.
-private let smcccVersion: UInt64 = 0x8000_0000
-/// TRNG_VERSION / TRNG_FEATURES / TRNG_RND (0x8400_0050..0x8400_0053 and the
-/// 0xC400_0053 form). edk2 probes these; answering NOT_SUPPORTED is fine.
-private let psciTRNGRange: ClosedRange<UInt64> = 0x8400_0050 ... 0x8400_0053
-private let psciTRNGRange64: ClosedRange<UInt64> = 0xc400_0050 ... 0xc400_0053
-
-private let psciImplementedFunctions: Set<UInt64> = [
-    psciVersion, psciCpuSuspend, psciCpuOff, psciCpuOn, psciCpuOn32,
-    psciAffinityInfo, psciAffinityInfo32,
-    psciMigrateInfoType, psciSystemOff, psciSystemReset, psciFeatures,
-]
-
-private let psciSuccess: UInt64 = 0
-private let psciNotSupported: UInt64 = ~UInt64(0)  // -1, as a 64-bit return value
-private let psciInvalidParameters: UInt64 = ~UInt64(1)  // -2
-private let psciAlreadyOn: UInt64 = ~UInt64(3)  // -4
-
-private enum RunOutcome {
-    case keepRunning
-    /// PSCI CPU_OFF: the vCPU stops and waits for the next CPU_ON.
-    case park
-    /// PSCI SYSTEM_RESET: the vCPU leaves the run loop and waits at the reset
-    /// barrier (V4e).
-    case reset
-    /// The machine stops for good.
-    case stop
 }
 
 // MARK: - MMIO statistics helpers
@@ -3387,32 +2845,6 @@ private func clickPointer(_ button: PointerButton, at pointer: (x: UInt16, y: UI
 
 // MARK: - vCPU thread
 
-/// System registers a PSCI CPU_ON target sees in their reset state. At reset
-/// the MMU is off, no exception vector is installed, floating point is trapped
-/// and the virtual timer is disabled. Only registers whose reset value is a
-/// plain zero are listed: the architecture keeps reserved bits set in a few
-/// others, and writing zero there is refused.
-private let resetSystemRegisters: [(hv_sys_reg_t, UInt64)] = [
-    (HV_SYS_REG_SCTLR_EL1, 0),
-    (HV_SYS_REG_TTBR0_EL1, 0),
-    (HV_SYS_REG_TTBR1_EL1, 0),
-    (HV_SYS_REG_TCR_EL1, 0),
-    (HV_SYS_REG_MAIR_EL1, 0),
-    (HV_SYS_REG_AMAIR_EL1, 0),
-    (HV_SYS_REG_VBAR_EL1, 0),
-    (HV_SYS_REG_SP_EL0, 0),
-    (HV_SYS_REG_SP_EL1, 0),
-    (HV_SYS_REG_ELR_EL1, 0),
-    (HV_SYS_REG_SPSR_EL1, 0),
-    (HV_SYS_REG_CPACR_EL1, 0),
-    (HV_SYS_REG_CONTEXTIDR_EL1, 0),
-    (HV_SYS_REG_CNTKCTL_EL1, 0),
-    (HV_SYS_REG_TPIDR_EL0, 0),
-    (HV_SYS_REG_TPIDR_EL1, 0),
-    (HV_SYS_REG_CNTV_CTL_EL0, 0),
-    (HV_SYS_REG_CNTV_CVAL_EL0, 0),
-]
-
 /// V4f: the Hypervisor.framework name of each CPU-interface register that a
 /// warm reset restores. Must be called by the vCPU's own thread.
 private func hypervisorGICRegister(_ register: GICCPUInterfaceRegister) -> hv_gic_icc_reg_t {
@@ -3789,7 +3221,6 @@ private func vCpuIndex(forMPIDR mpidr: UInt64) -> Int? {
     guard affinity < UInt64(control.cpuCount) else { return nil }
     return Int(affinity)
 }
-
 
 // MARK: - Exceptions
 
