@@ -1,0 +1,610 @@
+diff --git a/OvmfPkg/VirtioGpuDxe/DriverBinding.c b/OvmfPkg/VirtioGpuDxe/DriverBinding.c
+index 80eac08..ea80d67 100644
+--- a/OvmfPkg/VirtioGpuDxe/DriverBinding.c
++++ b/OvmfPkg/VirtioGpuDxe/DriverBinding.c
+@@ -421,6 +421,12 @@ InitVgpuGop (
+ 
+   ASSERT (ParentVirtIo == ParentBus->VirtIo);
+ 
++  //
++  // Use the linear framebuffer in BAR0 if the VMM offers it. This must come
++  // before the GOP is set up, since its mode list and Blt() depend on it.
++  //
++  LinearFramebufferProbe (VgpuGop, ParentBusController, DriverBindingHandle);
++
+   //
+   // Initialize our Graphics Output Protocol.
+   //
+@@ -479,6 +485,10 @@ FreeVgpuGopName:
+   FreeUnicodeStringTable (VgpuGop->GopName);
+ 
+ FreeVgpuGop:
++  if (VgpuGop->LinearConfigure != NULL) {
++    FreePool (VgpuGop->LinearConfigure);
++  }
++
+   FreePool (VgpuGop);
+ 
+   return Status;
+diff --git a/OvmfPkg/VirtioGpuDxe/Gop.c b/OvmfPkg/VirtioGpuDxe/Gop.c
+index 4282b8d..474813b 100644
+--- a/OvmfPkg/VirtioGpuDxe/Gop.c
++++ b/OvmfPkg/VirtioGpuDxe/Gop.c
+@@ -8,11 +8,389 @@
+ 
+ **/
+ 
++#include <IndustryStandard/Acpi.h>
++#include <Library/BaseLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PcdLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Protocol/PciIo.h>
+ 
+ #include "VirtioGpu.h"
+ 
++//
++// Linear framebuffer mode (see LinearFramebufferProbe()). The VMM offers
++// LINEAR_FB_ITEM, a 28-byte big-endian config (as etc/ramfb), and the frame
++// lies in BAR0 of the virtio-gpu PCI function.
++//
++#define LINEAR_FB_ITEM          "opt/org.secant/gpu-fb"
++#define LINEAR_RESOLUTION_ITEM  "opt/org.secant/ramfb-resolution"
++#define LINEAR_FB_FOURCC        0x34325258 /* DRM_FORMAT_XRGB8888 ('XR24') */
++#define LINEAR_FB_BPP           4
++#define LINEAR_FB_MAX_SIZE      (16 * 1024 * 1024)
++#define LINEAR_FB_DEFAULT_XRES  1024
++#define LINEAR_FB_DEFAULT_YRES  768
++
++#pragma pack (1)
++typedef struct {
++  UINT64    Address;
++  UINT32    FourCC;
++  UINT32    Flags;
++  UINT32    Width;
++  UINT32    Height;
++  UINT32    Stride;
++} LINEAR_FB_CONFIG;
++#pragma pack ()
++
++/**
++  Parses a decimal number at *Position in Text and moves *Position past it.
++
++  @retval TRUE   A number of at least one digit was read and fits in UINT32.
++  @retval FALSE  Otherwise.
++**/
++STATIC
++BOOLEAN
++LinearParseNumber (
++  IN      CONST CHAR8  *Text,
++  IN  OUT UINTN        *Position,
++  OUT     UINT32       *Value
++  )
++{
++  UINTN   Start;
++  UINT64  Result;
++
++  Start  = *Position;
++  Result = 0;
++  while ((Text[*Position] >= '0') && (Text[*Position] <= '9')) {
++    Result = Result * 10 + (Text[*Position] - '0');
++    if (Result > MAX_UINT32) {
++      return FALSE;
++    }
++
++    (*Position)++;
++  }
++
++  if (*Position == Start) {
++    return FALSE;
++  }
++
++  *Value = (UINT32)Result;
++  return TRUE;
++}
++
++/**
++  Reads the frame size the VMM asked for, from fw_cfg item
++  LINEAR_RESOLUTION_ITEM, as "WxH" with no terminator.
++
++  The size must have 320 <= W <= 7680, 240 <= H <= 4320 and W a multiple of 8.
++
++  @param[out] Width   The width, when the item is valid.
++  @param[out] Height  The height, when the item is valid.
++
++  @retval TRUE   Width and Height hold a size to offer.
++  @retval FALSE  The item is absent, malformed or out of bounds.
++**/
++STATIC
++BOOLEAN
++LinearRequestedSize (
++  OUT UINT32  *Width,
++  OUT UINT32  *Height
++  )
++{
++  FIRMWARE_CONFIG_ITEM  Item;
++  UINTN                 Size;
++  CHAR8                 Text[32];
++  UINTN                 Position;
++  UINT32                RequestedWidth;
++  UINT32                RequestedHeight;
++
++  if (EFI_ERROR (QemuFwCfgFindFile (LINEAR_RESOLUTION_ITEM, &Item, &Size))) {
++    return FALSE;
++  }
++
++  if ((Size == 0) || (Size >= sizeof (Text))) {
++    return FALSE;
++  }
++
++  QemuFwCfgSelectItem (Item);
++  QemuFwCfgReadBytes (Size, Text);
++  Text[Size] = '\0';
++
++  Position = 0;
++  if (!LinearParseNumber (Text, &Position, &RequestedWidth) || (Text[Position] != 'x')) {
++    return FALSE;
++  }
++
++  Position++;
++  if (!LinearParseNumber (Text, &Position, &RequestedHeight) || (Position != Size)) {
++    return FALSE;
++  }
++
++  if ((RequestedWidth < 320) || (RequestedWidth > 7680) || ((RequestedWidth % 8) != 0) ||
++      (RequestedHeight < 240) || (RequestedHeight > 4320))
++  {
++    return FALSE;
++  }
++
++  *Width  = RequestedWidth;
++  *Height = RequestedHeight;
++  return TRUE;
++}
++
++/**
++  Decides whether VgpuGop is the linear framebuffer GOP; see the prototype in
++  VirtioGpu.h.
++**/
++VOID
++LinearFramebufferProbe (
++  IN OUT VGPU_GOP    *VgpuGop,
++  IN     EFI_HANDLE  ParentBusController,
++  IN     EFI_HANDLE  DriverBindingHandle
++  )
++{
++  EFI_STATUS                         Status;
++  UINTN                              Size;
++  UINT32                             XRes;
++  UINT32                             YRes;
++  UINTN                              FbSize;
++  EFI_PCI_IO_PROTOCOL                *PciIo;
++  VOID                               *Resources;
++  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *Bar;
++
++  if (!QemuFwCfgIsAvailable ()) {
++    return;
++  }
++
++  Status = QemuFwCfgFindFile (LINEAR_FB_ITEM, &VgpuGop->LinearFwCfgItem, &Size);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  if (Size != sizeof (LINEAR_FB_CONFIG)) {
++    DEBUG ((
++      DEBUG_WARN,
++      "%a: %a is %lu bytes, expected %lu; using Blt() only\n",
++      __func__,
++      LINEAR_FB_ITEM,
++      (UINT64)Size,
++      (UINT64)sizeof (LINEAR_FB_CONFIG)
++      ));
++    return;
++  }
++
++  if (!LinearRequestedSize (&XRes, &YRes)) {
++    XRes = LINEAR_FB_DEFAULT_XRES;
++    YRes = LINEAR_FB_DEFAULT_YRES;
++  }
++
++  FbSize = (UINTN)XRes * YRes * LINEAR_FB_BPP;
++  if (FbSize > LINEAR_FB_MAX_SIZE) {
++    DEBUG ((
++      DEBUG_WARN,
++      "%a: %ux%u needs %lu bytes, more than BAR0; using Blt() only\n",
++      __func__,
++      XRes,
++      YRes,
++      (UINT64)FbSize
++      ));
++    return;
++  }
++
++  Status = gBS->OpenProtocol (
++                  ParentBusController,
++                  &gEfiPciIoProtocolGuid,
++                  (VOID **)&PciIo,
++                  DriverBindingHandle,
++                  ParentBusController,
++                  EFI_OPEN_PROTOCOL_GET_PROTOCOL
++                  );
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  //
++  // The host address of BAR0 is the CPU address of the frame.
++  //
++  Resources = NULL;
++  Status    = PciIo->GetBarAttributes (PciIo, 0, NULL, &Resources);
++  if (EFI_ERROR (Status) || (Resources == NULL)) {
++    DEBUG ((DEBUG_WARN, "%a: BAR0 attributes: %r\n", __func__, Status));
++    return;
++  }
++
++  Bar = Resources;
++  if ((Bar->Desc != ACPI_ADDRESS_SPACE_DESCRIPTOR) ||
++      (Bar->ResType != ACPI_ADDRESS_SPACE_TYPE_MEM) ||
++      (Bar->AddrRangeMin == 0) ||
++      (Bar->AddrLen < FbSize))
++  {
++    DEBUG ((
++      DEBUG_WARN,
++      "%a: BAR0 is not a usable memory range; using Blt() only\n",
++      __func__
++      ));
++    FreePool (Resources);
++    return;
++  }
++
++  VgpuGop->LinearBase = Bar->AddrRangeMin;
++  VgpuGop->LinearSize = FbSize;
++  VgpuGop->LinearXRes = XRes;
++  VgpuGop->LinearYRes = YRes;
++  FreePool (Resources);
++
++  VgpuGop->LinearFb = TRUE;
++  DEBUG ((
++    DEBUG_INFO,
++    "VirtioGpu: linear framebuffer at BAR0 0x%lx, %ux%u, %lu bytes\n",
++    (UINT64)VgpuGop->LinearBase,
++    XRes,
++    YRes,
++    (UINT64)FbSize
++    ));
++}
++
++/**
++  Sets up the single mode of the linear framebuffer GOP. Sends nothing to the
++  virtio-gpu device.
++
++  @param[in,out] VgpuGop  A VGPU_GOP with LinearFb TRUE.
++**/
++STATIC
++VOID
++LinearGopInitialize (
++  IN OUT VGPU_GOP  *VgpuGop
++  )
++{
++  RETURN_STATUS  PcdStatus;
++
++  VgpuGop->Gop.Mode = &VgpuGop->GopMode;
++
++  VgpuGop->GopMode.MaxMode    = 1;
++  VgpuGop->GopMode.Info       = &VgpuGop->GopModeInfo;
++  VgpuGop->GopMode.SizeOfInfo = sizeof VgpuGop->GopModeInfo;
++
++  VgpuGop->GopModeInfo.HorizontalResolution = VgpuGop->LinearXRes;
++  VgpuGop->GopModeInfo.VerticalResolution   = VgpuGop->LinearYRes;
++  VgpuGop->GopModeInfo.PixelsPerScanLine    = VgpuGop->LinearXRes;
++  VgpuGop->GopModeInfo.PixelFormat          = PixelBlueGreenRedReserved8BitPerColor;
++
++  VgpuGop->NativeXRes = VgpuGop->LinearXRes;
++  VgpuGop->NativeYRes = VgpuGop->LinearYRes;
++
++  //
++  // The frame size is the only mode, so it is also the console's preferred
++  // size (as QemuRamfbDxe does for etc/ramfb).
++  //
++  PcdStatus = PcdSet32S (PcdVideoHorizontalResolution, VgpuGop->LinearXRes);
++  ASSERT_RETURN_ERROR (PcdStatus);
++  PcdStatus = PcdSet32S (PcdSetupVideoHorizontalResolution, VgpuGop->LinearXRes);
++  ASSERT_RETURN_ERROR (PcdStatus);
++  PcdStatus = PcdSet32S (PcdVideoVerticalResolution, VgpuGop->LinearYRes);
++  ASSERT_RETURN_ERROR (PcdStatus);
++  PcdStatus = PcdSet32S (PcdSetupVideoVerticalResolution, VgpuGop->LinearYRes);
++  ASSERT_RETURN_ERROR (PcdStatus);
++}
++
++/**
++  SetMode() of the linear framebuffer GOP: prepares the Blt() configuration,
++  writes the 28-byte config to fw_cfg so that the VMM scans out BAR0, and
++  clears the frame to black.
++
++  @retval EFI_SUCCESS          The mode is set.
++  @retval EFI_UNSUPPORTED      ModeNumber is not the only mode.
++  @retval EFI_OUT_OF_RESOURCES Memory allocation failed.
++**/
++STATIC
++EFI_STATUS
++LinearGopSetMode (
++  IN OUT VGPU_GOP  *VgpuGop,
++  IN     UINT32    ModeNumber
++  )
++{
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *ModeInfo;
++  LINEAR_FB_CONFIG                      Config;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL         Black;
++  RETURN_STATUS                         Status;
++
++  if (ModeNumber >= VgpuGop->GopMode.MaxMode) {
++    return EFI_UNSUPPORTED;
++  }
++
++  ModeInfo = &VgpuGop->GopModeInfo;
++
++  Status = FrameBufferBltConfigure (
++             (VOID *)(UINTN)VgpuGop->LinearBase,
++             ModeInfo,
++             VgpuGop->LinearConfigure,
++             &VgpuGop->LinearConfigureSize
++             );
++  if (Status == RETURN_BUFFER_TOO_SMALL) {
++    if (VgpuGop->LinearConfigure != NULL) {
++      FreePool (VgpuGop->LinearConfigure);
++    }
++
++    VgpuGop->LinearConfigure = AllocatePool (VgpuGop->LinearConfigureSize);
++    if (VgpuGop->LinearConfigure == NULL) {
++      VgpuGop->LinearConfigureSize = 0;
++      return EFI_OUT_OF_RESOURCES;
++    }
++
++    Status = FrameBufferBltConfigure (
++               (VOID *)(UINTN)VgpuGop->LinearBase,
++               ModeInfo,
++               VgpuGop->LinearConfigure,
++               &VgpuGop->LinearConfigureSize
++               );
++  }
++
++  if (RETURN_ERROR (Status)) {
++    ASSERT (Status == RETURN_UNSUPPORTED);
++    return Status;
++  }
++
++  DEBUG ((
++    DEBUG_INFO,
++    "VirtioGpu: linear framebuffer SetMode %ux%u, config to %a\n",
++    ModeInfo->HorizontalResolution,
++    ModeInfo->VerticalResolution,
++    LINEAR_FB_ITEM
++    ));
++
++  Config.Address = SwapBytes64 (VgpuGop->LinearBase);
++  Config.FourCC  = SwapBytes32 (LINEAR_FB_FOURCC);
++  Config.Flags   = SwapBytes32 (0);
++  Config.Width   = SwapBytes32 (ModeInfo->HorizontalResolution);
++  Config.Height  = SwapBytes32 (ModeInfo->VerticalResolution);
++  Config.Stride  = SwapBytes32 (ModeInfo->PixelsPerScanLine * LINEAR_FB_BPP);
++
++  QemuFwCfgSelectItem (VgpuGop->LinearFwCfgItem);
++  QemuFwCfgWriteBytes (sizeof Config, &Config);
++
++  VgpuGop->GopMode.Mode = ModeNumber;
++
++  //
++  // Clear the screen.
++  //
++  ZeroMem (&Black, sizeof Black);
++  Status = FrameBufferBlt (
++             VgpuGop->LinearConfigure,
++             &Black,
++             EfiBltVideoFill,
++             0,                              // SourceX -- ignored
++             0,                              // SourceY -- ignored
++             0,                              // DestinationX
++             0,                              // DestinationY
++             ModeInfo->HorizontalResolution, // Width
++             ModeInfo->VerticalResolution,   // Height
++             0                               // Delta -- ignored
++             );
++  if (RETURN_ERROR (Status)) {
++    DEBUG ((DEBUG_WARN, "%a: clearing the frame failed: %r\n", __func__, Status));
++  }
++
++  return EFI_SUCCESS;
++}
++
+ /**
+   Release guest-side and host-side resources that are related to an initialized
+   VGPU_GOP.Gop.
+@@ -44,6 +422,20 @@ ReleaseGopResources (
+ {
+   EFI_STATUS  Status;
+ 
++  if (VgpuGop->LinearFb) {
++    //
++    // The linear framebuffer has no virtio-gpu host resources, so only the
++    // Blt() configuration is released.
++    //
++    if (VgpuGop->LinearConfigure != NULL) {
++      FreePool (VgpuGop->LinearConfigure);
++      VgpuGop->LinearConfigure     = NULL;
++      VgpuGop->LinearConfigureSize = 0;
++    }
++
++    return;
++  }
++
+   ASSERT (VgpuGop->ResourceId != 0);
+   ASSERT (VgpuGop->BackingStore != NULL);
+ 
+@@ -247,6 +639,11 @@ GopInitialize (
+ 
+   VgpuGop = VGPU_GOP_FROM_GOP (This);
+ 
++  if (VgpuGop->LinearFb) {
++    LinearGopInitialize (VgpuGop);
++    return;
++  }
++
+   //
+   // Set up the Gop -> GopMode -> GopModeInfo pointer chain, and the other
+   // (nonzero) constant fields.
+@@ -312,6 +709,7 @@ GopQueryMode (
+   )
+ {
+   EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *GopModeInfo;
++  VGPU_GOP                              *VgpuGop;
+ 
+   if ((Info == NULL) ||
+       (SizeOfInfo == NULL) ||
+@@ -325,16 +723,24 @@ GopQueryMode (
+     return EFI_OUT_OF_RESOURCES;
+   }
+ 
+-  if (ModeNumber < ARRAY_SIZE (mGopResolutions)) {
++  VgpuGop = VGPU_GOP_FROM_GOP (This);
++  if (VgpuGop->LinearFb) {
++    //
++    // The linear framebuffer's size is the only mode.
++    //
++    GopModeInfo->HorizontalResolution = VgpuGop->LinearXRes;
++    GopModeInfo->VerticalResolution   = VgpuGop->LinearYRes;
++    GopModeInfo->PixelFormat          = PixelBlueGreenRedReserved8BitPerColor;
++  } else if (ModeNumber < ARRAY_SIZE (mGopResolutions)) {
+     GopModeInfo->HorizontalResolution = mGopResolutions[ModeNumber].Width;
+     GopModeInfo->VerticalResolution   = mGopResolutions[ModeNumber].Height;
++    GopModeInfo->PixelFormat          = PixelBltOnly;
+   } else {
+-    VGPU_GOP  *VgpuGop = VGPU_GOP_FROM_GOP (This);
+     GopModeInfo->HorizontalResolution = VgpuGop->NativeXRes;
+     GopModeInfo->VerticalResolution   = VgpuGop->NativeYRes;
++    GopModeInfo->PixelFormat          = PixelBltOnly;
+   }
+ 
+-  GopModeInfo->PixelFormat       = PixelBltOnly;
+   GopModeInfo->PixelsPerScanLine = GopModeInfo->HorizontalResolution;
+ 
+   *SizeOfInfo = sizeof *GopModeInfo;
+@@ -368,6 +774,11 @@ GopSetMode (
+     GopInitialize (This);
+   }
+ 
++  VgpuGop = VGPU_GOP_FROM_GOP (This);
++  if (VgpuGop->LinearFb) {
++    return LinearGopSetMode (VgpuGop, ModeNumber);
++  }
++
+   Status = GopQueryMode (This, ModeNumber, &SizeOfInfo, &GopModeInfo);
+   if (Status != EFI_SUCCESS) {
+     return Status;
+@@ -572,6 +983,26 @@ GopBlt (
+   EFI_STATUS  Status;
+ 
+   VgpuGop           = VGPU_GOP_FROM_GOP (This);
++
++  if (VgpuGop->LinearFb) {
++    //
++    // The linear framebuffer is written directly; no virtio-gpu command is
++    // sent.
++    //
++    return FrameBufferBlt (
++             VgpuGop->LinearConfigure,
++             BltBuffer,
++             BltOperation,
++             SourceX,
++             SourceY,
++             DestinationX,
++             DestinationY,
++             Width,
++             Height,
++             Delta
++             );
++  }
++
+   CurrentHorizontal = VgpuGop->GopModeInfo.HorizontalResolution;
+   CurrentVertical   = VgpuGop->GopModeInfo.VerticalResolution;
+ 
+diff --git a/OvmfPkg/VirtioGpuDxe/VirtioGpu.h b/OvmfPkg/VirtioGpuDxe/VirtioGpu.h
+index 7d42896..a32bde5 100644
+--- a/OvmfPkg/VirtioGpuDxe/VirtioGpu.h
++++ b/OvmfPkg/VirtioGpuDxe/VirtioGpu.h
+@@ -13,6 +13,8 @@
+ #include <IndustryStandard/VirtioGpu.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
++#include <Library/FrameBufferBltLib.h>
++#include <Library/QemuFwCfgLib.h>
+ #include <Library/UefiLib.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/VirtioDevice.h>
+@@ -156,8 +158,47 @@ struct VGPU_GOP_STRUCT {
+   //
+   UINT32                                  NativeXRes;
+   UINT32                                  NativeYRes;
++
++  //
++  // Linear framebuffer mode. LinearFb is TRUE when the VMM offers the
++  // fw_cfg item "opt/org.secant/gpu-fb" and the framebuffer is the device's
++  // BAR0 (see LinearFramebufferProbe()). The GOP then offers one mode, Blt()
++  // writes the BAR directly, and no VirtIo GPU command is sent for the GOP.
++  // The fields below are meaningful only when LinearFb is TRUE.
++  //
++  BOOLEAN                                 LinearFb;
++  EFI_PHYSICAL_ADDRESS                    LinearBase;
++  UINTN                                   LinearSize;
++  UINT32                                  LinearXRes;
++  UINT32                                  LinearYRes;
++  FIRMWARE_CONFIG_ITEM                    LinearFwCfgItem;
++  FRAME_BUFFER_CONFIGURE                  *LinearConfigure;
++  UINTN                                   LinearConfigureSize;
+ };
+ 
++/**
++  Decide whether the GOP of VgpuGop is the linear framebuffer, and if so,
++  record its geometry and the BAR0 address.
++
++  The linear framebuffer is used when fw_cfg offers "opt/org.secant/gpu-fb"
++  with the size of its 28-byte config. The mode is the size from
++  "opt/org.secant/ramfb-resolution" (default 1024x768), and the frame must fit
++  in BAR0 (16 MiB). Otherwise VgpuGop->LinearFb stays FALSE and the GOP is the
++  Blt-only one.
++
++  @param[in,out] VgpuGop              The VGPU_GOP object being initialized.
++                                      VgpuGop->LinearFb is set on success.
++  @param[in]     ParentBusController  The handle that carries the PCI IO
++                                      protocol of the virtio-gpu function.
++  @param[in]     DriverBindingHandle  The agent handle for OpenProtocol().
++**/
++VOID
++LinearFramebufferProbe (
++  IN OUT VGPU_GOP    *VgpuGop,
++  IN     EFI_HANDLE  ParentBusController,
++  IN     EFI_HANDLE  DriverBindingHandle
++  );
++
+ //
+ // VirtIo GPU initialization, and commands (primitives) for the GPU device.
+ //
+diff --git a/OvmfPkg/VirtioGpuDxe/VirtioGpu.inf b/OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
+index 7e929fd..f1b7edb 100644
+--- a/OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
++++ b/OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
+@@ -29,11 +29,14 @@
+   OvmfPkg/OvmfPkg.dec
+ 
+ [LibraryClasses]
++  BaseLib
+   BaseMemoryLib
+   DebugLib
+   DevicePathLib
++  FrameBufferBltLib
+   MemoryAllocationLib
+   PrintLib
++  QemuFwCfgLib
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
