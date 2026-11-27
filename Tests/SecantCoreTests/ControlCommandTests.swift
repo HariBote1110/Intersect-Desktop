@@ -129,4 +129,18 @@ struct ControlCommandTests {
             USBKeymap.Stroke(usage: 0xE2, down: false)
         ])
     }
+
+    // MARK: - power
+
+    @Test func powerIsThePowerButtonVerb() {
+        #expect(ControlCommand.parse("power") == .powerButton)
+    }
+
+    @Test func powerVerbIsCaseInsensitive() {
+        #expect(ControlCommand.parse("POWER") == .powerButton)
+    }
+
+    @Test func powerTakesNoArguments() {
+        #expect(ControlCommand.parse("power now") == nil)
+    }
 }

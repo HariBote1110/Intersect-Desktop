@@ -113,7 +113,7 @@ struct SecantStartTests {
         }
     }
 
-    @Test("the first Ctrl-C says Secant has no power button, and the second stops the VM")
+    @Test("the first Ctrl-C asks Secant to shut down, like QEMU, and the second stops the VM")
     func ctrlCText() throws {
         let setup = try SecantSetup()
         defer { try? FileManager.default.removeItem(at: setup.base) }
@@ -133,10 +133,8 @@ struct SecantStartTests {
         )
 
         #expect(code == 0)
-        #expect(errors.contains(
-            "Secant has no power button yet; press Ctrl-C again to stop the VM (Windows is not shut down cleanly)\n"
-        ))
-        #expect(!errors.joined().contains("requesting shutdown"))
+        #expect(errors.contains("requesting shutdown; press Ctrl-C again to force\n"))
+        #expect(!errors.joined().contains("no power button"))
         #expect(recorder.runner.requestPowerOffCount == 1)
         #expect(recorder.runner.stopCount == 1)
     }

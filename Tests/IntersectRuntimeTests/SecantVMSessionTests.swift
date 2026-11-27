@@ -64,6 +64,15 @@ final class FakeSecantMachine: SecantMachineControllable, @unchecked Sendable {
         if let startError { throw startError }
     }
 
+    private(set) var powerButtonCount = 0
+
+    func requestPowerButton() throws {
+        condition.lock()
+        powerButtonCount += 1
+        condition.unlock()
+        events.append("powerButton")
+    }
+
     func stop() {
         condition.lock()
         stopCount += 1
@@ -133,8 +142,6 @@ final class FakeSecantDisplay: SecantSessionDisplay, @unchecked Sendable {
         events.append("detach")
     }
 }
-
-private let powerOffText = "Secant has no power button yet; shut Windows down from inside, or stop the VM"
 
 private struct Fixture {
     let session: SecantVMSession
@@ -242,17 +249,16 @@ struct SecantVMSessionStateTests {
         waitFor(fixture.session, .exited(0))
     }
 
-    @Test("requestPowerOff throws, says there is no power button, and keeps the state")
-    func powerOffIsUnavailable() throws {
+    @Test("requestPowerOff presses the power button and moves to stopping")
+    func powerOffPressesThePowerButton() throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.base) }
         try fixture.session.start { _ in }
 
-        let error = #expect(throws: VMLaunchError.self) {
-            try fixture.session.requestPowerOff()
-        }
-        #expect(error == .unavailable(powerOffText))
-        #expect(fixture.session.state == .running)
+        try fixture.session.requestPowerOff()
+
+        #expect(fixture.machine.powerButtonCount == 1)
+        #expect(fixture.session.state == .stopping)
         fixture.machine.guestShutDown(0)
         waitFor(fixture.session, .exited(0))
     }
