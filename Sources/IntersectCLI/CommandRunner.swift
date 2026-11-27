@@ -312,6 +312,12 @@ public struct CommandRunner {
                 return "'\(path)' is not a valid disk path"
             case .inconsistentBundle(let name):
                 return "the bundle for '\(name)' is inconsistent with its vm.json"
+            case .nameChangeNotAllowed:
+                return "a VM cannot be renamed"
+            case .diskLayoutChangeNotAllowed:
+                return "the disks cannot be added, removed or re-pathed"
+            case .diskShrinkNotAllowed(let path):
+                return "the disk '\(path)' cannot be made smaller"
             }
         }
 
@@ -362,6 +368,8 @@ public struct CommandRunner {
             return "the backend needs schema version 2"
         case .unsupportedBackend(let guest, let backend):
             return "\(guest.rawValue) cannot run on the \(backend.rawValue) backend"
+        case .invalidDisplaySize(let width, let height):
+            return "the display size \(width)x\(height) is out of range"
         }
     }
 }

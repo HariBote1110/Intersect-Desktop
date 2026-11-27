@@ -68,6 +68,17 @@ public struct DiskDefinition: Codable, Equatable, Sendable {
     }
 }
 
+/// The frame size a VM's display uses. Only the Secant backend reads it; other backends ignore it.
+public struct DisplayDefinition: Codable, Equatable, Sendable {
+    public var width: Int
+    public var height: Int
+
+    public init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+}
+
 public struct SharedFolderDefinition: Codable, Equatable, Sendable {
     public var tag: String
     public var hostPath: String
@@ -101,6 +112,9 @@ public enum VMDefinitionError: Error, Equatable, Sendable {
     case invalidDiskSize(Int)
     case invalidSharedFolderTag(String)
     case duplicateSharedFolderTag(String)
+    /// The display size is outside the frame limits (`width` 320...7680 and a multiple of 8,
+    /// `height` 240...4320): the ranges the Secant launcher accepts for both its frame sizes.
+    case invalidDisplaySize(width: Int, height: Int)
     /// A v1 document carries a backend, or a v1 definition names a non-default one.
     case backendRequiresSchemaVersion2
     case unsupportedBackend(guest: GuestOS, backend: VMBackend)
@@ -123,6 +137,8 @@ public struct VMDefinition: Codable, Equatable, Sendable {
     public var network: NetworkDefinition
     public var sharedFolders: [SharedFolderDefinition]
     public var serialConsole: Bool
+    /// The display frame size. `nil` means the backend's default; absent from the JSON when `nil`.
+    public var display: DisplayDefinition?
 
     public init(
         schemaVersion: Int = 2,
@@ -134,7 +150,8 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         disks: [DiskDefinition],
         network: NetworkDefinition = NetworkDefinition(mode: .nat),
         sharedFolders: [SharedFolderDefinition] = [],
-        serialConsole: Bool = false
+        serialConsole: Bool = false,
+        display: DisplayDefinition? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.name = name
@@ -146,11 +163,12 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         self.network = network
         self.sharedFolders = sharedFolders
         self.serialConsole = serialConsole
+        self.display = display
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, name, guest, backend, cpuCount, memoryMiB
-        case disks, network, sharedFolders, serialConsole
+        case disks, network, sharedFolders, serialConsole, display
     }
 
     public init(from decoder: any Decoder) throws {
@@ -175,6 +193,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
             ?? NetworkDefinition(mode: .nat)
         sharedFolders = try container.decodeIfPresent([SharedFolderDefinition].self, forKey: .sharedFolders) ?? []
         serialConsole = try container.decodeIfPresent(Bool.self, forKey: .serialConsole) ?? false
+        display = try container.decodeIfPresent(DisplayDefinition.self, forKey: .display)
     }
 
     /// Writes every key, except that v1 documents never carry a backend.
@@ -192,6 +211,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         try container.encode(network, forKey: .network)
         try container.encode(sharedFolders, forKey: .sharedFolders)
         try container.encode(serialConsole, forKey: .serialConsole)
+        try container.encodeIfPresent(display, forKey: .display)
     }
 
     /// Decodes a document and validates it in one step.
@@ -206,6 +226,12 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(self)
+    }
+
+    /// The frame limits: width 320...7680 in steps of 8, height 240...4320 (the ramfb range,
+    /// which is the stricter of the two Secant frame sizes).
+    static func isValidDisplay(width: Int, height: Int) -> Bool {
+        (320...7680).contains(width) && width % 8 == 0 && (240...4320).contains(height)
     }
 
     /// Throws the first violated rule, in the order fixed by the schema.
@@ -245,6 +271,10 @@ public struct VMDefinition: Codable, Equatable, Sendable {
             guard seenTags.insert(folder.tag).inserted else {
                 throw VMDefinitionError.duplicateSharedFolderTag(folder.tag)
             }
+        }
+
+        if let display, !Self.isValidDisplay(width: display.width, height: display.height) {
+            throw VMDefinitionError.invalidDisplaySize(width: display.width, height: display.height)
         }
 
         if schemaVersion == 1, backend != guest.defaultBackend {

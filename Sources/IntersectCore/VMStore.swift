@@ -57,6 +57,12 @@ public enum VMStoreError: Error, Equatable, Sendable {
     case invalidBundleName(String)
     case invalidDiskPath(String)
     case inconsistentBundle(String)
+    /// `update` may not change a VM's name, because the name fixes its bundle directory.
+    case nameChangeNotAllowed
+    /// `update` may not add, remove, reorder or re-path disks.
+    case diskLayoutChangeNotAllowed
+    /// `update` may not make a disk smaller than it is.
+    case diskShrinkNotAllowed(path: String)
 }
 
 /// Manages VM bundles beneath a caller-supplied root directory.
@@ -225,6 +231,45 @@ public struct VMStore: Sendable {
         }
     }
 
+    // MARK: - update
+
+    /// Applies `change` to a stored VM's definition and writes `vm.json` atomically.
+    ///
+    /// Rules: the name stays the same; the disks keep their count, order and paths; a disk may
+    /// only grow. The result must pass `validate()`, otherwise nothing is written. A grown disk
+    /// file that is a regular file smaller than the new size is extended sparsely (no data is
+    /// written); a missing file is left alone.
+    ///
+    /// The store cannot tell whether the VM is running. The caller must make sure it is stopped.
+    @discardableResult
+    public func update(named name: String, _ change: (inout VMDefinition) throws -> Void) throws -> VMBundle {
+        let bundle = try load(named: name)
+        let current = bundle.definition
+
+        var updated = current
+        try change(&updated)
+
+        guard updated.name == current.name else {
+            throw VMStoreError.nameChangeNotAllowed
+        }
+        try updated.validate()
+
+        guard updated.disks.count == current.disks.count,
+              zip(updated.disks, current.disks).allSatisfy({ $0.path == $1.path }) else {
+            throw VMStoreError.diskLayoutChangeNotAllowed
+        }
+        for (old, new) in zip(current.disks, updated.disks) where new.sizeGiB < old.sizeGiB {
+            throw VMStoreError.diskShrinkNotAllowed(path: new.path)
+        }
+
+        for (old, new) in zip(current.disks, updated.disks) where new.sizeGiB > old.sizeGiB {
+            try Self.growDiskFile(at: bundle.diskURL(for: new), toGiB: new.sizeGiB)
+        }
+
+        try updated.encoded().write(to: bundle.definitionURL, options: .atomic)
+        return VMBundle(url: bundle.url, definition: updated)
+    }
+
     // MARK: - Helpers
 
     private func bundleURL(named name: String) -> URL {
@@ -277,6 +322,24 @@ public struct VMStore: Sendable {
         guard directoryName == "\(definition.name).\(bundleSuffix)" else { return false }
         guard firstInvalidRelativeDiskPath(in: definition.disks) == nil else { return false }
         return true
+    }
+
+    /// Extends a regular disk file (links followed) sparsely to `sizeGiB` when it is smaller.
+    /// Missing files and non-regular files are left alone.
+    private static func growDiskFile(at url: URL, toGiB sizeGiB: Int) throws {
+        let target = url.resolvingSymlinksInPath()
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: target.path),
+              (attributes[.type] as? FileAttributeType) == .typeRegular,
+              let currentSize = (attributes[.size] as? NSNumber)?.uint64Value else {
+            return
+        }
+
+        let wantedSize = UInt64(sizeGiB) * 1024 * 1024 * 1024
+        guard currentSize < wantedSize else { return }
+
+        let handle = try FileHandle(forWritingTo: target)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: wantedSize)
     }
 
     /// Creates an empty file and extends it sparsely to the requested logical size.

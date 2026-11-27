@@ -116,14 +116,19 @@ public enum SecantLaunchPlanner {
             configuration.usbNet = true
         }
 
+        // The definition's display (when set) overrides the launch option's frame size.
+        let frameSize = definition.display.map {
+            SecantDisplaySize(width: UInt32($0.width), height: UInt32($0.height))
+        } ?? options.displaySize
+
         switch options.graphics {
         case .ramfb:
             break
         case .virtioGPU:
-            configuration.virtioGPUSize = options.displaySize
+            configuration.virtioGPUSize = frameSize
             configuration.gpuBootFramebuffer = true
         }
-        configuration.displaySize = options.displaySize
+        configuration.displaySize = frameSize
         configuration.clipboard = options.clipboard
 
         if let folder = folders.first {
