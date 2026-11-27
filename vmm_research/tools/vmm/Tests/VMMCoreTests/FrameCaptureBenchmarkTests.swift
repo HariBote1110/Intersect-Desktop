@@ -109,6 +109,33 @@ struct FrameCaptureBenchmark {
         return report(label: label, samples: samples)
     }
 
+    /// Runs one case against the new path (`RamFB.captureFrame` into a reused `BGRXFrame`)
+    /// and prints the median, min and max.
+    private static func measureNewPath(_ change: Change, label: String) -> Double {
+        let ram = RAM(size: ramSize)
+        ram.fill()
+        let ramfb = RamFB(memory: ram.memory)
+        ramfb.configure(config())
+        let frame = BGRXFrame()
+        _ = ramfb.captureFrame(into: frame)
+
+        var samples: [Double] = []
+        for index in 0..<(warmUps + iterations) {
+            switch change {
+            case .none: break
+            case .oneRow: ram.toggleRow(540)
+            case .full: ram.toggleAll()
+            }
+            let start = DispatchTime.now().uptimeNanoseconds
+            _ = ramfb.captureFrame(into: frame)
+            let end = DispatchTime.now().uptimeNanoseconds
+            if index >= warmUps {
+                samples.append(Double(end - start) / 1_000_000)
+            }
+        }
+        return report(label: label, samples: samples)
+    }
+
     private static func report(label: String, samples: [Double]) -> Double {
         let sorted = samples.sorted()
         let median = sorted[sorted.count / 2]
@@ -122,6 +149,16 @@ struct FrameCaptureBenchmark {
         let unchanged = Self.measureOldPath(.none, label: "old unchanged")
         let oneRow = Self.measureOldPath(.oneRow, label: "old one-row")
         let full = Self.measureOldPath(.full, label: "old full")
+        #expect(unchanged > 0)
+        #expect(oneRow > 0)
+        #expect(full > 0)
+    }
+
+    @Test("new path: unchanged, one changed row, full change")
+    func newPath() {
+        let unchanged = Self.measureNewPath(.none, label: "new unchanged")
+        let oneRow = Self.measureNewPath(.oneRow, label: "new one-row")
+        let full = Self.measureNewPath(.full, label: "new full")
         #expect(unchanged > 0)
         #expect(oneRow > 0)
         #expect(full > 0)
