@@ -149,3 +149,51 @@
 - `DisplayFrameGate` の「capture が nil」のテストは、ソースが無い場合だけを確かめる。実際のソース（RamFB など）を使うテストは、ゲストのメモリが要るので書いていない。
 - `--window` の実機確認はまだ（アプリの I3 で行う）。
 - SecantDisplay の出力（`print`）はそのまま。アプリに出すときは、ログの注入（S8 の `SecantLogSink`）をこの層にも通す。今は CLI の出力を変えないことを優先した。
+
+## I1 の実施メモ
+
+- 新しいターゲット `IntersectSecant`（`Sources/IntersectSecant`、テストは `Tests/IntersectSecantTests`）。依存は IntersectCore と SecantMachine。IntersectRuntime・CLI・App にはまだつながない（I2）。
+- API: `SecantBundlePreparer.prepare(bundle:tools:)`（`SecantToolPaths(firmware:)`）、`SecantLaunchPlanner.makePlan(bundle:options:) -> SecantLaunchPlan`（`configuration` と `warnings`）、`SecantLaunchOptions`（`installMedia`、`graphics`、`displaySize`、`clipboard`）、`SecantGraphics`（`ramfb` / `virtioGPU`）、`SecantBackendError`。
+- 準備: `<bundle>/secant/` を作り、`SECANT_EFI.fd` を一度だけ複製する。既にあるコピーは、元の入力が変わっても更新しない（VM が入れたときのファームウェアを保つ）。`efi-vars.fd` は作らない（Secant が初回起動で作る）。ただし、ディレクトリやリンクがあれば `invalidBundleItem`。
+
+### 定義・オプションから SecantMachineConfiguration への写像
+
+| 入力 | 設定の項目 | 備考 |
+|---|---|---|
+| バンドル | `firmwarePath` = `secant/SECANT_EFI.fd`、`varsPath` = `secant/efi-vars.fd` | 無ければ `notPrepared` |
+| `memoryMiB` | `memoryMiB`（UInt64） | |
+| `cpuCount` | `cpuCount` | |
+| `disks`（1 件） | `nvmePath`（`diskURL(for:)`）、`nvmeReadOnly` = `readOnly` | 相対パスはバンドル内 |
+| `installMedia`（0〜1） | `usbCDROMPath` | |
+| 常に | `usbInput` = true | |
+| `network` nat | `usbNet` = true | |
+| `graphics` virtioGPU | `virtioGPUSize` = `displaySize`、`gpuBootFramebuffer` = true | |
+| `graphics` ramfb | なし | |
+| `displaySize` | `displaySize` | ramfb の枠になる |
+| `clipboard` | `clipboard` | |
+| `sharedFolders`（0〜1） | `sharePath` = `hostPath`、`shareReadOnly` = `readOnly` | tag が `share` 以外なら警告 |
+| `serialConsole` | なし | Secant に無いので警告 |
+
+### 参照 VM の CLI フラグと設定の項目（`Sources/secant/main.swift`）
+
+| CLI フラグ | 設定の項目 |
+|---|---|
+| `--firmware` | `firmwarePath` |
+| `--vars` | `varsPath` |
+| `--nvme` / `--nvme-readonly` | `nvmePath` / `nvmeReadOnly` |
+| `--usb-input` | `usbInput` |
+| `--usb-net` | `usbNet` |
+| `--virtio-gpu [WxH]` | `virtioGPUSize`（裸の指定は 1920x1080） |
+| `--gpu-boot-framebuffer` | `gpuBootFramebuffer` |
+| `--display-size WxH` | `displaySize`（virtio-gpu とは独立。ramfb の枠） |
+| `--cpus` / `--memory-mib` | `cpuCount` / `memoryMiB` |
+| `--clipboard` | `clipboard`（追加の指定は不要） |
+| `--share` / `--share-readonly` | `sharePath` / `shareReadOnly` |
+
+- 注意: 作業依頼の参照コマンドは `--memory 8192` だが、そのフラグは無い（`unknown argument` で終了する）。正しくは `--memory-mib`。
+
+### 制限
+
+- ディスクは 1 件、インストールメディアは 1 件、共有フォルダーは 1 件まで。
+- TPM は無い（警告を常に出す）。Linux ゲストは未対応（`unsupportedGuest`）。
+- 共有フォルダーの `hostPath` は、相対パスでもそのまま渡す（I2 で扱いを決める）。`--display-size` と `--virtio-gpu` の範囲検査は CLI のパーサにあり、このプランナーには無い（I2 で扱いを決める）。
