@@ -137,6 +137,24 @@ struct SecantHelperProtocolTests {
         #expect(SecantHelperArguments.parse(["exe"] + arguments.commandLineArguments) == .helper(arguments))
     }
 
+    @Test("install media paths reach the helper in order")
+    func installMediaArguments() {
+        let arguments = SecantHelperArguments(rootPath: "/tmp/VMs", name: "win", installMedia: ["/a.iso", "/b.iso"])
+        #expect(arguments.commandLineArguments == [
+            "--secant-helper", "--root", "/tmp/VMs", "--name", "win",
+            "--install-media", "/a.iso", "--install-media", "/b.iso",
+        ])
+        #expect(SecantHelperArguments.parse(["exe"] + arguments.commandLineArguments) == .helper(arguments))
+    }
+
+    @Test("an install-media option without a path is invalid")
+    func installMediaNeedsPath() {
+        guard case .invalid = SecantHelperArguments.parse(["exe", "--secant-helper", "--root", "/tmp", "--name", "win", "--install-media"]) else {
+            Issue.record("--install-media with no path must be invalid")
+            return
+        }
+    }
+
     @Test("a command line without the flag is not a helper")
     func ordinaryLaunchIsNotHelper() {
         #expect(SecantHelperArguments.parse(["exe"]) == .notHelper)

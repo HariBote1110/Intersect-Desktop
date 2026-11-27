@@ -66,16 +66,22 @@ private final class FactoryRecord: @unchecked Sendable {
     private var inProcess: [FakeSession] = []
     private var helpers: [FakeHelperVM] = []
     private var helperRoots: [URL] = []
+    private var helperMedia: [[URL]] = []
 
     func recordInProcess(_ session: FakeSession) {
         lock.withLock { inProcess.append(session) }
     }
 
-    func recordHelper(_ session: FakeHelperVM, root: URL) {
+    func recordHelper(_ session: FakeHelperVM, root: URL, installMedia: [URL]) {
         lock.withLock {
             helpers.append(session)
             helperRoots.append(root)
+            helperMedia.append(installMedia)
         }
+    }
+
+    var helperInstallMedia: [[URL]] {
+        lock.withLock { helperMedia }
     }
 
     var inProcessSessions: [FakeSession] {
@@ -118,9 +124,9 @@ private func makeInProcessFactory(_ record: FactoryRecord) -> VMSessionFactory {
 }
 
 private func makeHelperFactory(_ record: FactoryRecord) -> SecantHelperSessionFactory {
-    SecantHelperSessionFactory { name, root in
-        let session = FakeHelperVM(name: name)
-        record.recordHelper(session, root: root)
+    SecantHelperSessionFactory { request, root in
+        let session = FakeHelperVM(name: request.name)
+        record.recordHelper(session, root: root, installMedia: request.installMedia)
         return session
     }
 }
@@ -187,6 +193,29 @@ struct SecantHelperRoutingTests {
         #expect(record.helperSessions.map(\.name) == ["second"])
         #expect(record.roots.first?.standardizedFileURL == root.standardizedFileURL)
         #expect(await waitForCondition { record.helperSessions.first?.startCount == 1 })
+    }
+
+    @Test("install media given to a second Secant VM reaches its helper")
+    func installMediaReachesHelper() async throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeSecantDefinition(name: "first"))
+        _ = try store.create(makeSecantDefinition(name: "second"))
+        let record = FactoryRecord()
+        let model = LibraryModel(
+            store: store,
+            sessions: makeInProcessFactory(record),
+            helperSessions: makeHelperFactory(record)
+        )
+        model.refresh()
+        let iso = root.appendingPathComponent("Windows.iso")
+
+        model.start("first")
+        #expect(await waitForCondition { record.inProcessSessions.count == 1 })
+        model.start("second", installMedia: [iso])
+
+        #expect(record.helperInstallMedia == [[iso]])
     }
 
     @Test("a Secant VM runs in-process again once the in-process VM has stopped")
