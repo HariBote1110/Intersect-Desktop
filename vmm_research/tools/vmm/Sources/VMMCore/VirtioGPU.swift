@@ -90,14 +90,23 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         var length: Int
     }
 
-    /// A 2D resource: its format, size, backing store and host pixel copy.
-    private struct Resource {
-        var format: UInt32
-        var width: Int
-        var height: Int
+    /// A 2D resource: its format, size, backing store and host pixel copy. It is a
+    /// class so that a transfer writes `pixels` in place; a struct copy would make
+    /// every transfer copy the whole resource first.
+    private final class Resource {
+        let format: UInt32
+        let width: Int
+        let height: Int
         var backing: [BackingRange] = []
         /// `width × height × 4` bytes in the resource's own format, stride `width × 4`.
         var pixels: [UInt8]
+
+        init(format: UInt32, width: Int, height: Int, pixels: [UInt8]) {
+            self.format = format
+            self.width = width
+            self.height = height
+            self.pixels = pixels
+        }
     }
 
     /// The area of a resource that scanout 0 shows.
@@ -548,24 +557,29 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         let offset = littleEndian64(request, at: 40)
         let id = littleEndian32(request, at: 48)
 
-        guard var resource = resources[id] else { return Response.errorInvalidResource }
+        guard let resource = resources[id] else { return Response.errorInvalidResource }
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
 
         let stride = resource.width * 4
         let rowBytes = Int(area.width) * 4
         let backing = resource.backing
+        // Read every row before writing any, so a transfer that fails part way leaves
+        // the host copy as it was.
+        var rows: [[UInt8]] = []
+        rows.reserveCapacity(Int(area.height))
         for row in 0..<Int(area.height) {
-            let line = Int(area.y) + row
             // The offset already names the rectangle's origin, so only the rows that
             // follow it are stepped by the stride.
             let source = offset + UInt64(row * stride)
             guard let bytes = gather(backing, from: source, count: rowBytes) else {
                 return Response.errorUnspecified
             }
-            let destination = line * stride + Int(area.x) * 4
+            rows.append(bytes)
+        }
+        for (row, bytes) in rows.enumerated() {
+            let destination = (Int(area.y) + row) * stride + Int(area.x) * 4
             resource.pixels.replaceSubrange(destination..<(destination + rowBytes), with: bytes)
         }
-        resources[id] = resource
         if scanout?.resourceID == id {
             scanoutHasContent = true
         }
