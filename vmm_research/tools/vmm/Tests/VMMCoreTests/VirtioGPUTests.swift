@@ -236,6 +236,11 @@ private enum Response {
 /// `VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM`, bytes B, G, R, X in memory.
 private let formatB8G8R8X8: UInt32 = 2
 
+/// The first `count` bytes of a captured frame.
+private func bytesOf(_ frame: BGRXFrame, count: Int) -> [UInt8] {
+    (0..<count).map { frame.pointer.load(fromByteOffset: $0, as: UInt8.self) }
+}
+
 /// The RGBA value the snapshot reports for pixel `index` of the test frame.
 private func expectedPixel(_ index: Int) -> [UInt8] {
     [UInt8(index * 10 + 3), UInt8(index * 10 + 2), UInt8(index * 10 + 1), 255]
@@ -305,6 +310,41 @@ struct VirtioGPUTests {
         let expected = blank + blank + blank + blank
             + expectedPixel(4) + expectedPixel(5) + blank + blank
         #expect(snapshot.pixels == expected)
+    }
+
+    // MARK: - Capture for the display window
+
+    @Test("captureScanout copies the scanout as BGRX and reports only the rows a transfer changed")
+    func captureScanoutReportsChangedRows() {
+        let harness = GPUHarness()
+        var first: [UInt8] = []
+        for index in 0..<8 {
+            let base = UInt8(index * 10)
+            first += [base + 1, base + 2, base + 3, 0xEE]
+        }
+        harness.ram.write(first, at: 0x8000)
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        _ = harness.sendControl(attachBacking(1, entries: [(harness.ram.address(0x8000), 32)]))
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
+        _ = harness.sendControl(transferToHost(1, rect(0, 0, 4, 2), offset: 0))
+
+        let frame = BGRXFrame()
+        #expect(harness.gpu.captureScanout(into: frame) == 0...1)
+        #expect(frame.width == 4)
+        #expect(frame.height == 2)
+        #expect(bytesOf(frame, count: 32) == first)
+        #expect(harness.gpu.captureScanout(into: frame) == nil)
+
+        // The second row changes; the transfer rewrites only that row.
+        var second: [UInt8] = []
+        for index in 0..<4 {
+            let base = UInt8(200 + index)
+            second += [base, base + 1, base + 2, 0xEE]
+        }
+        harness.ram.write(second, at: 0x8000 + 16)
+        _ = harness.sendControl(transferToHost(1, rect(0, 1, 4, 1), offset: 16))
+        #expect(harness.gpu.captureScanout(into: frame) == 1...1)
+        #expect(bytesOf(frame, count: 32) == Array(first[0..<16]) + second)
     }
 
     // MARK: - Error replies
