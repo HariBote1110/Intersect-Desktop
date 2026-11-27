@@ -117,8 +117,9 @@ final class DisplayView: NSView {
         layer?.addSublayer(imageLayer)
     }
 
-    /// Holds the guest image. Its frame is set by `layoutImageLayer()`.
-    private let imageLayer = CALayer()
+    /// Holds the guest image. Its frame is set by `layoutImageLayer()`. Its actions
+    /// switch off implicit animation, so new frames do not crossfade into each other.
+    private let imageLayer = DisplayImageLayer.make()
 
     /// Places the image layer on the aspect-fit rectangle of the current frame size.
     /// Implicit animations are off, so a resize does not slide the image.
@@ -144,10 +145,15 @@ final class DisplayView: NSView {
     /// layer's contents; nothing is drawn in `draw(_:)`.
     func start() {
         let box = ViewBox(self)
+        // A frame that arrives while one is already waiting for the main queue
+        // replaces it, so the main thread shows the newest frame and no stale one.
+        let slot = LatestFrameSlot<FrameImage>()
         let pump = FramePump(captureSource: captureSource, deliver: { packet in
+            guard slot.post(packet) else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    box.view?.present(packet)
+                    guard let latest = slot.take() else { return }
+                    box.view?.present(latest)
                 }
             }
         })
@@ -164,7 +170,11 @@ final class DisplayView: NSView {
     fileprivate func present(_ packet: FrameImage) {
         let sizeChanged = frameSize.map { $0.width != packet.width || $0.height != packet.height } ?? true
         frameSize = (width: packet.width, height: packet.height)
+        // No implicit animation for the new image, even if the layer's actions change.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         imageLayer.contents = packet.image
+        CATransaction.commit()
         if sizeChanged {
             layoutImageLayer()
             window?.title = DisplayWindowController.windowTitle(width: packet.width, height: packet.height)
