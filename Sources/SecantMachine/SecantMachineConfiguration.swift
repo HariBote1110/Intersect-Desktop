@@ -1,0 +1,154 @@
+import SecantCore
+
+/// A frame size in pixels, for the virtio-gpu preferred size and the ramfb frame.
+public struct SecantDisplaySize: Equatable, Sendable {
+    public var width: UInt32
+    public var height: UInt32
+
+    public init(width: UInt32, height: UInt32) {
+        self.width = width
+        self.height = height
+    }
+}
+
+/// Why a `SecantMachineConfiguration` is refused.
+///
+/// `description` is the text the CLI prints after `ERROR: `. For
+/// `.kernelOrFirmwareRequired` it is empty: the CLI then prints only the usage text.
+public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible {
+    case kernelOrFirmwareRequired
+    case firmwareWithKernelOptions
+    case firmwareRequiresVars
+    case varsOnlyWithFirmware
+    case noACPIOnlyWithFirmware
+    case gpuBootFramebufferNeedsVirtioGPU
+    case cpuCountOutOfRange(Int)
+    case memoryBelowMinimum
+
+    public var description: String {
+        switch self {
+        case .kernelOrFirmwareRequired:
+            return ""
+        case .firmwareWithKernelOptions:
+            return "--firmware cannot be combined with --kernel, --initrd or --append"
+        case .firmwareRequiresVars:
+            return "--firmware requires --vars"
+        case .varsOnlyWithFirmware:
+            return "--vars is only valid with --firmware"
+        case .noACPIOnlyWithFirmware:
+            return "--no-acpi is only valid with --firmware"
+        case .gpuBootFramebufferNeedsVirtioGPU:
+            return "--gpu-boot-framebuffer needs --virtio-gpu"
+        case .cpuCountOutOfRange(let count):
+            return "--cpus expects 1...\(SecantMachineConfiguration.maximumCPUCount), got \(count)"
+        case .memoryBelowMinimum:
+            return "--memory-mib must be at least 64"
+        }
+    }
+}
+
+/// The options that describe a Secant machine: what boots, how big it is and which
+/// devices it has. CLI-only options (window, control FIFO, screenshot, traces) are not here.
+public struct SecantMachineConfiguration: Equatable, Sendable {
+    /// Policy cap on the number of vCPUs.
+    public static let maximumCPUCount = 8
+
+    /// Kernel image for direct boot (`--kernel`). Mutually exclusive with firmware.
+    public var kernelPath: String?
+    /// initramfs / initrd archive (`--initrd`).
+    public var initrdPath: String?
+    /// Kernel command line (`--append`).
+    public var append: String = "console=ttyAMA0 earlycon=pl011,0x9000000"
+    /// Whether `--append` was given. Firmware boot refuses it even when it equals the default.
+    public var appendGiven = false
+    /// edk2 code image for firmware boot (`--firmware`).
+    public var firmwarePath: String?
+    /// UEFI variable store for firmware boot (`--vars`).
+    public var varsPath: String?
+    /// Guest RAM in MiB. 4 GiB is the smallest machine Windows 11 will install
+    /// on; Linux and edk2 boot fine with less, so `--memory-mib` still lowers it.
+    public var memoryMiB: UInt64 = 4096
+    /// Number of vCPUs (`--cpus`), 1...`maximumCPUCount`.
+    public var cpuCount = 1
+    /// Raw disk image exposed as virtio-blk (`--disk`).
+    public var diskPath: String?
+    /// `--disk-readonly`: open the disk image read only.
+    public var diskReadOnly = false
+    /// `--no-acpi`: firmware mode without fw_cfg, ACPI or the MSI frame (V3).
+    public var noACPI = false
+    /// `--no-reboot`: a PSCI SYSTEM_RESET stops the VMM instead of rebooting
+    /// the machine in place (V4e).
+    public var noReboot = false
+    /// `--nvme <file>`: expose the file as an NVMe namespace in PCI slot 2.
+    public var nvmePath: String?
+    /// `--nvme-readonly`: open the NVMe backing file read only.
+    public var nvmeReadOnly = false
+    /// `--usb-cdrom <iso>`: expose the image as a USB mass storage CD-ROM.
+    public var usbCDROMPath: String?
+    /// `--usb-input`: attach a USB keyboard and an absolute pointer tablet.
+    public var usbInput = false
+    /// `--usb-net`: attach a USB CDC-NCM network adapter, NATed by SecantNAT.
+    public var usbNet = false
+    /// `--virtio-gpu [WxH]`: attach a virtio-gpu 2D device on PCI slot 4, with this
+    /// preferred size (default 1920x1080).
+    public var virtioGPUSize: SecantDisplaySize?
+    /// `--gpu-boot-framebuffer`: BAR 0 of the virtio-gpu function is a 16 MiB boot
+    /// framebuffer that the firmware configures through fw_cfg; needs virtio-gpu.
+    public var gpuBootFramebuffer = false
+    /// `--display-size WxH`: the initial ramfb frame size, handed to the firmware
+    /// through fw_cfg (`opt/org.secant/ramfb-resolution`).
+    public var displaySize: SecantDisplaySize?
+    /// `--clipboard`: a virtio console on PCI slot 6 whose port shares the text
+    /// clipboard with a guest agent.
+    public var clipboard = false
+    /// `--share <dir>`: share this host directory with the guest as the virtio-fs
+    /// tag `share`, on PCI slot 5.
+    public var sharePath: String?
+    /// `--share-readonly`: every write to the share fails with EROFS.
+    public var shareReadOnly = false
+    /// `--boot-menu-wait-ms <n>`: firmware boot-menu wait in milliseconds
+    /// (default 0, boot at once); 5000 gives time to press Esc for the setup.
+    public var bootMenuWaitMs: UInt16 = BootMenuWait.defaultMilliseconds
+
+    public init() {}
+
+    /// Checks everything that needs no file system and no hypervisor.
+    ///
+    /// The first failing rule is thrown, in this order: the GPU flags, the vCPU count,
+    /// the boot source (firmware or kernel), then the memory size.
+    public func validate() throws(SecantConfigurationError) {
+        try validateGPUFlags()
+        guard (1...Self.maximumCPUCount).contains(cpuCount) else {
+            throw .cpuCountOutOfRange(cpuCount)
+        }
+        if firmwarePath != nil {
+            guard kernelPath == nil, initrdPath == nil, !appendGiven else {
+                throw .firmwareWithKernelOptions
+            }
+            guard varsPath != nil else {
+                throw .firmwareRequiresVars
+            }
+        } else {
+            guard kernelPath != nil else {
+                throw .kernelOrFirmwareRequired
+            }
+            guard varsPath == nil else {
+                throw .varsOnlyWithFirmware
+            }
+            guard !noACPI else {
+                throw .noACPIOnlyWithFirmware
+            }
+        }
+        guard memoryMiB >= 64 else {
+            throw .memoryBelowMinimum
+        }
+    }
+
+    /// The GPU flag rule alone. The CLI runs it straight after parsing, before the
+    /// `--window` check, so that its error keeps winning over that one.
+    public func validateGPUFlags() throws(SecantConfigurationError) {
+        guard !gpuBootFramebuffer || virtioGPUSize != nil else {
+            throw .gpuBootFramebufferNeedsVirtioGPU
+        }
+    }
+}

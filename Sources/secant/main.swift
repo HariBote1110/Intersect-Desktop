@@ -37,6 +37,7 @@ import Darwin
 import Foundation
 import Hypervisor
 import SecantCore
+import SecantMachine
 import SecantNAT
 
 // MARK: - Machine layout (guest physical addresses)
@@ -99,7 +100,7 @@ private let maximumIdleNanos: UInt64 = 10_000_000  // 10 ms cap for WFI/WFE
 /// and eight is the most that is worth running. The start-up check takes the
 /// smaller of this, the hypervisor's own maximum and the number of
 /// redistributors that fit the reserved window, so a smaller GIC lowers it.
-private let maximumVCpuCount = 8
+private let maximumVCpuCount = SecantMachineConfiguration.maximumCPUCount
 
 // MARK: - Diagnostics
 
@@ -739,66 +740,22 @@ private func startThread(_ body: @escaping @Sendable () -> Void) -> pthread_t {
 // MARK: - Command line
 
 private struct Options {
-    var kernelPath: String?
-    var initrdPath: String?
-    var append: String = "console=ttyAMA0 earlycon=pl011,0x9000000"
-    /// Guest RAM in MiB. 4 GiB is the smallest machine Windows 11 will install
-    /// on; Linux and edk2 boot fine with less, so `--memory-mib` still lowers it.
-    var memoryMiB: UInt64 = 4096
-    var diskPath: String?
-    var diskReadOnly = false
-    var traceMMIOStats = false
-    var firmwarePath: String?
-    var varsPath: String?
-    var appendGiven = false
-    var cpuCount = 1
-    /// `--no-acpi`: firmware mode without fw_cfg, ACPI or the MSI frame (V3).
-    var noACPI = false
-    /// `--no-reboot`: a PSCI SYSTEM_RESET stops the VMM instead of rebooting
-    /// the machine in place (V4e).
-    var noReboot = false
-    /// `--trace-fw-cfg`: log every fw_cfg select, data access and DMA request.
+    /// The options that describe the machine; the library owns them.
+    var machine = SecantMachineConfiguration()
+    /// `--trace-fw-cfg`: log every fw_cfg select, data access and DMA request with
+    /// the completion word the device wrote back.
     var traceFwCfg = false
+    /// `--trace-mmio-stats`: count MMIO accesses per guest physical address and
+    /// print the ten busiest when the VMM stops.
+    var traceMMIOStats = false
     /// `--screenshot <path.png>`: write the ramfb frame here at exit and on SIGUSR1.
     var screenshotPath: String?
-    /// `--nvme <file>`: expose the file as an NVMe namespace in PCI slot 2.
-    var nvmePath: String?
-    /// `--nvme-readonly`: open the NVMe backing file read only.
-    var nvmeReadOnly = false
-    /// `--usb-cdrom <iso>`: expose the image as a USB mass storage CD-ROM.
-    var usbCDROMPath: String?
-    /// `--usb-input`: attach a USB keyboard and an absolute pointer tablet.
-    var usbInput = false
-    /// `--control-fifo <path>`: a FIFO that takes one control command per line
-    /// (key combinations, typed text, pointer moves and clicks). Needs `--usb-input`.
-    var controlFIFOPath: String?
-    /// `--usb-net`: attach a USB CDC-NCM network adapter, NATed by SecantNAT.
-    var usbNet = false
     /// `--state-dump-dir <dir>`: where SIGUSR2 writes the vCPU state dumps.
     var stateDumpDirectory: String?
-    /// `--window`: show the guest display in a window on the main thread, with
-    /// the keyboard and mouse passed to the guest (needs --firmware).
+    /// `--control-fifo <path>`: a FIFO that takes one control command per line.
+    var controlFIFOPath: String?
+    /// `--window`: show the guest display in a window on the main thread.
     var window = false
-    /// `--virtio-gpu [WxH]`: attach a virtio-gpu 2D device on PCI slot 4, with this
-    /// preferred size (default 1920x1080).
-    var virtioGPUSize: (width: UInt32, height: UInt32)?
-    /// `--display-size WxH`: the initial ramfb frame size, handed to the firmware
-    /// through fw_cfg (`opt/org.secant/ramfb-resolution`).
-    var displaySize: (width: UInt32, height: UInt32)?
-    /// `--gpu-boot-framebuffer`: BAR 0 of the virtio-gpu function is a 16 MiB boot
-    /// framebuffer that the firmware configures through fw_cfg; needs --virtio-gpu.
-    var gpuBootFramebuffer = false
-    /// `--clipboard`: a virtio console on PCI slot 6 whose port shares the text
-    /// clipboard with a guest agent. `VMM_CLIPBOARD_PASTEBOARD` names the pasteboard.
-    var clipboard = false
-    /// `--share <dir>`: share this host directory with the guest as the virtio-fs
-    /// tag `share`, on PCI slot 5.
-    var sharePath: String?
-    /// `--share-readonly`: every write to the share fails with EROFS.
-    var shareReadOnly = false
-    /// `--boot-menu-wait-ms <n>`: firmware boot-menu wait in milliseconds
-    /// (default 0, boot at once); 5000 gives time to press Esc for the setup.
-    var bootMenuWaitMs: UInt16 = BootMenuWait.defaultMilliseconds
 }
 
 private func printUsage() {
@@ -886,6 +843,19 @@ private func printUsage() {
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
 
+/// Reports a refused configuration the way the CLI always has, then exits.
+private func exitWithConfigurationError(_ error: SecantConfigurationError) -> Never {
+    if case .memoryBelowMinimum = error {
+        // Guest RAM has always been refused with this exit: no usage text.
+        fail(error.description)
+    }
+    if !error.description.isEmpty {
+        FileHandle.standardError.write(Data(("ERROR: " + error.description + "\n").utf8))
+    }
+    printUsage()
+    exit(2)
+}
+
 /// Parses `WxH` for `--virtio-gpu`. Each side is 1...16384 and the frame may take at
 /// most 256 MiB, the limit the device applies to one resource.
 private func parseVirtioGPUSize(_ text: String) -> (width: UInt32, height: UInt32)? {
@@ -913,23 +883,23 @@ private func parseOptions() -> Options {
         }
         switch argument {
         case "--kernel":
-            options.kernelPath = value()
+            options.machine.kernelPath = value()
         case "--initrd":
-            options.initrdPath = value()
+            options.machine.initrdPath = value()
         case "--append":
-            options.append = value()
-            options.appendGiven = true
+            options.machine.append = value()
+            options.machine.appendGiven = true
         case "--firmware":
-            options.firmwarePath = value()
+            options.machine.firmwarePath = value()
         case "--vars":
-            options.varsPath = value()
+            options.machine.varsPath = value()
         case "--memory-mib":
             let text = value()
             guard let size = UInt64(text), size >= 16 else {
                 printUsage()
                 exit(2)
             }
-            options.memoryMiB = size
+            options.machine.memoryMiB = size
         case "--cpus":
             let text = value()
             guard let count = Int(text), count >= 1, count <= maximumVCpuCount else {
@@ -938,31 +908,31 @@ private func parseOptions() -> Options {
                 printUsage()
                 exit(2)
             }
-            options.cpuCount = count
+            options.machine.cpuCount = count
         case "--disk":
-            options.diskPath = value()
+            options.machine.diskPath = value()
         case "--disk-readonly":
-            options.diskReadOnly = true
+            options.machine.diskReadOnly = true
         case "--no-acpi":
-            options.noACPI = true
+            options.machine.noACPI = true
         case "--no-reboot":
-            options.noReboot = true
+            options.machine.noReboot = true
         case "--screenshot":
             options.screenshotPath = value()
         case "--state-dump-dir":
             options.stateDumpDirectory = value()
         case "--nvme":
-            options.nvmePath = value()
+            options.machine.nvmePath = value()
         case "--nvme-readonly":
-            options.nvmeReadOnly = true
+            options.machine.nvmeReadOnly = true
         case "--usb-cdrom":
-            options.usbCDROMPath = value()
+            options.machine.usbCDROMPath = value()
         case "--usb-input":
-            options.usbInput = true
+            options.machine.usbInput = true
         case "--control-fifo":
             options.controlFIFOPath = value()
         case "--usb-net":
-            options.usbNet = true
+            options.machine.usbNet = true
         case "--window":
             options.window = true
         case "--virtio-gpu":
@@ -977,9 +947,9 @@ private func parseOptions() -> Options {
                 }
                 size = parsed
             }
-            options.virtioGPUSize = size
+            options.machine.virtioGPUSize = SecantDisplaySize(width: size.width, height: size.height)
         case "--gpu-boot-framebuffer":
-            options.gpuBootFramebuffer = true
+            options.machine.gpuBootFramebuffer = true
         case "--display-size":
             let text = value()
             guard let size = RamFBDisplaySize.parse(text) else {
@@ -988,13 +958,13 @@ private func parseOptions() -> Options {
                 printUsage()
                 exit(2)
             }
-            options.displaySize = size
+            options.machine.displaySize = SecantDisplaySize(width: size.width, height: size.height)
         case "--clipboard":
-            options.clipboard = true
+            options.machine.clipboard = true
         case "--share":
-            options.sharePath = value()
+            options.machine.sharePath = value()
         case "--share-readonly":
-            options.shareReadOnly = true
+            options.machine.shareReadOnly = true
         case "--trace-fw-cfg":
             options.traceFwCfg = true
         case "--trace-mmio-stats":
@@ -1007,7 +977,7 @@ private func parseOptions() -> Options {
                 printUsage()
                 exit(2)
             }
-            options.bootMenuWaitMs = milliseconds
+            options.machine.bootMenuWaitMs = milliseconds
         case "-h", "--help":
             printUsage()
             exit(0)
@@ -1017,10 +987,10 @@ private func parseOptions() -> Options {
             exit(2)
         }
     }
-    if options.gpuBootFramebuffer && options.virtioGPUSize == nil {
-        FileHandle.standardError.write(Data(("ERROR: --gpu-boot-framebuffer needs --virtio-gpu\n").utf8))
-        printUsage()
-        exit(2)
+    do {
+        try options.machine.validateGPUFlags()
+    } catch {
+        exitWithConfigurationError(error)
     }
     return options
 }
@@ -1964,48 +1934,25 @@ private func main(options: Options) {
     // not lose lines when stdout is a file or a pipe.
     setvbuf(stdout, nil, _IONBF, 0)
 
-    let firmwareMode = options.firmwarePath != nil
-    let varsPath = options.varsPath
-    if firmwareMode {
-        guard options.kernelPath == nil, options.initrdPath == nil, !options.appendGiven else {
-            FileHandle.standardError.write(Data(("ERROR: --firmware cannot be combined with"
-                + " --kernel, --initrd or --append\n").utf8))
-            printUsage()
-            exit(2)
-        }
-        guard varsPath != nil else {
-            FileHandle.standardError.write(Data("ERROR: --firmware requires --vars\n".utf8))
-            printUsage()
-            exit(2)
-        }
-    } else {
-        guard options.kernelPath != nil else {
-            printUsage()
-            exit(2)
-        }
-        guard varsPath == nil else {
-            FileHandle.standardError.write(Data("ERROR: --vars is only valid with --firmware\n".utf8))
-            printUsage()
-            exit(2)
-        }
-        guard !options.noACPI else {
-            FileHandle.standardError.write(Data("ERROR: --no-acpi is only valid with --firmware\n".utf8))
-            printUsage()
-            exit(2)
-        }
+    do {
+        try options.machine.validate()
+    } catch {
+        exitWithConfigurationError(error)
     }
+    let firmwareMode = options.machine.firmwarePath != nil
+    let varsPath = options.machine.varsPath
     firmwareBootMode = firmwareMode
-    rebootOnReset = !options.noReboot
+    rebootOnReset = !options.machine.noReboot
     // fw_cfg, the ACPI/SMBIOS tables and the MSI frame all arrive together: with
     // `--no-acpi` the machine is the V3 one, which the guest boots from the DT.
-    let acpiEnabled = firmwareMode && !options.noACPI
+    let acpiEnabled = firmwareMode && !options.machine.noACPI
     fwCfgBootMode = acpiEnabled
     fwCfgTrace = options.traceFwCfg
     if options.traceMMIOStats {
         mmioStatistics.enable()
     }
-    control.configure(cpuCount: options.cpuCount)
-    stateRound = StateSnapshotRound(vcpuCount: options.cpuCount)
+    control.configure(cpuCount: options.machine.cpuCount)
+    stateRound = StateSnapshotRound(vcpuCount: options.machine.cpuCount)
     stateDumpDirectory = options.stateDumpDirectory
     stateDumpOriginNanos = monotonicNanos()
     if let directory = options.stateDumpDirectory {
@@ -2013,12 +1960,9 @@ private func main(options: Options) {
     }
 
     let pageSize = UInt64(getpagesize())
-    let ramSize = options.memoryMiB * 1024 * 1024
+    let ramSize = options.machine.memoryMiB * 1024 * 1024
     guard ramSize % pageSize == 0 else {
         fail("guest RAM size \(ramSize) is not a multiple of the page size \(pageSize)")
-    }
-    guard ramSize >= 64 * 1024 * 1024 else {
-        fail("--memory-mib must be at least 64")
     }
 
     // The guest physical map must not overlap. Check it before anything runs.
@@ -2046,7 +1990,7 @@ private func main(options: Options) {
     var initrdAddress: UInt64?
     var initrdEnd: UInt64?
 
-    if let firmwarePath = options.firmwarePath {
+    if let firmwarePath = options.machine.firmwarePath {
         let data = readFile(firmwarePath)
         guard !data.isEmpty else {
             fail("firmware \(firmwarePath) is empty")
@@ -2057,7 +2001,7 @@ private func main(options: Options) {
         }
         firmwareData = data
         print("[v2] firmware: \(firmwarePath) \(data.count) bytes at \(hex(flashBase)) (read/execute)")
-    } else if let kernelPath = options.kernelPath {
+    } else if let kernelPath = options.machine.kernelPath {
         let data = readFile(kernelPath)
         let header = inspectImageHeader(data)
         kernelData = data
@@ -2067,7 +2011,7 @@ private func main(options: Options) {
         print("[v2]   text_offset=\(hex(header.textOffset)) image_size=\(hex(header.imageSize))"
               + " flags=\(hex(header.flags))")
 
-        if let initrdPath = options.initrdPath {
+        if let initrdPath = options.machine.initrdPath {
             let initrd = readFile(initrdPath)
             guard !initrd.isEmpty else {
                 fail("initrd \(initrdPath) is empty")
@@ -2080,8 +2024,8 @@ private func main(options: Options) {
     // -- 2. Disk image ----------------------------------------------------
     var diskDescriptor: Int32 = -1
     var diskSize: UInt64 = 0
-    if let diskPath = options.diskPath {
-        let flags = options.diskReadOnly ? O_RDONLY : O_RDWR
+    if let diskPath = options.machine.diskPath {
+        let flags = options.machine.diskReadOnly ? O_RDONLY : O_RDWR
         let descriptor = open(diskPath, flags)
         guard descriptor >= 0 else {
             fail("cannot open \(diskPath): errno \(errno)")
@@ -2101,7 +2045,7 @@ private func main(options: Options) {
         }
         diskDescriptor = descriptor
         print("[v2] disk: \(diskPath) \(diskSize / 1024 / 1024) MiB"
-              + " (\(diskSize / 512) sectors, \(options.diskReadOnly ? "read-only" : "read-write"))")
+              + " (\(diskSize / 512) sectors, \(options.machine.diskReadOnly ? "read-only" : "read-write"))")
     }
 
     // -- 3. GIC geometry, verified against the fixed layout ---------------
@@ -2149,13 +2093,13 @@ private func main(options: Options) {
     let redistributorsThatFit = Int(gicRedistributorMaximumSize / perVCpuSize)
     print("[v2] GIC redistributor: one vCPU takes \(hex(perVCpuSize)) bytes;"
           + " \(redistributorsThatFit) fit in \(hex(gicRedistributorMaximumSize))")
-    print("[v2] vCPUs: \(options.cpuCount)"
+    print("[v2] vCPUs: \(options.machine.cpuCount)"
           + " (hypervisor maximum \(maximumVCpus), GIC room \(redistributorsThatFit))")
-    guard options.cpuCount <= Int(maximumVCpus) else {
-        fail("--cpus \(options.cpuCount) exceeds the hypervisor maximum of \(maximumVCpus)")
+    guard options.machine.cpuCount <= Int(maximumVCpus) else {
+        fail("--cpus \(options.machine.cpuCount) exceeds the hypervisor maximum of \(maximumVCpus)")
     }
-    guard options.cpuCount <= redistributorsThatFit else {
-        fail("--cpus \(options.cpuCount) needs \(UInt64(options.cpuCount) * perVCpuSize) bytes of"
+    guard options.machine.cpuCount <= redistributorsThatFit else {
+        fail("--cpus \(options.machine.cpuCount) needs \(UInt64(options.machine.cpuCount) * perVCpuSize) bytes of"
              + " redistributor space, but only \(hex(gicRedistributorMaximumSize)) is reserved")
     }
 
@@ -2231,7 +2175,7 @@ private func main(options: Options) {
         dtbAddress = alignUp(ramBase, 8)
         let ramEnd = ramBase + ramSize
 
-        print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.memoryMiB) MiB)")
+        print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.machine.memoryMiB) MiB)")
         print("[v2] firmware entry PC 0x0, DTB at \(hex(dtbAddress))")
         print("[v2] PCIe ECAM \(hex(pcieECAMBase))..\(hex(pcieECAMBase + pcieECAMSize))"
               + " (\(pcieBusCount) buses), MMIO window \(hex(pcieMMIOBase))..\(hex(pcieMMIOBase + pcieMMIOSize))")
@@ -2272,7 +2216,7 @@ private func main(options: Options) {
         dtbAddress = alignUp(ramBase + ramSize - dtbRegionSize, 8)
         let ramEnd = ramBase + ramSize
 
-        print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.memoryMiB) MiB)")
+        print("[v2] RAM \(hex(ramBase))..\(hex(ramEnd)) (\(options.machine.memoryMiB) MiB)")
         print("[v2] kernel at \(hex(kernelAddress))..\(hex(kernelEnd)), entry PC \(hex(kernelAddress))")
         if let initrdAddress, let initrdEnd {
             print("[v2] initrd at \(hex(initrdAddress))..\(hex(initrdEnd))")
@@ -2325,7 +2269,7 @@ private func main(options: Options) {
         hv_memory_flags_t(HV_MEMORY_WRITE) |
         hv_memory_flags_t(HV_MEMORY_EXEC)
     check("hv_vm_map", hv_vm_map(ramPointer, ramBase, Int(ramSize), memoryFlags))
-    print("[v2] mapped \(options.memoryMiB) MiB at \(hex(ramBase)) (RWX)")
+    print("[v2] mapped \(options.machine.memoryMiB) MiB at \(hex(ramBase)) (RWX)")
 
     func hostPointer(_ guestAddress: UInt64) -> UnsafeMutableRawPointer {
         ramPointer.advanced(by: Int(guestAddress - ramBase))
@@ -2357,7 +2301,7 @@ private func main(options: Options) {
         uartSPI: uartSPI,
         initrdStart: initrdAddress,
         initrdEnd: initrdEnd,
-        bootArgs: options.append,
+        bootArgs: options.machine.append,
         pcieECAMBase: pcieECAMBase,
         pcieECAMSize: pcieECAMSize,
         pcieBusCount: pcieBusCount,
@@ -2370,7 +2314,7 @@ private func main(options: Options) {
         rtcBase: rtcBase,
         rtcSize: rtcSize,
         rtcSPI: rtcSPI,
-        cpuCount: options.cpuCount,
+        cpuCount: options.machine.cpuCount,
         fwCfgBase: acpiEnabled ? fwCfgBase : nil,
         fwCfgSize: fwCfgSize
     )
@@ -2387,7 +2331,7 @@ private func main(options: Options) {
         print("[v2] boot mode: firmware (x0..x3 = 0; the DTB at \(hex(dtbAddress)) is found"
               + " at the start of RAM)")
     } else {
-        print("[v2] bootargs: \(options.append)")
+        print("[v2] bootargs: \(options.machine.append)")
     }
 
     // -- 6b. Flash bank 0 (code, read/execute) and bank 1 (variables) -----
@@ -2483,7 +2427,7 @@ private func main(options: Options) {
     // -- 6b'. Boot framebuffer (--gpu-boot-framebuffer): one host buffer that
     // BAR 0 of the virtio-gpu function maps at the BAR address.
     var bootFramebuffer: BootFramebuffer?
-    if options.gpuBootFramebuffer {
+    if options.machine.gpuBootFramebuffer {
         guard acpiEnabled else {
             fail("--gpu-boot-framebuffer needs the firmware's fw_cfg; it is not available with --no-acpi")
         }
@@ -2513,7 +2457,7 @@ private func main(options: Options) {
         // the leaf tables again through EFI_ACPI_TABLE_PROTOCOL; the RSDP and
         // the XSDT in the file are only there for the firmware to find.
         let acpiPlatform = ACPIPlatform(
-            cpuCount: options.cpuCount,
+            cpuCount: options.machine.cpuCount,
             gicDistributorBase: gicDistributorBase,
             gicRedistributorBase: gicRedistributorBase,
             gicRedistributorStride: perVCpuSize,
@@ -2533,7 +2477,7 @@ private func main(options: Options) {
         device.addFile("etc/table-loader", contents: acpi.loader)
         print("[v2] fw_cfg: etc/acpi/rsdp \(acpi.rsdp.count) bytes,"
               + " etc/acpi/tables \(acpi.tables.count) bytes,"
-              + " etc/table-loader \(acpi.loader.count) bytes (\(options.cpuCount) CPUs)")
+              + " etc/table-loader \(acpi.loader.count) bytes (\(options.machine.cpuCount) CPUs)")
 
         // Boot menu wait. Selector 0x000e is edk2's QemuFwCfgItemBootMenu; 1
         // enables the menu so it reads etc/boot-menu-wait, whose little endian
@@ -2543,14 +2487,14 @@ private func main(options: Options) {
             fail("fw_cfg refused the boot menu item")
         }
         device.addFile(BootMenuWait.fileName,
-                       contents: BootMenuWait.contents(options.bootMenuWaitMs))
-        print("[v2] fw_cfg: \(BootMenuWait.fileName) \(options.bootMenuWaitMs) ms")
+                       contents: BootMenuWait.contents(options.machine.bootMenuWaitMs))
+        print("[v2] fw_cfg: \(BootMenuWait.fileName) \(options.machine.bootMenuWaitMs) ms")
 
         // SMBIOS. The UUID is fresh on every boot, which is what a real machine
         // does when it is not keeping one in NVRAM.
         let uuid = UUID()
         let smbios = buildSMBIOS(SMBIOSPlatform(
-            cpuCount: options.cpuCount, ramBase: ramBase, ramSize: ramSize, uuid: uuid))
+            cpuCount: options.machine.cpuCount, ramBase: ramBase, ramSize: ramSize, uuid: uuid))
         device.addFile("etc/smbios/smbios-anchor", contents: smbios.anchor)
         device.addFile("etc/smbios/smbios-tables", contents: smbios.tables)
         print("[v2] fw_cfg: etc/smbios/smbios-anchor \(smbios.anchor.count) bytes,"
@@ -2590,9 +2534,9 @@ private func main(options: Options) {
             print("[v2] fw_cfg: etc/ramfb \(RamFBConfig.byteCount) bytes (writable, XR24)")
             ramFB = ramfb
         }
-        if let size = options.displaySize {
+        if let size = options.machine.displaySize {
             device.addFile(RamFBDisplaySize.fwCfgName,
-                           contents: RamFBDisplaySize.fwCfgContents(of: size))
+                           contents: RamFBDisplaySize.fwCfgContents(of: (width: size.width, height: size.height)))
             print("[v2] fw_cfg: \(RamFBDisplaySize.fwCfgName) \(size.width)x\(size.height)")
         }
         screenshot.configure(ramfb: ramFB, path: options.screenshotPath)
@@ -2603,8 +2547,8 @@ private func main(options: Options) {
     var nvmeDescriptor: Int32 = -1
     /// V4e: kept so that a warm reset can reach the controller's queues.
     var nvmeController: NVMeController?
-    if let nvmePath = options.nvmePath {
-        let flags = options.nvmeReadOnly ? O_RDONLY : O_RDWR
+    if let nvmePath = options.machine.nvmePath {
+        let flags = options.machine.nvmeReadOnly ? O_RDONLY : O_RDWR
         let descriptor = open(nvmePath, flags)
         guard descriptor >= 0 else {
             fail("cannot open \(nvmePath): errno \(errno)")
@@ -2626,7 +2570,7 @@ private func main(options: Options) {
         do {
             let serial = URL(fileURLWithPath: nvmePath).lastPathComponent
             let controller = try NVMeController(fileDescriptor: descriptor,
-                                                 readOnly: options.nvmeReadOnly,
+                                                 readOnly: options.machine.nvmeReadOnly,
                                                  memory: memory, serial: serial)
             // hv_gic.h: "@param intid Interrupt identifier for the message
             // based SPI." The GICv2m frame the MADT publishes (base 80, 64
@@ -2650,7 +2594,7 @@ private func main(options: Options) {
             nvmeController = controller
             print("[v2] nvme: \(nvmePath) \(status.st_size / 1024 / 1024) MiB"
                   + " (\(status.st_size / 512) blocks, serial \(serial),"
-                  + " \(options.nvmeReadOnly ? "read-only" : "read-write")), slot 2, MSI-X")
+                  + " \(options.machine.nvmeReadOnly ? "read-only" : "read-write")), slot 2, MSI-X")
         } catch {
             close(descriptor)
             fail("NVMe controller setup failed: \(error)")
@@ -2677,7 +2621,7 @@ private func main(options: Options) {
     var usbCDROMDescriptor: Int32 = -1
     // The host side of the USB network: SecantNAT, run on its own thread.
     var usbNetwork: SecantNetwork?
-    if options.usbCDROMPath != nil || options.usbInput || options.usbNet {
+    if options.machine.usbCDROMPath != nil || options.machine.usbInput || options.machine.usbNet {
         let controller = XHCIController(memory: memory)
 
         // The guest picks the vector and INTID when it programs the MSI-X
@@ -2717,7 +2661,7 @@ private func main(options: Options) {
         // and not by the link speed of the device behind it.
         // Port 1 keyboard, 2 tablet, 3 CD-ROM.
         var port = 1
-        if options.usbInput {
+        if options.machine.usbInput {
             let keyboard = USBKeyboard()
             let tablet = USBTablet()
             controller.attach(keyboard, port: 1)
@@ -2728,7 +2672,7 @@ private func main(options: Options) {
             print("[v2] usb: keyboard on port 1 (full speed), absolute pointer"
                   + " tablet on port 2 (full speed), HID")
         }
-        if let isoPath = options.usbCDROMPath {
+        if let isoPath = options.machine.usbCDROMPath {
             // Read only: the ISO is never written to. SCSICDROM through
             // USBMassStorageBOT gives the guest a plain SCSI CD-ROM.
             let descriptor = open(isoPath, O_RDONLY)
@@ -2769,7 +2713,7 @@ private func main(options: Options) {
                 fail("USB CD-ROM setup failed: \(error)")
             }
         }
-        if options.usbNet {
+        if options.machine.usbNet {
             // The adapter's own address is the one the guest reports; the host
             // side is the SecantNAT gateway, which the NAT answers for itself.
             let device = USBNCMDevice(guestMACAddress: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
@@ -2814,7 +2758,7 @@ private func main(options: Options) {
     if diskDescriptor >= 0 {
         do {
             let backend = try VirtioBlockBackend(fileDescriptor: diskDescriptor,
-                                                 readOnly: options.diskReadOnly,
+                                                 readOnly: options.machine.diskReadOnly,
                                                  memory: memory)
             let device = VirtioPCIDevice(backend: backend, memory: memory)
             device.connectMSI(virtioMSISink)
@@ -2832,7 +2776,7 @@ private func main(options: Options) {
     // -- 7b. virtio-gpu (V4f): a 2D display on PCI slot 4 -----------------
     var virtioGPUBackend: VirtioGPU?
     var virtioGPUPCIDevice: VirtioPCIDevice?
-    if let size = options.virtioGPUSize {
+    if let size = options.machine.virtioGPUSize {
         let backend = VirtioGPU(width: size.width, height: size.height, memory: memory)
         let device = VirtioPCIDevice(backend: backend, memory: memory, bootFramebuffer: bootFramebuffer)
         device.connectMSI(virtioMSISink)
@@ -2855,7 +2799,7 @@ private func main(options: Options) {
     // -- 7c. virtio-console (V4f): the clipboard port on PCI slot 6 -------
     var virtioConsoleBackend: VirtioConsole?
     var virtioConsolePCIDevice: VirtioPCIDevice?
-    if options.clipboard {
+    if options.machine.clipboard {
         let backend = VirtioConsole(memory: memory)
         let device = VirtioPCIDevice(backend: backend, memory: memory)
         device.connectMSI(virtioMSISink)
@@ -2874,9 +2818,9 @@ private func main(options: Options) {
     // -- 7c. virtio-fs (V4f): a host directory on PCI slot 5 --------------
     var virtioFSBackend: VirtioFS?
     var virtioFSPCIDevice: VirtioPCIDevice?
-    if let sharePath = options.sharePath {
+    if let sharePath = options.machine.sharePath {
         do {
-            let backend = try VirtioFS(shareRoot: sharePath, readOnly: options.shareReadOnly, memory: memory)
+            let backend = try VirtioFS(shareRoot: sharePath, readOnly: options.machine.shareReadOnly, memory: memory)
             let device = VirtioPCIDevice(backend: backend, memory: memory)
             device.connectMSI(virtioMSISink)
             pciBridge.attach(device, slot: 5)
@@ -2889,9 +2833,9 @@ private func main(options: Options) {
         // shares SPI \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 5, pin: 1)) with
         // virtio-blk; the _PRT and the interrupt map cover slot 5 the same way.
         print("[v4f] virtio-fs: \(sharePath) tag=share slot 5"
-              + (options.shareReadOnly ? " read-only" : "")
+              + (options.machine.shareReadOnly ? " read-only" : "")
               + " INTx pin A -> SPI \(pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 5, pin: 1))")
-    } else if options.shareReadOnly {
+    } else if options.machine.shareReadOnly {
         fail("--share-readonly needs --share <dir>")
     }
 
@@ -2917,8 +2861,8 @@ private func main(options: Options) {
     // One thread per vCPU: hv_vcpu_create and hv_vcpu_run must run on the
     // thread that owns the vCPU, so the whole life of a vCPU stays here.
     var vcpuThreads: [pthread_t] = []
-    vcpuThreads.reserveCapacity(options.cpuCount)
-    for index in 0 ..< options.cpuCount {
+    vcpuThreads.reserveCapacity(options.machine.cpuCount)
+    for index in 0 ..< options.machine.cpuCount {
         let thread = startThread {
             let code = runVirtualCPU(index: index, entryPC: entryPC,
                                      dtbAddress: dtbEntryAddress, devices: devices)
@@ -4291,7 +4235,7 @@ private func handleWaitForInterrupt(_ index: Int, _ vcpu: hv_vcpu_t) -> RunOutco
 
 private let parsedOptions = parseOptions()
 if parsedOptions.window {
-    guard parsedOptions.firmwarePath != nil else {
+    guard parsedOptions.machine.firmwarePath != nil else {
         FileHandle.standardError.write(Data("ERROR: --window needs --firmware\n".utf8))
         printUsage()
         exit(2)
