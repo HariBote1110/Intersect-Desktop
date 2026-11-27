@@ -89,11 +89,11 @@ package func collectVCPUState(_ vcpu: hv_vcpu_t, index: Int, lastReason: String,
 /// dump directory, the vCPUs that report stay parked while RAM is written out.
 package func performStateDump(memory: GuestMemory) {
     guard let directory = stateDumpDirectory, let round = stateRound else {
-        print("[v4f] SIGUSR2 ignored: no --state-dump-dir was given")
+        log("[v4f] SIGUSR2 ignored: no --state-dump-dir was given")
         return
     }
     guard !control.isResetRequested else {
-        print("[v4f] SIGUSR2 ignored: a warm reset is in progress, so no state was dumped")
+        log("[v4f] SIGUSR2 ignored: a warm reset is in progress, so no state was dumped")
         return
     }
 
@@ -130,7 +130,7 @@ package func performStateDump(memory: GuestMemory) {
     do {
         try body.write(toFile: statePath, atomically: true, encoding: .utf8)
     } catch {
-        print("[v4f] state dump \(number): cannot write \(statePath): \(error)")
+        log("[v4f] state dump \(number): cannot write \(statePath): \(error)")
     }
 
     var line = "[v4f] state dump \(number): \(statePath) (\(reported)/\(vcpuCount) vCPUs)"
@@ -149,6 +149,6 @@ package func performStateDump(memory: GuestMemory) {
             line += ", not quiescent"
         }
     }
-    print(line)
+    log(line)
 }
 }
