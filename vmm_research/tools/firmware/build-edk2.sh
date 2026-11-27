@@ -63,6 +63,20 @@ for patch in "$HERE"/patches/*.patch; do
 done
 shopt -u nullglob
 
+# 2b. Boot logo. The Secant logo (tools/firmware/logo/Logo.bmp, made by
+#     make-logo.py) replaces the TianoCore one. LogoDxe shows it, and Windows
+#     shows it too through the ACPI BGRT table. If the file is missing, the
+#     stock logo stays and the build record says so.
+LOGO_SRC="$HERE/logo/Logo.bmp"
+LOGO_RECORD="stock (not replaced)"
+if [ -f "$LOGO_SRC" ]; then
+    cp "$LOGO_SRC" "$WORK/MdeModulePkg/Logo/Logo.bmp"
+    LOGO_RECORD="$(shasum -a 256 "$LOGO_SRC" | cut -d' ' -f1)"
+    echo "build-edk2: boot logo replaced with $LOGO_SRC"
+else
+    echo "build-edk2: logo not found ($LOGO_SRC); keeping the stock MdeModulePkg/Logo/Logo.bmp" >&2
+fi
+
 # 3. Tool directory. CLANGDWARF_BIN must end with a slash.
 rm -rf "$SHIM"
 mkdir -p "$SHIM"
@@ -113,6 +127,7 @@ SUM="$(shasum -a 256 "$OUT/$FW_NAME" | cut -d' ' -f1)"
     for patch in "$HERE"/patches/*.patch; do
         [ -f "$patch" ] && echo "  $(basename "$patch") $(shasum -a 256 "$patch" | cut -d' ' -f1)"
     done
+    echo "logo: Logo.bmp $LOGO_RECORD"
     echo "toolchain:"
     echo "  $(clang --version | head -1)"
     echo "  $(/opt/homebrew/bin/ld.lld --version | head -1)"
