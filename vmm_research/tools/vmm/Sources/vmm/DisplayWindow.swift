@@ -271,22 +271,37 @@ final class DisplayView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard let pointer = lastPointer else { return }
+        // The guest's units per detent, read on every event: 120 once it has set
+        // its resolution multiplier (Enhanced Wheel Support), otherwise 1.
+        let wheelUnits = tablet?.wheelUnitsPerDetent ?? 1
+        let panUnits = tablet?.panUnitsPerDetent ?? 1
         // The deltas are used as delivered, so the user's natural-scrolling setting
-        // applies. Momentum events are dropped by the accumulator.
-        let detents = scrollAccumulator.add(
+        // applies. Momentum events are dropped by the accumulator in detent mode.
+        let units = scrollAccumulator.add(
             deltaX: Double(event.scrollingDeltaX),
             deltaY: Double(event.scrollingDeltaY),
             isPrecise: event.hasPreciseScrollingDeltas,
-            isMomentum: !event.momentumPhase.isEmpty
+            isMomentum: !event.momentumPhase.isEmpty,
+            horizontalUnitsPerDetent: panUnits,
+            verticalUnitsPerDetent: wheelUnits
         )
-        var vertical = detents.vertical
-        var horizontal = detents.horizontal
-        while vertical != 0 || horizontal != 0 {
-            let wheel = Int8(vertical.signum())
-            let pan = Int8(horizontal.signum())
-            tablet?.scrollDetent(x: pointer.x, y: pointer.y, buttons: buttons, wheel: wheel, pan: pan)
-            vertical -= Int(wheel)
-            horizontal -= Int(pan)
+        if wheelUnits == 1 && panUnits == 1 {
+            // A classic wheel: whole detents, one step report and one neutral
+            // report each.
+            var vertical = units.vertical
+            var horizontal = units.horizontal
+            while vertical != 0 || horizontal != 0 {
+                let wheel = Int8(vertical.signum())
+                let pan = Int8(horizontal.signum())
+                tablet?.scrollDetent(x: pointer.x, y: pointer.y, buttons: buttons, wheel: wheel, pan: pan)
+                vertical -= Int(wheel)
+                horizontal -= Int(pan)
+            }
+        } else {
+            tablet?.scroll(
+                x: pointer.x, y: pointer.y, buttons: buttons,
+                wheelUnits: units.vertical, panUnits: units.horizontal
+            )
         }
     }
 

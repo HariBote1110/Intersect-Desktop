@@ -125,8 +125,15 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
 
     private var dataReady: (@Sendable (USBDevice) -> Void)?
 
+    /// One undelivered report, and whether it belongs to a scroll (a step or the
+    /// neutral report that ends one).
+    private struct QueuedReport {
+        let bytes: [UInt8]
+        let isScroll: Bool
+    }
+
     /// Undelivered reports, oldest first.
-    private var queue: [[UInt8]] = []
+    private var queue: [QueuedReport] = []
     /// The newest report the device has produced.
     private var lastReport = [UInt8](repeating: 0, count: USBTablet.reportLength)
     /// The newest report's button bits and wheel, used for the coalescing test
@@ -135,6 +142,8 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
     private var lastWheel: Int8 = 0
     /// The newest report's AC Pan, used for the same coalescing test.
     private var lastPan: Int8 = 0
+    /// Whether the newest report belongs to a scroll, which motion never merges into.
+    private var lastIsScroll = false
 
     public init() {}
 
@@ -203,7 +212,7 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !queue.isEmpty else { return .noData }
-        return .data(queue.removeFirst())
+        return .data(queue.removeFirst().bytes)
     }
 
     public func reset() {
@@ -219,6 +228,7 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         lastButtons = 0
         lastWheel = 0
         lastPan = 0
+        lastIsScroll = false
         let logLine = multiplierLogLocked(before: before)
         lock.unlock()
         if let logLine { print(logLine) }
@@ -261,25 +271,17 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
             return
         }
 
+        // A motion report replaces the newest queued report only when that report
+        // is motion too. A scroll step, or the neutral report after one, stays.
         let wasEmpty = queue.isEmpty
-        if !wasEmpty,
-           clampedWheel == 0,
-           clampedPan == 0,
-           lastWheel == 0,
-           lastPan == 0,
-           (buttons & 0x07) == lastButtons {
-            queue[queue.index(before: queue.endIndex)] = report
-        } else {
-            queue.append(report)
-            if queue.count > USBTablet.queueDepth {
-                queue.removeFirst(queue.count - USBTablet.queueDepth)
-            }
-        }
-
-        lastReport = report
-        lastButtons = buttons & 0x07
-        lastWheel = clampedWheel
-        lastPan = clampedPan
+        let coalesce = !wasEmpty
+            && clampedWheel == 0
+            && clampedPan == 0
+            && lastWheel == 0
+            && lastPan == 0
+            && !lastIsScroll
+            && (buttons & 0x07) == lastButtons
+        enqueueLocked(QueuedReport(bytes: report, isScroll: false), replacingNewest: coalesce)
 
         if wasEmpty {
             callback = dataReady
@@ -301,12 +303,96 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
         pointerMove(x: x, y: y, buttons: buttons, wheel: 0, pan: 0)
     }
 
+    /// A high-resolution scroll in the guest's wheel units (120 per detent when
+    /// its multiplier is set, otherwise 1). Each axis is split into chunks of at
+    /// most ±127 that may share a report, then a neutral report at the same
+    /// position ends the scroll. Scroll reports are never merged into motion
+    /// reports and are never dropped as duplicates, so an identical scroll
+    /// repeated is delivered again. Nothing is queued when both amounts are zero.
+    ///
+    /// When the queue is full, the oldest motion-only report goes first. If the
+    /// queue holds only button changes and scroll reports, the oldest report goes
+    /// instead, so a very fast scroll can lose its earliest steps.
+    public func scroll(x: UInt16, y: UInt16, buttons: UInt8, wheelUnits: Int, panUnits: Int) {
+        guard wheelUnits != 0 || panUnits != 0 else { return }
+        let clampedX = min(x, USBTablet.maximumCoordinate)
+        let clampedY = min(y, USBTablet.maximumCoordinate)
+        let masked = buttons & 0x07
+
+        var reports: [[UInt8]] = []
+        var wheel = wheelUnits
+        var pan = panUnits
+        while wheel != 0 || pan != 0 {
+            let wheelChunk = min(max(wheel, -127), 127)
+            let panChunk = min(max(pan, -127), 127)
+            reports.append(USBTablet.makeReport(
+                x: clampedX, y: clampedY, buttons: masked,
+                wheel: Int8(wheelChunk), pan: Int8(panChunk)
+            ))
+            wheel -= wheelChunk
+            pan -= panChunk
+        }
+        reports.append(USBTablet.makeReport(
+            x: clampedX, y: clampedY, buttons: masked, wheel: 0, pan: 0
+        ))
+
+        var callback: (@Sendable (USBDevice) -> Void)?
+        lock.lock()
+        let wasEmpty = queue.isEmpty
+        for report in reports {
+            enqueueLocked(QueuedReport(bytes: report, isScroll: true), replacingNewest: false)
+        }
+        if wasEmpty {
+            callback = dataReady
+        }
+        lock.unlock()
+        callback?(self)
+    }
+
     // MARK: - Report building
 
     /// The newest undelivered report when one is queued, otherwise the state of
     /// the last report (what a real device would answer for GET_REPORT).
     private func currentReportLocked() -> [UInt8] {
-        queue.last ?? lastReport
+        queue.last?.bytes ?? lastReport
+    }
+
+    /// Appends a report, or replaces the newest queued one, and records it as the
+    /// newest report the device has produced. The lock must be held.
+    private func enqueueLocked(_ entry: QueuedReport, replacingNewest: Bool) {
+        if replacingNewest {
+            queue[queue.index(before: queue.endIndex)] = entry
+        } else {
+            queue.append(entry)
+            trimLocked()
+        }
+        lastReport = entry.bytes
+        lastButtons = entry.bytes[0] & 0x07
+        lastWheel = Int8(bitPattern: entry.bytes[5])
+        lastPan = Int8(bitPattern: entry.bytes[6])
+        lastIsScroll = entry.isScroll
+    }
+
+    /// Keeps the queue within `queueDepth`. The oldest motion-only report whose
+    /// buttons the next report repeats goes first: it is an intermediate pointer
+    /// position, so dropping it leaves the button state the guest sees unchanged.
+    /// Only when no such report is queued is the oldest report dropped. The lock
+    /// must be held.
+    private func trimLocked() {
+        while queue.count > USBTablet.queueDepth {
+            let victim = queue.indices.dropLast().first { index in
+                let entry = queue[index]
+                return !entry.isScroll
+                    && entry.bytes[5] == 0
+                    && entry.bytes[6] == 0
+                    && entry.bytes[0] == queue[index + 1].bytes[0]
+            }
+            if let victim {
+                queue.remove(at: victim)
+            } else {
+                queue.removeFirst()
+            }
+        }
     }
 
     /// Units per detent for the wheel (`shift` 0) or AC Pan (`shift` 2), read
