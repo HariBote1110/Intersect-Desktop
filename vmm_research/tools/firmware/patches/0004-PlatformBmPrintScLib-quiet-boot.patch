@@ -1,0 +1,28 @@
+diff --git a/OvmfPkg/Library/PlatformBmPrintScLib/StatusCodeHandler.c b/OvmfPkg/Library/PlatformBmPrintScLib/StatusCodeHandler.c
+index 2c2695b..0a7b854 100644
+--- a/OvmfPkg/Library/PlatformBmPrintScLib/StatusCodeHandler.c
++++ b/OvmfPkg/Library/PlatformBmPrintScLib/StatusCodeHandler.c
+@@ -202,17 +202,19 @@ HandleStatusCode (
+   }
+ 
+   //
+-  // Print the message to the console.
++  // The loading and starting lines go to the debug log only, so the boot logo
++  // screen stays clean. Failures are still printed to the console below.
+   //
+   if ((Value == mLoadPrep) || (Value == mStartPrep)) {
+-    Print (
+-      L"%a: %a %s \"%s\" from %s\n",
++    DEBUG ((
++      DEBUG_INFO,
++      "%a: %a %s \"%s\" from %s\n",
+       gEfiCallerBaseName,
+       Value == mLoadPrep ? "loading" : "starting",
+       BootOptionName,
+       BmBootOption.Description,
+       DevPathString
+-      );
++      ));
+   } else {
+     EFI_STATUS  ReturnStatus;
+ 
