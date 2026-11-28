@@ -52,3 +52,12 @@
 - ARM64 ISO の中のエディション名と番号。
 - 空のパスワードの書き方。
 - LayeredDriver の値。
+
+## CD の起動でキーを押さずに済ませる（2026-11-29）
+
+- 症状: Windows の ISO を起動すると、BdsDxe が `UEFI Intersect Intersect USB CD-ROM` の起動に失敗し、`Time out` になる。ISO の El Torito イメージ（efisys.bin）の `\EFI\BOOT\BOOTAA64.EFI` は cdboot.efi で、「Press any key to boot from CD or DVD」と表示して EFI_TIMEOUT を返す。
+- 決定: edk2 に `patches/0005-BmBoot-prefer-whole-media-filesystem-on-CD.patch` を足す。`BmExpandMediaDevicePath` で、MEDIA_CDROM_DP を持たない SimpleFileSystem（ISO の UDF 木の `\efi\boot\bootaa64.efi`。キー入力なしで Setup に進む）を先に列挙し、El Torito のものを後にする。各グループの中の順序は保つ。FS が 1 つの機器は従来どおり（候補 2 つ以上のときだけ並べ替える）。
+- 理由: 起動の失敗は再試行されないため、先頭の候補がキー待ちになると Setup に進めない。
+- ビルド: `build-edk2.sh` が `patches/*.patch` を順に当てるので、スクリプトは変えていない。BUILD-INFO の `defines: SECURE_BOOT_ENABLE=TRUE TPM2_ENABLE=TRUE` は維持。イメージは 3,145,728 バイト、sha256 は 677324b1...68e2ec1。
+- 検証: パッチは `git apply --check` で元ソースに当たることを確認し、edk2 のビルドは `-Werror` を含めて通った。`swift test` は 2244 テスト、234 スイートが通った。
+- 未確認: キーを押さない起動テスト（Setup が最初の画面からキー入力なしで進むか、再起動で最初からやり直すか、BdsDxe のログ）はまだ行っていない。
