@@ -61,3 +61,15 @@
 - ビルド: `build-edk2.sh` が `patches/*.patch` を順に当てるので、スクリプトは変えていない。BUILD-INFO の `defines: SECURE_BOOT_ENABLE=TRUE TPM2_ENABLE=TRUE` は維持。イメージは 3,145,728 バイト、sha256 は 677324b1...68e2ec1。
 - 検証: パッチは `git apply --check` で元ソースに当たることを確認し、edk2 のビルドは `-Werror` を含めて通った。`swift test` は 2244 テスト、234 スイートが通った。
 - 未確認: キーを押さない起動テスト（Setup が最初の画面からキー入力なしで進むか、再起動で最初からやり直すか、BdsDxe のログ）はまだ行っていない。
+
+### 起動テストの結果（2026-11-29、失敗）
+
+- 条件: 0005 を入れた fw.fd（sha256 677324b1...68e2ec1）、新しい vars.fd（0xFF の 786,432 バイト）、tpm-state なし、disk.img は 64 GiB の疎ファイル、answer.iso（ja-JP、index 2、空パスワード）。キー入力は一度も送っていない。
+- 結果: 15 分間（02:27〜02:44）、Setup は始まらなかった。再起動による最初からのやり直しは起きていない。毎分の画面は同じ（「Press any key to boot from CD or DVD」→「Press any key to enter the Boot Manager Menu」）。
+- BdsDxe の行:
+  - `failed to start Boot0002 "UEFI Intersect Intersect USB CD-ROM " ... USB(0x2,0x0): Time out`
+  - `failed to load Boot0003 "... CD-ROM  2" ... USB(0x3,0x0): Not Found`
+  - `failed to load Boot0004 "UEFI Intersect NVMe disk.img 1" ...: Not Found`
+  - `No bootable option or device was found.`
+- 解釈: 最初に試された候補が El Torito の cdboot.efi のままだった。0005 の並べ替えは、この起動では効いていない。全体メディアの SimpleFileSystem（UDF の `\efi\boot\bootaa64.efi`）が候補の中に無かったか、先頭に来なかったと考えられる。原因は未確認。
+- 後片付け: VM は SIGINT で停止（約 2 秒）。disk.img・answer.iso・ctl.fifo は削除。scratch に残した shot-m01〜m15.png は OCR（tesseract）で読んだ。
