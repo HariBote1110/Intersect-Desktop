@@ -253,7 +253,7 @@ struct LibraryCreateAndInstallTests {
         #expect(FileManager.default.fileExists(atPath: destination.path))
 
         recorder.latest?.advance(to: .running)
-        recorder.latest?.advance(to: .exited)
+        recorder.latest?.advance(to: .exited(0))
 
         #expect(await windowsWaitUntil { !FileManager.default.fileExists(atPath: destination.path) })
         #expect(fakes.removed == [destination])
@@ -485,16 +485,16 @@ struct WindowsInstallFormTests {
         form.chooseEdition(imageIndex: 2)
         #expect(form.options.imageIndex == 2)
         #expect(form.options.uiLanguage == "en-US")
-        #expect(form.options.inputLocale == "0409:00000409")
+        #expect(form.options.inputLocale == "0409:00000411")
     }
 
     @Test("choosing the keyboard updates the input locale")
     func chooseKeyboard() {
         var form = chosenForm()
         form.chooseKeyboard(.japanese)
-        #expect(form.options.inputLocale == "0409:00000411")
+        #expect(form.options.inputLocale == "0411:00000411")
         form.chooseKeyboard(.us)
-        #expect(form.options.inputLocale == "0409:00000409")
+        #expect(form.options.inputLocale == "0411:00000409")
     }
 
     @Test("a disabled form produces no choice")

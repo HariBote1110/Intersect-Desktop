@@ -98,3 +98,24 @@
 "Stop '%@' before changing its configuration." = "Stop '%@' before changing its configuration.";
 "%@ is not available yet." = "%@ is not available yet.";
 "The Secant helper process is not available." = "The Secant helper process is not available.";
+
+/* Windows install (create sheet) */
+"Install Windows automatically" = "Install Windows automatically";
+"Choose ISO…" = "Choose ISO…";
+"No ISO chosen" = "No ISO chosen";
+"Reading ISO…" = "Reading ISO…";
+"Edition" = "Edition";
+"Language" = "Language";
+"Keyboard" = "Keyboard";
+"Japanese (JIS)" = "Japanese (JIS)";
+"US" = "US";
+"User name" = "User name";
+"Password" = "Password";
+"Confirm password" = "Confirm password";
+"Computer name" = "Computer name";
+"Passwords do not match" = "Passwords do not match";
+"This ISO has no Windows installation image" = "This ISO has no Windows installation image";
+"The password is used only during installation and is not saved." = "The password is used only during installation and is not saved.";
+"Check the Windows settings." = "Check the Windows settings.";
+"The GuestTools folder is missing from the app." = "The GuestTools folder is missing from the app.";
+"Automatic install needs a Windows VM on the Secant Engine." = "Automatic install needs a Windows VM on the Secant Engine.";

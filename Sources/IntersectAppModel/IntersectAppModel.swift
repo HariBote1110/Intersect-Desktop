@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import IntersectCore
 import IntersectRuntime
+import IntersectUnattend
 
 /// One row of the VM list.
 public struct VMItem: Identifiable, Equatable, Sendable {
@@ -116,10 +117,16 @@ extension VMBackend {
 
 @MainActor @Observable
 public final class LibraryModel {
-    public init(store: VMStore, sessions: VMSessionFactory, helperSessions: SecantHelperSessionFactory? = nil) {
+    public init(
+        store: VMStore,
+        sessions: VMSessionFactory,
+        helperSessions: SecantHelperSessionFactory? = nil,
+        windows: WindowsInstallDependencies = .live()
+    ) {
         self.store = store
         self.sessions = sessions
         self.helperSessions = helperSessions
+        self.windows = windows
     }
 
     public private(set) var items: [VMItem] = []
@@ -136,9 +143,12 @@ public final class LibraryModel {
     private let store: VMStore
     private let sessions: VMSessionFactory
     private let helperSessions: SecantHelperSessionFactory?
+    private let windows: WindowsInstallDependencies
 
     /// Sessions that are alive (created and not yet released), by VM name.
     private var liveSessions: [VMItem.ID: any VMSession] = [:]
+    /// The answer media of the VMs started by `createAndInstall`. Each is removed when its session ends.
+    private var answerMediaByVM: [VMItem.ID: URL] = [:]
 
     // MARK: - Listing
 
@@ -149,6 +159,7 @@ public final class LibraryModel {
             items = listing.bundles
                 .map { item(for: $0) }
                 .sorted { $0.name < $1.name }
+            removeStaleAnswerMedia(in: listing.bundles)
         } catch {
             items = []
             brokenBundles = []
@@ -161,6 +172,52 @@ public final class LibraryModel {
         refresh()
         selection = bundle.definition.name
         return bundle.definition.name
+    }
+
+    /// Creates a Windows VM and starts its unattended install from `install.isoURL`. The answer
+    /// media is built first; the VM is created only when every input is ready.
+    @discardableResult
+    public func createAndInstall(_ draft: VMDraft, install: WindowsInstallChoice) throws -> VMItem.ID {
+        guard draft.guest == .windowsARM, draft.backend == .intersect else {
+            throw WindowsInstallError.requiresSecantWindows
+        }
+        guard install.options.issues().isEmpty else {
+            throw WindowsInstallError.invalidOptions
+        }
+        let guestTools = try windows.guestTools()
+
+        let id = try create(draft)
+        let bundleURL = try store.load(named: id).url
+        let secantDirectory = bundleURL.appendingPathComponent("secant", isDirectory: true)
+        let answer = Self.answerMediaURL(inBundle: bundleURL)
+        do {
+            try FileManager.default.createDirectory(at: secantDirectory, withIntermediateDirectories: true)
+            try windows.buildAnswerMedia(
+                [
+                    "autounattend.xml": Data(UnattendGenerator.autounattendXML(install.options).utf8),
+                    "setup/first-logon.cmd": Data(UnattendGenerator.firstLogonScript(install.options).utf8),
+                ],
+                ["GuestTools": guestTools],
+                "INTERSECT",
+                answer
+            )
+        } catch {
+            // Nothing has started, so the VM made a moment ago is removed again.
+            try? store.delete(named: id, mode: .permanent)
+            refresh()
+            throw error
+        }
+
+        answerMediaByVM[id] = answer
+        start(id, installMedia: [install.isoURL], answerMedia: answer)
+        return id
+    }
+
+    /// The editions of a Windows ISO that can be installed on arm64, read off the main actor.
+    public func inspectWindowsMedia(_ iso: URL) async throws -> [WindowsImageInfo] {
+        let inspect = windows.inspectImage
+        let images = try await Task.detached { try inspect(iso) }.value
+        return images.filter { $0.architecture == 12 || $0.architecture == nil }
     }
 
     public func delete(_ id: VMItem.ID, permanently: Bool) {
@@ -285,7 +342,7 @@ public final class LibraryModel {
 
     /// Starts a VM. With no install media and a blank first disk, nothing starts: `blankDiskPrompt`
     /// is set so the app can ask first. `allowBlankDisk` skips that check.
-    public func start(_ id: VMItem.ID, installMedia: [URL] = [], allowBlankDisk: Bool = false) {
+    public func start(_ id: VMItem.ID, installMedia: [URL] = [], answerMedia: URL? = nil, allowBlankDisk: Bool = false) {
         guard let item = items.first(where: { $0.name == id }) else { return }
 
         guard item.canStart else {
@@ -303,12 +360,13 @@ public final class LibraryModel {
         // Hypervisor.framework allows one VM per process: the first Secant VM runs in this
         // process, and any other runs in a helper process (I4).
         let usesHelper = item.backend == .intersect && hasInProcessSecantSession(except: id)
-        let request = VMLaunchRequest(name: id, installMedia: installMedia)
+        let request = VMLaunchRequest(name: id, installMedia: installMedia, answerMedia: answerMedia)
         let session: any VMSession
         do {
             if usesHelper {
                 guard let helperSessions else {
                     presentedError = String(localized: "The Secant helper process is not available.")
+                    releaseAnswerMedia(for: id)
                     return
                 }
                 session = helperSessions.make(request, store.rootDirectory)
@@ -320,6 +378,7 @@ public final class LibraryModel {
             }
         } catch {
             presentedError = VMLaunchMessages.describe(error, name: id)
+            releaseAnswerMedia(for: id)
             return
         }
 
@@ -386,6 +445,7 @@ public final class LibraryModel {
         update(id, state: state)
 
         guard Self.isQuiescent(state) else { return }
+        releaseAnswerMedia(for: id)
         if case .failed(let message) = state {
             presentedError = message
         }
@@ -401,6 +461,30 @@ public final class LibraryModel {
         } else {
             apply(.failed(VMLaunchMessages.describe(error, name: id)), for: id, from: session)
         }
+    }
+
+    /// Deletes the answer media that `createAndInstall` made for `id`, if any.
+    private func releaseAnswerMedia(for id: VMItem.ID) {
+        guard let url = answerMediaByVM.removeValue(forKey: id) else { return }
+        windows.removeAnswerMedia(url)
+    }
+
+    /// Deletes an answer.iso left behind by a crash, for VMs that are not running.
+    private func removeStaleAnswerMedia(in bundles: [VMBundle]) {
+        for bundle in bundles {
+            let state = liveSessions[bundle.definition.name]?.state ?? .stopped
+            guard Self.isQuiescent(state) else { continue }
+            let answer = Self.answerMediaURL(inBundle: bundle.url)
+            if FileManager.default.fileExists(atPath: answer.path) {
+                windows.removeAnswerMedia(answer)
+            }
+        }
+    }
+
+    private static func answerMediaURL(inBundle bundleURL: URL) -> URL {
+        bundleURL
+            .appendingPathComponent("secant", isDirectory: true)
+            .appendingPathComponent("answer.iso")
     }
 
     /// True when a Secant VM other than `id` runs in this process. Helper sessions do not count.
