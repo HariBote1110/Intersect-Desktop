@@ -1,0 +1,53 @@
+diff --git a/MdeModulePkg/Universal/Disk/UdfDxe/FileSystemOperations.c b/MdeModulePkg/Universal/Disk/UdfDxe/FileSystemOperations.c
+index 977285b..34a77e0 100644
+--- a/MdeModulePkg/Universal/Disk/UdfDxe/FileSystemOperations.c
++++ b/MdeModulePkg/Universal/Disk/UdfDxe/FileSystemOperations.c
+@@ -1415,6 +1415,39 @@ Error_Get_Aed:
+   return Status;
+ }
+ 
++/**
++  Compare two file names without regard to ASCII case.
++
++  Windows media store lower-case names (efi/boot/bootaa64.efi), while UEFI paths
++  such as the removable-media boot file (\EFI\BOOT\BOOTAA64.EFI) are upper case.
++  FAT is case-insensitive too, so UDF matches the same way. Only ASCII letters
++  are folded, by CharToUpper.
++
++  @param[in]  Name1   The first file name.
++  @param[in]  Name2   The second file name.
++
++  @retval TRUE   The names match.
++  @retval FALSE  The names differ.
++**/
++STATIC
++BOOLEAN
++UdfFileNameEqual (
++  IN  CONST CHAR16  *Name1,
++  IN  CONST CHAR16  *Name2
++  )
++{
++  while ((*Name1 != L'\0') && (*Name2 != L'\0')) {
++    if (CharToUpper (*Name1) != CharToUpper (*Name2)) {
++      return FALSE;
++    }
++
++    Name1++;
++    Name2++;
++  }
++
++  return (*Name1 == *Name2);
++}
++
+ /**
+   Find a file by its filename from a given Parent file.
+ 
+@@ -1538,7 +1571,7 @@ InternalFindFile (
+         break;
+       }
+ 
+-      if (StrCmp (FileName, FoundFileName) == 0) {
++      if (UdfFileNameEqual (FileName, FoundFileName)) {
+         //
+         // FID has been found. Prepare to find its respective FE/EFE.
+         //
