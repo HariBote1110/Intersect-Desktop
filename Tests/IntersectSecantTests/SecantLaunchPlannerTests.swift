@@ -199,6 +199,32 @@ struct SecantLaunchPlannerTests {
         #expect(result.configuration.usbCDROMPath == "/Volumes/ISO/Win11.iso")
     }
 
+    @Test("the answer media becomes a second USB CD-ROM, after the install medium")
+    func answerMedia() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let bundle = try makeBundle(in: base)
+        var options = SecantLaunchOptions()
+        options.installMedia = [URL(fileURLWithPath: "/Volumes/ISO/Win11.iso")]
+        options.answerMedia = URL(fileURLWithPath: "/tmp/answer.iso")
+
+        let result = try plan(bundle: bundle, options: options)
+
+        #expect(result.configuration.usbCDROMPath == "/Volumes/ISO/Win11.iso")
+        #expect(result.configuration.usbAnswerMediaPath == "/tmp/answer.iso")
+    }
+
+    @Test("no answer media leaves the second CD-ROM out")
+    func noAnswerMedia() throws {
+        let base = try makeBaseDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let bundle = try makeBundle(in: base)
+
+        let result = try plan(bundle: bundle)
+
+        #expect(result.configuration.usbAnswerMediaPath == nil)
+    }
+
     @Test("the clipboard option is passed through")
     func clipboard() throws {
         let base = try makeBaseDirectory()

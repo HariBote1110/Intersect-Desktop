@@ -14,6 +14,9 @@ public enum SecantGraphics: String, Sendable, Equatable {
 public struct SecantLaunchOptions: Sendable, Equatable {
     /// ISO images; Secant accepts at most one, attached as a USB CD-ROM.
     public var installMedia: [URL]
+    /// The answer media: a read only image attached as a second USB CD-ROM, after the
+    /// install medium. Nil when the VM has none.
+    public var answerMedia: URL?
     public var graphics: SecantGraphics
     /// The frame size: the virtio-gpu preferred size, or the ramfb frame.
     public var displaySize: SecantDisplaySize
@@ -21,11 +24,13 @@ public struct SecantLaunchOptions: Sendable, Equatable {
 
     public init(
         installMedia: [URL] = [],
+        answerMedia: URL? = nil,
         graphics: SecantGraphics = .virtioGPU,
         displaySize: SecantDisplaySize = SecantDisplaySize(width: 1920, height: 1080),
         clipboard: Bool = false
     ) {
         self.installMedia = installMedia
+        self.answerMedia = answerMedia
         self.graphics = graphics
         self.displaySize = displaySize
         self.clipboard = clipboard
@@ -106,6 +111,7 @@ public enum SecantLaunchPlanner {
         configuration.nvmePath = bundle.diskURL(for: disk).path
         configuration.nvmeReadOnly = disk.readOnly
         configuration.usbCDROMPath = options.installMedia.first?.path
+        configuration.usbAnswerMediaPath = options.answerMedia?.path
         configuration.usbInput = true
 
         // Exhaustive over NetworkMode, so a new mode fails to compile here.
