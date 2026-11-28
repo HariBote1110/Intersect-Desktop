@@ -1,0 +1,257 @@
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c b/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
+index 0d84d38..d72bd55 100644
+--- a/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
++++ b/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
+@@ -1912,6 +1912,244 @@ BmReportLoadFailure (
+     );
+ }
+ 
++/**
++  Return the first MEDIA_CDROM_DP (El Torito) node of a device path.
++
++  @param  DevicePath  The device path to search.
++
++  @return The MEDIA_CDROM_DP node, or NULL if the device path has none.
++**/
++STATIC
++EFI_DEVICE_PATH_PROTOCOL *
++BmFindElToritoNode (
++  IN EFI_DEVICE_PATH_PROTOCOL  *DevicePath
++  )
++{
++  EFI_DEVICE_PATH_PROTOCOL  *Node;
++
++  for (Node = DevicePath; !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
++    if ((DevicePathType (Node) == MEDIA_DEVICE_PATH) && (DevicePathSubType (Node) == MEDIA_CDROM_DP)) {
++      return Node;
++    }
++  }
++
++  return NULL;
++}
++
++/**
++  Check whether the last node of a device path is the removable-media boot file,
++  EFI_REMOVABLE_MEDIA_FILE_NAME.
++
++  @param  DevicePath  The device path to check.
++
++  @retval TRUE   The last node is the removable-media boot file.
++  @retval FALSE  Otherwise.
++**/
++STATIC
++BOOLEAN
++BmEndsWithRemovableMediaFile (
++  IN EFI_DEVICE_PATH_PROTOCOL  *DevicePath
++  )
++{
++  EFI_DEVICE_PATH_PROTOCOL  *Node;
++  EFI_DEVICE_PATH_PROTOCOL  *LastNode;
++
++  LastNode = NULL;
++  for (Node = DevicePath; !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
++    if ((DevicePathType (Node) == MEDIA_DEVICE_PATH) && (DevicePathSubType (Node) == MEDIA_FILEPATH_DP)) {
++      LastNode = Node;
++    } else {
++      LastNode = NULL;
++    }
++  }
++
++  return (LastNode != NULL) &&
++         (StrCmp (((FILEPATH_DEVICE_PATH *)LastNode)->PathName, EFI_REMOVABLE_MEDIA_FILE_NAME) == 0);
++}
++
++/**
++  Check whether a file system sits on non-removable media. Such a file system
++  means an operating system has been installed. A blank disk has none.
++
++  @retval TRUE   A file system is on non-removable media, or the check failed.
++  @retval FALSE  No file system is on non-removable media.
++**/
++STATIC
++BOOLEAN
++BmHasFixedMediaFileSystem (
++  VOID
++  )
++{
++  EFI_STATUS              Status;
++  EFI_HANDLE              *Handles;
++  UINTN                   HandleCount;
++  UINTN                   Index;
++  EFI_BLOCK_IO_PROTOCOL   *BlockIo;
++  BOOLEAN                 Found;
++
++  Handles = NULL;
++  Status  = gBS->LocateHandleBuffer (
++                   ByProtocol,
++                   &gEfiSimpleFileSystemProtocolGuid,
++                   NULL,
++                   &HandleCount,
++                   &Handles
++                   );
++  if (EFI_ERROR (Status)) {
++    return TRUE;
++  }
++
++  Found = FALSE;
++  for (Index = 0; (Index < HandleCount) && !Found; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
++    if (EFI_ERROR (Status) || (BlockIo->Media == NULL) || !BlockIo->Media->RemovableMedia) {
++      Found = TRUE;
++    }
++  }
++
++  if (Handles != NULL) {
++    FreePool (Handles);
++  }
++
++  return Found;
++}
++
++/**
++  Read efi/microsoft/boot/cdboot_noprompt.efi from the media that holds the
++  El Torito boot image. That media is a sibling file system under the same parent
++  block device, one without a MEDIA_CDROM_DP node. The file is opened with its
++  exact lower-case path, because UdfDxe compares names case-sensitively.
++
++  @param  ParentPath  The device path of the parent block device.
++  @param  FileSize    Return the size of the file.
++
++  @return The file buffer, or NULL if the file was not found. The caller frees it.
++**/
++STATIC
++VOID *
++BmReadNoPromptLoader (
++  IN  EFI_DEVICE_PATH_PROTOCOL  *ParentPath,
++  OUT UINTN                     *FileSize
++  )
++{
++  EFI_STATUS                Status;
++  EFI_HANDLE                *Handles;
++  UINTN                     HandleCount;
++  UINTN                     Index;
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
++  EFI_DEVICE_PATH_PROTOCOL  *FilePath;
++  UINTN                     ParentSize;
++  UINTN                     PathSize;
++  VOID                      *Buffer;
++  UINT32                    AuthenticationStatus;
++
++  Buffer = NULL;
++  Handles = NULL;
++  ParentSize = GetDevicePathSize (ParentPath) - END_DEVICE_PATH_LENGTH;
++  Status = gBS->LocateHandleBuffer (
++                  ByProtocol,
++                  &gEfiSimpleFileSystemProtocolGuid,
++                  NULL,
++                  &HandleCount,
++                  &Handles
++                  );
++  if (EFI_ERROR (Status)) {
++    return NULL;
++  }
++
++  for (Index = 0; (Index < HandleCount) && (Buffer == NULL); Index++) {
++    DevicePath = DevicePathFromHandle (Handles[Index]);
++    if (DevicePath == NULL) {
++      continue;
++    }
++
++    PathSize = GetDevicePathSize (DevicePath) - END_DEVICE_PATH_LENGTH;
++    if ((PathSize < ParentSize) || (CompareMem (DevicePath, ParentPath, ParentSize) != 0)) {
++      continue;
++    }
++
++    if (BmFindElToritoNode (DevicePath) != NULL) {
++      continue;
++    }
++
++    FilePath = FileDevicePath (Handles[Index], L"\\efi\\microsoft\\boot\\cdboot_noprompt.efi");
++    if (FilePath == NULL) {
++      continue;
++    }
++
++    Buffer = GetFileBufferByFilePath (TRUE, FilePath, FileSize, &AuthenticationStatus);
++    FreePool (FilePath);
++  }
++
++  if (Handles != NULL) {
++    FreePool (Handles);
++  }
++
++  return Buffer;
++}
++
++/**
++  Replace the loader of a CD boot option with cdboot_noprompt.efi when no operating
++  system is installed.
++
++  Windows media boot through cdboot.efi, which waits for a key press. That stops a
++  reboot after Setup from starting Setup again. With no installed operating system
++  there is nothing to protect, so the same media's non-prompting loader is booted.
++  Once Setup has made a file system on the disk, the prompt returns and times out
++  as usual. FullPath is not changed, so the image still comes from the El Torito
++  image. LoadImage still verifies the buffer under Secure Boot; cdboot_noprompt.efi
++  is signed like cdboot.efi. Any failure keeps the original buffer.
++
++  @param  FullPath     The full device path of the boot option.
++  @param  FileBuffer   On input, the loader. On output, the loader to start.
++  @param  FileSize     On input, the size of the loader. On output, the new size.
++**/
++STATIC
++VOID
++BmUseNoPromptCdLoader (
++  IN     EFI_DEVICE_PATH_PROTOCOL  *FullPath,
++  IN OUT VOID                      **FileBuffer,
++  IN OUT UINTN                     *FileSize
++  )
++{
++  EFI_DEVICE_PATH_PROTOCOL  *CdromNode;
++  EFI_DEVICE_PATH_PROTOCOL  *ParentPath;
++  VOID                      *NoPromptBuffer;
++  UINTN                     NoPromptSize;
++  UINTN                     ParentSize;
++
++  if ((FullPath == NULL) || (*FileBuffer == NULL)) {
++    return;
++  }
++
++  CdromNode = BmFindElToritoNode (FullPath);
++  if ((CdromNode == NULL) || !BmEndsWithRemovableMediaFile (FullPath)) {
++    return;
++  }
++
++  if (BmHasFixedMediaFileSystem ()) {
++    return;
++  }
++
++  ParentSize = (UINTN)((UINT8 *)CdromNode - (UINT8 *)FullPath);
++  ParentPath = AllocateCopyPool (ParentSize + END_DEVICE_PATH_LENGTH, FullPath);
++  if (ParentPath == NULL) {
++    return;
++  }
++
++  SetDevicePathEndNode ((UINT8 *)ParentPath + ParentSize);
++  NoPromptBuffer = BmReadNoPromptLoader (ParentPath, &NoPromptSize);
++  FreePool (ParentPath);
++  if (NoPromptBuffer == NULL) {
++    return;
++  }
++
++  FreePool (*FileBuffer);
++  *FileBuffer = NoPromptBuffer;
++  *FileSize   = NoPromptSize;
++  DEBUG ((DEBUG_INFO, "[Bds] No installed OS: started cdboot_noprompt.efi for the El Torito boot option\n"));
++}
++
+ /**
+   Attempt to boot the EFI boot option. This routine sets L"BootCurent" and
+   also signals the EFI ready to boot event. If the device path for the option
+@@ -2045,6 +2283,7 @@ EfiBootManagerBoot (
+     EfiBootManagerConnectDevicePath (BootOption->FilePath, NULL);
+     FileBuffer = BmGetNextLoadOptionBuffer (LoadOptionTypeBoot, BootOption->FilePath, &FilePath, &FileSize);
+     if (FileBuffer != NULL) {
++      BmUseNoPromptCdLoader (FilePath, &FileBuffer, &FileSize);
+       RamDiskDevicePath = BmGetRamDiskDevicePath (FilePath);
+ 
+       REPORT_STATUS_CODE (EFI_PROGRESS_CODE, PcdGet32 (PcdProgressCodeOsLoaderLoad));
