@@ -96,7 +96,8 @@ private func printUsage() {
            v2 --firmware <code.fd> --vars <file> [--memory-mib <n>] [--no-acpi]
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
-              [--usb-cdrom <iso>] [--usb-input] [--usb-net] [--control-fifo <path>]
+              [--usb-cdrom <iso>] [--usb-answer-media <file>] [--usb-input] [--usb-net]
+              [--control-fifo <path>]
               [--window] [--virtio-gpu [<WxH>]] [--clipboard] [--share <dir>]
               [--share-readonly] [--display-size <WxH>] [--no-reboot]
               [--boot-menu-wait-ms <n>]
@@ -131,6 +132,9 @@ private func printUsage() {
       --usb-cdrom <iso>    expose a read only ISO image as a USB CD-ROM
                            (/dev/sr0) on PCI slot 3, MSI-X with an INTx fallback
                            (DT boots, which publish no MSI frame, use INTx)
+      --usb-answer-media <file>
+                           expose a second read only image as a USB CD-ROM, after the
+                           --usb-cdrom one (the answer file for unattended setup)
       --usb-input          attach a USB boot keyboard and an absolute pointer
                            tablet to the same xHCI controller (terminal input
                            feeds the keyboard)
@@ -272,6 +276,8 @@ private func parseOptions() -> Options {
             options.machine.tpmStateURL = URL(fileURLWithPath: value())
         case "--usb-cdrom":
             options.machine.usbCDROMPath = value()
+        case "--usb-answer-media":
+            options.machine.usbAnswerMediaPath = value()
         case "--usb-input":
             options.machine.usbInput = true
         case "--control-fifo":
