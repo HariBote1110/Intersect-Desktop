@@ -73,6 +73,8 @@ package final class Control: @unchecked Sendable {
     private var loggedUnknownMMIO = false
     private var loggedSystemRegister = false
     private var loggedCodeWrite = false
+    /// The PCs of ISV=0 accesses already logged as emulated, so each instruction is named once.
+    private var loggedISV0PCs = Set<UInt64>()
 
     package var cpuCount: Int {
         mutex.withLock { slots.count }
@@ -346,6 +348,11 @@ package final class Control: @unchecked Sendable {
     }
 
     /// True the first time the guest writes to the read-only code flash.
+    /// True the first time an ISV=0 access at `pc` is emulated, so the log names each instruction once.
+    package func firstISV0Emulation(pc: UInt64) -> Bool {
+        mutex.withLock { loggedISV0PCs.insert(pc).inserted }
+    }
+
     package func firstCodeWrite() -> Bool {
         mutex.withLock {
             if loggedCodeWrite { return false }

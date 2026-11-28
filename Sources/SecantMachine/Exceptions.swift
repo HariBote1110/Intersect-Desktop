@@ -72,15 +72,9 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     }
 
     guard isValid == 1 else {
-        // A write to the read-only mapped vars bank with ISV=0 could not be
-        // emulated at all; the counter makes such a break visible in the
-        // summary instead of it disappearing into the skip below.
-        if devices.firmwareMode, address >= flashBase + flashBankSize,
-           address < flashBase + 2 * flashBankSize {
-            varsFlashMapping?.noteDataAbort(isWrite: isWrite == 1, validSyndrome: false)
-        }
-        log("[v2] data abort without a valid syndrome register (ISV=0) at \(hex(address));"
-              + " skipping the instruction")
+        // No syndrome: decode the instruction at the PC and perform its access.
+        // A failure is logged and the instruction skipped, as before.
+        try emulateWithoutSyndrome(vcpu, faultAddress: address, isWrite: isWrite == 1, devices: devices)
         return .keepRunning
     }
 
@@ -99,11 +93,25 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
         return try readRegister(vcpu, try generalRegister(transferRegister)) & valueMask
     }
 
+    return try accessDevice(address, width: width, isWrite: isWrite == 1, validSyndrome: true,
+                            transferRegister: transferRegister, devices: devices,
+                            transferValue: transferValue, storeResult: storeResult)
+}
+
+/// The device dispatch shared by ISV=1 aborts and the ISV=0 emulation: one access of
+/// `width` bytes at a physical address, reading the value from `transferValue` for a write
+/// and handing a read result to `storeResult`.
+package func accessDevice(_ address: UInt64, width: Int, isWrite: Bool, validSyndrome: Bool,
+                          transferRegister: UInt64, devices: Devices,
+                          transferValue: () throws -> UInt64,
+                          storeResult: (UInt64) throws -> Void) throws -> RunOutcome {
+    let valueMask: UInt64 = width >= 8 ? ~0 : (UInt64(1) << (8 * width)) - 1
+
     // -- PL011 ------------------------------------------------------------
     if address >= uartBase, address + UInt64(width) <= uartBase + uartSize {
-        mmioStatistics.record(address, isWrite: isWrite == 1)
+        mmioStatistics.record(address, isWrite: isWrite)
         let offset = address - uartBase
-        if isWrite == 1 {
+        if isWrite {
             devices.pl011.write(offset: offset, size: width, value: try transferValue())
         } else {
             try storeResult(devices.pl011.read(offset: offset, size: width) & valueMask)
@@ -113,9 +121,9 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
 
     // -- PL031 RTC (firmware mode only) -----------------------------------
     if let rtc = devices.rtc, address >= rtcBase, address + UInt64(width) <= rtcBase + rtcSize {
-        mmioStatistics.record(address, isWrite: isWrite == 1)
+        mmioStatistics.record(address, isWrite: isWrite)
         let offset = address - rtcBase
-        if isWrite == 1 {
+        if isWrite {
             rtc.write(offset: offset, size: width, value: try transferValue())
         } else {
             try storeResult(rtc.read(offset: offset, size: width) & valueMask)
@@ -125,9 +133,9 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
 
     // -- fw_cfg (V4a, firmware mode only) ---------------------------------
     if let fwCfg = devices.fwCfg, address >= fwCfgBase, address + UInt64(width) <= fwCfgBase + fwCfgSize {
-        mmioStatistics.record(address, isWrite: isWrite == 1)
+        mmioStatistics.record(address, isWrite: isWrite)
         let offset = address - fwCfgBase
-        if isWrite == 1 {
+        if isWrite {
             let value = try transferValue()
             if fwCfgTrace {
                 traceFwCfgWrite(offset: offset, size: width, value: value,
@@ -151,8 +159,8 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     // The event selector is read-to-clear, so a write must not reach the read path.
     if let eventDevice = devices.genericEventDevice, address >= genericEventDeviceBase,
        address + UInt64(width) <= genericEventDeviceBase + genericEventDeviceSize {
-        mmioStatistics.record(address, isWrite: isWrite == 1)
-        if isWrite != 1 {
+        mmioStatistics.record(address, isWrite: isWrite)
+        if !isWrite {
             let offset = address - genericEventDeviceBase
             try storeResult(eventDevice.read(offset: offset, width: width) & valueMask)
         }
@@ -161,9 +169,9 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
 
     // -- TPM CRB (V5, only with --tpm-state) -------------------------------
     if let tpm = devices.tpm, address >= tpmBase, address + UInt64(width) <= tpmBase + tpmSize {
-        mmioStatistics.record(address, isWrite: isWrite == 1)
+        mmioStatistics.record(address, isWrite: isWrite)
         let offset = address - tpmBase
-        if isWrite == 1 {
+        if isWrite {
             tpm.write(offset: offset, width: width, value: try transferValue())
         } else {
             try storeResult(tpm.read(offset: offset, width: width) & valueMask)
@@ -176,11 +184,11 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     // access that reaches here means it did not: record the address and the
     // value, because they are the whole of the diagnosis.
     if fwCfgBootMode, address >= msiFrameBase, address < msiFrameBase + UInt64(max(msiRegionSizeValue, 1)) {
-        mmioStatistics.record(address, isWrite: isWrite == 1)
-        let direction = isWrite == 1 ? "write" : "read"
+        mmioStatistics.record(address, isWrite: isWrite)
+        let direction = isWrite ? "write" : "read"
         log("[v2] MSI frame \(direction): address=\(hex(address))"
               + " (frame+\(hex(address - msiFrameBase))) \(width) byte\(width == 1 ? "" : "s")"
-              + " value=\(hex(isWrite == 1 ? try transferValue() : 0))"
+              + " value=\(hex(isWrite ? try transferValue() : 0))"
               + " offset=\(hex(address - msiFrameBase))")
         try storeResult(0)
         return .keepRunning
@@ -190,13 +198,13 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     let flashBank1Base = flashBase + flashBankSize
     if let flash = devices.flash, address >= flashBank1Base,
        address + UInt64(width) <= flashBase + 2 * flashBankSize {
-        mmioStatistics.record(address, isWrite: isWrite == 1)
+        mmioStatistics.record(address, isWrite: isWrite)
         // Only writes reach this branch while the read-only direct map is in
         // place; the counter records how much the mapping actually removed
         // and whether the abort carried a usable syndrome (ISV=1).
-        varsFlashMapping?.noteDataAbort(isWrite: isWrite == 1, validSyndrome: isValid == 1)
+        varsFlashMapping?.noteDataAbort(isWrite: isWrite, validSyndrome: validSyndrome)
         let offset = address - flashBank1Base
-        if isWrite == 1 {
+        if isWrite {
             if let changed = flash.write(offset: offset, size: width, value: try transferValue()) {
                 devices.variableStore?.commit(range: changed, contents: flash.contents)
             }
@@ -208,7 +216,7 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
 
     // A write into the code bank (mapped read/execute only) is a stray write:
     // warn once and carry on with the next instruction.
-    if devices.firmwareMode, address >= flashBase, address < flashBank1Base, isWrite == 1 {
+    if devices.firmwareMode, address >= flashBase, address < flashBank1Base, isWrite {
         mmioStatistics.record(address, isWrite: true)
         if control.firstCodeWrite() {
             log("[v2] write to the code flash at \(hex(address)) ignored"
@@ -222,8 +230,8 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     let inMMIOWindow = address >= pcieMMIOBase && address + UInt64(width) <= pcieMMIOBase + pcieMMIOSize
 
     if inECAM || inMMIOWindow {
-        mmioStatistics.record(address, isWrite: isWrite == 1)
-        if isWrite == 1 {
+        mmioStatistics.record(address, isWrite: isWrite)
+        if isWrite {
             // The BAR assignment is what tells the tracer where the controller
             // lives. Slot 3, function 0, BAR 0 is ECAM + (3 << 15) + 0x10.
             if xhciTraceEnabled,
@@ -256,13 +264,14 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     }
 
     // -- Unknown ----------------------------------------------------------
-    mmioStatistics.record(address, isWrite: isWrite == 1)
+    mmioStatistics.record(address, isWrite: isWrite)
     if control.firstUnknownMMIO() {
-        let direction = isWrite == 1 ? "write" : "read"
+        let direction = isWrite ? "write" : "read"
         log("[v2] unhandled MMIO \(direction) at \(hex(address)) (\(width) byte\(width == 1 ? "" : "s"),"
               + " x\(transferRegister)); reads return 0 from now on")
     }
     try storeResult(0)
+    return .keepRunning
     return .keepRunning
 }
 
