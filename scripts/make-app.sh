@@ -35,6 +35,9 @@ cp "${secant_firmware_dir}/SECANT_EFI.fd" "${secant_firmware_dir}/LICENSES.md" "
 mkdir -p "${resources_dir}/licenses"
 cp -R "${secant_firmware_dir}/licenses/" "${resources_dir}/licenses/"
 
+# Windows guest tools (drivers, WinFsp, clipboard agent, install.cmd), built by scripts/build-guest-tools.sh.
+cp -R "${root_dir}/Packaging/GuestTools" "${resources_dir}/GuestTools"
+
 # App icon (Packaging/Intersect.icns, built from Packaging/Branding; CFBundleIconFile names it).
 cp "${root_dir}/Packaging/Intersect.icns" "${resources_dir}/"
 
