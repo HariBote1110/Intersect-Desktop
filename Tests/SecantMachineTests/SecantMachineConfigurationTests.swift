@@ -50,6 +50,7 @@ struct SecantMachineConfigurationTests {
         #expect(configuration.nvmePath == nil)
         #expect(configuration.nvmeReadOnly == false)
         #expect(configuration.usbCDROMPath == nil)
+        #expect(configuration.usbAnswerMediaPath == nil)
         #expect(configuration.usbInput == false)
         #expect(configuration.usbNet == false)
         #expect(configuration.virtioGPUSize == nil)
