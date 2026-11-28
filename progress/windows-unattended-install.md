@@ -36,13 +36,15 @@
 | W3 | 答えファイルの生成（新しい target `IntersectUnattend`）。言語・キーボード（JIS）・タイムゾーンの対応表も持つ |
 | W4 | ISO の中身を調べる処理（WIM の XML からエディションと言語を読む）と、答えメディアの ISO を作る処理 |
 | W5 | アプリ: 作成画面に「Windows を自動でインストール」を足す（ISO・エディション・言語・ユーザー名・パスワード）。作成と同時に起動し、終わったら答えメディアを消す |
-  - **完了（W5）**。作りかた: `LibraryModel.createAndInstall`、設定の初期値は `WindowsInstallDefaults`、作成画面の入力状態は `WindowsInstallForm`（どちらも `Sources/IntersectAppModel/WindowsInstall.swift`）。
-  - 偏差: `IntersectApp` にも `IntersectUnattend` を依存に足した（画面がオプションの型を使うため）。
-  - 偏差: 答えメディアを作れなかった場合は、作ったばかりの VM を完全に消して戻す。
-  - 偏差: 作成画面の中身は `ScrollView` で囲まない（ImageRenderer で描けないため）。シートは内容に合わせて伸びる。
-  - 未確認: `--render-previews` の `create-windows-install` は、ボタンが枠の外に切れ、一部の入力欄が描けない。画面の見た目は W6 の実機確認で見る。
-
 | W6 | 実機での確認。24H2 以降の新しい Setup で oobeSystem が無視されないか、Microsoft アカウントの画面を飛ばせるか、JIS キーボードが効くかを見て直す |
+
+## W5 の記録
+
+- **完了（W5）**。作りかた: `LibraryModel.createAndInstall`、設定の初期値は `WindowsInstallDefaults`、作成画面の入力状態は `WindowsInstallForm`（どちらも `Sources/IntersectAppModel/WindowsInstall.swift`）。
+- 偏差: `IntersectApp` にも `IntersectUnattend` を依存に足した（画面がオプションの型を使うため）。
+- 偏差: 答えメディアを作れなかった場合は、作ったばかりの VM を完全に消して戻す。
+- 偏差: 作成画面の中身は `ScrollView` で囲まない（ImageRenderer で描けないため）。シートは内容に合わせて伸びる。
+- 未確認: `--render-previews` の `create-windows-install` は、ボタンが枠の外に切れ、一部の入力欄が描けない。画面の見た目は W6 の実機確認で見る。
 
 ## 未確認（W6 で確かめる）
 
