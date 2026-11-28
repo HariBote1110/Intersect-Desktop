@@ -89,6 +89,9 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
     public var nvmeReadOnly = false
     /// `--usb-cdrom <iso>`: expose the image as a USB mass storage CD-ROM.
     public var usbCDROMPath: String?
+    /// `--usb-answer-media <file>`: a second read-only USB CD-ROM, after the install
+    /// CD-ROM, for the answer file and the first logon scripts.
+    public var usbAnswerMediaPath: String?
     /// `--usb-input`: attach a USB keyboard and an absolute pointer tablet.
     public var usbInput = false
     /// `--usb-net`: attach a USB CDC-NCM network adapter, NATed by SecantNAT.

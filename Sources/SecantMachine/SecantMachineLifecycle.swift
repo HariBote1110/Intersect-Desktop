@@ -397,6 +397,10 @@ extension SecantMachine {
             close(usbCDROMDescriptor)
             usbCDROMDescriptor = -1
         }
+        if usbAnswerMediaDescriptor >= 0 {
+            close(usbAnswerMediaDescriptor)
+            usbAnswerMediaDescriptor = -1
+        }
         usbNetwork?.stop()
         usbNetwork = nil
 

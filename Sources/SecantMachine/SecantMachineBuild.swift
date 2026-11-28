@@ -785,8 +785,44 @@ extension SecantMachine {
 
     // MARK: Phase: xHCI and the USB devices
 
+    /// Opens a read-only image and attaches it as a USB mass storage CD-ROM on
+    /// `port`. Returns the descriptor the teardown closes.
+    private func attachReadOnlyCDROM(
+        path: String, label: String, port: Int, controller: XHCIController
+    ) throws -> Int32 {
+        // Read only: the image is never written to. SCSICDROM through
+        // USBMassStorageBOT gives the guest a plain SCSI CD-ROM.
+        let descriptor = try openReadOnlyUSBMedia(path: path, option: "--\(label)")
+        var status = stat()
+        _ = fstat(descriptor, &status)
+        do {
+            let media = try SCSICDROM(fileDescriptor: descriptor)
+            let bot = USBMassStorageBOT(media: media)
+            // The device announces host-bound data from whatever thread
+            // queued it. Running the resulting poll under `dataAbortLock`
+            // keeps it out of a warm reset, which holds the same lock while
+            // it puts the controller back; the announcement is already
+            // asynchronous, so a vCPU that holds the lock can still make
+            // one without deadlocking on itself.
+            bot.notificationExecutor = { body in
+                DispatchQueue.global().async {
+                    self.dataAbortLock.withLock { body() }
+                }
+            }
+            controller.attach(bot, port: port)
+            log("[v2] \(label): \(path) \(status.st_size / 1024) KiB"
+                  + " (\(status.st_size / Int64(SCSICDROM.sectorSize)) sectors of"
+                  + " \(SCSICDROM.sectorSize) bytes, read-only), port \(port)")
+            return descriptor
+        } catch {
+            close(descriptor)
+            throw SecantMachineError.failed("\(label) setup failed: \(error)")
+        }
+    }
+
     private func attachUSBDevices() throws {
-        if configuration.usbCDROMPath != nil || configuration.usbInput || configuration.usbNet {
+        if configuration.usbCDROMPath != nil || configuration.usbAnswerMediaPath != nil
+            || configuration.usbInput || configuration.usbNet {
             let controller = XHCIController(memory: memory)
 
             // The guest picks the vector and INTID when it programs the MSI-X
@@ -824,61 +860,30 @@ extension SecantMachine {
             // tablet are full speed devices (the guest reports `full-speed`), and a
             // USB 2 port accepts them, so the port is described by its generation
             // and not by the link speed of the device behind it.
-            // Port 1 keyboard, 2 tablet, 3 CD-ROM.
-            var port = 1
-            if configuration.usbInput {
+            let layout = USBPortLayout(
+                input: configuration.usbInput,
+                installCDROM: configuration.usbCDROMPath != nil,
+                answerMedia: configuration.usbAnswerMediaPath != nil,
+                network: configuration.usbNet)
+            if let keyboardPort = layout.keyboard, let tabletPort = layout.tablet {
                 let keyboard = USBKeyboard()
                 let tablet = USBTablet()
-                controller.attach(keyboard, port: 1)
-                controller.attach(tablet, port: 2)
+                controller.attach(keyboard, port: keyboardPort)
+                controller.attach(tablet, port: tabletPort)
                 usbKeyboard = keyboard
                 usbTablet = tablet
-                port = 3
-                log("[v2] usb: keyboard on port 1 (full speed), absolute pointer"
-                      + " tablet on port 2 (full speed), HID")
+                log("[v2] usb: keyboard on port \(keyboardPort) (full speed), absolute pointer"
+                      + " tablet on port \(tabletPort) (full speed), HID")
             }
-            if let isoPath = configuration.usbCDROMPath {
-                // Read only: the ISO is never written to. SCSICDROM through
-                // USBMassStorageBOT gives the guest a plain SCSI CD-ROM.
-                let descriptor = open(isoPath, O_RDONLY)
-                guard descriptor >= 0 else {
-                    throw SecantMachineError.failed("cannot open \(isoPath): errno \(errno)")
-                }
-                var status = stat()
-                guard fstat(descriptor, &status) == 0 else {
-                    close(descriptor)
-                    throw SecantMachineError.failed("fstat on \(isoPath) failed")
-                }
-                guard (status.st_mode & S_IFMT) == S_IFREG else {
-                    close(descriptor)
-                    throw SecantMachineError.failed("--usb-cdrom expects a regular file, \(isoPath) is not one")
-                }
-                do {
-                    let media = try SCSICDROM(fileDescriptor: descriptor)
-                    let bot = USBMassStorageBOT(media: media)
-                    // The device announces host-bound data from whatever thread
-                    // queued it. Running the resulting poll under `dataAbortLock`
-                    // keeps it out of a warm reset, which holds the same lock while
-                    // it puts the controller back; the announcement is already
-                    // asynchronous, so a vCPU that holds the lock can still make
-                    // one without deadlocking on itself.
-                    bot.notificationExecutor = { body in
-                        DispatchQueue.global().async {
-                            self.dataAbortLock.withLock { body() }
-                        }
-                    }
-                    controller.attach(bot, port: port)
-                    usbCDROMDescriptor = descriptor
-                    log("[v2] usb-cdrom: \(isoPath) \(status.st_size / 1024) KiB"
-                          + " (\(status.st_size / Int64(SCSICDROM.sectorSize)) sectors of"
-                          + " \(SCSICDROM.sectorSize) bytes, read-only), port \(port)")
-                    port += 1
-                } catch {
-                    close(descriptor)
-                    throw SecantMachineError.failed("USB CD-ROM setup failed: \(error)")
-                }
+            if let port = layout.installCDROM, let isoPath = configuration.usbCDROMPath {
+                usbCDROMDescriptor = try attachReadOnlyCDROM(
+                    path: isoPath, label: "usb-cdrom", port: port, controller: controller)
             }
-            if configuration.usbNet {
+            if let port = layout.answerMedia, let answerPath = configuration.usbAnswerMediaPath {
+                usbAnswerMediaDescriptor = try attachReadOnlyCDROM(
+                    path: answerPath, label: "usb-answer-media", port: port, controller: controller)
+            }
+            if let port = layout.network {
                 // The adapter's own address is the one the guest reports; the host
                 // side is the SecantNAT gateway, which the NAT answers for itself.
                 let device = USBNCMDevice(guestMACAddress: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
@@ -903,8 +908,7 @@ extension SecantMachine {
                     }
                 }
                 controller.attach(device, port: port)
-                port += 1
-                log("[v2] usb-net: USB CDC-NCM on port \(port - 1) (full speed),"
+                log("[v2] usb-net: USB CDC-NCM on port \(port) (full speed),"
                       + " guest MAC 52:54:00:12:34:56, SecantNAT on 10.0.2.0/24")
             }
             usbController = controller

@@ -144,6 +144,7 @@ public final class SecantMachine: @unchecked Sendable {
     package var diskDescriptor: Int32 = -1
     package var nvmeDescriptor: Int32 = -1
     package var usbCDROMDescriptor: Int32 = -1
+    package var usbAnswerMediaDescriptor: Int32 = -1
     /// The host side of the USB network (SecantNAT), stopped at the teardown.
     package var usbNetwork: SecantNetwork?
     /// The UEFI variable store, synced and closed at the teardown.

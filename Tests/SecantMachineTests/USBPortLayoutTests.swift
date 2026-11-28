@@ -50,7 +50,7 @@ struct USBPortLayoutTests {
     }
 
     @Test("The read-only media opener accepts a regular file and refuses a directory")
-    func openReadOnlyUSBMedia() throws {
+    func readOnlyMediaOpener() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("usb-media-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
