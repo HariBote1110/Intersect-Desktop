@@ -235,3 +235,21 @@ struct WindowsMediaInspectorTests {
         #expect(images.map(\.name) == ["Windows 11 Home", "Windows 11 Pro"])
     }
 }
+
+/// Opt-in check on a real Windows ISO, run as `INTERSECT_WINDOWS_ISO=/path/to.iso swift test --filter realWindowsISO`.
+/// The ISO is attached read-only and detached again; it is never copied or modified.
+@Suite("WindowsMediaInspector real ISO")
+struct WindowsMediaInspectorRealISOTests {
+    @Test(
+        "lists the editions of the ISO named by INTERSECT_WINDOWS_ISO",
+        .enabled(if: ProcessInfo.processInfo.environment["INTERSECT_WINDOWS_ISO"] != nil, "INTERSECT_WINDOWS_ISO is not set")
+    )
+    func realWindowsISO() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["INTERSECT_WINDOWS_ISO"])
+        let images = try WindowsMediaInspector.inspect(iso: URL(fileURLWithPath: path))
+        for image in images {
+            print("EDITION \(image.index) \(image.name) arch=\(image.architecture.map(String.init) ?? "-") languages=\(image.languages.joined(separator: ","))")
+        }
+        #expect(!images.isEmpty)
+    }
+}
