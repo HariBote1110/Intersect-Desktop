@@ -130,7 +130,8 @@ struct Stage1WalkerTests {
     @Test("an upper-half address with bits 63:48 not all ones is not canonical")
     func nonCanonicalUpperAddress() {
         let tables = Tables()
-        let va: UInt64 = 0xFF7F_0000_0000_0000 | (1 << 55)
+        // Bit 55 selects TTBR1, but bits 63:48 are 0xFE80, not all ones.
+        let va: UInt64 = 0xFE80_0000_0000_0000
         let result = Stage1Walker.translate(
             va, registers: registers(ttbr0: 0x1000, ttbr1: 0x5000,
                                      tcr: tcr(t0sz: 16, tg0: 0, t1sz: 16, tg1: 2)),
@@ -144,7 +145,8 @@ struct Stage1WalkerTests {
         tables.set(table: 0x1000, index: 0, 0x2000 | Self.valid)
         tables.set(table: 0x2000, index: 0, 0x3000 | Self.valid)
         tables.set(table: 0x3000, index: 0, 0x4000 | Self.valid)
-        // L3 entry 0 stays zero: not valid.
+        // L3 entry 0 is readable and zero: not valid.
+        tables.set(table: 0x4000, index: 0, 0)
         let result = Stage1Walker.translate(
             0x0, registers: registers(ttbr0: 0x1000, tcr: tcr(t0sz: 16, tg0: 0, t1sz: 16, tg1: 2)),
             readDescriptor: tables.read)
