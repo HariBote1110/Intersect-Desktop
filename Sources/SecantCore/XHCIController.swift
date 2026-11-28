@@ -2,7 +2,7 @@ import Foundation
 
 /// xHCI 1.0 host controller on one 32 bit MMIO BAR (xHCI 1.2 chapters 5 and 6).
 ///
-/// The model is deliberately small: four USB 2 high speed root ports, sixteen
+/// The model is deliberately small: eight USB 2 high speed root ports, sixteen
 /// slots, one interrupter, 32 byte contexts, no scratchpads, no streams and no
 /// hub emulation. It is a `PCIDevice` with a one vector MSI-X capability and an
 /// INTx pin, following the same shape as `NVMeController`: a single lock guards
@@ -17,7 +17,7 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
     /// Size of the BAR exposed by the controller.
     public static let barSize: UInt64 = 0x4000
     /// Number of root ports (HCSPARAMS1 MaxPorts).
-    public static let portCount = 4
+    public static let portCount = 8
     /// Number of device slots (HCSPARAMS1 MaxSlots).
     public static let slotCount = 16
     /// Number of event ring segment table entries (HCSPARAMS2 MaxERST).
@@ -630,8 +630,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         case 0x24:
             return 0x2042_5355
         case 0x28:
-            // CPO = 1, CPC = 4 (all four ports are USB 2).
-            return 0x0000_0401
+            // CPO = 1, CPC = portCount (all ports are USB 2).
+            return 0x0000_0001 | UInt32(Self.portCount) << 8
         case 0x2C:
             return 0
         default:
