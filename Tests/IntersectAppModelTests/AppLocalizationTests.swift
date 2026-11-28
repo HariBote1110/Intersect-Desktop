@@ -192,3 +192,29 @@ private func sourceLiterals() -> [(file: String, literal: String)] {
     let cores = 4
     #expect(japanese("\(cores) cores") == "4 コア")
 }
+
+// MARK: - Windows install
+
+@Test func windowsInstallStringsHaveTheirJapanese() {
+    let japanese = loadStrings(LocalizationPaths.japanese) ?? [:]
+    let expected: [String: String] = [
+        "Install Windows automatically": "Windows を自動でインストール",
+        "Choose ISO…": "ISO を選ぶ…",
+        "Edition": "エディション",
+        "Language": "言語",
+        "Keyboard": "キーボード",
+        "Japanese (JIS)": "日本語（JIS）",
+        "US": "英語（US）",
+        "User name": "ユーザー名",
+        "Password": "パスワード",
+        "Confirm password": "パスワード（確認）",
+        "Computer name": "コンピューター名",
+        "Passwords do not match": "パスワードが一致しません",
+        "This ISO has no Windows installation image": "この ISO には Windows のインストールイメージがありません",
+        "Reading ISO…": "ISO を読み込み中…",
+        "The password is used only during installation and is not saved.": "パスワードはインストール中だけ使い、保存しません。",
+    ]
+    for (key, value) in expected {
+        #expect(japanese[key] == value, "Japanese text differs for: \(key)")
+    }
+}
