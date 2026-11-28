@@ -85,3 +85,29 @@
   - `failed to load Boot0004 "UEFI Intersect NVMe disk.img 1" from PciRoot(0x0)/Pci(0x2,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00): Not Found`
   - `No bootable option or device was found.`
 - 未確認: `Invalid Parameter` の原因（UDF の bootaa64.efi の読み込み・開始、または別の経路）。次に調べること: どの候補を開始したかを BDS のログで出す。
+
+### 方針の転換（2026-11-29、3 回目）と結果
+
+- 却下（取り消し済み: c14599b、c44f38e）
+  - 旧 0005（El Torito より全体メディアの FS を先に試す）: 0006 を入れるまで UDF の候補が出ず、cdboot.efi のキー待ちになってタイムアウトした。
+  - 旧 0006（UdfDxe の大文字・小文字を区別しない照合）: 候補は出るようになったが、UDF の子から Windows の bootmgfw（bootaa64.efi）を直接開始すると `Invalid Parameter` で失敗した。bootmgfw の前にあるデバイスパスのメディアノードを Windows のブートマネージャが受け付けない。Windows は cdboot（El Torito のイメージ）から開始される前提。
+- 新しい 0005（`patches/0005-BmBoot-skip-cd-key-prompt-on-blank-machine.patch`）: BmBoot.c の `EfiBootManagerBoot` で、`gBS->LoadImage` の直前に `BmUseNoPromptCdLoader` を呼ぶ。次の条件がそろったときだけ、読み込むバッファを差し替える。
+  - FullPath に MEDIA_CDROM_DP（El Torito）があり、最後が `\EFI\BOOT\BOOTAA64.EFI`。
+  - 非リムーバブルのメディアに SimpleFileSystem が無い（OS が入っていない）。
+  - 同じ親のブロックデバイスの下で、CDROM ノードを持たない SimpleFileSystem（UDF の子）に `\efi\microsoft\boot\cdboot_noprompt.efi` がある。
+  - FullPath は変えない。イメージは従来どおり El Torito から来る。Setup がディスクにファイルシステムを作ると、条件が外れ、キー待ちは従来どおり戻ってタイムアウトする。失敗時は元のバッファのまま。
+  - Secure Boot: LoadImage はバッファを検証する。cdboot_noprompt.efi は cdboot.efi と同じく署名されている。
+- ビルド: 0005 のみで再ビルド。BUILD-INFO の defines は `SECURE_BOOT_ENABLE=TRUE TPM2_ENABLE=TRUE`。イメージ 3,145,728 バイト、sha256 は 6defbbcb...33f350。`swift test` は 2244 テスト、234 スイートが通った。
+- 起動テスト（キーなし、03:10〜03:32）: 新しい vars.fd（0xFF）、disk.img（64 GiB 疎）、tpm-state なし、answer.iso。
+  - 1 分（03:11）: Setup の進行表示（「Windows 11」と 26%）。キーを押さずに Setup が始まった。
+  - 2 分（03:12）: 53%。
+  - 1 回目の warm reset は 2〜3 分の間（ファイルのコピー後の再起動）。
+  - 3 分（03:13）: 「Intersect」「DESKTOP」の表示。
+  - 2 回目の warm reset は 3〜4 分の間。4 分（03:14）は暗い画面。
+  - 3 回目の warm reset は 5〜6 分の間。
+  - 6〜7 分（03:17〜03:18）: タスクバーとスタートメニュー（Edge、Outlook、Store、XBOX、Solitaire）が見える。デスクトップに到達。
+  - 11〜20 分: 暗い画面が続く（平均輝度 37.1 で一定）。TPM のやり取りは 16 分あたりで止まった。reset は合計 3 回のまま。
+  - 20 分（03:32）で停止（SIGINT、自分の PID）。disk.img、answer.iso、ctl.fifo を削除。
+- BdsDxe の行: 失敗の行は出なかった。ログに `Press any key` の文字は無い（コンソールのキー待ちは画面にしか出ないため、ログでは確認できない）。
+- 注意: 画面の内容は tesseract の OCR で読んだ（画像は目視していない）。Setup の最初の画面が reset の後に出たかどうかは、OCR では確定できない。再起動による Setup の最初からのやり直しは、3 回の reset のどれでも見えていない。ただし確認は完全ではない。
+- 未確認: reset の後に cdboot のキー待ちが出たかどうか（ログには出ない）。Setup が完全に終わるまでの時間。
