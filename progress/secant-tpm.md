@@ -73,3 +73,29 @@ Windows 11 のインストールを LabConfig の回避なしで通す（Paralle
 - T4: PPI（`_DSM`）と `TPM2_ENABLE=TRUE` のファームウェア。
 - T5: Windows 11 の ISO からの導入。
 - アプリ: `SecantLaunchPlanner` が全起動で `<bundle>/secant/tpm-state.bin` を `tpmStateURL` に渡す（ファイルが無ければ初回起動で TPM を作る）。
+
+## ISV=0 のデータアボートの解釈（2026-11-29）
+
+### 原因
+
+- Windows の tpm.sys が、CRB の CTRL_CMD_SIZE（0x0C000058）へのアクセスを ISV=0 のデータアボートで行う（6 回）。
+- ISV=0 では ESR から転送の内容が分からない。Secant はその命令を読まずに省略していたため、読み出しが落ち、TPM は Code 10 で失敗した。Windows Setup は TPM 2.0 を見つけられず止まる。
+
+### 対応
+
+- 命令を PC から取り出し、その命令の転送を、ISV=1 と同じデバイス経路で実行する。
+- 純粋な部分は SecantCore にある。
+  - `Stage1Walker`: stage-1 歩行（MMU off、4/16/64 KiB、ブロック・ページ、TTBR0/1 の選択、EPD、非正準アドレス）。
+  - `ISV0Decoder`: LDP/STP・LDPSW、LDR/STR（符号拡張・前後インデックス・非スケール・SIMD&FP の B/H/S/D/Q）。それ以外は `unsupported`。
+  - `ISV0Emulator`: 全要素の変換を先に済ませてから、読み書き、レジスタ、ベースの更新を行う。
+- SecantMachine 側は `HypervisorISV0Environment`（レジスタ、SP、SIMD、ステージ 1 の制御レジスタ）と `accessDevice`（ISV=1 とエミュレーションで共有するデバイス経路）。
+- 成功したら PC ごとに 1 回だけ `[v2] mmio: emulated ISV=0 ...` を記録する。失敗したら従来どおり省略し、理由（命令語・PC・アドレス）を記録する。
+
+### 制約と注意
+
+- SP は、EL1 で SPSel=1 のとき SP_EL1、それ以外は SP_EL0 を使う。EL2 は未対応。
+- 出力アドレスは 48 ビットまで（52 ビットの OA は未対応）。
+- 1 要素が 4 KiB の境界をまたぐ場合は、先頭の番地だけを変換する（未対応）。
+- ロード・ペアで、ベースと同じレジスタへ書き戻す形（`ldp x0, x1, [x0], #16`）は CONSTRAINED UNPREDICTABLE のため未対応として省略する。
+- ISV=0 の書き込みも実際に行うようになった。従来は省略していたため、変数ストアのバンクへの書き込みも届くようになる。
+- VM を起動した確認はまだ。Windows の再試行で、TPM が Code 10 にならないことを確かめる。
