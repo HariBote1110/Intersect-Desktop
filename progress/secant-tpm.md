@@ -31,7 +31,7 @@ Windows 11 のインストールを LabConfig の回避なしで通す（Paralle
 | T2 ✅ | Swift から呼べる TPM エンジン（SecantTPM）を作る。製造、起動、命令の実行、NV 状態の保存と読み込み（バンドルの `secant/tpm-state.bin`） | 単体テストで Startup・GetCapability・PCR_Extend・CreatePrimary が通り、保存後に読み直しても状態が残る |
 | T3 ✅ | CRB の MMIO 装置、DTB のノード、ACPI の TPM2 表と DSDT の `TPM0`（MSFT0101）を作る | ファームウェアが TPM を見つけ、計測付きの起動が終わる（Tcg2Dxe のログで確認） |
 | T4 | ファームウェアを `TPM2_ENABLE=TRUE` で作り直す。最小の PPI（`_DSM`）を用意する | Windows の tpm.msc で「TPM は使用する準備ができています」と出る |
-| T5 | Windows 11 のインストールを ISO から回避なしで通す | 「この PC では Windows 11 を実行できません」が出ない |
+| T5 ✅ | Windows 11 のインストールを ISO から回避なしで通す | 「この PC では Windows 11 を実行できません」が出ない |
 | T6 | アプリへの組み込み。TPM の状態を VM と一緒に扱う（スナップショット・複製・削除） | 複製した VM の TPM の扱いを決め、テストで確認する |
 
 ## 注意
@@ -98,4 +98,8 @@ Windows 11 のインストールを LabConfig の回避なしで通す（Paralle
 - 1 要素が 4 KiB の境界をまたぐ場合は、先頭の番地だけを変換する（未対応）。
 - ロード・ペアで、ベースと同じレジスタへ書き戻す形（`ldp x0, x1, [x0], #16`）は CONSTRAINED UNPREDICTABLE のため未対応として省略する。
 - ISV=0 の書き込みも実際に行うようになった。従来は省略していたため、変数ストアのバンクへの書き込みも届くようになる。
-- VM を起動した確認はまだ。Windows の再試行で、TPM が Code 10 にならないことを確かめる。
+- **確認（2026-11-29）**: 同じ条件（Windows 11 26300 ARM64 ja-JP の ISO と答えメディア）で起動した。
+  - `ISV=0 … skipping` は 0 件になった。`ldp w1, w8, [x10, #24]`（0x0C000058）と `ldp w1, w8, [x10, #36]`（0x0C000064）を、それぞれ 4 回解釈した。
+  - Setup はハードウェアの確認を通り、約 8 分でデスクトップまで進んだ（再起動は 3 回）。
+  - 途中で TPM の命令は約 2,700 回届いた（CreatePrimary・StartAuthSession・HMAC・EvictControl など）。
+  - 失敗した命令は 0x18b（無い NV インデックス）、0x902、0x9a2、0x14c、Startup の 0x100。意味はまだ調べていない。
