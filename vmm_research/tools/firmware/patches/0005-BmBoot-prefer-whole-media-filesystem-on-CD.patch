@@ -1,0 +1,129 @@
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c b/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
+index 0d84d38..0de1e6c 100644
+--- a/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
++++ b/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
+@@ -1091,6 +1091,51 @@ BmExpandPartitionDevicePath (
+   return FullPath;
+ }
+ 
++/**
++  Check whether a device path has a MEDIA_CDROM_DP node, which marks the El Torito
++  boot image of a CD or DVD.
++
++  @param DevicePath  The device path to check.
++
++  @retval TRUE   The device path has a MEDIA_CDROM_DP node.
++  @retval FALSE  The device path has no MEDIA_CDROM_DP node.
++**/
++STATIC
++BOOLEAN
++BmIsElToritoDevicePath (
++  IN EFI_DEVICE_PATH_PROTOCOL  *DevicePath
++  )
++{
++  for ( ; !IsDevicePathEnd (DevicePath); DevicePath = NextDevicePathNode (DevicePath)) {
++    if ((DevicePathType (DevicePath) == MEDIA_DEVICE_PATH) && (DevicePathSubType (DevicePath) == MEDIA_CDROM_DP)) {
++      return TRUE;
++    }
++  }
++
++  return FALSE;
++}
++
++/**
++  Check whether a SimpleFileSystem handle lies on an El Torito boot image.
++  A handle without a device path is treated as whole media.
++
++  @param Handle  The SimpleFileSystem handle to check.
++
++  @retval TRUE   The handle lies on an El Torito boot image.
++  @retval FALSE  The handle is whole media.
++**/
++STATIC
++BOOLEAN
++BmIsElToritoHandle (
++  IN EFI_HANDLE  Handle
++  )
++{
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
++
++  DevicePath = DevicePathFromHandle (Handle);
++  return (DevicePath != NULL) && BmIsElToritoDevicePath (DevicePath);
++}
++
+ /**
+   Expand the media device path which points to a BlockIo or SimpleFileSystem instance
+   by appending EFI_REMOVABLE_MEDIA_FILE_NAME.
+@@ -1118,6 +1163,9 @@ BmExpandMediaDevicePath (
+   UINTN                     TempSize;
+   EFI_HANDLE                *SimpleFileSystemHandles;
+   UINTN                     NumberSimpleFileSystemHandles;
++  EFI_HANDLE                *OrderedHandles;
++  EFI_HANDLE                *CandidateHandles;
++  UINTN                     Count;
+   UINTN                     Index;
+   BOOLEAN                   GetNext;
+ 
+@@ -1192,11 +1240,41 @@ BmExpandMediaDevicePath (
+          &NumberSimpleFileSystemHandles,
+          &SimpleFileSystemHandles
+          );
++
++  //
++  // Try the whole-media file systems before the El Torito ones. A Windows ISO
++  // has two copies of the removable media boot file. The El Torito boot image
++  // holds cdboot.efi, which waits for a key press and then times out, while the
++  // UDF tree holds a loader that boots at once. Within each group the order of
++  // the handle database is kept, and a device with one file system is unchanged.
++  //
++  OrderedHandles   = NULL;
++  CandidateHandles = SimpleFileSystemHandles;
++  if ((SimpleFileSystemHandles != NULL) && (NumberSimpleFileSystemHandles > 1)) {
++    OrderedHandles = AllocatePool (NumberSimpleFileSystemHandles * sizeof (EFI_HANDLE));
++    if (OrderedHandles != NULL) {
++      Count = 0;
++      for (Index = 0; Index < NumberSimpleFileSystemHandles; Index++) {
++        if (!BmIsElToritoHandle (SimpleFileSystemHandles[Index])) {
++          OrderedHandles[Count++] = SimpleFileSystemHandles[Index];
++        }
++      }
++
++      for (Index = 0; Index < NumberSimpleFileSystemHandles; Index++) {
++        if (BmIsElToritoHandle (SimpleFileSystemHandles[Index])) {
++          OrderedHandles[Count++] = SimpleFileSystemHandles[Index];
++        }
++      }
++
++      CandidateHandles = OrderedHandles;
++    }
++  }
++
+   for (Index = 0; Index < NumberSimpleFileSystemHandles; Index++) {
+     //
+     // Get the device path size of SimpleFileSystem handle
+     //
+-    TempDevicePath = DevicePathFromHandle (SimpleFileSystemHandles[Index]);
++    TempDevicePath = DevicePathFromHandle (CandidateHandles[Index]);
+     if (TempDevicePath == NULL) {
+       goto Exit;
+     }
+@@ -1206,7 +1284,7 @@ BmExpandMediaDevicePath (
+     // Check whether the device path of boot option is part of the SimpleFileSystem handle's device path
+     //
+     if ((Size <= TempSize) && (CompareMem (TempDevicePath, DevicePath, Size) == 0)) {
+-      NextFullPath = FileDevicePath (SimpleFileSystemHandles[Index], EFI_REMOVABLE_MEDIA_FILE_NAME);
++      NextFullPath = FileDevicePath (CandidateHandles[Index], EFI_REMOVABLE_MEDIA_FILE_NAME);
+       if (GetNext) {
+         break;
+       } else {
+@@ -1220,6 +1298,10 @@ BmExpandMediaDevicePath (
+   }
+ 
+ Exit:
++  if (OrderedHandles != NULL) {
++    FreePool (OrderedHandles);
++  }
++
+   if (SimpleFileSystemHandles != NULL) {
+     FreePool (SimpleFileSystemHandles);
+   }
