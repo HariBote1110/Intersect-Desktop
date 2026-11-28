@@ -73,3 +73,15 @@
   - `No bootable option or device was found.`
 - 解釈: 最初に試された候補が El Torito の cdboot.efi のままだった。0005 の並べ替えは、この起動では効いていない。全体メディアの SimpleFileSystem（UDF の `\efi\boot\bootaa64.efi`）が候補の中に無かったか、先頭に来なかったと考えられる。原因は未確認。
 - 後片付け: VM は SIGINT で停止（約 2 秒）。disk.img・answer.iso・ctl.fifo は削除。scratch に残した shot-m01〜m15.png は OCR（tesseract）で読んだ。
+
+### 原因と 0006（2026-11-29、2 回目）
+
+- 原因: `MdeModulePkg/Universal/Disk/UdfDxe/FileSystemOperations.c` の `InternalFindFile` が `StrCmp` で大文字・小文字を区別して名前を比べる。BDS は `\EFI\BOOT\BOOTAA64.EFI` を探すが、Windows の ISO の UDF 木は `efi/boot/bootaa64.efi` を小文字で持つ。そのため UDF の子から候補が出ず、0005 の並べ替えの対象が無かった。
+- 修正: `patches/0006-UdfDxe-case-insensitive-file-name-match.patch`。照合を `UdfFileNameEqual`（ASCII の大文字・小文字を区別しない静的関数）に置き換えた。`BaseLib` に `StriCmp` は無い（`AsciiStriCmp` は CHAR8 用）ので、`CharToUpper` で 1 文字ずつ比べる。`.` `..` `\` の比較は変えていない。
+- ビルド: 0005 と 0006 を含めて再ビルド。BUILD-INFO の defines は `SECURE_BOOT_ENABLE=TRUE TPM2_ENABLE=TRUE`。イメージ 3,145,728 バイト、sha256 は 7e1a82a9...71b0e479a。`swift test` は 2244 テスト、234 スイートが通った。
+- 2 回目の起動テスト（キーなし、15 分、02:48〜03:05）: 最初の候補は El Torito の cdboot.efi ではなくなり、「Press any key to boot from CD or DVD」は出なくなった。ただし Boot0002 は `Invalid Parameter` で失敗し、Setup は始まらなかった。BdsDxe の行:
+  - `failed to start Boot0002 "UEFI Intersect Intersect USB CD-ROM " from PciRoot(0x0)/Pci(0x3,0x0)/USB(0x2,0x0): Invalid Parameter`
+  - `failed to load Boot0003 "UEFI Intersect Intersect USB CD-ROM  2" from PciRoot(0x0)/Pci(0x3,0x0)/USB(0x3,0x0): Not Found`
+  - `failed to load Boot0004 "UEFI Intersect NVMe disk.img 1" from PciRoot(0x0)/Pci(0x2,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00): Not Found`
+  - `No bootable option or device was found.`
+- 未確認: `Invalid Parameter` の原因（UDF の bootaa64.efi の読み込み・開始、または別の経路）。次に調べること: どの候補を開始したかを BDS のログで出す。
