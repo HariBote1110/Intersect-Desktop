@@ -37,9 +37,7 @@ private final class FakeMakehybridRunner: HdiutilRunner, @unchecked Sendable {
     func run(_ arguments: [String]) throws -> Data {
         lock.lock()
         recordedArguments.append(arguments)
-        let failure = self.failure
         lock.unlock()
-        if let failure { throw failure }
 
         guard let stagePath = arguments.last,
               let outputIndex = arguments.firstIndex(of: "-o"),
@@ -48,13 +46,14 @@ private final class FakeMakehybridRunner: HdiutilRunner, @unchecked Sendable {
             throw HdiutilError(status: 1, message: "bad arguments")
         }
         let stage = URL(fileURLWithPath: stagePath, isDirectory: true)
-        let paths = relativeFilePaths(in: stage)
         lock.lock()
         recordedStageURL = stage
-        recordedStagedPaths = paths
+        recordedStagedPaths = relativeFilePaths(in: stage)
+        let failure = self.failure
         lock.unlock()
+        if let failure { throw failure }
 
-        var bytes = [UInt8](repeating: 0, count: 32 * 1024)
+        var bytes = [UInt8](repeating: 0, count: 33 * 1024)
         if writeSignature {
             bytes.replaceSubrange(32769..<32774, with: Array("CD001".utf8))
         }
@@ -62,7 +61,10 @@ private final class FakeMakehybridRunner: HdiutilRunner, @unchecked Sendable {
         return Data()
     }
 
+    /// Paths of the regular files under `root`, relative to it. Symlinks are resolved on both sides,
+    /// because the temporary directory is under /var, which is /private/var.
     private func relativeFilePaths(in root: URL) -> [String] {
+        let resolvedRoot = root.resolvingSymlinksInPath().path
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else {
             return []
         }
@@ -70,7 +72,8 @@ private final class FakeMakehybridRunner: HdiutilRunner, @unchecked Sendable {
         for case let url as URL in enumerator {
             let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             if !isDirectory {
-                paths.append(String(url.path.dropFirst(root.path.count + 1)))
+                let resolved = url.resolvingSymlinksInPath().path
+                paths.append(String(resolved.dropFirst(resolvedRoot.count + 1)))
             }
         }
         return paths.sorted()
@@ -266,6 +269,7 @@ struct AnswerMediaBuilderTests {
         )
 
         #expect(try hasISOSignature(destination))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: base.path) == ["answer.iso"])
+        // Only the ISO and the GuestTools source made by this test; no partial file is left behind.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: base.path).sorted() == ["GuestToolsSource", "answer.iso"])
     }
 }
