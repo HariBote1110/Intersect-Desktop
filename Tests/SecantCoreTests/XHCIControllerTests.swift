@@ -547,7 +547,7 @@ struct XHCIControllerRegisterTests {
         let fixture = Fixture()
 
         #expect(fixture.read32(0x00) == 0x0100_0040)   // CAPLENGTH / HCIVERSION
-        #expect(fixture.read32(0x04) == 0x0400_0110)   // MaxPorts / MaxIntrs / MaxSlots
+        #expect(fixture.read32(0x04) == 0x0800_0110)   // MaxPorts (8) / MaxIntrs / MaxSlots
         // MaxERST is the number of segments minus one (0xE = 15 segments), which
         // agrees with `maxEventRingSegments`.
         #expect(fixture.read32(0x08) == 0x0000_000E)
@@ -559,7 +559,7 @@ struct XHCIControllerRegisterTests {
         // Supported Protocol: USB 2.0, last in the list, so Next = 0.
         #expect(fixture.read32(0x20) == 0x0200_0002)
         #expect(fixture.read32(0x24) == 0x2042_5355)
-        #expect(fixture.read32(0x28) == 0x0000_0401)
+        #expect(fixture.read32(0x28) == 0x0000_0801)   // CPO 1, CPC 8
         #expect(fixture.read32(0x2C) == 0)
     }
 
@@ -748,7 +748,7 @@ struct XHCIControllerPortTests {
     @Test("An empty port reads 0x02A0: PP set, PLS = RxDetect, no port speed")
     func emptyPort() {
         let fixture = Fixture()
-        for port in 0..<4 {
+        for port in 0..<8 {
             let portsc = fixture.read32(0x0440 + UInt64(port) * 0x10)
             // PLS = RxDetect with no device and therefore no port speed; PP is
             // one because PPC = 0 means "no power switch, always powered"
@@ -796,6 +796,18 @@ struct XHCIControllerPortTests {
 
         fixture.detach(port: 1)
         #expect((fixture.read32(0x0440) >> 10) & 0xF == 0)
+    }
+
+    @Test("Port 8 is a real root port: a device attaches there and reads as connected")
+    func attachEighthPort() {
+        let fixture = Fixture()
+        fixture.attach(FakeDevice(), port: 8)
+
+        let portsc = fixture.read32(0x0440 + 7 * 0x10)
+        #expect(portsc & 0x1 == 1)                       // CCS
+        #expect((portsc >> 10) & 0xF == 3)               // high speed
+        // Port 9 does not exist and the register stays outside the port array.
+        #expect(fixture.read32(0x0440 + 8 * 0x10) == 0)
     }
 
     @Test("Attach sets CCS, speed and CSC, and raises a Port Status Change Event")
