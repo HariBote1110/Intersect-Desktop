@@ -127,11 +127,14 @@ public struct SecantHelperArguments: Equatable, Sendable {
     public var name: String
     /// The install media paths, in the order the request gave them.
     public var installMedia: [String]
+    /// The answer media path, when the VM has one.
+    public var answerMedia: String?
 
-    public init(rootPath: String, name: String, installMedia: [String] = []) {
+    public init(rootPath: String, name: String, installMedia: [String] = [], answerMedia: String? = nil) {
         self.rootPath = rootPath
         self.name = name
         self.installMedia = installMedia
+        self.answerMedia = answerMedia
     }
 
     /// The arguments after the executable path.
@@ -139,6 +142,9 @@ public struct SecantHelperArguments: Equatable, Sendable {
         var arguments = [Self.flag, "--root", rootPath, "--name", name]
         for path in installMedia {
             arguments += ["--install-media", path]
+        }
+        if let answerMedia {
+            arguments += ["--answer-media", answerMedia]
         }
         return arguments
     }
@@ -169,7 +175,14 @@ public struct SecantHelperArguments: Equatable, Sendable {
             media.append(path)
             index = next + 2
         }
-        return .helper(SecantHelperArguments(rootPath: root, name: name, installMedia: media))
+        var answer: String?
+        if arguments.contains("--answer-media") {
+            guard let path = value(after: "--answer-media", in: arguments) else {
+                return .invalid("--answer-media is missing its path")
+            }
+            answer = path
+        }
+        return .helper(SecantHelperArguments(rootPath: root, name: name, installMedia: media, answerMedia: answer))
     }
 
     /// The item after the first `option`, unless it is missing, empty or another option.

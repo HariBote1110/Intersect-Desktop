@@ -26,6 +26,38 @@ private func secantEnvironment(firmware: String?) -> VMLaunchEnvironment {
 
 private let missingFirmwareText = "the Secant firmware is missing; set INTERSECT_SECANT_FIRMWARE to SECANT_EFI.fd"
 
+@Suite("VMLaunchRequest answer media")
+struct VMLaunchRequestAnswerMediaTests {
+    @Test("the answer media defaults to none, so existing callers compile and mean the same")
+    func defaultsToNone() {
+        #expect(VMLaunchRequest(name: "win11").answerMedia == nil)
+        #expect(VMLaunchRequest(name: "win11", installMedia: [URL(fileURLWithPath: "/a.iso")]).answerMedia == nil)
+    }
+
+    @Test("prepareSecant passes the answer media to the Secant configuration")
+    func reachesConfiguration() throws {
+        let base = try makeTemporaryBase()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let firmware = try makeFirmwareFile(in: base.appendingPathComponent("fw", isDirectory: true))
+        _ = try makeVM(in: root, backend: .intersect)
+        let answer = base.appendingPathComponent("answer.iso")
+        try Data("answer".utf8).write(to: answer)
+
+        let preparation = try VMLauncher.prepare(
+            VMLaunchRequest(name: "win11", answerMedia: answer),
+            store: VMStore(rootDirectory: root),
+            environment: secantEnvironment(firmware: firmware.path)
+        )
+
+        guard case .secant(let plan) = preparation.plan else {
+            Issue.record("expected a Secant plan")
+            return
+        }
+        #expect(plan.configuration.usbAnswerMediaPath == answer.path)
+    }
+}
+
 @Suite("VMLauncher.prepare for the intersect backend")
 struct VMLauncherSecantPrepareTests {
 

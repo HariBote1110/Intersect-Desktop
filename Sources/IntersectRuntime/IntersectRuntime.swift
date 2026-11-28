@@ -28,12 +28,21 @@ public struct VMLaunchPreparation: Sendable {
 public struct VMLaunchRequest: Sendable, Equatable {
     public var name: String
     public var installMedia: [URL]
+    /// The answer media (Secant only): a second read only USB CD-ROM. Nil for none.
+    public var answerMedia: URL?
     public var graphics: QEMUGraphics
     public var clipboard: Bool
 
-    public init(name: String, installMedia: [URL] = [], graphics: QEMUGraphics = .ramfb, clipboard: Bool = false) {
+    public init(
+        name: String,
+        installMedia: [URL] = [],
+        answerMedia: URL? = nil,
+        graphics: QEMUGraphics = .ramfb,
+        clipboard: Bool = false
+    ) {
         self.name = name
         self.installMedia = installMedia
+        self.answerMedia = answerMedia
         self.graphics = graphics
         self.clipboard = clipboard
     }
@@ -210,6 +219,7 @@ public enum VMLauncher {
             try SecantBundlePreparer.prepare(bundle: bundle, tools: tools)
             let options = SecantLaunchOptions(
                 installMedia: request.installMedia,
+                answerMedia: request.answerMedia,
                 graphics: secantGraphics(for: request.graphics),
                 clipboard: request.clipboard
             )

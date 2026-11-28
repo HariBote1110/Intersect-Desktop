@@ -94,7 +94,8 @@ public struct SecantHelperSessionFactory: Sendable {
                 arguments: SecantHelperArguments(
                     rootPath: root.path,
                     name: request.name,
-                    installMedia: request.installMedia.map(\.path)
+                    installMedia: request.installMedia.map(\.path),
+                    answerMedia: request.answerMedia?.path
                 ).commandLineArguments,
                 launcher: FoundationSecantHelperProcessLauncher()
             )

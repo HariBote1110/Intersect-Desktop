@@ -155,6 +155,35 @@ struct SecantHelperProtocolTests {
         }
     }
 
+    @Test("the answer media path reaches the helper and parses back")
+    func answerMediaArguments() {
+        let arguments = SecantHelperArguments(
+            rootPath: "/tmp/VMs", name: "win", installMedia: ["/a.iso"], answerMedia: "/tmp/answer.iso")
+        #expect(arguments.commandLineArguments == [
+            "--secant-helper", "--root", "/tmp/VMs", "--name", "win",
+            "--install-media", "/a.iso", "--answer-media", "/tmp/answer.iso",
+        ])
+        #expect(SecantHelperArguments.parse(["exe"] + arguments.commandLineArguments) == .helper(arguments))
+    }
+
+    @Test("without an answer media option the helper has none")
+    func answerMediaAbsentByDefault() {
+        let parse = SecantHelperArguments.parse(["exe", "--secant-helper", "--root", "/tmp", "--name", "win"])
+        guard case .helper(let arguments) = parse else {
+            Issue.record("expected a helper")
+            return
+        }
+        #expect(arguments.answerMedia == nil)
+    }
+
+    @Test("an answer-media option without a path is invalid")
+    func answerMediaNeedsPath() {
+        guard case .invalid = SecantHelperArguments.parse(["exe", "--secant-helper", "--root", "/tmp", "--name", "win", "--answer-media"]) else {
+            Issue.record("--answer-media with no path must be invalid")
+            return
+        }
+    }
+
     @Test("a command line without the flag is not a helper")
     func ordinaryLaunchIsNotHelper() {
         #expect(SecantHelperArguments.parse(["exe"]) == .notHelper)
