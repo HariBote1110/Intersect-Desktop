@@ -23,7 +23,8 @@ func renderPreviews(into directoryURL: URL) {
         ("detail-stopped", AnyView(detailStopped)),
         ("detail-running", AnyView(detailRunning)),
         ("create-valid", AnyView(createValid)),
-        ("create-issues", AnyView(createIssues))
+        ("create-issues", AnyView(createIssues)),
+        ("create-windows-install", AnyView(createWindowsInstall))
     ]
 
     let size = CGSize(width: 900, height: 600)
@@ -180,6 +181,65 @@ private var createValid: some View {
         ),
         issues: []
     )
+}
+
+/// The real create sheet with the Windows install section on, for the render check.
+@MainActor
+private var createWindowsInstall: some View {
+    CreateInstallPreviewHost(
+        draft: VMDraft(
+            name: "Windows 11",
+            guest: .windowsARM,
+            backend: .intersect,
+            cpuCount: 4,
+            memoryMiB: 4096,
+            diskSizeGiB: 64,
+            limits: VMDraftLimits(cpu: 1...8, memoryMiB: 1024...16384, diskGiB: 16...2048)
+        ),
+        install: previewWindowsInstallForm
+    )
+}
+
+@MainActor
+private struct CreateInstallPreviewHost: View {
+    @State var draft: VMDraft
+    @State var install: WindowsInstallForm
+
+    var body: some View {
+        CreateSheetContent(
+            draft: $draft,
+            issues: [],
+            install: $install,
+            installProblem: nil,
+            isInspecting: false,
+            onChooseISO: {},
+            onCreate: {},
+            onCancel: {}
+        )
+    }
+}
+
+@MainActor
+private var previewWindowsInstallForm: WindowsInstallForm {
+    var form = WindowsInstallForm()
+    form.chooseISO(
+        URL(fileURLWithPath: "/Downloads/Win11_ARM64.iso"),
+        images: [
+            WindowsImageInfo(
+                index: 6,
+                name: "Windows 11 Pro",
+                displayName: "Windows 11 Pro",
+                architecture: 12,
+                languages: ["en-US", "ja-JP"],
+                defaultLanguage: "en-US"
+            )
+        ],
+        vmName: "Windows 11",
+        preferredLanguage: "ja-JP",
+        timeZoneIdentifier: "Asia/Tokyo",
+        userName: "yuki"
+    )
+    return form
 }
 
 @MainActor

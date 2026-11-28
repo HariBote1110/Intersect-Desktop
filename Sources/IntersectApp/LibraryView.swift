@@ -182,21 +182,66 @@ private struct CreateSheetContainer: View {
         limits: VMDraftLimits.host(),
         existingNames: []
     )
+    @State private var install = WindowsInstallForm()
+    @State private var isInspecting = false
+    @State private var installProblem: String?
 
     var body: some View {
         CreateSheetContent(
             draft: $draft,
             issues: draft.issues(existingNames: Set(model.items.map(\.name))),
-            onCreate: {
-                do {
-                    _ = try model.create(draft)
-                    isPresented = false
-                } catch {
-                    model.presentedError = error.localizedDescription
-                }
-            },
+            install: $install,
+            installProblem: installProblem,
+            isInspecting: isInspecting,
+            onChooseISO: selectWindowsISO,
+            onCreate: create,
             onCancel: { isPresented = false }
         )
+    }
+
+    private func selectWindowsISO() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "iso")!]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            Task { await inspectWindowsISO(url) }
+        }
+    }
+
+    /// Reads the ISO's editions. The form changes only when the ISO has an ARM64 edition.
+    private func inspectWindowsISO(_ url: URL) async {
+        isInspecting = true
+        installProblem = nil
+        defer { isInspecting = false }
+        do {
+            let images = try await model.inspectWindowsMedia(url)
+            guard !images.isEmpty else {
+                installProblem = String(localized: "This ISO has no Windows installation image")
+                return
+            }
+            install.chooseISO(url, images: images, vmName: draft.name)
+        } catch WindowsMediaInspectorError.noInstallImage {
+            installProblem = String(localized: "This ISO has no Windows installation image")
+        } catch {
+            installProblem = error.localizedDescription
+        }
+    }
+
+    private func create() {
+        do {
+            let usesInstall = draft.guest == .windowsARM && draft.backend == .intersect && install.isEnabled
+            if usesInstall {
+                guard let choice = install.choice else { return }
+                _ = try model.createAndInstall(draft, install: choice)
+            } else {
+                _ = try model.create(draft)
+            }
+            isPresented = false
+        } catch {
+            model.presentedError = error.localizedDescription
+        }
     }
 }
 
