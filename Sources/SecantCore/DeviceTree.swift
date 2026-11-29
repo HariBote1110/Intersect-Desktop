@@ -38,6 +38,8 @@ public struct MachineLayout: Sendable {
     public var pcieMMIOBase: UInt64      // 0x1000_0000
     public var pcieMMIOSize: UInt64      // 0x2F00_0000
     public var pcieINTxSPIBase: UInt32   // 3, i.e. INTID 35 for slot 0 pin A
+    /// The 64 bit prefetchable window above 4 GiB, present only in 3D mode.
+    public var pcieHighWindow: Range<UInt64>? = nil
 
     // V3 firmware boot. Bank 0 holds the code FD; bank 1 (the variable store)
     // sits at flashBase + flashBankSize. The RTC is a PL031.
@@ -235,11 +237,23 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
     // One 32-bit non-prefetchable MMIO window. Child address: the PCI address
     // space type (0x0200_0000 = 32-bit memory), then the high 32 bits of the
     // child address; parent address and size use the root node's cell sizes.
-    builder.property("ranges", u32s: [
+    var ranges: [UInt32] = [
         0x0200_0000, 0, UInt32(truncatingIfNeeded: layout.pcieMMIOBase),
         0, UInt32(truncatingIfNeeded: layout.pcieMMIOBase),
         0, UInt32(truncatingIfNeeded: layout.pcieMMIOSize),
-    ])
+    ]
+    // The 64 bit window: space code 0x4300_0000 (64 bit prefetchable memory), with
+    // child, parent and size each written as two cells, high cell first.
+    if let window = layout.pcieHighWindow {
+        let size = window.upperBound - window.lowerBound
+        ranges += [
+            0x4300_0000,
+            UInt32(truncatingIfNeeded: window.lowerBound >> 32), UInt32(truncatingIfNeeded: window.lowerBound),
+            UInt32(truncatingIfNeeded: window.lowerBound >> 32), UInt32(truncatingIfNeeded: window.lowerBound),
+            UInt32(truncatingIfNeeded: size >> 32), UInt32(truncatingIfNeeded: size),
+        ]
+    }
+    builder.property("ranges", u32s: ranges)
     // Only the slot number (low two bits, since the swizzle repeats every four
     // slots) and the interrupt pin are significant for the map lookup.
     builder.property("interrupt-map-mask", u32s: [0x1800, 0, 0, 7])

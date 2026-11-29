@@ -24,6 +24,7 @@ public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible 
     case noACPIOnlyWithFirmware
     case gpuBootFramebufferNeedsVirtioGPU
     case virtioGPU3DNeedsVirtioGPU
+    case virtioGPUHostMemoryNeeds3D
     case cpuCountOutOfRange(Int)
     case memoryBelowMinimum
     case tpmRequiresFirmwareWithACPI
@@ -44,6 +45,8 @@ public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible 
             return "--gpu-boot-framebuffer needs --virtio-gpu"
         case .virtioGPU3DNeedsVirtioGPU:
             return "--virtio-gpu-3d needs --virtio-gpu"
+        case .virtioGPUHostMemoryNeeds3D:
+            return "--virtio-gpu-hostmem needs --virtio-gpu-3d"
         case .cpuCountOutOfRange(let count):
             return "--cpus expects 1...\(SecantMachineConfiguration.maximumCPUCount), got \(count)"
         case .memoryBelowMinimum:
@@ -108,6 +111,9 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
     /// `--virtio-gpu-3d`: the virtio-gpu offers the 3D feature bits and the Neptune
     /// capset; needs virtio-gpu.
     public var virtioGPU3D = false
+    /// `--virtio-gpu-hostmem <size>`: length of the host visible shared memory region
+    /// of the 3D device. Nil means the default (8 GiB); needs `virtioGPU3D`.
+    public var virtioGPUHostMemory: UInt64?
     /// `--display-size WxH`: the initial ramfb frame size, handed to the firmware
     /// through fw_cfg (`opt/org.secant/ramfb-resolution`).
     public var displaySize: SecantDisplaySize?
@@ -173,6 +179,9 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
         }
         guard !virtioGPU3D || virtioGPUSize != nil else {
             throw .virtioGPU3DNeedsVirtioGPU
+        }
+        guard virtioGPUHostMemory == nil || virtioGPU3D else {
+            throw .virtioGPUHostMemoryNeeds3D
         }
     }
 }

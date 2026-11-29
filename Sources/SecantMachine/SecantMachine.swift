@@ -130,6 +130,8 @@ public final class SecantMachine: @unchecked Sendable {
     /// Host address of guest RAM, and its size.
     package var ramPointer: UnsafeMutableRawPointer!
     package var ramSize: UInt64 = 0
+    /// The 64 bit PCI window above 4 GiB; nil unless the 3D virtio-gpu is configured.
+    package var pciHighWindow: Range<UInt64>?
     /// Guest address of the device tree, and the kernel entry point in `--kernel` mode.
     package var dtbAddress: UInt64 = 0
     package var kernelEntryAddress: UInt64 = 0

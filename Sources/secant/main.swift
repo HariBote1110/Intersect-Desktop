@@ -100,7 +100,8 @@ private func printUsage() {
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
               [--usb-cdrom <iso>] [--usb-answer-media <file>] [--usb-input] [--usb-net]
               [--control-fifo <path>] [--trace-latency <path>]
-              [--window] [--virtio-gpu [<WxH>]] [--virtio-gpu-3d] [--clipboard] [--share <dir>]
+              [--window] [--virtio-gpu [<WxH>]] [--virtio-gpu-3d] [--virtio-gpu-hostmem <size>]
+              [--clipboard] [--share <dir>]
               [--share-readonly] [--display-size <WxH>] [--no-reboot]
               [--boot-menu-wait-ms <n>]
 
@@ -163,6 +164,8 @@ private func printUsage() {
       --virtio-gpu-3d     with --virtio-gpu: the device offers the VIRGL, RESOURCE_BLOB and
                            CONTEXT_INIT feature bits and the Neptune capset (7); 3D
                            commands are not served yet
+      --virtio-gpu-hostmem <size>  with --virtio-gpu-3d: length of the host visible shared memory
+                           region (power of two, 64M...64G, default 8G); blobs map into it
       --gpu-boot-framebuffer  with --virtio-gpu: BAR 0 of the virtio-gpu function is the boot
                            framebuffer the firmware sets up (fw_cfg opt/org.secant/gpu-fb), shown
                            until the guest's virtio-gpu driver sets a scanout
@@ -313,6 +316,15 @@ private func parseOptions() -> Options {
             options.machine.gpuBootFramebuffer = true
         case "--virtio-gpu-3d":
             options.machine.virtioGPU3D = true
+        case "--virtio-gpu-hostmem":
+            let text = value()
+            guard let bytes = parseVirtioGPUHostMemory(text) else {
+                FileHandle.standardError.write(Data(("ERROR: --virtio-gpu-hostmem expects a power of two"
+                    + " from 64M to 64G (for example 8G), got \(text)\n").utf8))
+                printUsage()
+                exit(2)
+            }
+            options.machine.virtioGPUHostMemory = bytes
         case "--display-size":
             let text = value()
             guard let size = RamFBDisplaySize.parse(text) else {

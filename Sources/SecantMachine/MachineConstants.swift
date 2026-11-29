@@ -64,6 +64,58 @@ package let maximumVCpuCount = SecantMachineConfiguration.maximumCPUCount
 package let tpmBase: UInt64 = 0x0C00_0000
 package let tpmSize: UInt64 = 0x5000
 
+/// The 64 bit prefetchable PCI memory window above 4 GiB, and the IPA size the VM
+/// needs for it. Only the 3D configuration asks for the window.
+package struct PCIHighWindowPlan: Equatable, Sendable {
+    package let ipaBits: UInt32
+    package let window: Range<UInt64>
+}
+
+package enum PCIHighWindowError: Error, Equatable, CustomStringConvertible {
+    /// The hypervisor's largest IPA is too small to hold the 32 GiB window.
+    case ipaTooSmall(maximumIPABits: UInt32)
+    /// Guest RAM reaches into the window.
+    case ramOverlapsWindow(ramEnd: UInt64, windowBase: UInt64)
+
+    package var description: String {
+        switch self {
+        case .ipaTooSmall(let bits):
+            return "the hypervisor allows a \(bits) bit IPA, too small for the 64 bit PCI window (needs 36)"
+        case .ramOverlapsWindow(let ramEnd, let windowBase):
+            return "guest RAM ends at \(hex(ramEnd)), inside the 64 bit PCI window at \(hex(windowBase))"
+                + "; lower --memory-mib"
+        }
+    }
+}
+
+/// Chooses the 64 bit window and IPA size from the hypervisor's largest IPA.
+/// A 40 bit or larger IPA gets 256 GiB at 512 GiB; a 36 bit IPA gets 32 GiB at 32 GiB.
+package func pciHighWindowPlan(maximumIPABits: UInt32, ramEnd: UInt64) -> Result<PCIHighWindowPlan, PCIHighWindowError> {
+    let plan: PCIHighWindowPlan
+    if maximumIPABits >= 40 {
+        plan = PCIHighWindowPlan(ipaBits: 40, window: 0x80_0000_0000..<0xC0_0000_0000)
+    } else if maximumIPABits >= 36 {
+        plan = PCIHighWindowPlan(ipaBits: maximumIPABits, window: 0x8_0000_0000..<0x10_0000_0000)
+    } else {
+        return .failure(.ipaTooSmall(maximumIPABits: maximumIPABits))
+    }
+    guard ramEnd <= plan.window.lowerBound else {
+        return .failure(.ramOverlapsWindow(ramEnd: ramEnd, windowBase: plan.window.lowerBound))
+    }
+    return .success(plan)
+}
+
+/// Parses `--virtio-gpu-hostmem` sizes such as `8G` or `512M`: a power of two from
+/// 64 MiB to 64 GiB. Returns nil for anything else.
+package func parseVirtioGPUHostMemory(_ text: String) -> UInt64? {
+    let upper = text.uppercased()
+    guard let unit = upper.last, unit == "M" || unit == "G" else { return nil }
+    guard let count = UInt64(upper.dropLast()), count > 0, count <= 1 << 20 else { return nil }
+    let bytes = count * (unit == "G" ? 1 << 30 : 1 << 20)
+    guard bytes >= 64 << 20, bytes <= 64 << 30, bytes & (bytes - 1) == 0 else { return nil }
+    return bytes
+}
+
 /// Why the TPM window does not fit above the redistributor region, or nil when it does.
 package func tpmPlacementProblem(redistributorEnd: UInt64) -> String? {
     guard redistributorEnd <= tpmBase else {

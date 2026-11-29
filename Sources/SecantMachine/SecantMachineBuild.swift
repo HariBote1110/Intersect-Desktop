@@ -380,7 +380,33 @@ extension SecantMachine {
 
     private func createVirtualMachine() throws {
         let acpiEnabled = fwCfgBootMode
-        try check("hv_vm_create", hv_vm_create(nil))
+        if configuration.virtioGPU3D {
+            // The 64 bit PCI window lives above 4 GiB, so the IPA must be wide enough.
+            var maximumIPABits: UInt32 = 0
+            try check("hv_vm_config_get_max_ipa_size", hv_vm_config_get_max_ipa_size(&maximumIPABits))
+            let plan: PCIHighWindowPlan
+            switch pciHighWindowPlan(maximumIPABits: maximumIPABits, ramEnd: ramBase + ramSize) {
+            case .success(let chosen):
+                plan = chosen
+            case .failure(let problem):
+                throw SecantMachineError.failed(problem.description)
+            }
+            let hostVisibleSize = configuration.virtioGPUHostMemory
+                ?? GPU3DConfiguration.neptuneOnly.hostVisibleSize
+            guard hostVisibleSize <= UInt64(plan.window.count) else {
+                throw SecantMachineError.failed("--virtio-gpu-hostmem \(hostVisibleSize) bytes does not fit"
+                    + " the \(plan.window.count)-byte 64 bit PCI window the hypervisor allows")
+            }
+            let vmConfig = hv_vm_config_create()
+            try check("hv_vm_config_set_ipa_size", hv_vm_config_set_ipa_size(vmConfig, plan.ipaBits))
+            try check("hv_vm_create", hv_vm_create(vmConfig))
+            pciHighWindow = plan.window
+            log("[v2] 3D: max IPA \(maximumIPABits) bits, VM IPA \(plan.ipaBits) bits,"
+                + " 64 bit PCI window \(hex(plan.window.lowerBound))..\(hex(plan.window.upperBound))"
+                + ", host visible region \(hostVisibleSize) bytes")
+        } else {
+            try check("hv_vm_create", hv_vm_create(nil))
+        }
         virtualMachineCreated = true
 
         let gicConfig = hv_gic_config_create()
@@ -466,6 +492,7 @@ extension SecantMachine {
             layout.tpmBase = tpmBase
             layout.tpmSize = tpmSize
         }
+        layout.pcieHighWindow = pciHighWindow
         let deviceTree = buildDeviceTree(layout)
         let dtbLimit = firmwareMode ? firmwareDTBLimit : dtbRegionSize
         guard UInt64(deviceTree.count) <= dtbLimit else {
@@ -572,6 +599,7 @@ extension SecantMachine {
             ecamBase: pcieECAMBase,
             busCount: pcieBusCount,
             mmioWindow: pcieMMIOBase ..< (pcieMMIOBase + pcieMMIOSize),
+            mmioWindow64: pciHighWindow,
             spiForSlotPin: { slot, pin in
                 pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: slot, pin: pin)
             },
@@ -653,7 +681,8 @@ extension SecantMachine {
             intxINTIDBase: 32 + pcieINTxSPIBase,
             eventDevice: ACPIEventDevice(base: genericEventDeviceBase,
                                          interruptINTID: 32 + genericEventDeviceSPI),
-            tpm: tpmDevice == nil ? nil : ACPITPM(base: tpmBase, size: tpmSize))
+            tpm: tpmDevice == nil ? nil : ACPITPM(base: tpmBase, size: tpmSize),
+            mmio64Window: pciHighWindow)
         let acpi = buildACPI(acpiPlatform)
         device.addFile("etc/acpi/rsdp", contents: acpi.rsdp)
         device.addFile("etc/acpi/tables", contents: acpi.tables)
@@ -976,7 +1005,11 @@ extension SecantMachine {
                 width: size.width,
                 height: size.height,
                 memory: memory,
-                threeD: configuration.virtioGPU3D ? .neptuneOnly : nil
+                threeD: configuration.virtioGPU3D ? GPU3DConfiguration(
+                    capsets: GPU3DConfiguration.neptuneOnly.capsets,
+                    hostVisibleSize: configuration.virtioGPUHostMemory
+                        ?? GPU3DConfiguration.neptuneOnly.hostVisibleSize
+                ) : nil
             )
             let device = VirtioPCIDevice(
                 backend: backend,

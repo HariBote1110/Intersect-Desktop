@@ -34,6 +34,9 @@ public struct ACPIPlatform: Sendable, Equatable {
     public var eventDevice: ACPIEventDevice?
     /// The CRB TPM at `tpm.base`, or nil for no TPM. A TPM adds the TPM2 table and the TPM0 device.
     public var tpm: ACPITPM?
+    /// The 64 bit prefetchable window above 4 GiB that the root bridge hands out
+    /// as a QWordMemory descriptor, or nil when the machine has none.
+    public var mmio64Window: Range<UInt64>?
 
     public init(cpuCount: Int, gicDistributorBase: UInt64 = 0x0800_0000,
                 gicRedistributorBase: UInt64 = 0x0A00_0000,
@@ -42,7 +45,7 @@ public struct ACPIPlatform: Sendable, Equatable {
                 uartINTID: UInt32 = 33, ecamBase: UInt64 = 0x3F00_0000, busCount: Int = 16,
                 mmio32Base: UInt64 = 0x1000_0000, mmio32Size: UInt64 = 0x2F00_0000,
                 intxINTIDBase: UInt32 = 35, eventDevice: ACPIEventDevice? = nil,
-                tpm: ACPITPM? = nil) {
+                tpm: ACPITPM? = nil, mmio64Window: Range<UInt64>? = nil) {
         self.cpuCount = cpuCount
         self.gicDistributorBase = gicDistributorBase
         self.gicRedistributorBase = gicRedistributorBase
@@ -59,6 +62,7 @@ public struct ACPIPlatform: Sendable, Equatable {
         self.intxINTIDBase = intxINTIDBase
         self.eventDevice = eventDevice
         self.tpm = tpm
+        self.mmio64Window = mmio64Window
     }
 }
 

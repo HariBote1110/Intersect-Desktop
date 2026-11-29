@@ -288,6 +288,19 @@ enum AML {
             + littleEndian(length, width: 4)
         return [0x87] + largeDescriptorLength(body.count) + body
     }
+
+    /// QWordMemory with fixed minimum and maximum: memory, cacheable and
+    /// prefetchable, read/write. Used for the 64 bit window above 4 GiB.
+    static func qWordMemory(min minimum: UInt64, max maximum: UInt64) -> [UInt8] {
+        let length = maximum - minimum &+ 1
+        let body = [0x00, 0x0C, 0x07]                       // memory, min/max fixed, prefetchable RW
+            + littleEndian(0, width: 8)                     // granularity
+            + littleEndian(minimum, width: 8)
+            + littleEndian(maximum, width: 8)
+            + littleEndian(0, width: 8)                     // translation
+            + littleEndian(length, width: 8)
+        return [0x8A] + largeDescriptorLength(body.count) + body
+    }
 }
 
 /// Builds the DSDT, header included. The checksum byte stays zero; the loader
@@ -326,7 +339,7 @@ public func buildDSDT(_ platform: ACPIPlatform) -> [UInt8] {
             AML.wordBusNumber(min: 0, max: UInt16(truncatingIfNeeded: platform.busCount - 1)),
             AML.dWordMemory(min: platform.mmio32Base,
                             max: platform.mmio32Base &+ platform.mmio32Size &- 1)
-        ])),
+        ] + (platform.mmio64Window.map { [AML.qWordMemory(min: $0.lowerBound, max: $0.upperBound - 1)] } ?? []))),
         AML.name("_PRT", AML.packageObject(interruptRoutingTable(platform))),
         // Handed to firmware on _OSC; acknowledging Arg3 verbatim accepts every
         // capability the OS asks for.
