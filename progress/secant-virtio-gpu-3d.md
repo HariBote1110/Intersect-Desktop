@@ -33,3 +33,12 @@
 - U1 で分かった落とし穴（b9da3e9）: ANGLE の libEGL は GLESv2 を相対名（`GLESv2.framework/...`）で dlopen するので、カレントディレクトリが prefix/lib でないと読み込みで落ちる。shim は各呼び出しの間だけ prefix/lib に移って戻す。`virgl_renderer_callbacks` は virglrenderer がポインタを持ち続けるので、スタックに置くと後で壊れる（shim の状態に置く）。`virgl_renderer_create_fence` の fence id は int に切り詰められる。
 - U2 の構成（96b8cde）: GPU スレッドは `GPU3DWorker`。完了は VirtioPCI の `usedRingUpdated` で割り込みを上げる（transport のロック下）。`fenceRetired` は積むだけで、poll の後に適用する（再入しない）。
 - 単位: U1 = CVirglShim と SecantVirgl（読み込み、init、capset、各 API の包み）。U2 = VirtioGPU の 3D のコマンドと GPU スレッドと fence（偽の backend でテスト）。U3 = blob と BAR4 への割り当てと SET_SCANOUT_BLOB。U4 = 3D の走査出力を画面へ写す。U1 と U2 は並行。
+
+## GPU スレッドで renderer を作る（2026-11-30）
+- 決定: `GPU3DConfiguration.makeBackend` は GPU スレッドで一度だけ実行され、`VirtioGPU` の初期化がその完了を待つ（capset は起動前に決まっている必要がある）。投げられた error は初期化の失敗になり、機械の構成で「virtio-gpu 3D renderer failed to start」として出る。`backend`（テスト用）は従来どおり動く。
+- 公開の順序: 状態（`backend`、`capsetList`）は、待たれている側ではなく GPU スレッドのジョブの中で書く。ジョブの直後に GPU スレッドが `serve` を呼ぶので、呼び出し側で書くと競合する。
+- 指定の順序: `--gpu-deps <dir>`（`--virtio-gpu-3d` のときだけ有効）、無ければ環境変数 `SECANT_GPU_DEPS`、どちらも無ければ Neptune の capset のみ（3D のコマンドは拒否）。
+- chdir: prefix/lib への移動は `vshim_open` と `vshim_init` だけにした。統合テストは他のラッパーで移動無しに通る（テストの cwd はパッケージの根）。
+- 概要の件数: 3D のコマンドは GPU スレッドからも `execute()` で数えられている。名前の無いコマンドは 16 進で出ていたので、3D の名前（CTX_CREATE、SUBMIT_3D など）を付けた。E2a の実機で `[none]` だった原因は、数えた経路の欠落ではなく、コマンドが解析されなかったことの可能性があり、未確認。
+- 署名: `scripts/build-secant.sh` は ad-hoc 署名で hardened runtime を付けない（flags=0x2）。gpu-deps の dylib は `secant --probe-gpu <prefix>` で開け、capset 1・2・7 が出る。entitlements は変えていない。
+- ゲストを起動せずに試す方法: `--kernel` の読み込みは機械の作成より前なので、機械の作成まで進んで止まる設定は無い。そのため隠しフラグ `--probe-gpu <dir>` を置いた。
