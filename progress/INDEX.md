@@ -1,5 +1,6 @@
 # progress 索引
 
+- [ibeam-colour-cursor.md](ibeam-colour-cursor.md) — Text Select の色付き I-beam（32 bpp の .cur を生成スクリプトで作り、IBeam が空のときだけ設定する。viogpudo のハードウェアカーソルを文字入力欄でも使うため）
 - [windows-unattended-install.md](windows-unattended-install.md) — Windows の無人インストール（答えメディアを 2 台目の USB CD-ROM で渡す、GuestTools の同梱、ISO からエディションと言語を読む。段階 W1〜W6）
 - [secant-tpm.md](secant-tpm.md) — Secant の仮想 TPM 2.0（ms-tpm-20-ref v1.83r1 を同梱、CRB 方式、ACPI の TPM2 表は Secant が作る。段階 T1〜T6）
 - [app-localisation.md](app-localisation.md) — アプリの日本語化（Packaging/*.lproj の Localizable.strings、make-app.sh でのコピー、鍵の追加の仕方、英語のまま残した文字列）

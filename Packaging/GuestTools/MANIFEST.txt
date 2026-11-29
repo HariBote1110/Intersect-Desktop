@@ -1,9 +1,12 @@
 # Intersect GuestTools
 # virtio-win 0.1.302 (viogpudo, vioser, viofs: w11/ARM64)
 # WinFsp 2.2.26323
+# steps 1b and 1c (install.cmd): display/enable-hwcursor.ps1, display/set-ibeam-cursor.ps1 (cursors/intersect-ibeam.cur)
 # path<TAB>size<TAB>sha256
 clipboard/secant-clipboard.ps1	14584	331c9c8661b75f2f0119b4f5dca91c4527a2e8a4029634eb81f1d858a3cfb035
+cursors/intersect-ibeam.cur	30894	fdcf10871623d1d7439cfb440629e38169db766f73cee1a879c8981842c9f7f6
 display/enable-hwcursor.ps1	1654	bb5c4e20af9839ac079bc850b3791ac6cf29417727bc3e9b0ff8545eb9b96d5a
+display/set-ibeam-cursor.ps1	4431	ff19fbc8760dd0d251ca8af065feb48f19b44bf3c76b9edc38d924d9b108970b
 drivers/viofs/viofs.cat	11851	92be34e83b6316927f6607a8b4b34318182e4d4bc4c4926a537bb17e4e6034ec
 drivers/viofs/viofs.inf	2304	9b646634cf37a6b1cd38fc8d8267e9a82a1120878336e3da035440499f1de023
 drivers/viofs/viofs.sys	73368	41fdaad7f69f2fd62be0fd150ea67d0668a6159c22d13c4878805e486ff01377
@@ -17,7 +20,7 @@ drivers/viogpudo/viogpures.exe	184416	f5ed8835069cb0ebce2c3a07d919019040671f8ff0
 drivers/vioser/vioser.cat	12074	51df407a0f6906f4bf40fbf507e4c30fefdc5c37f1811ff7e4c5e43bdb515357
 drivers/vioser/vioser.inf	2623	77403d33b3aec78dc3f9306c9efab1ef60329b532abcf94163c660a615763db2
 drivers/vioser/vioser.sys	97944	7c651d1da18485d00f62669d546d52c02ea03b8fe299de96c5992915d6d126d0
-install.cmd	3687	e6509449254042ee7096ced60c7782d0f539403c5366c6cb57e5818abb182de2
+install.cmd	4592	d79482ed046f09f6d3f7d46505295822990706d8aaee0e75ddad9dd25e3da2a8
 licenses/virtio-win_license.txt	1598	accd84cb35eff899d619ff40e6fea8074305cdf0e7191db71a5d9c3a015e3b02
 licenses/winfsp-License.txt	36658	68ae2fa9d8e6110ebdc9a236beecf118e279f8a26530daf09c9e682c231f7879
 winfsp/winfsp-2.2.26323.msi	2220032	36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19

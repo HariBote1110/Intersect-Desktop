@@ -27,6 +27,10 @@ REM 1b. viogpudo: turn on the hardware cursor (HWCursor = 1 on its driver key) a
 REM    the display device so the driver reads it. Logged as its own step.
 call :hwcursor
 
+REM 1c. Text Select: replace the monochrome I-beam with the colour one (cursors\intersect-ibeam.cur),
+REM    so that viogpudo's hardware cursor is used over text fields. Set only where no pointer is set.
+call :ibeam
+
 REM 2. WinFsp: install silently, unless the WinFsp launcher service is already there.
 call :winfsp
 
@@ -71,6 +75,12 @@ goto :eof
 REM Runs display\enable-hwcursor.ps1. Exit code 1 when no viogpudo driver key is found.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SRC%display\enable-hwcursor.ps1"
 call :report "enable viogpudo HWCursor" %errorlevel%
+goto :eof
+
+:ibeam
+REM Runs display\set-ibeam-cursor.ps1. Exit code 1 when a step failed.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SRC%display\set-ibeam-cursor.ps1"
+call :report "set colour I-beam cursor" %errorlevel%
 goto :eof
 
 :winfsp
