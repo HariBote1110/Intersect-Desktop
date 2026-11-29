@@ -219,6 +219,11 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Device resets since creation, and the size of the last scanout set.
     var resetCount = 0
     var lastScanoutSize: String?
+    /// Fences the device created and the ones it completed, since creation.
+    var fencesCreated = 0
+    var fencesRetired = 0
+    /// See `commandTrace`. Guarded by `lock`.
+    var tracer: GPUCommandTrace?
     /// `events_read`: bits raised by the device and cleared by the driver.
     var eventsRead: UInt32 = 0
 
@@ -624,6 +629,21 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
     }
 
+    /// The `SECANT_GPU3D_TRACE` log of the commands served, or nil when it is off. Set it
+    /// before the guest runs.
+    public var commandTrace: GPUCommandTrace? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return tracer
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            tracer = newValue
+        }
+    }
+
     /// The hardware cursor as the guest last set it, or nil before the first
     /// `UPDATE_CURSOR`. The image is copied out, so the snapshot stays valid after later commands.
     public func cursorSnapshot() -> GPUCursorSnapshot? {
@@ -660,7 +680,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         let size = current
             ?? lastScanoutSize.map { "none (last \($0))" } ?? "none"
         return "virtio-gpu: commands [\(commands.isEmpty ? "none" : commands)],"
-            + " scanout \(size), \(totalFlushes) frame(s) flushed, \(resetCount) reset(s)"
+            + " scanout \(size), \(totalFlushes) frame(s) flushed, \(resetCount) reset(s),"
+            + " fences \(fencesCreated) created, \(fencesRetired) retired"
     }
 
     // MARK: - Control queue
@@ -679,6 +700,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
 
         let (type, payload) = execute(request, header: header)
+        commandTrace?.command(request, header: header, reply: type)
         notifyScanoutFlushIfPending()
         notifyCursorChangeIfPending()
         return copyOut(reply(type: type, payload: payload, to: header), to: writable)
@@ -722,6 +744,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
         if delivered {
             resource.bgraPixels = true
+        } else {
+            tracer?.readFailed(resourceID: resourceID, width: UInt32(resource.width),
+                               height: UInt32(resource.height), stride: stride)
         }
         return delivered
     }

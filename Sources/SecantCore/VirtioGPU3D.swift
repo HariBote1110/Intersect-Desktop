@@ -237,6 +237,7 @@ extension VirtioGPU {
         }
 
         let (type, payload) = execute(request, header: header)
+        commandTrace?.command(request, header: header, reply: type)
         notifyScanoutFlushIfPending()
         notifyCursorChangeIfPending()
         notifyBlobMappedIfPending()
@@ -248,6 +249,11 @@ extension VirtioGPU {
         let ringTimeline = header.flags & Self.flagInfoRingIndex != 0
         let timeline = ringTimeline ? header.context : nil
         let rc = backend.createFence(context: timeline, ringIndex: header.ringIndex, fenceID: header.fence)
+        lock.lock()
+        fencesCreated += 1
+        let tracer = self.tracer
+        lock.unlock()
+        tracer?.fence(created: true, context: timeline, ringIndex: header.ringIndex, fenceID: header.fence, status: rc)
         guard rc == 0 else {
             return reply(type: Response.errorUnspecified, payload: [], to: header)
         }
@@ -280,6 +286,12 @@ extension VirtioGPU {
                     kept.append(fence)
                     continue
                 }
+                lock.lock()
+                fencesRetired += 1
+                let tracer = self.tracer
+                lock.unlock()
+                tracer?.fence(created: false, context: fence.context, ringIndex: fence.ringIndex,
+                              fenceID: fence.fenceID)
                 complete(chain: fence.chain, queue: fence.queue, reply: fence.reply)
                 used = true
             }

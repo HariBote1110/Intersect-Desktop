@@ -1030,6 +1030,10 @@ extension SecantMachine {
             } catch {
                 throw SecantMachineError.failed("virtio-gpu 3D renderer failed to start: \(error)")
             }
+            // SECANT_GPU3D_TRACE: one line per control command, fence and failed readback (see GPUCommandTrace).
+            backend.commandTrace = GPUCommandTrace.make(environment: ProcessInfo.processInfo.environment) { [weak self] line in
+                self?.log("[v2] \(line)")
+            }
             let device = VirtioPCIDevice(
                 backend: backend,
                 memory: memory,

@@ -666,6 +666,19 @@ struct VirtioGPU3DMakeBackendTests {
         #expect(summary.contains("commands [CTX_CREATE=1]"))
         #expect(summary.contains("1 reset(s)"))
     }
+
+    @Test("the command trace writes one line per 3D command with its arguments and reply")
+    func commandTraceLinesCarryArguments() {
+        let harness = GPU3DHarness()
+        let lines = LineBox()
+        harness.gpu.commandTrace = GPUCommandTrace(sink: { lines.add($0) })
+        _ = harness.sendControl(ctxCreate(context: 5, contextInit: 0, name: "dwm"))
+        _ = harness.sendControl(createResource3D(9, format: 2, width: 64, height: 32))
+        harness.gpu.drainGPUThread()
+        let written = lines.all
+        #expect(written.contains { $0.hasPrefix("gpu3d: CTX_CREATE ctx=5 ") && $0.contains("name=dwm") && $0.hasSuffix("-> OK_NODATA") })
+        #expect(written.contains { $0.contains("RESOURCE_CREATE_3D ctx=0 res=9 ") && $0.contains("format=2") && $0.contains("64x32") })
+    }
 }
 
 /// Counts the used-ring signals the GPU thread sends, and records blob map hooks.
@@ -951,5 +964,23 @@ struct VirtioGPU3DBlobTests {
             + [UInt8](repeating: 0, count: 32))) == 0x1202)
         #expect(replyType(harness.sendControl(base + rectangle(2, 0, 4, 2) + w32(0) + w32(11) + w32(4) + w32(2) + w32(2) + w32(0)
             + [UInt8](repeating: 0, count: 32))) == 0x1205)
+    }
+}
+
+/// Collects trace lines from the GPU thread.
+private final class LineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func add(_ line: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        lines.append(line)
+    }
+
+    var all: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines
     }
 }
