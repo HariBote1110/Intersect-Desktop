@@ -125,10 +125,10 @@ private final class GPUHarness {
     let gpu: VirtioGPU
     private var scratch = 0x1_0000
 
-    init(width: UInt32 = 1920, height: UInt32 = 1080) {
+    init(width: UInt32 = 1920, height: UInt32 = 1080, threeD: GPU3DConfiguration? = nil) {
         control = GPUQueue(ram: ram, descriptorOffset: 0x1000, availableOffset: 0x2000, usedOffset: 0x3000)
         cursor = GPUQueue(ram: ram, descriptorOffset: 0x4000, availableOffset: 0x5000, usedOffset: 0x6000)
-        gpu = VirtioGPU(width: width, height: height, memory: ram.memory)
+        gpu = VirtioGPU(width: width, height: height, memory: ram.memory, threeD: threeD)
     }
 
     /// Hands out a fresh, zeroed guest buffer in the scratch area.
@@ -251,6 +251,8 @@ private func u64(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
 private enum Response {
     static let okNoData: UInt32 = 0x1100
     static let okDisplayInfo: UInt32 = 0x1101
+    static let okCapsetInfo: UInt32 = 0x1102
+    static let okCapset: UInt32 = 0x1103
     static let errorUnspecified: UInt32 = 0x1200
     static let errorInvalidScanout: UInt32 = 0x1202
     static let errorInvalidResource: UInt32 = 0x1203
@@ -813,5 +815,107 @@ struct VirtioGPUTests {
 
         #expect(configRead(bridge, slot: 1, register: 0x08, size: 4) == 0x01_80_00_01)
         #expect(configRead(bridge, slot: 1, register: 0x2C, size: 4) == 0x1100_1AF4)
+    }
+}
+
+/// `VIRTIO_GPU_CMD_GET_CAPSET_INFO`: index and padding after the header (virtio 1.2, 5.7.6.8).
+private func getCapsetInfo(_ index: UInt32, flags: UInt32 = 0, fence: UInt64 = 0, context: UInt32 = 0) -> [UInt8] {
+    ctrlHeader(0x0108, flags: flags, fence: fence, context: context) + le32(index) + le32(0)
+}
+
+/// `VIRTIO_GPU_CMD_GET_CAPSET`: capset id and version after the header.
+private func getCapset(_ id: UInt32, version: UInt32) -> [UInt8] {
+    ctrlHeader(0x0109) + le32(id) + le32(version)
+}
+
+@Suite("VirtioGPU 3D")
+struct VirtioGPU3DTests {
+    // MARK: - Features and configuration
+
+    @Test("A 2D device offers no feature bits and reports no capsets")
+    func twoDimensionalFeatures() {
+        let harness = GPUHarness()
+        #expect(harness.gpu.deviceFeatures == 0)
+        #expect(harness.gpu.readConfig(offset: 12, size: 4) == 0)
+    }
+
+    @Test("A 3D device offers VIRGL, RESOURCE_BLOB and CONTEXT_INIT and nothing else")
+    func threeDimensionalFeatures() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        // VIRTIO_GPU_F_VIRGL (0), VIRTIO_GPU_F_RESOURCE_BLOB (3), VIRTIO_GPU_F_CONTEXT_INIT (4).
+        #expect(harness.gpu.deviceFeatures == (1 << 0) | (1 << 3) | (1 << 4))
+        #expect(harness.gpu.readConfig(offset: 12, size: 4) == 1)
+    }
+
+    // MARK: - GET_CAPSET_INFO
+
+    @Test("GET_CAPSET_INFO index 0 reports Neptune: id 7, max version 0, max size 60")
+    func capsetInfoNeptune() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        let response = harness.sendControl(getCapsetInfo(0), responseLength: 40)
+        #expect(u32(response, 0) == Response.okCapsetInfo)
+        #expect(u32(response, 24) == 7)
+        #expect(u32(response, 28) == 0)
+        #expect(u32(response, 32) == 60)
+        #expect(u32(response, 36) == 0)
+    }
+
+    @Test("GET_CAPSET_INFO for an index at or past the count is answered with an invalid parameter")
+    func capsetInfoOutOfRange() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        let response = harness.sendControl(getCapsetInfo(1), responseLength: 40)
+        #expect(u32(response, 0) == Response.errorInvalidParameter)
+    }
+
+    @Test("A GET_CAPSET_INFO with the fence flag echoes the fence and the context")
+    func capsetInfoFenceEcho() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        let fence: UInt64 = 0x0102_0304_0506_0708
+        let response = harness.sendControl(getCapsetInfo(0, flags: 1, fence: fence, context: 9), responseLength: 40)
+        #expect(u32(response, 0) == Response.okCapsetInfo)
+        #expect(u32(response, 4) == 1)           // VIRTIO_GPU_FLAG_FENCE
+        #expect(u64(response, 8) == fence)
+        #expect(u32(response, 16) == 9)
+    }
+
+    @Test("A GET_CAPSET_INFO shorter than 32 bytes is answered with an error")
+    func capsetInfoShortRequest() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        let response = harness.sendControl(ctrlHeader(0x0108) + le32(0), responseLength: 40)
+        #expect(u32(response, 0) == Response.errorUnspecified)
+    }
+
+    // MARK: - GET_CAPSET
+
+    @Test("GET_CAPSET for Neptune version 0 returns 60 bytes, the first word 2 and the rest zero")
+    func capsetNeptune() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        let response = harness.sendControl(getCapset(7, version: 0), responseLength: 24 + 60)
+        #expect(u32(response, 0) == Response.okCapset)
+        #expect(Array(response[24..<84]) == [2, 0, 0, 0] + [UInt8](repeating: 0, count: 56))
+    }
+
+    @Test("GET_CAPSET for an unknown id or a version above the max is answered with an invalid parameter")
+    func capsetRejected() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        let unknownID = harness.sendControl(getCapset(8, version: 0), responseLength: 84)
+        #expect(u32(unknownID, 0) == Response.errorInvalidParameter)
+        let versionTooHigh = harness.sendControl(getCapset(7, version: 1), responseLength: 84)
+        #expect(u32(versionTooHigh, 0) == Response.errorInvalidParameter)
+    }
+
+    @Test("A GET_CAPSET reply into a buffer shorter than the data is cut to the buffer")
+    func capsetShortBuffer() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        let response = harness.sendControl(getCapset(7, version: 0), responseLength: 30)
+        #expect(u32(response, 0) == Response.okCapset)
+        #expect(u32(response, 24) == 2)
+    }
+
+    @Test("A 2D device answers GET_CAPSET_INFO and GET_CAPSET with an error, as before")
+    func capsetsAbsentWithout3D() {
+        let harness = GPUHarness()
+        #expect(u32(harness.sendControl(getCapsetInfo(0), responseLength: 40), 0) == Response.errorUnspecified)
+        #expect(u32(harness.sendControl(getCapset(7, version: 0), responseLength: 84), 0) == Response.errorUnspecified)
     }
 }

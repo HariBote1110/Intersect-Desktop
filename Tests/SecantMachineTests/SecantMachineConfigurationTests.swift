@@ -55,6 +55,7 @@ struct SecantMachineConfigurationTests {
         #expect(configuration.usbNet == false)
         #expect(configuration.virtioGPUSize == nil)
         #expect(configuration.gpuBootFramebuffer == false)
+        #expect(configuration.virtioGPU3D == false)
         #expect(configuration.displaySize == nil)
         #expect(configuration.clipboard == false)
         #expect(configuration.sharePath == nil)
@@ -162,6 +163,21 @@ struct SecantMachineConfigurationTests {
         #expect(validationError(configuration) == .gpuBootFramebufferNeedsVirtioGPU)
     }
 
+    @Test("virtio-gpu 3D needs virtio-gpu")
+    func virtioGPU3DNeedsVirtioGPU() {
+        var configuration = firmwareConfiguration()
+        configuration.virtioGPU3D = true
+        #expect(validationError(configuration) == .virtioGPU3DNeedsVirtioGPU)
+    }
+
+    @Test("virtio-gpu 3D passes with virtio-gpu")
+    func validVirtioGPU3D() {
+        var configuration = firmwareConfiguration()
+        configuration.virtioGPU3D = true
+        configuration.virtioGPUSize = SecantDisplaySize(width: 1920, height: 1080)
+        #expect(validationError(configuration) == nil)
+    }
+
     @Test("the gpu flag is checked before the boot source")
     func gpuFlagCheckedFirst() {
         var configuration = SecantMachineConfiguration()
@@ -206,6 +222,8 @@ struct SecantMachineConfigurationTests {
             == "--no-acpi is only valid with --firmware")
         #expect(SecantConfigurationError.gpuBootFramebufferNeedsVirtioGPU.description
             == "--gpu-boot-framebuffer needs --virtio-gpu")
+        #expect(SecantConfigurationError.virtioGPU3DNeedsVirtioGPU.description
+            == "--virtio-gpu-3d needs --virtio-gpu")
         #expect(SecantConfigurationError.memoryBelowMinimum.description
             == "--memory-mib must be at least 64")
         #expect(SecantConfigurationError.cpuCountOutOfRange(9).description
