@@ -338,4 +338,67 @@ struct VirglRendererIntegrationTests {
         backend.detachBacking(resourceID: resource)
         backend.unrefResource(resource)
     }
+
+    @Test("ANGLE's Metal device is found through the client extension list, so scanout textures are shared")
+    func nativeShareTextureIsOn() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+        #expect(backend.sharesScanoutTextures)
+    }
+
+    @Test("a 2D scanout resource (bind includes SCANOUT) has a Metal texture; a plain 3D texture does not")
+    func scanoutResourceHasMetalTexture() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        let scanout: UInt32 = 21
+        #expect(backend.createResource2D(resourceID: scanout, format: 1, width: 64, height: 64) == 0)
+        #expect(backend.hasMetalTexture(resourceID: scanout))
+        backend.unrefResource(scanout)
+
+        // Bind RENDER_TARGET | SAMPLER_VIEW only (no SCANOUT): no Metal texture.
+        let plain: UInt32 = 22
+        #expect(backend.createResource3D(GPUResourceCreate3D(
+            resourceID: plain, target: 2, format: 1, bind: (1 << 1) | (1 << 3),
+            width: 64, height: 64, depth: 1, arraySize: 1,
+            lastLevel: 0, samples: 0, flags: 0)) == 0)
+        #expect(!backend.hasMetalTexture(resourceID: plain))
+        backend.unrefResource(plain)
+    }
+
+    @Test("a scanout with a Metal texture reads back the pattern written through transferToHost3D")
+    func readPixelsOfScanoutThroughMetal() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        let width: UInt32 = 256, height: UInt32 = 128
+        let stride = Int(width) * 4
+        let byteCount = stride * Int(height)
+        let source = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        let readback = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        defer {
+            source.deallocate()
+            readback.deallocate()
+        }
+        let pattern = source.bindMemory(to: UInt8.self, capacity: byteCount)
+        for index in 0..<byteCount {
+            pattern[index] = UInt8(truncatingIfNeeded: index &* 13 &+ 5)
+        }
+        readback.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+
+        let resource: UInt32 = 23
+        #expect(backend.createResource2D(resourceID: resource, format: 1, width: width, height: height) == 0)
+        #expect(backend.hasMetalTexture(resourceID: resource))
+        #expect(backend.attachBacking(resourceID: resource,
+                                      iovecs: [GPUHostIOVec(base: source, length: byteCount)]) == 0)
+        let box = GPUBox(x: 0, y: 0, z: 0, width: width, height: height, depth: 1)
+        #expect(backend.transferToHost3D(GPUTransfer3D(context: 0, resourceID: resource, box: box,
+                                                       offset: 0, level: 0, stride: UInt32(stride),
+                                                       layerStride: 0)) == 0)
+        #expect(backend.readPixels(resourceID: resource, width: width, height: height,
+                                   stride: stride, destination: readback))
+        #expect(memcmp(source, readback, byteCount) == 0)
+        backend.detachBacking(resourceID: resource)
+        backend.unrefResource(resource)
+    }
 }
