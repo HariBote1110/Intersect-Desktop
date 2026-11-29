@@ -57,6 +57,9 @@ public final class VirglRendererBackend: GPU3DBackend {
 
     private var shim: OpaquePointer?
     private var backings: [UInt32: Backing] = [:]
+    /// The context each resource is attached to (CTX_ATTACH_RESOURCE). A resource's GL objects
+    /// live in that context, so a readback has to go through it, not through context 0.
+    private var attachedContexts: [UInt32: UInt32] = [:]
 
     public private(set) var capsets: [GPUCapset] = []
     public var fenceRetired: ((_ context: UInt32?, _ ringIndex: UInt8, _ fenceID: UInt64) -> Void)?
@@ -164,11 +167,15 @@ public final class VirglRendererBackend: GPU3DBackend {
     public func attachResource(context: UInt32, resource: UInt32) {
         guard let shim else { return }
         vshim_ctx_attach_resource(shim, Int32(bitPattern: context), Int32(bitPattern: resource))
+        attachedContexts[resource] = context
     }
 
     public func detachResource(context: UInt32, resource: UInt32) {
         guard let shim else { return }
         vshim_ctx_detach_resource(shim, Int32(bitPattern: context), Int32(bitPattern: resource))
+        if attachedContexts[resource] == context {
+            attachedContexts.removeValue(forKey: resource)
+        }
     }
 
     public func createResource3D(_ arguments: GPUResourceCreate3D) -> Int32 {
@@ -188,6 +195,7 @@ public final class VirglRendererBackend: GPU3DBackend {
     public func unrefResource(_ resourceID: UInt32) {
         guard let shim else { return }
         vshim_resource_unref(shim, resourceID)
+        attachedContexts.removeValue(forKey: resourceID)
         // The renderer no longer uses the resource, so its copy of the iovecs can go.
         backings.removeValue(forKey: resourceID)?.free()
     }
@@ -320,8 +328,9 @@ public final class VirglRendererBackend: GPU3DBackend {
         guard let shim else { return false }
         var iov = Darwin.iovec(iov_base: destination, iov_len: stride * Int(height))
         var box = vshim_box_t(x: 0, y: 0, z: 0, width: width, height: height, depth: 1)
+        let context = attachedContexts[resourceID] ?? 0
         let rc = withUnsafeMutablePointer(to: &iov) { iovPointer in
-            vshim_transfer_read_iov(shim, resourceID, 0, 0, UInt32(stride), 0, &box, 0, iovPointer, 1)
+            vshim_transfer_read_iov(shim, resourceID, context, 0, UInt32(stride), 0, &box, 0, iovPointer, 1)
         }
         return rc == 0
     }
