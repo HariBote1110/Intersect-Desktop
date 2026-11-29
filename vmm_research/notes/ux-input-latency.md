@@ -60,3 +60,24 @@ EOF
 git add vmm_research/notes/ux-input-latency.md vmm_research/notes/INDEX.md && git commit -qm "research: 入力から窓への反映までの遅延の基準値（中央値 約 45 ms、ゲストの反応 35 ms・取り込み待ち 9 ms）を記録
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && git log --oneline -1
+## 追記（11-29 夜）: 取り込みを RESOURCE_FLUSH を合図にする（ブランチ ux-flush-capture 836ff8d、採用）
+
+- 変更: VirtioGPU が scanout の FLUSH を `onScanoutFlush` で知らせ、FramePump がすぐ 1 回取り込む（合体あり）。scanout が出どころの間は 16 ms のタイマーでは取り込まず、念のため 250 ms ごとに 1 回だけ取り込む。ramfb と起動画面は従来どおり 16 ms のポーリング。
+- 計測: 同じ手順（run-baseline.sh）を flush1 → base2 → flush2 の順に交互に 1 起動ずつ。base1 は上の基準値。
+
+| 区間（中央値 / p95、ms） | base1 | base2 | flush1 | flush2 |
+|---|---|---|---|---|
+| gpuFlush → captureChanged（ポインター 1） | 8.81 / 14.90 | 8.51 / 14.97 | 1.05 / 1.50 | 0.99 / 1.36 |
+| 刺激 → present（ポインター 1） | 43.69 / 54.38 | 43.30 / 52.74 | 37.36 / 51.02 | 38.46 / 42.24 |
+| 刺激 → present（ポインター 2） | 45.32 / 53.28 | 43.86 / 57.83 | 35.98 / 49.85 | 39.29 / 50.86 |
+| 刺激 → present（キー、正常な回のみ） | 47.32 / 65.77、45.95 / 71.52 | — | — | 38.76 / 65.29、38.43 / 62.21 |
+| hidComplete → gpuFlush（ポインター 1） | 34.27 | 34.17 | 35.87 | 37.09 |
+| 何もしないときのホストの CPU（コア） | 0.70 | 0.12 | 0.12 | 0.21 |
+
+- 結論: 取り込み待ちは 8〜9 ms → 約 1 ms。全体の中央値は約 6〜8 ms 短くなった。ゲストの反応（約 35 ms）は変わらない（変えていないので当然）。**採用**。
+- 異常: キーの区間で画面がほとんど更新されない回が flush1（key1・key2）と base2（key1・key2）にあった（present に届いた割合 0〜20 %）。両方のブランチで出たので変更とは無関係で、手順（メモ帳のフォーカスなど）の問題とみる。原因は未確認。
+- gpuFlush の後 5 ms 以内に captureChanged が出たのは flush 版で 81〜91 %。残りは画素が変わらなかった FLUSH（memcmp で変化なし）とみる（未確認）。
+
+## 次: ハードウェアカーソル（ブランチ ux-hw-cursor）
+- viogpudo は `HWCursor`（デバイスのドライバキー HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00NN、REG_DWORD、INF の既定 0）が 0 だとハードウェアカーソルを使わない（IoOpenDeviceRegistryKey(PLUGPLAY_REGKEY_DRIVER) で読む、viogpudo.cpp の GetRegisterInfo）。
+- 上流の既知の問題: カーソル画像の TRANSFER の完了前に UPDATE_CURSOR が来る競合（virtio-win PR #990、未マージ）。Secant 側はカーソルのリソースへの TRANSFER のたびに画像を読み直して避ける。
