@@ -52,6 +52,9 @@ public final class SecantMachineDisplay: @unchecked Sendable {
             tablet: devices.usbTablet,
             title: title,
             installsMenu: false,
+            skipsTimerTick: { gate.isScanoutSource },
+            flushRelay: gate.flushRelay,
+            cursorOverlay: gate.cursorOverlay,
             // Closing the window does not stop the VM: forget the window so the next show opens a new one.
             onStop: { [weak self] in self?.window = nil }
         )

@@ -288,6 +288,7 @@ public final class USBTablet: USBDevice, @unchecked Sendable {
             && !lastIsScroll
             && (buttons & 0x07) == lastButtons
         enqueueLocked(QueuedReport(bytes: report, isScroll: false), replacingNewest: coalesce)
+        LatencyTrace.shared?.record(.inputPointer, coalesce ? 1 : 0)
 
         if wasEmpty {
             callback = dataReady
