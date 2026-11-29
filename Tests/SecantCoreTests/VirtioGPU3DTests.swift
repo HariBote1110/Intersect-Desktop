@@ -233,8 +233,8 @@ private final class GPU3DHarness {
         return offset
     }
 
-    /// Sends one controlq request, waits for the GPU thread and returns the reply bytes.
-    func sendControl(_ request: [UInt8], responseLength: Int = 24) -> [UInt8] {
+    /// Queues one controlq request without waiting. Returns the guest offset of its reply.
+    func post(_ request: [UInt8], responseLength: Int = 24) -> Int {
         let requestAt = allocate(request.count)
         let responseAt = allocate(responseLength)
         ram.write(request, at: requestAt)
@@ -243,8 +243,19 @@ private final class GPU3DHarness {
             VirtQueueBuffer(address: ram.address(responseAt), length: UInt32(responseLength), deviceWritable: true),
         ])
         _ = gpu.processQueue(index: 0, queue: control.queue)
+        return responseAt
+    }
+
+    /// The reply bytes at a guest offset returned by `post`.
+    func response(at offset: Int, count: Int) -> [UInt8] {
+        ram.read(at: offset, count: count)
+    }
+
+    /// Sends one controlq request, waits for the GPU thread and returns the reply bytes.
+    func sendControl(_ request: [UInt8], responseLength: Int = 24) -> [UInt8] {
+        let responseAt = post(request, responseLength: responseLength)
         gpu.drainGPUThread()
-        return ram.read(at: responseAt, count: responseLength)
+        return response(at: responseAt, count: responseLength)
     }
 }
 
@@ -265,6 +276,10 @@ private func header(_ type: UInt32, flags: UInt32 = 0, fence: UInt64 = 0, contex
 
 private func word(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
     (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[offset + $1]) << (8 * UInt32($1)) }
+}
+
+private func u64(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+    (0..<8).reduce(UInt64(0)) { $0 | UInt64(bytes[offset + $1]) << (8 * UInt64($1)) }
 }
 
 private func replyType(_ bytes: [UInt8]) -> UInt32 {
@@ -572,5 +587,291 @@ struct VirtioGPU3DCapsetTests {
         #expect(replyType(reply) == 0x1103)
         #expect(Array(reply[24..<28]) == [9, 8, 7, 6])
         #expect(replyType(harness.sendControl(getCapset(9, version: 0))) == 0x1205)
+    }
+}
+
+/// Counts the used-ring signals the GPU thread sends, and records blob map hooks.
+private final class SignalLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var signals: [Int] = []
+    private var blobEvents: [(offset: UInt64, mapped: Bool, pointer: UnsafeMutableRawPointer?)] = []
+
+    func signal(_ queue: Int) {
+        lock.lock()
+        signals.append(queue)
+        lock.unlock()
+    }
+
+    func blob(offset: UInt64, mapping: GPUBlobMapping?) {
+        lock.lock()
+        blobEvents.append((offset: offset, mapped: mapping != nil, pointer: mapping?.pointer))
+        lock.unlock()
+    }
+
+    var signalCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return signals.count
+    }
+
+    var blobs: [(offset: UInt64, mapped: Bool, pointer: UnsafeMutableRawPointer?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return blobEvents
+    }
+}
+
+// MARK: - Fences and the GPU thread
+
+@Suite("VirtioGPU3D fences and GPU thread")
+struct VirtioGPU3DFenceTests {
+    private let commands: [UInt8] = [1, 2, 3, 4]
+
+    @Test("An unfenced SUBMIT_3D is answered at once and creates no fence")
+    func unfencedImmediate() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(submit3D(context: 5, size: 4, commands: commands))) == 0x1100)
+        #expect(harness.backend?.calls.contains(where: {
+            if case .createFence = $0 { return true }
+            return false
+        }) == false)
+    }
+
+    @Test("A fenced SUBMIT_3D is answered only after the backend retires its fence, with the fence echoed")
+    func fencedWaitsForRetirement() {
+        let harness = GPU3DHarness()
+        let at = harness.post(header(0x0207, flags: 1, fence: 42, context: 5) + w32(4) + w32(0) + commands)
+        harness.gpu.drainGPUThread()
+        #expect(harness.response(at: at, count: 24) == [UInt8](repeating: 0, count: 24))
+        #expect(harness.backend?.calls.last == .createFence(context: nil, ringIndex: 0, fenceID: 42))
+
+        harness.backend?.scheduleRetirement(context: nil, fenceID: 42)
+        harness.gpu.drainGPUThread()
+        let reply = harness.response(at: at, count: 24)
+        #expect(replyType(reply) == 0x1100)
+        #expect(word(reply, 4) == 1)
+        #expect(u64(reply, 8) == 42)
+        #expect(word(reply, 16) == 5)
+    }
+
+    @Test("A ring fence is on its context's timeline: a global retirement does not complete it")
+    func ringTimeline() {
+        let harness = GPU3DHarness()
+        let request = header(0x0207, flags: 3, fence: 7, context: 5, ring: 2) + w32(4) + w32(0) + commands
+        let at = harness.post(request)
+        harness.backend?.scheduleRetirement(context: nil, ringIndex: 0, fenceID: 7)
+        harness.gpu.drainGPUThread()
+        #expect(replyType(harness.response(at: at, count: 24)) == 0)
+
+        harness.backend?.scheduleRetirement(context: 5, ringIndex: 2, fenceID: 7)
+        harness.gpu.drainGPUThread()
+        let reply = harness.response(at: at, count: 24)
+        #expect(replyType(reply) == 0x1100)
+        #expect(word(reply, 4) == 3)
+        #expect(reply[20] == 2)
+        #expect(harness.backend?.calls.contains(.createFence(context: 5, ringIndex: 2, fenceID: 7)) == true)
+    }
+
+    @Test("A retirement completes the replies up to its fence id, in submission order, and keeps the rest")
+    func orderedCompletion() {
+        let harness = GPU3DHarness()
+        let first = harness.post(header(0x0207, flags: 1, fence: 1, context: 5) + w32(4) + w32(0) + commands)
+        let second = harness.post(header(0x0207, flags: 1, fence: 2, context: 5) + w32(4) + w32(0) + commands)
+        let third = harness.post(header(0x0207, flags: 1, fence: 3, context: 5) + w32(4) + w32(0) + commands)
+        harness.gpu.drainGPUThread()
+        harness.backend?.scheduleRetirement(context: nil, fenceID: 2)
+        harness.gpu.drainGPUThread()
+
+        #expect(u64(harness.response(at: first, count: 24), 8) == 1)
+        #expect(u64(harness.response(at: second, count: 24), 8) == 2)
+        #expect(harness.response(at: third, count: 24) == [UInt8](repeating: 0, count: 24))
+
+        harness.backend?.scheduleRetirement(context: nil, fenceID: 3)
+        harness.gpu.drainGPUThread()
+        #expect(u64(harness.response(at: third, count: 24), 8) == 3)
+    }
+
+    @Test("A fenced command that the backend refuses is answered at once with the error")
+    func failedFencedCommand() {
+        let harness = GPU3DHarness()
+        harness.backend?.setReturnCode(-14, for: "submit3D")
+        let reply = harness.sendControl(header(0x0207, flags: 1, fence: 9, context: 5) + w32(4) + w32(0) + commands)
+        #expect(replyType(reply) == 0x1200)
+        #expect(u64(reply, 8) == 9)
+        #expect(harness.backend?.calls.contains(where: {
+            if case .createFence = $0 { return true }
+            return false
+        }) == false)
+    }
+
+    @Test("A refused fence creation is answered with an unspecified error")
+    func refusedFence() {
+        let harness = GPU3DHarness()
+        harness.backend?.setReturnCode(-12, for: "createFence")
+        let reply = harness.sendControl(header(0x0207, flags: 1, fence: 9, context: 5) + w32(4) + w32(0) + commands)
+        #expect(replyType(reply) == 0x1200)
+    }
+
+    @Test("The GPU thread polls the backend while a fence is pending, and the transport hears of each used batch")
+    func pollsAndSignals() {
+        let harness = GPU3DHarness()
+        let log = SignalLog()
+        harness.gpu.connectUsedRingSignal { log.signal($0) }
+        let before = harness.backend?.pollCount ?? 0
+        _ = harness.post(header(0x0207, flags: 1, fence: 1, context: 5) + w32(4) + w32(0) + commands)
+        harness.gpu.drainGPUThread()
+        #expect((harness.backend?.pollCount ?? 0) > before)
+        #expect(log.signalCount == 0)
+
+        _ = harness.post(ctxDestroy(context: 5))
+        harness.gpu.drainGPUThread()
+        #expect(log.signalCount == 1)
+    }
+
+    @Test("stop() joins the GPU thread: requests after it are not served, and a second stop returns")
+    func stopJoins() {
+        let harness = GPU3DHarness()
+        harness.gpu.stop()
+        harness.gpu.stop()
+        let at = harness.post(ctxCreate(context: 5, contextInit: 0, name: "x"))
+        harness.gpu.drainGPUThread()
+        #expect(harness.response(at: at, count: 24) == [UInt8](repeating: 0, count: 24))
+        #expect(harness.backend?.calls == [])
+    }
+
+    @Test("reset() releases the backend's contexts and resources on the GPU thread")
+    func resetReleases() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(ctxCreate(context: 5, contextInit: 0, name: "x"))
+        _ = harness.sendControl(createResource3D(7, format: 1, width: 4, height: 4))
+        harness.gpu.reset()
+        harness.gpu.drainGPUThread()
+        let calls = harness.backend?.calls ?? []
+        #expect(calls.contains(.destroyContext(5)))
+        #expect(calls.contains(.unrefResource(7)))
+    }
+}
+
+// MARK: - Blob resources and the scanout blob
+
+@Suite("VirtioGPU3D blobs and scanout blob")
+struct VirtioGPU3DBlobTests {
+    private func blobCreate(context: UInt32 = 5, resource: UInt32, memory: UInt32, flags: UInt32 = 0,
+                            blobID: UInt64 = 0, size: UInt64, entries: [(address: UInt64, length: UInt32)] = []) -> [UInt8] {
+        var bytes = header(0x010c, context: context) + w32(resource) + w32(memory) + w32(flags)
+            + w32(UInt32(entries.count)) + w64(blobID) + w64(size)
+        for entry in entries {
+            bytes += w64(entry.address) + w32(entry.length) + w32(0)
+        }
+        return bytes
+    }
+
+    private func mapBlob(resource: UInt32, offset: UInt64) -> [UInt8] {
+        header(0x0208, context: 5) + w32(resource) + w32(0) + w64(offset)
+    }
+
+    private func unmapBlob(resource: UInt32) -> [UInt8] {
+        header(0x0209, context: 5) + w32(resource) + w32(0)
+    }
+
+    @Test("A guest blob passes its entries to the backend as host iovecs")
+    func guestBlob() {
+        let harness = GPU3DHarness()
+        let at = harness.allocate(128)
+        let request = blobCreate(resource: 11, memory: 1, blobID: 3, size: 128,
+                                 entries: [(address: harness.ram.address(at), length: 128)])
+        #expect(replyType(harness.sendControl(request)) == 0x1100)
+        let expected = GPUBlobCreate(context: 0, resourceID: 11, blobMemory: 1, blobFlags: 0, blobID: 3, size: 128)
+        #expect(harness.backend?.calls.last == .createBlob(expected, iovecs: [
+            GPUHostIOVec(base: harness.ram.pointer.advanced(by: at), length: 128),
+        ]))
+    }
+
+    @Test("A host blob passes no iovecs")
+    func hostBlob() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))) == 0x1100)
+        #expect(harness.backend?.calls.last == .createBlob(
+            GPUBlobCreate(context: 0, resourceID: 11, blobMemory: 2, blobFlags: 0, blobID: 0, size: 4096), iovecs: []))
+    }
+
+    @Test("A guest blob entry outside guest RAM is answered with an error and the backend is not called")
+    func blobOutsideRAM() {
+        let harness = GPU3DHarness()
+        let request = blobCreate(resource: 11, memory: 1, size: 64, entries: [(address: 0x10, length: 64)])
+        #expect(replyType(harness.sendControl(request)) == 0x1200)
+        #expect(harness.backend?.calls == [])
+    }
+
+    @Test("RESOURCE_MAP_BLOB replies OK_MAP_INFO with the map info and calls the hook with the offset")
+    func mapReplies() {
+        let harness = GPU3DHarness()
+        let log = SignalLog()
+        harness.gpu.blobMapped = { offset, mapping in log.blob(offset: offset, mapping: mapping) }
+        let pointer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: pointer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+
+        let reply = harness.sendControl(mapBlob(resource: 11, offset: 0x10000), responseLength: 32)
+        #expect(replyType(reply) == 0x1105)
+        #expect(word(reply, 24) == 0x01)
+        #expect(log.blobs.count == 1)
+        #expect(log.blobs.first?.offset == 0x10000)
+        #expect(log.blobs.first?.mapped == true)
+        #expect(log.blobs.first?.pointer == harness.ram.pointer.advanced(by: pointer))
+    }
+
+    @Test("A map beyond the host visible region is refused without a backend call")
+    func mapOutsideRegion() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        let region: UInt64 = 8 << 30
+        #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: region))) == 0x1205)
+        #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: region - 0x8000))) == 0x1205)
+        #expect(harness.backend?.calls.contains(.mapBlob(11)) == false)
+    }
+
+    @Test("RESOURCE_UNMAP_BLOB calls unmapBlob and the hook with nil")
+    func unmapCallsHook() {
+        let harness = GPU3DHarness()
+        let log = SignalLog()
+        harness.gpu.blobMapped = { offset, mapping in log.blob(offset: offset, mapping: mapping) }
+        let pointer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: pointer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        _ = harness.sendControl(mapBlob(resource: 11, offset: 0x10000), responseLength: 32)
+
+        #expect(replyType(harness.sendControl(unmapBlob(resource: 11))) == 0x1100)
+        #expect(harness.backend?.calls.last == .unmapBlob(11))
+        #expect(log.blobs.last?.offset == 0x10000)
+        #expect(log.blobs.last?.mapped == false)
+    }
+
+    @Test("SET_SCANOUT_BLOB sets the scanout, and a flush reads its frame through the backend")
+    func scanoutBlobFlush() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))
+        let area = rectangle(0, 0, 4, 2)
+        let request = header(0x010d) + area + w32(0) + w32(11) + w32(4) + w32(2) + w32(2) + w32(0)
+            + [UInt8](repeating: 0, count: 32)
+        #expect(replyType(harness.sendControl(request)) == 0x1100)
+        #expect(harness.gpu.hasScanout)
+
+        #expect(replyType(harness.sendControl(flush(11, area))) == 0x1100)
+        #expect(harness.backend?.calls.last == .readPixels(resourceID: 11, width: 4, height: 2, stride: 16))
+        let snapshot = harness.gpu.snapshotRGBA()
+        #expect(snapshot?.pixels.prefix(4) == [0x30, 0x20, 0x10, 255])
+    }
+
+    @Test("SET_SCANOUT_BLOB on another scanout is an invalid scanout, and an oversize rectangle is refused")
+    func scanoutBlobRefused() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))
+        let base = header(0x010d)
+        let rect = rectangle(0, 0, 4, 2)
+        #expect(replyType(harness.sendControl(base + rect + w32(1) + w32(11) + w32(4) + w32(2) + w32(2) + w32(0)
+            + [UInt8](repeating: 0, count: 32))) == 0x1202)
+        #expect(replyType(harness.sendControl(base + rectangle(2, 0, 4, 2) + w32(0) + w32(11) + w32(4) + w32(2) + w32(2) + w32(0)
+            + [UInt8](repeating: 0, count: 32))) == 0x1205)
     }
 }
