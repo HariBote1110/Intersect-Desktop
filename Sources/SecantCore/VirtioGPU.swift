@@ -23,7 +23,8 @@ public struct GPUCursorSnapshot: Sendable {
 /// Backend for a virtio GPU device (virtio 1.2 specification, section 5.7): one
 /// scanout and no EDID. In its 2D form it offers no 3D and no capsets. With a
 /// `GPU3DConfiguration` it offers the 3D feature bits and serves the capsets of that
-/// configuration; the 3D commands themselves are not implemented yet.
+/// configuration. With a `GPU3DConfiguration.backend` the 3D commands go to that backend on
+/// one GPU thread (see VirtioGPU3D.swift); without one they are refused.
 ///
 /// In 2D form the device offers no feature bits beyond those the transport adds. Two queues
 /// are served: the control queue (0), which carries the 2D commands, and the cursor
@@ -552,8 +553,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// Called once after each `RESOURCE_FLUSH` that touches the scanout resource. It runs on
-    /// the thread that served the guest's notify (the vCPU that wrote the queue notify register),
-    /// after the device lock is released. Set it before the guest runs.
+    /// the thread that served the command: the vCPU that wrote the queue notify register, or the
+    /// GPU thread of a device with a backend, after the device lock is released. Set it before
+    /// the guest runs.
     public var onScanoutFlush: (@Sendable () -> Void)? {
         get {
             lock.lock()
@@ -569,7 +571,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Called once after each control or cursor command that changed the hardware cursor:
     /// an `UPDATE_CURSOR` or `MOVE_CURSOR` that changed it, or a transfer to its resource.
-    /// It runs on the thread that served the notify, after the device lock is released, so
+    /// It runs on the thread that served the command (the GPU thread with a backend), after the
+    /// device lock is released, so
     /// the callback may call `cursorSnapshot()`. Set it before the guest runs.
     public var onCursorChange: (@Sendable () -> Void)? {
         get {
