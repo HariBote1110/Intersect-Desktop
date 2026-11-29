@@ -919,3 +919,37 @@ struct VirtioGPU3DTests {
         #expect(u32(harness.sendControl(getCapset(7, version: 0), responseLength: 84), 0) == Response.errorUnspecified)
     }
 }
+
+@Suite("VirtioGPU host visible memory")
+struct VirtioGPUHostVisibleTests {
+    private static let eightGiB: UInt64 = 8 << 30
+
+    @Test("A 3D device declares region 1 of the configured host visible size, 8 GiB by default")
+    func threeDDeclaresRegion() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        #expect(harness.gpu.sharedMemoryRegions == [VirtioSharedMemoryRegion(id: 1, size: Self.eightGiB)])
+        #expect(GPU3DConfiguration.neptuneOnly.hostVisibleSize == Self.eightGiB)
+
+        let sized = GPU3DConfiguration(capsets: GPU3DConfiguration.neptuneOnly.capsets, hostVisibleSize: 1 << 30)
+        let small = GPUHarness(threeD: sized)
+        #expect(small.gpu.sharedMemoryRegions == [VirtioSharedMemoryRegion(id: 1, size: 1 << 30)])
+    }
+
+    @Test("A 2D device declares no shared memory")
+    func twoDDeclaresNothing() {
+        let harness = GPUHarness()
+        #expect(harness.gpu.sharedMemoryRegions.isEmpty)
+    }
+
+    @Test("The base of the host visible region is recorded as the transport reports it")
+    func baseIsRecorded() {
+        let harness = GPUHarness(threeD: .neptuneOnly)
+        #expect(harness.gpu.hostVisibleBase == nil)
+
+        harness.gpu.sharedMemoryBaseChanged(id: 1, base: 0x8_0000_0000)
+        #expect(harness.gpu.hostVisibleBase == 0x8_0000_0000)
+
+        harness.gpu.sharedMemoryBaseChanged(id: 1, base: nil)
+        #expect(harness.gpu.hostVisibleBase == nil)
+    }
+}
