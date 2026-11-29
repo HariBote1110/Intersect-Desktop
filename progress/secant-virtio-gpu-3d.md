@@ -60,3 +60,38 @@
 - Gotcha: テクスチャ共有を有効にしても、画面の黒は直らなかった。黒の原因は読み出しの経路ではない（ゲストが描いた内容が res 1 に届いていない可能性が高い、未確認）。
 - Gotcha: `secant` の停止は SIGTERM を pid で送ること（`pgrep -n` は caffeinate を拾う）。run25 では誤った pid に送られ、手動で止めた。
 
+
+## E3e: blob の割り当て（RESOURCE_MAP_BLOB を hv_vm_map へ、run26、2026-11-30）
+
+### 手順 0（run25 の trace からの事実）
+- res 4 と 5（dwm の blob）は ctx 7 に CTX_ATTACH_RESOURCE された（res 33 は ctx 55）。ctx 6 へ付いたのは res 1 と 2 だけ。
+- ctx 6 の SUBMIT_3D は 200 件すべて OK_NODATA（ctx 7 は 2 件、同じく OK_NODATA）。
+- RESOURCE_MAP_BLOB は 102 件、すべて OK_MAP_INFO。offset は 0x1_0000_0000（16 KiB 境界）と 0x1_0020_1000（4 KiB 境界のみ）が交互に来る。
+  blob の size は 2101248（16 KiB の倍数でない）と 1048576（倍数）。offset と size が両方 16 KiB の倍数なのは 7 件、offset のみは 35 件。
+  ゲストは blob を 4 KiB 単位で詰めて置いている。
+
+### 決め
+- VirtioGPU: offset が `GPU3DConfiguration.blobMapGranule`（16 KiB）の倍数でなければ ERR_UNSPEC、ゲスト範囲（blob の size）が既存の mapping と重なれば ERR_INVALID_PARAMETER。
+- 領域の基底が動いたら、各 mapping を旧基底から外して新基底へ張り直す（`blobMapped` の既存の契約で通知）。reset は従来どおり全部外す。
+- SecantMachine の `GuestBlobMapper` が hv_vm_map / hv_vm_unmap と、張った先の表を持つ（ロックで保護）。大きさは 16 KiB 単位に切り下げ、切り上げない。
+- SecantVirgl: 仮想 pointer が 16 KiB でなければ renderer が拒否し、ゲストへは ERR_UNSPEC を返す。
+- 発見: device のロックは `execute` が command 全体で持つ。MAP/UNMAP の中で取り直すと自己デッドロックする（テストで止まって見つけ、修正した）。
+
+### 試して捨てた案
+- 4 KiB の offset を hv_vm_map へ張る: HVF の granule は host のページ（16 KiB）で、4 KiB では張れない。
+- 切り上げて張る: 次の blob と同じ granule に入り、張る先の host メモリが別の blob のものになるため不可。
+
+### run26 の結果
+- MAP_BLOB 32 件: OK_MAP_INFO 16 件（offset 0x1_0000_0000）、ERR_UNSPEC 16 件（offset 0x1_0020_1000）。ERR_UNSPEC は全部 16 KiB 境界の外。
+- hv_vm_map / hv_vm_unmap の失敗は 0 件。READ_PIXELS の失敗は 0 件、GL error は 0 件。
+- 画面（1920x1080、SIGUSR1）: 2 分 黒 60.83%、色 4032、平均輝度 21.82。4 分 黒 60.78%、色 4094、平均輝度 21.88。6 分 黒 60.78%、色 4094、平均輝度 21.88。
+  MD5 は 3 枚とも別。run25 は 3 枚とも 100% 黒、色 1 種だった。
+- 停止: power の後 60 秒で SIGTERM（exit 143）。secant と virgl_render_server は残っていない。
+
+### 事実と推測
+- 事実: 16 KiB 境界の offset の blob だけが張られた。画面は run25 の 100% 黒から、黒 61%・色 4000 超へ変わった。
+- 推測（未確認）: 変化は張られた blob の内容が見えたことによる。残りの黒 61% の中身は未確認。
+- 推測（未確認）: 4 KiB 境界の blob（大半）が張れないことが、画面が完全には出ない原因の一つ。
+
+### 次の一手
+- 4 KiB 境界の blob を張る方法が要る。候補は (a) 張れない範囲を MMIO として trap し、renderer のメモリへ中継する（遅い）、(b) ゲストが 16 KiB 境界で割り当てるよう KMD 側の offset 決めを確かめる。どちらも未検討。
