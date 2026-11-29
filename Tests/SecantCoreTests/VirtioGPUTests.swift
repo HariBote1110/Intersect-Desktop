@@ -342,7 +342,8 @@ struct VirtioGPUTests {
     func scanoutFlushNotifies() {
         let harness = GPUHarness()
         let notices = FlushNotices()
-        harness.gpu.onScanoutFlush = { notices.record(frames: harness.gpu.frameCount) }
+        let gpu = harness.gpu
+        gpu.onScanoutFlush = { notices.record(frames: gpu.frameCount) }
 
         _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
         _ = harness.sendControl(createResource(2, format: formatB8G8R8X8, width: 4, height: 2))

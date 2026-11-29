@@ -459,6 +459,8 @@ extension SecantMachine {
                 DisplayWindowController.open(
                     captureSource: { displayFrames.capture(into: $0) },
                     keyboard: devices.usbKeyboard, tablet: devices.usbTablet,
+                    skipsTimerTick: { displayFrames.isScanoutSource },
+                    flushRelay: displayFrames.flushRelay,
                     onStop: { self.stop() })
             }
         }

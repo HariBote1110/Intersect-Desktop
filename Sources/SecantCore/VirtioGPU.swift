@@ -140,6 +140,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     private var scanoutHasContent = false
     /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource.
     private var flushes = 0
+    /// Set by a `RESOURCE_FLUSH` of the scanout resource; taken once the lock is released.
+    private var scanoutFlushPending = false
+    /// See `onScanoutFlush`. Guarded by `lock`.
+    private var scanoutFlushHandler: (@Sendable () -> Void)?
     /// Commands seen, by type, since the device was last reset.
     private var commandCounts: [UInt32: Int] = [:]
     /// `events_read`: bits raised by the device and cleared by the driver.
@@ -327,6 +331,22 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
     }
 
+    /// Called once after each `RESOURCE_FLUSH` that touches the scanout resource. It runs on
+    /// the thread that served the guest's notify (the vCPU that wrote the queue notify register),
+    /// after the device lock is released. Set it before the guest runs.
+    public var onScanoutFlush: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return scanoutFlushHandler
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            scanoutFlushHandler = newValue
+        }
+    }
+
     /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource since the
     /// device was last reset.
     public var frameCount: Int {
@@ -371,7 +391,18 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
 
         let (type, payload) = execute(request, header: header)
+        notifyScanoutFlushIfPending()
         return copyOut(reply(type: type, payload: payload, to: header), to: writable)
+    }
+
+    /// Calls `onScanoutFlush` when the command just executed was a scanout flush.
+    /// Runs outside the device lock, so the callback may read the device.
+    private func notifyScanoutFlushIfPending() {
+        lock.lock()
+        let handler = scanoutFlushPending ? scanoutFlushHandler : nil
+        scanoutFlushPending = false
+        lock.unlock()
+        handler?()
     }
 
     /// Serves one cursor chain. `UPDATE_CURSOR` and `MOVE_CURSOR` are answered with
@@ -553,6 +584,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
         if scanout?.resourceID == id {
             flushes += 1
+            scanoutFlushPending = true
             LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
         }
         return Response.okNoData

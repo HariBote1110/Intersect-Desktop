@@ -10,35 +10,123 @@ struct FrameImage: @unchecked Sendable {
     let height: Int
 }
 
+/// Carries "the guest flushed the scanout" from the virtio-gpu device to a window's capture
+/// pump. The device calls `fire()` on its vCPU thread; the pump binds itself while it runs.
+public final class CaptureRequestRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable () -> Void)?
+
+    public init() {}
+
+    /// Sets the handler `fire()` calls, or clears it with nil.
+    func bind(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.handler = handler
+    }
+
+    /// Calls the bound handler, if any. The handler must not block.
+    public func fire() {
+        lock.lock()
+        let handler = self.handler
+        lock.unlock()
+        handler?()
+    }
+}
+
 /// Copies the guest frame 60 times a second on a background queue and delivers an
 /// image only when the guest pixels changed, so the main thread never copies or
 /// converts a frame.
+///
+/// While the source is the virtio-gpu scanout, the timer skips its ticks (`skipsTimerTick`)
+/// and captures run only when the guest flushes (`requestCapture()`), plus a safety
+/// capture every 250 ms in case the scanout changed without a flush.
 final class FramePump: @unchecked Sendable {
+    /// The interval of the safety capture while timer ticks are skipped.
+    static let safetyInterval: UInt64 = 250_000_000
+
     private let queue = DispatchQueue(label: "secant.display.capture", qos: .userInteractive)
     private let captureSource: @Sendable (BGRXFrame) -> ClosedRange<Int>?
     private let deliver: @Sendable (FrameImage) -> Void
+    private let skipsTimerTick: @Sendable () -> Bool
+    private let clock: @Sendable () -> UInt64
+    private let flushRelay: CaptureRequestRelay?
     /// Touched only on `queue`.
     private let frame = BGRXFrame()
+    /// Touched only on `queue`: the clock reading of the last safety capture.
+    private var lastSafetyTick: UInt64 = 0
+    /// Guards `requestPending`.
+    private let requestLock = NSLock()
+    /// True while a requested tick is queued and has not started yet.
+    private var requestPending = false
     /// Created and cancelled on the main thread.
     private var timer: DispatchSourceTimer?
 
+    /// `skipsTimerTick` is true while the source is the scanout. `clock` is read in nanoseconds.
+    /// `flushRelay` is bound to `requestCapture()` while the pump runs.
     init(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
-         deliver: @escaping @Sendable (FrameImage) -> Void) {
+         deliver: @escaping @Sendable (FrameImage) -> Void,
+         skipsTimerTick: @escaping @Sendable () -> Bool = { false },
+         clock: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+         flushRelay: CaptureRequestRelay? = nil) {
         self.captureSource = captureSource
         self.deliver = deliver
+        self.skipsTimerTick = skipsTimerTick
+        self.clock = clock
+        self.flushRelay = flushRelay
     }
 
     func start() {
+        flushRelay?.bind { [weak self] in self?.requestCapture() }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.setEventHandler { [weak self] in self?.timerTick() }
         self.timer = timer
         timer.resume()
     }
 
     func stop() {
+        flushRelay?.bind(nil)
         timer?.cancel()
         timer = nil
+    }
+
+    /// Captures now, on the capture queue. Several calls before the queue runs coalesce
+    /// into one tick; a call made during a tick queues one more.
+    func requestCapture() {
+        requestLock.lock()
+        let alreadyPending = requestPending
+        requestPending = true
+        requestLock.unlock()
+        guard !alreadyPending else { return }
+        queue.async { [weak self] in self?.runRequestedTick() }
+    }
+
+    private func runRequestedTick() {
+        requestLock.lock()
+        requestPending = false
+        requestLock.unlock()
+        tick()
+    }
+
+    /// A timer tick. While timer ticks are skipped it captures only once per safety interval.
+    func timerTick() {
+        if skipsTimerTick() {
+            let now = clock()
+            guard now >= lastSafetyTick + Self.safetyInterval else { return }
+            lastSafetyTick = now
+        }
+        tick()
+    }
+
+    /// Runs a timer tick on the capture queue, as the timer does. For tests.
+    func simulateTimerTick() {
+        queue.sync { timerTick() }
+    }
+
+    /// Returns once every tick queued so far has run. For tests.
+    func drainForTesting() {
+        queue.sync {}
     }
 
     private func tick() {
@@ -84,6 +172,10 @@ final class DisplayView: NSView {
     /// stays on screen. Called on the capture queue, and once on the main thread
     /// when the window opens.
     var captureSource: @Sendable (BGRXFrame) -> ClosedRange<Int>? = { _ in nil }
+    /// True while timer ticks should not capture (the source is the scanout). Nil: never skip.
+    var skipsTimerTick: (@Sendable () -> Bool)?
+    /// Scanout flushes request a capture through this relay. Nil: timer only.
+    var flushRelay: CaptureRequestRelay?
 
     private let keyboard: USBKeyboard?
     private let tablet: USBTablet?
@@ -166,7 +258,7 @@ final class DisplayView: NSView {
                     box.view?.present(latest)
                 }
             }
-        })
+        }, skipsTimerTick: skipsTimerTick ?? { false }, flushRelay: flushRelay)
         self.pump = pump
         pump.start()
     }
@@ -460,9 +552,13 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
     @discardableResult
     /// `title` names the window instead of "Secant Engine", and `installsMenu: false` leaves
     /// the application's menu bar alone (the app has its own).
+    /// `skipsTimerTick` and `flushRelay` come from a `DisplayFrameGate`: they let a scanout
+    /// source be captured on guest flushes instead of on every timer tick.
     public static func open(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
                             keyboard: USBKeyboard?, tablet: USBTablet?,
                             title: String? = nil, installsMenu: Bool = true,
+                            skipsTimerTick: (@Sendable () -> Bool)? = nil,
+                            flushRelay: CaptureRequestRelay? = nil,
                             onStop: @escaping () -> Void) -> DisplayWindowController {
         let probe = BGRXFrame()
         _ = captureSource(probe)
@@ -489,6 +585,8 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
         let view = DisplayView(frame: NSRect(origin: .zero, size: contentSize),
                                keyboard: keyboard, tablet: tablet)
         view.captureSource = captureSource
+        view.skipsTimerTick = skipsTimerTick
+        view.flushRelay = flushRelay
         view.titlePrefix = title
         window.title = view.frameWindowTitle(width: width, height: height)
 
@@ -593,6 +691,27 @@ public final class DisplayFrameGate: @unchecked Sendable {
         self.gpu = gpu
         self.bootFramebuffer = bootFramebuffer
         self.isPaused = isPaused
+        let relay = CaptureRequestRelay()
+        self.flushRelay = relay
+        // Set before the guest runs: the gate is created before the machine starts.
+        gpu?.onScanoutFlush = { relay.fire() }
+    }
+
+    /// Fires on every guest flush of the scanout. The window's pump binds to it while it runs.
+    public let flushRelay: CaptureRequestRelay
+
+    /// Whether the frame comes from the virtio-gpu scanout right now. Its pixels change only
+    /// when the guest flushes, so the window captures it on flushes rather than on every tick.
+    public var isScanoutSource: Bool {
+        if case .virtioScanout = currentSourceLocked() { return true }
+        return false
+    }
+
+    /// `currentSource()` under the gate's lock, for callers outside `capture`.
+    private func currentSourceLocked() -> FrameSource {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentSource()
     }
 
     /// Copies the frame on screen into `frame` and returns the changed rows, or nil
