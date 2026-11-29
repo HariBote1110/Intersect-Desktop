@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [ux-input-latency.md](ux-input-latency.md) — UX 基準値: 入力から窓への反映まで中央値 約 45 ms（p95 53〜72）。内訳は HID 0.01 ms、ゲストの反応（hidComplete→FLUSH）約 35 ms、16 ms 周期の取り込み待ち 約 9 ms、反映 0.5 ms。ハードウェアカーソルは未使用（gpuCursor 0）
 - [t2-tpm-swift-engine.md](t2-tpm-swift-engine.md) — T2 結果: SecantTPMCore.xcframework（11 MB、参照実装 v1.83r1 + OpenSSL 3.5.7 + グルー）と SecantTPM（TPMEngine・TPMStateFile）。NV はメモリだけ、乱数は arc4random_buf。テスト 11 件（起動・GetRandom・GetCapability・PCR_Extend の SHA-256 連鎖・NV の保存と読み直し・2 つ目のエンジンの拒否・状態ファイル）が通り、全体は 2053 件が通過。arm64 のみ、SIMULATION=YES のまま
 - [t1-tpm-reference-build.md](t1-tpm-reference-build.md) — T1 結果: ms-tpm-20-ref v1.83r1 を macOS arm64 の静的ライブラリ（libsecanttpm.a 3.3 MB）にし、OpenSSL 3.5.7 で、ホストの harness から製造・電源投入・Startup・GetRandom・GetCapability（PCRS の SHA-1/256/384）が TPM_RC_SUCCESS。参照のソースは変えず、OpenSSL 3.1 以降の検査 1 件だけを overlay で緩めた。NV は NVChip（16384 B）に残る。乱数（rand()）と NV の書き方は T2 で差し替え
 - [v4g-secant-vs-qemu.md](v4g-secant-vs-qemu.md) — V4g 結果: 同じ Mac・同じ Windows で Secant と QEMU を比べた。基準 2〜4 はまだ満たさない。大きな差は 2 つ: SecantNAT がホストからの 1 GiB の取得で止まる（0.2 %）、NVMe の書きが並ばない（連続 8 %）。4K のランダムな読みとインターネットの取得は Secant が速い。起動は 129 %。QEMU は HVF で TPM を付けると起動しない
