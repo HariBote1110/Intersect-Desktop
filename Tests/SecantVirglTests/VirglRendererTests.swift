@@ -398,6 +398,7 @@ struct VirglRendererIntegrationTests {
         #expect(backend.readPixels(resourceID: resource, width: width, height: height,
                                    stride: stride, destination: readback))
         #expect(memcmp(source, readback, byteCount) == 0)
+        #expect(backend.lastReadUsedMetal, "a scanout with a Metal texture is read through Metal")
         backend.detachBacking(resourceID: resource)
         backend.unrefResource(resource)
     }
