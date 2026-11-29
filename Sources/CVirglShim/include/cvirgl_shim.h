@@ -35,6 +35,16 @@ void vshim_close(vshim_t *v);
 /* 1 when EGL_METAL_DEVICE_ANGLE is available, so NATIVE_SHARE_TEXTURE may be set. */
 int vshim_has_native_device(const vshim_t *v);
 
+/* The MTLDevice (EGL_METAL_DEVICE_ANGLE) as a void pointer, or NULL. Not retained. */
+void *vshim_metal_device(const vshim_t *v);
+
+/* The MTLTexture (id<MTLTexture>) of a resource, or NULL. Not retained: use it before any further
+ * virglrenderer call that could release the resource. */
+void *vshim_resource_metal_texture(vshim_t *v, uint32_t resource);
+
+/* glFinish on the GL context that is current on this thread. */
+void vshim_gl_finish(vshim_t *v);
+
 /* virgl_renderer_init with callbacks version 4. Returns the renderer's rc. */
 int vshim_init(vshim_t *v, uint32_t flags, vshim_fence_cb cb, void *user);
 

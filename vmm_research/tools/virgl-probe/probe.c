@@ -109,6 +109,24 @@ static bool has_extension(EGLDisplay dpy, const char *ext)
     return list != NULL && strstr(list, ext) != NULL;
 }
 
+/* EGL_EXT_device_query is a client extension in ANGLE: it is listed for EGL_NO_DISPLAY only. */
+static bool has_client_extension(const char *ext)
+{
+    const char *list = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    return list != NULL && strstr(list, ext) != NULL;
+}
+
+static bool has_device_extension(EGLDeviceEXT device, const char *ext)
+{
+    typedef const char *(*query_device_string_fn)(EGLDeviceEXT, EGLint);
+    query_device_string_fn q_string = (query_device_string_fn)eglGetProcAddress("eglQueryDeviceStringEXT");
+    if (q_string == NULL) {
+        return false;
+    }
+    const char *list = q_string(device, EGL_EXTENSIONS);
+    return list != NULL && strstr(list, ext) != NULL;
+}
+
 /* Mirrors qemu_egl_angle_native_device: EGL_DEVICE_EXT -> EGL_METAL_DEVICE_ANGLE. */
 typedef EGLBoolean (*query_display_attrib_fn)(EGLDisplay, EGLint, EGLAttrib *);
 typedef EGLBoolean (*query_device_attrib_fn)(EGLDeviceEXT, EGLint, EGLAttrib *);
@@ -116,7 +134,8 @@ typedef EGLBoolean (*query_device_attrib_fn)(EGLDeviceEXT, EGLint, EGLAttrib *);
 static void *angle_native_device(EGLDisplay dpy)
 {
 #ifdef EGL_METAL_DEVICE_ANGLE
-    if (!has_extension(dpy, "EGL_EXT_device_query")) {
+    (void)dpy;
+    if (!has_client_extension("EGL_EXT_device_query")) {
         return NULL;
     }
     /* ANGLE exports these through eglGetProcAddress, not as link symbols. */
@@ -127,6 +146,9 @@ static void *angle_native_device(EGLDisplay dpy)
     }
     EGLAttrib device = 0, metal_device = 0;
     if (!q_display(dpy, EGL_DEVICE_EXT, &device)) {
+        return NULL;
+    }
+    if (device == 0 || !has_device_extension((EGLDeviceEXT)device, "EGL_ANGLE_device_metal")) {
         return NULL;
     }
     if (!q_device((EGLDeviceEXT)device, EGL_METAL_DEVICE_ANGLE, &metal_device)) {
@@ -149,6 +171,8 @@ static int init_egl(bool *native_device_found)
     }
     g_gl_get_string = (gl_get_string_fn)dlsym(gles, "glGetString");
     /* QEMU's cocoa path: eglGetDisplay(EGL_DEFAULT_DISPLAY) on ANGLE. */
+    /* EGL_DEFAULT_DISPLAY is the CGL platform unless ANGLE_DEFAULT_PLATFORM=metal (see vshim.c). */
+    setenv("ANGLE_DEFAULT_PLATFORM", "metal", 0);
     g_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (g_dpy == EGL_NO_DISPLAY) {
         printf("eglGetDisplay(EGL_DEFAULT_DISPLAY) returned EGL_NO_DISPLAY (error 0x%x)\n", eglGetError());

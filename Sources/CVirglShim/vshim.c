@@ -73,12 +73,15 @@ typedef int (*fn_vr_resource_get_map_info)(uint32_t, uint32_t *);
 typedef int (*fn_vr_create_fence)(int, uint32_t);
 typedef int (*fn_vr_context_create_fence)(uint32_t, uint32_t, uint32_t, uint64_t);
 typedef void (*fn_vr_poll)(void);
+typedef int (*fn_vr_resource_get_info_ext)(int, struct virgl_renderer_resource_info_ext *);
 
 /* GL entry points, resolved from libGLESv2 for the SECANT_GPU3D_TRACE probe only. */
 typedef uint32_t (*fn_gl_get_error)(void);
 typedef void (*fn_gl_get_integerv)(uint32_t, int32_t *);
 typedef void (*fn_gl_enable)(uint32_t);
 typedef void (*fn_gl_debug_message_callback)(void *, const void *);
+typedef void (*fn_gl_finish)(void);
+typedef const char *(*fn_egl_query_device_string)(void *, int32_t);
 
 struct vshim {
     void *gles;
@@ -96,6 +99,7 @@ struct vshim {
     fn_egl_get_error egl_get_error;
     fn_egl_terminate egl_terminate;
     fn_egl_get_proc_address egl_get_proc_address;
+    fn_egl_query_device_string egl_query_device_string;
 
     fn_vr_init vr_init;
     fn_vr_cleanup vr_cleanup;
@@ -120,6 +124,8 @@ struct vshim {
     fn_vr_create_fence vr_create_fence;
     fn_vr_context_create_fence vr_context_create_fence;
     fn_vr_poll vr_poll;
+    fn_vr_resource_get_info_ext vr_resource_get_info_ext;
+    fn_gl_finish gl_finish;
 
     /* SECANT_GPU3D_TRACE: GL state probe run at each readback (see probe_gl_state). */
     fn_gl_get_error gl_get_error;
@@ -134,6 +140,7 @@ struct vshim {
     void *cfg;
     void *main_ctx;
     int native_device;
+    void *metal_device;
     int initialized;
     char lib_dir[PATH_MAX];
     struct virgl_renderer_callbacks callbacks;
@@ -267,36 +274,57 @@ static int resolve_symbols(struct vshim *v, char *error, size_t error_len)
     RESOLVE(v->virgl, vr_create_fence, "virgl_renderer_create_fence");
     RESOLVE(v->virgl, vr_context_create_fence, "virgl_renderer_context_create_fence");
     RESOLVE(v->virgl, vr_poll, "virgl_renderer_poll");
+    RESOLVE(v->virgl, vr_resource_get_info_ext, "virgl_renderer_resource_get_info_ext");
     return 0;
 }
 
-static int has_extension(struct vshim *v, const char *name)
+/*
+ * EGL_EXT_device_query and EGL_ANGLE_device_metal are looked up the way vrend's
+ * virgl_egl_metal_init does it: EGL_EXT_device_query is a client extension (listed for
+ * EGL_NO_DISPLAY), the device's extension string is read with eglQueryDeviceStringEXT, and
+ * EGL_METAL_DEVICE_ANGLE is read from the device.
+ */
+static int has_client_extension(struct vshim *v, const char *name)
 {
-    const char *list = v->egl_query_string(v->dpy, VSHIM_EGL_EXTENSIONS);
+    const char *list = v->egl_query_string(NULL, VSHIM_EGL_EXTENSIONS);
     return list != NULL && strstr(list, name) != NULL;
 }
 
-/* Mirrors probe.c: EGL_DEVICE_EXT of the display, then EGL_METAL_DEVICE_ANGLE of that device. */
-static int query_native_device(struct vshim *v)
+static int device_has_extension(struct vshim *v, void *device, const char *name)
 {
-    if (!has_extension(v, "EGL_EXT_device_query")) {
+    if (v->egl_query_device_string == NULL) {
         return 0;
+    }
+    const char *list = v->egl_query_device_string(device, VSHIM_EGL_EXTENSIONS);
+    return list != NULL && strstr(list, name) != NULL;
+}
+
+/* The MTLDevice behind the display, or NULL when ANGLE does not expose one. */
+static void *query_metal_device(struct vshim *v)
+{
+    if (!has_client_extension(v, "EGL_EXT_device_query")) {
+        return NULL;
     }
     fn_egl_query_display_attrib q_display =
         (fn_egl_query_display_attrib)v->egl_get_proc_address("eglQueryDisplayAttribEXT");
     fn_egl_query_device_attrib q_device =
         (fn_egl_query_device_attrib)v->egl_get_proc_address("eglQueryDeviceAttribEXT");
+    v->egl_query_device_string =
+        (fn_egl_query_device_string)v->egl_get_proc_address("eglQueryDeviceStringEXT");
     if (q_display == NULL || q_device == NULL) {
-        return 0;
+        return NULL;
     }
     intptr_t device = 0, metal_device = 0;
-    if (!q_display(v->dpy, VSHIM_EGL_DEVICE_EXT, &device)) {
-        return 0;
+    if (!q_display(v->dpy, VSHIM_EGL_DEVICE_EXT, &device) || device == 0) {
+        return NULL;
+    }
+    if (!device_has_extension(v, (void *)device, "EGL_ANGLE_device_metal")) {
+        return NULL;
     }
     if (!q_device((void *)device, VSHIM_EGL_METAL_DEVICE_ANGLE, &metal_device)) {
-        return 0;
+        return NULL;
     }
-    return metal_device != 0;
+    return (void *)metal_device;
 }
 
 /*
@@ -323,6 +351,12 @@ static const int32_t *context_attributes(const struct vshim *v, int32_t client)
 
 static int start_egl(struct vshim *v, char *error, size_t error_len)
 {
+    /*
+     * EGL_DEFAULT_DISPLAY is ANGLE's OpenGL (CGL) platform on macOS, whose device has no
+     * EGL_ANGLE_device_metal. ANGLE picks the Metal platform from this variable when it is set,
+     * and that device exposes EGL_METAL_DEVICE_ANGLE. A value already set in the environment wins.
+     */
+    setenv("ANGLE_DEFAULT_PLATFORM", "metal", 0);
     v->dpy = v->egl_get_display(NULL);
     if (v->dpy == NULL) {
         set_error(error, error_len, "eglGetDisplay(EGL_DEFAULT_DISPLAY) returned EGL_NO_DISPLAY (0x%x)",
@@ -359,7 +393,8 @@ static int start_egl(struct vshim *v, char *error, size_t error_len)
         set_error(error, error_len, "eglMakeCurrent (surfaceless) failed (0x%x)", (unsigned)v->egl_get_error());
         return -2;
     }
-    v->native_device = query_native_device(v);
+    v->metal_device = query_metal_device(v);
+    v->native_device = v->metal_device != NULL;
     return 0;
 }
 
@@ -521,6 +556,7 @@ static int open_in_lib_dir(struct vshim *v, const char *prefix, char *error, siz
     }
     v->gl_get_error = (fn_gl_get_error)dlsym(v->gles, "glGetError");
     v->gl_get_integerv = (fn_gl_get_integerv)dlsym(v->gles, "glGetIntegerv");
+    v->gl_finish = (fn_gl_finish)dlsym(v->gles, "glFinish");
     v->gl_enable = (fn_gl_enable)dlsym(v->gles, "glEnable");
     v->gl_debug_message_callback = (fn_gl_debug_message_callback)dlsym(v->gles, "glDebugMessageCallback");
     if (v->gl_debug_message_callback == NULL) {
@@ -580,6 +616,36 @@ void vshim_close(vshim_t *v)
 int vshim_has_native_device(const vshim_t *v)
 {
     return v->native_device;
+}
+
+void *vshim_metal_device(const vshim_t *v)
+{
+    return v->metal_device;
+}
+
+/*
+ * The MTLTexture behind a resource, or NULL. virglrenderer does not retain it: the pointer is
+ * valid only until the resource is unreferenced, so the caller uses it at once.
+ */
+void *vshim_resource_metal_texture(vshim_t *v, uint32_t resource)
+{
+    struct virgl_renderer_resource_info_ext info;
+    memset(&info, 0, sizeof(info));
+    if (v->vr_resource_get_info_ext((int)resource, &info) != 0) {
+        return NULL;
+    }
+    if (info.native_type != VIRGL_NATIVE_HANDLE_METAL_TEXTURE) {
+        return NULL;
+    }
+    return info.native_handle;
+}
+
+/* Waits until the GL commands of the current context are done, before a Metal read of their output. */
+void vshim_gl_finish(vshim_t *v)
+{
+    if (v->gl_finish != NULL) {
+        v->gl_finish();
+    }
 }
 
 int vshim_init(vshim_t *v, uint32_t flags, vshim_fence_cb cb, void *user)

@@ -1,5 +1,6 @@
 import CVirglShim
 import Foundation
+import Metal
 import SecantCore
 
 /// One capset as virglrenderer reports it through `virgl_renderer_get_cap_set`.
@@ -62,6 +63,10 @@ public final class VirglRendererBackend: GPU3DBackend {
     private var attachedContexts: [UInt32: UInt32] = [:]
 
     public private(set) var capsets: [GPUCapset] = []
+    /// True when virglrenderer was started with NATIVE_SHARE_TEXTURE, so scanout resources are MTLTextures.
+    public private(set) var sharesScanoutTextures = false
+    /// The Metal command queue for readbacks, made on first use from the renderer's MTLDevice.
+    private var commandQueue: MTLCommandQueue?
     public var fenceRetired: ((_ context: UInt32?, _ ringIndex: UInt8, _ fenceID: UInt64) -> Void)?
 
     private init(shim: OpaquePointer) {
@@ -93,7 +98,8 @@ public final class VirglRendererBackend: GPU3DBackend {
         }
 
         let backend = VirglRendererBackend(shim: handle)
-        let flags = initFlags(nativeShareTexture: vshim_has_native_device(handle) != 0)
+        let nativeShare = vshim_has_native_device(handle) != 0
+        let flags = initFlags(nativeShareTexture: nativeShare)
         let userPointer = Unmanaged.passUnretained(backend).toOpaque()
         let initRC = vshim_init(handle, flags, { user, contextID, ringIndex, fenceID, isContextFence in
             guard let user else { return }
@@ -106,6 +112,7 @@ public final class VirglRendererBackend: GPU3DBackend {
             throw VirglBackendError.initFailure(rc: initRC)
         }
         backend.capsets = backend.queryCapsets()
+        backend.sharesScanoutTextures = nativeShare
         return backend
     }
 
@@ -323,9 +330,24 @@ public final class VirglRendererBackend: GPU3DBackend {
         vshim_poll(shim)
     }
 
+    /// True when the resource has a Metal texture, which is what a scanout with NATIVE_SHARE_TEXTURE gets.
+    public func hasMetalTexture(resourceID: UInt32) -> Bool {
+        guard let shim else { return false }
+        return vshim_resource_metal_texture(shim, resourceID) != nil
+    }
+
     public func readPixels(resourceID: UInt32, width: UInt32, height: UInt32,
                            stride: Int, destination: UnsafeMutableRawPointer) -> Bool {
         guard let shim else { return false }
+        if let texturePointer = vshim_resource_metal_texture(shim, resourceID),
+           let device = vshim_metal_device(shim) {
+            let texture = Unmanaged<MTLTexture>.fromOpaque(texturePointer).takeUnretainedValue()
+            let metalDevice = Unmanaged<MTLDevice>.fromOpaque(device).takeUnretainedValue()
+            if readPixelsThroughMetal(texture: texture, device: metalDevice, width: width, height: height,
+                                      stride: stride, destination: destination) {
+                return true
+            }
+        }
         var iov = Darwin.iovec(iov_base: destination, iov_len: stride * Int(height))
         var box = vshim_box_t(x: 0, y: 0, z: 0, width: width, height: height, depth: 1)
         let context = attachedContexts[resourceID] ?? 0
@@ -333,5 +355,35 @@ public final class VirglRendererBackend: GPU3DBackend {
             vshim_transfer_read_iov(shim, resourceID, context, 0, UInt32(stride), 0, &box, 0, iovPointer, 1)
         }
         return rc == 0
+    }
+
+    /// Copies the texture into a shared buffer with a blit, then copies the rows out. GL work on
+    /// the texture is finished first (glFinish on the current context), since ANGLE's own queue
+    /// writes it.
+    private func readPixelsThroughMetal(texture: MTLTexture, device: MTLDevice, width: UInt32, height: UInt32,
+                                        stride: Int, destination: UnsafeMutableRawPointer) -> Bool {
+        guard let shim else { return false }
+        let length = stride * Int(height)
+        if commandQueue == nil {
+            commandQueue = device.makeCommandQueue()
+        }
+        guard let queue = commandQueue,
+              let buffer = device.makeBuffer(length: length, options: .storageModeShared),
+              let commands = queue.makeCommandBuffer(),
+              let blit = commands.makeBlitCommandEncoder() else {
+            return false
+        }
+        vshim_gl_finish(shim)
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: Int(width), height: Int(height), depth: 1),
+                  to: buffer, destinationOffset: 0,
+                  destinationBytesPerRow: stride, destinationBytesPerImage: length)
+        blit.endEncoding()
+        commands.commit()
+        commands.waitUntilCompleted()
+        guard commands.status == .completed else { return false }
+        memcpy(destination, buffer.contents(), length)
+        return true
     }
 }
