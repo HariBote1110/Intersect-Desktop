@@ -67,6 +67,14 @@ public final class VirglRendererBackend: GPU3DBackend {
     public private(set) var sharesScanoutTextures = false
     /// The Metal command queue for readbacks, made on first use from the renderer's MTLDevice.
     private var commandQueue: MTLCommandQueue?
+    /// Whether the last `readPixels` went through the resource's Metal texture.
+    public private(set) var lastReadUsedMetal = false
+    /// With SECANT_GPU3D_TRACE set, the read path last reported for each resource (reported on change).
+    private var reportedReadPaths: [UInt32: Bool] = [:]
+    private static let traceEnabled: Bool = {
+        let value = ProcessInfo.processInfo.environment["SECANT_GPU3D_TRACE"] ?? ""
+        return !value.isEmpty && value != "0"
+    }()
     public var fenceRetired: ((_ context: UInt32?, _ ringIndex: UInt8, _ fenceID: UInt64) -> Void)?
 
     private init(shim: OpaquePointer) {
@@ -345,9 +353,11 @@ public final class VirglRendererBackend: GPU3DBackend {
             let metalDevice = Unmanaged<MTLDevice>.fromOpaque(device).takeUnretainedValue()
             if readPixelsThroughMetal(texture: texture, device: metalDevice, width: width, height: height,
                                       stride: stride, destination: destination) {
+                noteReadPath(resourceID: resourceID, metal: true)
                 return true
             }
         }
+        noteReadPath(resourceID: resourceID, metal: false)
         var iov = Darwin.iovec(iov_base: destination, iov_len: stride * Int(height))
         var box = vshim_box_t(x: 0, y: 0, z: 0, width: width, height: height, depth: 1)
         let context = attachedContexts[resourceID] ?? 0
@@ -355,6 +365,13 @@ public final class VirglRendererBackend: GPU3DBackend {
             vshim_transfer_read_iov(shim, resourceID, context, 0, UInt32(stride), 0, &box, 0, iovPointer, 1)
         }
         return rc == 0
+    }
+
+    private func noteReadPath(resourceID: UInt32, metal: Bool) {
+        lastReadUsedMetal = metal
+        guard Self.traceEnabled, reportedReadPaths[resourceID] != metal else { return }
+        reportedReadPaths[resourceID] = metal
+        FileHandle.standardError.write(Data("gpu3d: READ path=\(metal ? "metal" : "gl") res=\(resourceID)\n".utf8))
     }
 
     /// Copies the texture into a shared buffer with a blit, then copies the rows out. GL work on
