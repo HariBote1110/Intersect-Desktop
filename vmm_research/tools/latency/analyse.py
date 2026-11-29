@@ -4,10 +4,15 @@
 Each line is `<ns>\t<event>\t<detail>`, stamped on CLOCK_UPTIME_RAW.
 
 For every stimulus (each pointer report, and each key press; see
-stimulus_events) the script follows the first hidComplete, gpuFlush,
-captureChanged and present that come after it, in that order, before the next
-stimulus or within the window (500 ms by default). A stimulus whose chain breaks
-part way counts towards the earlier segments only.
+stimulus_events) the script follows two chains, each point being the first
+event of its kind after the previous point:
+
+- the flush chain: hidComplete, gpuFlush, captureChanged, present;
+- for pointer reports only, the cursor chain: hidComplete, gpuCursor (a
+  MOVE_CURSOR), cursorPresent (the overlay placed for a shown cursor).
+
+The window (500 ms by default) and the next stimulus bound each chain. A
+stimulus whose chain breaks part way counts towards the earlier segments only.
 
 Usage:
     analyse.py <trace-file> [--window-ms 500]
@@ -25,8 +30,11 @@ from dataclasses import dataclass, field
 from typing import Iterable
 
 STIMULI = ("inputKey", "inputPointer")
-# The chain after a stimulus, in the order the reaction should appear.
+# The flush chain after a stimulus, in the order the reaction should appear.
 CHAIN = ("hidComplete", "gpuFlush", "captureChanged", "present")
+# The cursor chain after a pointer report: (event name, detail or None for any detail).
+# 0x0301 is MOVE_CURSOR; cursorPresent detail 1 means the overlay was shown.
+CURSOR_CHAIN = (("hidComplete", None), ("gpuCursor", 0x0301), ("cursorPresent", 1))
 # (label, index of the start point, index of the end point); index 0 is the stimulus.
 SEGMENTS = (
     ("stimulus->hidComplete", 0, 1),
@@ -35,8 +43,14 @@ SEGMENTS = (
     ("captureChanged->present", 3, 4),
     ("stimulus->present", 0, 4),
 )
+CURSOR_SEGMENTS = (
+    ("stimulus->hidComplete", 0, 1),
+    ("hidComplete->gpuCursor", 1, 2),
+    ("gpuCursor->cursorPresent", 2, 3),
+    ("stimulus->cursorPresent", 0, 3),
+)
 COUNTED = ("inputKey", "inputPointer", "hidComplete", "hidNoTD", "gpuTransfer",
-           "gpuFlush", "gpuCursor", "captureChanged", "present")
+           "gpuFlush", "gpuCursor", "captureChanged", "present", "cursorPresent")
 DEFAULT_WINDOW_MS = 500.0
 
 
@@ -54,6 +68,9 @@ class Report:
     reached_present: Counter = field(default_factory=Counter)
     # kind -> segment label -> durations in nanoseconds
     segments: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
+    # pointer reports -> the cursor chain's segment label -> durations in nanoseconds
+    cursor_segments: dict = field(default_factory=lambda: defaultdict(list))
+    reached_cursor: int = 0
     counts: Counter = field(default_factory=Counter)
 
 
@@ -99,16 +116,34 @@ def stimulus_events(events: list[Event]) -> list[Event]:
     return stimuli
 
 
+def follow(chain: tuple[tuple[str, int | None], ...], start: int, end: int,
+           by_name: dict[str, list[int]], by_key: dict[tuple[str, int], list[int]]) -> list[int]:
+    """The stamps of a chain's points after `start`, each the first of its kind after the
+    point before it and before `end`. Index 0 is `start`; the list stops at the first
+    point that does not occur in time."""
+    reached = [start]
+    for name, detail in chain:
+        timestamps = by_name[name] if detail is None else by_key[(name, detail)]
+        at = bisect.bisect_left(timestamps, reached[-1])
+        if at == len(timestamps) or timestamps[at] >= end:
+            break
+        reached.append(timestamps[at])
+    return reached
+
+
 def analyse(events: list[Event], window_ns: int) -> Report:
     report = Report()
     report.counts.update(event.name for event in events)
     if len(events) > 1:
         report.duration_s = (events[-1].stamp - events[0].stamp) / 1e9
 
-    stamps: dict[str, list[int]] = defaultdict(list)
+    by_name: dict[str, list[int]] = defaultdict(list)
+    by_key: dict[tuple[str, int], list[int]] = defaultdict(list)
     for event in events:
-        stamps[event.name].append(event.stamp)
+        by_name[event.name].append(event.stamp)
+        by_key[(event.name, event.detail)].append(event.stamp)
 
+    flush_chain = tuple((name, None) for name in CHAIN)
     stimuli = stimulus_events(events)
     for index, stimulus in enumerate(stimuli):
         kind = stimulus.name
@@ -117,19 +152,20 @@ def analyse(events: list[Event], window_ns: int) -> Report:
         if index + 1 < len(stimuli):
             end = min(end, stimuli[index + 1].stamp)
 
-        reached = [stimulus.stamp]
-        for name in CHAIN:
-            timestamps = stamps[name]
-            at = bisect.bisect_left(timestamps, reached[-1])
-            if at == len(timestamps) or timestamps[at] >= end:
-                break
-            reached.append(timestamps[at])
-
+        reached = follow(flush_chain, stimulus.stamp, end, by_name, by_key)
         if len(reached) == len(CHAIN) + 1:
             report.reached_present[kind] += 1
         for label, start, stop in SEGMENTS:
             if len(reached) > stop:
                 report.segments[kind][label].append(reached[stop] - reached[start])
+
+        if kind == "inputPointer":
+            cursor = follow(CURSOR_CHAIN, stimulus.stamp, end, by_name, by_key)
+            if len(cursor) == len(CURSOR_CHAIN) + 1:
+                report.reached_cursor += 1
+            for label, start, stop in CURSOR_SEGMENTS:
+                if len(cursor) > stop:
+                    report.cursor_segments[label].append(cursor[stop] - cursor[start])
     return report
 
 
@@ -162,6 +198,17 @@ def render(report: Report, skipped: int, window_ms: float) -> str:
         "",
         "Cells are median / p95 in milliseconds.",
         "",
+        "Pointer to cursor overlay (inputPointer stimuli only):",
+        "",
+        "| stimulus | stimuli | reached cursorPresent | "
+        + " | ".join(label for label, _, _ in CURSOR_SEGMENTS) + " |",
+        "|---|---|---|" + "---|" * len(CURSOR_SEGMENTS),
+        f"| inputPointer | {report.stimuli['inputPointer']} | {report.reached_cursor} | "
+        + " | ".join(summarise_ms(report.cursor_segments[label]) for label, _, _ in CURSOR_SEGMENTS)
+        + " |",
+        "",
+        "Cells are median / p95 in milliseconds.",
+        "",
         "| event | count | per second |",
         "|---|---|---|",
     ]
@@ -185,7 +232,9 @@ def selftest() -> None:
     period = 100_000_000
     lines: list[str] = []
     generated: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+    cursor_generated: dict[str, list[int]] = defaultdict(list)
     stimulus_counts: Counter = Counter()
+    move_count = 0
     last_stamp = base
 
     for index in range(40):
@@ -215,6 +264,20 @@ def selftest() -> None:
         generated[kind]["gpuFlush->captureChanged"].append(d_capture)
         generated[kind]["captureChanged->present"].append(d_present)
         generated[kind]["stimulus->present"].append(d_hid + d_flush + d_capture + d_present)
+        if kind == "inputPointer":
+            # The guest's MOVE_CURSOR follows the report, then the overlay is placed.
+            # An UPDATE_CURSOR (0x0300) and a hidden cursor must not count in this chain.
+            d_move = (1 + index % 3) * 250_000
+            d_shown = (1 + index % 2) * 400_000
+            t_move = t_hid + d_move
+            t_shown = t_move + d_shown
+            lines += [f"{t_move}\tgpuCursor\t769", f"{t_shown}\tcursorPresent\t1",
+                      f"{t_hid + 1000}\tgpuCursor\t768", f"{t_hid + 2000}\tcursorPresent\t0"]
+            move_count += 1
+            cursor_generated["stimulus->hidComplete"].append(d_hid)
+            cursor_generated["hidComplete->gpuCursor"].append(d_move)
+            cursor_generated["gpuCursor->cursorPresent"].append(d_shown)
+            cursor_generated["stimulus->cursorPresent"].append(d_hid + d_move + d_shown)
         last_stamp = t_present
 
     # A lone stimulus with no reaction, then noise events that must only be counted.
@@ -246,8 +309,16 @@ def selftest() -> None:
             check(abs(got_median - want_median) < 1e-9,
                   f"{kind} {label}: median {got_median} != {want_median}")
 
+    check(report.reached_cursor == move_count, f"cursor chain reached {report.reached_cursor} != {move_count}")
+    for label, _, _ in CURSOR_SEGMENTS:
+        got_median = statistics.median(v / 1e6 for v in report.cursor_segments[label])
+        want_median = statistics.median(v / 1e6 for v in cursor_generated[label])
+        check(abs(got_median - want_median) < 1e-9,
+              f"cursor {label}: median {got_median} != {want_median}")
+
     check(report.counts["hidNoTD"] == 1, "hidNoTD count wrong")
-    check(report.counts["gpuCursor"] == 2, "gpuCursor count wrong")
+    check(report.counts["gpuCursor"] == 2 + move_count * 2, "gpuCursor count wrong")
+    check(report.counts["cursorPresent"] == move_count * 2, "cursorPresent count wrong")
     expected_rate = report.counts["gpuFlush"] / ((last_stamp - base) / 1e9)
     check(abs(expected_rate - report.counts["gpuFlush"] / report.duration_s) < 1e-9,
           "gpuFlush rate wrong")
@@ -265,6 +336,7 @@ def selftest() -> None:
 
     table = render(report, skipped, DEFAULT_WINDOW_MS)
     check("| inputKey |" in table and "| inputPointer |" in table, "table lacks stimulus rows")
+    check("Pointer to cursor overlay" in table, "table lacks the cursor chain")
 
 
 def main(argv: list[str] | None = None) -> int:
