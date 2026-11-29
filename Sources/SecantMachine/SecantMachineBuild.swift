@@ -400,6 +400,17 @@ extension SecantMachine {
             }
             let vmConfig = hv_vm_config_create()
             try check("hv_vm_config_set_ipa_size", hv_vm_config_set_ipa_size(vmConfig, plan.ipaBits))
+            // The 4 KiB granule (macOS 26) lets the guest's 4 KiB-aligned blobs be mapped. If it
+            // cannot be set, the VM keeps the 16 KiB granule and the blob mapper refuses the rest.
+            if #available(macOS 26.0, *) {
+                blobMapGranule = chooseBlobMapGranule(
+                    threeD: true,
+                    setGranule: { granule in hv_vm_config_set_ipa_granule(vmConfig, granule) },
+                    log: { self.log($0) })
+            } else {
+                blobMapGranule = BlobMapGranule.sixteenKiB
+                log("[v2] 3D: IPA granule 16 KiB (hv_vm_config_set_ipa_granule needs macOS 26)")
+            }
             try check("hv_vm_create", hv_vm_create(vmConfig))
             pciHighWindow = plan.window
             log("[v2] 3D: max IPA \(maximumIPABits) bits, VM IPA \(plan.ipaBits) bits,"
@@ -1006,19 +1017,22 @@ extension SecantMachine {
             if configuration.virtioGPU3D {
                 let hostVisibleSize = configuration.virtioGPUHostMemory
                     ?? GPU3DConfiguration.neptuneOnly.hostVisibleSize
+                let granule = blobMapGranule
                 if let prefix = configuration.gpuDepsPrefix {
                     // virglrenderer is opened on the device's GPU thread, which owns its EGL context.
                     threeD = GPU3DConfiguration(
                         capsets: GPU3DConfiguration.neptuneOnly.capsets,
                         hostVisibleSize: hostVisibleSize,
-                        makeBackend: { try VirglRendererBackend.open(prefix: prefix) }
+                        makeBackend: { try VirglRendererBackend.open(prefix: prefix, blobMapGranule: granule) },
+                        blobMapGranule: granule
                     )
                 } else {
                     log("[v2] 3D: no renderer given (--gpu-deps or SECANT_GPU_DEPS): Neptune capset only,"
                         + " 3D commands refused")
                     threeD = GPU3DConfiguration(
                         capsets: GPU3DConfiguration.neptuneOnly.capsets,
-                        hostVisibleSize: hostVisibleSize
+                        hostVisibleSize: hostVisibleSize,
+                        blobMapGranule: granule
                     )
                 }
             } else {
@@ -1061,7 +1075,8 @@ extension SecantMachine {
                     hv_vm_map(pointer, ipa, Int(size), hv_memory_flags_t(HV_MEMORY_READ) | hv_memory_flags_t(HV_MEMORY_WRITE))
                 },
                 unmap: { ipa, size in hv_vm_unmap(ipa, Int(size)) },
-                log: { [weak self] line in self?.log("[v2] \(line)") })
+                log: { [weak self] line in self?.log("[v2] \(line)") },
+                granule: blobMapGranule)
             backend.blobMapped = { offset, mapping in blobMapper.blobMapped(offset: offset, mapping: mapping) }
             virtioGPUBackend = backend
             virtioGPUPCIDevice = device

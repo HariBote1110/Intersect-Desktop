@@ -132,6 +132,9 @@ public final class SecantMachine: @unchecked Sendable {
     package var ramSize: UInt64 = 0
     /// The 64 bit PCI window above 4 GiB; nil unless the 3D virtio-gpu is configured.
     package var pciHighWindow: Range<UInt64>?
+    /// The VM's IPA granule, which the blob mappings align to: 4 KiB for a 3D VM that could
+    /// set it, 16 KiB otherwise (see `chooseBlobMapGranule`).
+    package var blobMapGranule: UInt64 = BlobMapGranule.sixteenKiB
     /// Guest address of the device tree, and the kernel entry point in `--kernel` mode.
     package var dtbAddress: UInt64 = 0
     package var kernelEntryAddress: UInt64 = 0

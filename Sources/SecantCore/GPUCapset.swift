@@ -4,6 +4,14 @@ import Foundation
 /// with Neptune, see progress/secant-virtio-gpu-3d.md).
 public let neptuneCapsetID: UInt32 = 7
 
+/// The granule sizes a blob mapping may be aligned to. The hypervisor maps guest memory in
+/// the VM's IPA granule: 16 KiB by default on Apple silicon, 4 KiB where the VM asks for it
+/// (macOS 26, `hv_vm_config_set_ipa_granule`).
+public enum BlobMapGranule {
+    public static let fourKiB: UInt64 = 4 * 1024
+    public static let sixteenKiB: UInt64 = 16 * 1024
+}
+
 /// One capability set the device serves through `GET_CAPSET_INFO` and `GET_CAPSET`
 /// (virtio-gpu, `struct virtio_gpu_get_capset_info`). `data.count` is the
 /// `capset_max_size` the device reports.
@@ -35,22 +43,22 @@ public struct GPU3DConfiguration: @unchecked Sendable {
     /// fails the device's creation. Used when `backend` is nil; Secant opens virglrenderer
     /// here, since its EGL context is current only on the thread that made it.
     public var makeBackend: (@Sendable () throws -> any GPU3DBackend)?
+    /// The alignment of a blob mapping: its offset in the host visible region, its
+    /// length and its host pointer are multiples of it. It is the VM's IPA granule (see
+    /// `BlobMapGranule`), so the device refuses a map at any other offset.
+    public var blobMapGranule: UInt64
 
     public init(capsets: [GPUCapset],
                 hostVisibleSize: UInt64 = 8 << 30,
                 backend: (any GPU3DBackend)? = nil,
-                makeBackend: (@Sendable () throws -> any GPU3DBackend)? = nil) {
+                makeBackend: (@Sendable () throws -> any GPU3DBackend)? = nil,
+                blobMapGranule: UInt64 = BlobMapGranule.sixteenKiB) {
         self.capsets = capsets
         self.hostVisibleSize = hostVisibleSize
         self.backend = backend
         self.makeBackend = makeBackend
+        self.blobMapGranule = blobMapGranule
     }
-
-    /// The alignment of a blob mapping: its offset in the host visible region, its
-    /// length and its host pointer are multiples of it. The hypervisor maps guest memory
-    /// in 16 KiB granules on Apple silicon, so the device refuses a map at any other
-    /// offset, and the host side maps whole granules only.
-    public static let blobMapGranule: UInt64 = 16 * 1024
 
     /// Neptune only: capset 7, max version 0, 60 bytes. The first word is the wire
     /// format version (2); caps_flags and the rest are zero.

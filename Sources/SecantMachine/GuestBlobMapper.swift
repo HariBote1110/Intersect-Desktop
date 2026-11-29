@@ -22,20 +22,26 @@ final class GuestBlobMapper: @unchecked Sendable {
     private let map: @Sendable (UnsafeMutableRawPointer, UInt64, UInt64) -> Int32
     private let unmap: @Sendable (UInt64, UInt64) -> Int32
     private let log: @Sendable (String) -> Void
+    /// The VM's IPA granule: the offset, the guest address, the host pointer and the size
+    /// of a mapping are multiples of it.
+    private let granule: UInt64
 
     /// - Parameters:
     ///   - hostVisibleBase: The region's guest-physical base now, nil when it is not mapped.
     ///   - map: `hv_vm_map` for (host pointer, guest address, size); 0 on success.
     ///   - unmap: `hv_vm_unmap` for (guest address, size); 0 on success.
     ///   - log: Receives the refusals and failures.
+    ///   - granule: The VM's IPA granule (`BlobMapGranule`).
     init(hostVisibleBase: @escaping @Sendable () -> UInt64?,
          map: @escaping @Sendable (UnsafeMutableRawPointer, UInt64, UInt64) -> Int32,
          unmap: @escaping @Sendable (UInt64, UInt64) -> Int32,
-         log: @escaping @Sendable (String) -> Void) {
+         log: @escaping @Sendable (String) -> Void,
+         granule: UInt64 = BlobMapGranule.sixteenKiB) {
         self.hostVisibleBase = hostVisibleBase
         self.map = map
         self.unmap = unmap
         self.log = log
+        self.granule = granule
     }
 
     /// How many mappings are installed in the guest address space.
@@ -61,7 +67,6 @@ final class GuestBlobMapper: @unchecked Sendable {
         }
         guard let base = hostVisibleBase() else { return }
 
-        let granule = GPU3DConfiguration.blobMapGranule
         let ipa = base + offset
         // Whole granules only: the rest of a blob whose size is not a multiple stays unmapped.
         let size = mapping.size / granule * granule

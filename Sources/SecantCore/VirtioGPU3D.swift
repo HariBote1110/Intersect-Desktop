@@ -554,7 +554,8 @@ extension VirtioGPU {
         guard offset <= region, blob.size <= region - offset else {
             return (Response.errorInvalidParameter, [])
         }
-        guard offset % GPU3DConfiguration.blobMapGranule == 0 else { return (Response.errorUnspecified, []) }
+        let granule = threeD?.blobMapGranule ?? BlobMapGranule.sixteenKiB
+        guard offset % granule == 0 else { return (Response.errorUnspecified, []) }
         guard !overlapsMapping(offset: offset, length: blob.size) else {
             return (Response.errorInvalidParameter, [])
         }

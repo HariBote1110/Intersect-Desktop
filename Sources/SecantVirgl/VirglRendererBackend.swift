@@ -77,8 +77,12 @@ public final class VirglRendererBackend: GPU3DBackend {
     }()
     public var fenceRetired: ((_ context: UInt32?, _ ringIndex: UInt8, _ fenceID: UInt64) -> Void)?
 
-    private init(shim: OpaquePointer) {
+    /// The alignment a blob's host pointer must have: the VM's IPA granule (see `BlobMapGranule`).
+    private let blobMapGranule: UInt64
+
+    private init(shim: OpaquePointer, blobMapGranule: UInt64) {
         self.shim = shim
+        self.blobMapGranule = blobMapGranule
     }
 
     deinit {
@@ -86,7 +90,9 @@ public final class VirglRendererBackend: GPU3DBackend {
     }
 
     /// Opens the renderer from `prefix` (a directory with `lib/` and `libexec/`) and starts it.
-    public static func open(prefix: URL) throws -> VirglRendererBackend {
+    /// - Parameter blobMapGranule: The granule a blob's host pointer must be aligned to, which
+    ///   the VM maps it with (`BlobMapGranule`).
+    public static func open(prefix: URL, blobMapGranule: UInt64 = BlobMapGranule.sixteenKiB) throws -> VirglRendererBackend {
         for name in requiredLibraries {
             let path = prefix.appendingPathComponent(name).path
             if !FileManager.default.fileExists(atPath: path) {
@@ -105,7 +111,7 @@ public final class VirglRendererBackend: GPU3DBackend {
             throw VirglBackendError.libraryLoadFailed(text)
         }
 
-        let backend = VirglRendererBackend(shim: handle)
+        let backend = VirglRendererBackend(shim: handle, blobMapGranule: blobMapGranule)
         let nativeShare = vshim_has_native_device(handle) != 0
         let flags = initFlags(nativeShareTexture: nativeShare)
         let userPointer = Unmanaged.passUnretained(backend).toOpaque()
@@ -315,7 +321,7 @@ public final class VirglRendererBackend: GPU3DBackend {
         guard vshim_resource_map(shim, resourceID, &pointer, &size) == 0, let pointer else { return nil }
         // The hypervisor maps the pointer in granules. Refusing here turns the guest's
         // MAP_BLOB into an error instead of an OK_MAP_INFO for memory that cannot be mapped.
-        guard UInt(bitPattern: pointer) % UInt(GPU3DConfiguration.blobMapGranule) == 0 else {
+        guard UInt64(UInt(bitPattern: pointer)) % blobMapGranule == 0 else {
             _ = vshim_resource_unmap(shim, resourceID)
             return nil
         }
