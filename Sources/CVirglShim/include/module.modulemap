@@ -1,0 +1,4 @@
+module CVirglShim {
+    header "cvirgl_shim.h"
+    export *
+}

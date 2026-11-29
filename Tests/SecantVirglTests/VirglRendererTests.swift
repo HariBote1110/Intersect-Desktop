@@ -1,0 +1,145 @@
+import Foundation
+import Testing
+@testable import SecantVirgl
+import SecantCore
+
+/// The prefix that `scripts/build-gpu-deps.sh` fills (gitignored). Located from this file, so it
+/// works from any checkout that has the libraries built.
+private let gpuDepsPrefix: URL = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()   // SecantVirglTests
+    .deletingLastPathComponent()   // Tests
+    .deletingLastPathComponent()   // package root
+    .appendingPathComponent("vmm_research/external/gpu-deps/prefix", isDirectory: true)
+
+private let integrationLibrariesPresent: Bool = FileManager.default.fileExists(
+    atPath: gpuDepsPrefix.appendingPathComponent("lib/libvirglrenderer.dylib").path)
+
+// MARK: - Unit tests (no libraries needed)
+
+@Suite("VirglRendererBackend without libraries")
+struct VirglRendererUnitTests {
+
+    @Test("opening a prefix without libraries throws missingLibrary with the first missing path")
+    func missingPrefix() throws {
+        let empty = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secant-virgl-empty-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: empty) }
+
+        #expect(throws: VirglBackendError.missingLibrary(path: empty.appendingPathComponent("lib/libvirglrenderer.dylib").path)) {
+            _ = try VirglRendererBackend.open(prefix: empty)
+        }
+    }
+
+    @Test("capsets 1, 2 and 7 with sizes are all kept, in query order")
+    func capsetsAllPresent() {
+        let selected = selectCapsets([
+            CapsetQuery(id: 1, maxVersion: 1, size: 308),
+            CapsetQuery(id: 2, maxVersion: 2, size: 1408),
+            CapsetQuery(id: 7, maxVersion: 0, size: 60),
+        ])
+        #expect(selected.map(\.id) == [1, 2, 7])
+        #expect(selected.map(\.size) == [308, 1408, 60])
+    }
+
+    @Test("a capset with size 0 is left out")
+    func capsetsWithoutVirgl2() {
+        let selected = selectCapsets([
+            CapsetQuery(id: 1, maxVersion: 1, size: 308),
+            CapsetQuery(id: 2, maxVersion: 0, size: 0),
+            CapsetQuery(id: 7, maxVersion: 0, size: 60),
+        ])
+        #expect(selected.map(\.id) == [1, 7])
+    }
+
+    @Test("no capsets with size reports an empty list")
+    func capsetsNone() {
+        let selected = selectCapsets([
+            CapsetQuery(id: 1, maxVersion: 0, size: 0),
+            CapsetQuery(id: 2, maxVersion: 0, size: 0),
+            CapsetQuery(id: 7, maxVersion: 0, size: 0),
+        ])
+        #expect(selected.isEmpty)
+    }
+
+    @Test("init flags are RENDER_SERVER | NEPTUNE, plus NATIVE_SHARE_TEXTURE when the Metal device exists")
+    func initFlags() {
+        #expect(VirglRendererBackend.initFlags(nativeShareTexture: false) == 0x8200)
+        #expect(VirglRendererBackend.initFlags(nativeShareTexture: true) == 0x9200)
+    }
+}
+
+// MARK: - Integration (runs only when the gpu-deps prefix is built)
+
+@Suite("VirglRendererBackend against the built prefix", .enabled(if: integrationLibrariesPresent))
+struct VirglRendererIntegrationTests {
+
+    /// Fence notifications recorded from the renderer.
+    final class FenceLog {
+        var retired: [(context: UInt32?, ring: UInt8, fence: UInt64)] = []
+    }
+
+    @Test("capsets, contexts, a 2D round trip and a fence all work through the real renderer")
+    func roundTrip() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        // Capsets: 1 (VIRGL), 2 (VIRGL2), 7 (NEPTUNE) are offered; 7 is 60 bytes with wire version 2.
+        let ids = backend.capsets.map(\.id)
+        #expect(ids.contains(1))
+        #expect(ids.contains(2))
+        #expect(ids.contains(7))
+        let neptune = try #require(backend.capsetData(id: 7, version: 0))
+        #expect(neptune.count == 60)
+        #expect(Array(neptune.prefix(4)) == [2, 0, 0, 0])
+
+        // Contexts: Neptune (capset 7) and the default VIRGL2 context (capset 0).
+        #expect(backend.createContext(id: 1, capsetID: 7, name: "secant-test-neptune") == 0)
+        #expect(backend.createContext(id: 2, capsetID: 0, name: "secant-test-virgl2") == 0)
+        backend.destroyContext(id: 1)
+        backend.destroyContext(id: 2)
+
+        // 2D resource round trip: 64 x 64 BGRA (VIRGL_FORMAT_B8G8R8A8_UNORM = 1).
+        let width: UInt32 = 64, height: UInt32 = 64
+        let stride = Int(width) * 4
+        let byteCount = stride * Int(height)
+        let source = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        let readback = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        defer {
+            source.deallocate()
+            readback.deallocate()
+        }
+        let pattern = source.bindMemory(to: UInt8.self, capacity: byteCount)
+        for index in 0..<byteCount {
+            pattern[index] = UInt8(truncatingIfNeeded: index &* 31 &+ 7)
+        }
+        readback.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+
+        let resource: UInt32 = 5
+        #expect(backend.createResource2D(resourceID: resource, format: 1, width: width, height: height) == 0)
+        #expect(backend.attachBacking(resourceID: resource,
+                                      iovecs: [GPUHostIOVec(base: source, length: byteCount)]) == 0)
+        let box = GPUBox(x: 0, y: 0, z: 0, width: width, height: height, depth: 1)
+        #expect(backend.transferToHost3D(GPUTransfer3D(context: 0, resourceID: resource, box: box,
+                                                       offset: 0, level: 0, stride: UInt32(stride),
+                                                       layerStride: 0)) == 0)
+        #expect(backend.readPixels(resourceID: resource, width: width, height: height,
+                                   stride: stride, destination: readback))
+        #expect(memcmp(source, readback, byteCount) == 0)
+        backend.detachBacking(resourceID: resource)
+        backend.unrefResource(resource)
+
+        // Fence: a global fence must retire once poll() runs, within 2 seconds.
+        let log = FenceLog()
+        backend.fenceRetired = { context, ring, fence in
+            log.retired.append((context, ring, fence))
+        }
+        #expect(backend.createFence(context: nil, ringIndex: 0, fenceID: 7) == 0)
+        let deadline = Date().addingTimeInterval(2)
+        while !log.retired.contains(where: { $0.fence == 7 }), Date() < deadline {
+            backend.poll()
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        #expect(log.retired.contains(where: { $0.fence == 7 && $0.context == nil }))
+    }
+}
