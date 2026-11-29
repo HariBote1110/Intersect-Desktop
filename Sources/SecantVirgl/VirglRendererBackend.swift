@@ -1,3 +1,4 @@
+import CVirglShim
 import Foundation
 import SecantCore
 
@@ -8,43 +9,320 @@ struct CapsetQuery: Equatable {
     var size: UInt32
 }
 
-/// Red stub: not implemented yet.
+/// Keeps the capsets with a non-zero size, in query order. The query order is
+/// QEMU's: VIRGL (1), VIRGL2 (2), then NEPTUNE (7).
 func selectCapsets(_ queries: [CapsetQuery]) -> [CapsetQuery] {
-    []
+    queries.filter { $0.size > 0 }
 }
 
-/// Red stub: not implemented yet.
+/// virglrenderer behind `GPU3DBackend`, loaded at run time from a prefix directory
+/// (`scripts/build-gpu-deps.sh` fills it). Nothing links against the gpu-deps libraries.
+///
+/// Not thread safe by design: every method, and the `fenceRetired` handler, must run on
+/// the one GPU thread. virglrenderer and the EGL context are only touched from there.
 public final class VirglRendererBackend: GPU3DBackend {
-    /// Red stub: not implemented yet.
-    static func initFlags(nativeShareTexture: Bool) -> UInt32 { 0 }
+    /// VIRGL_RENDERER_RENDER_SERVER (1 << 9) and VIRGL_RENDERER_NEPTUNE (1 << 15), from the vendored header.
+    private static let renderServerFlag: UInt32 = 1 << 9
+    private static let neptuneFlag: UInt32 = 1 << 15
+    /// VIRGL_RENDERER_NATIVE_SHARE_TEXTURE (1 << 12), set only when ANGLE exposes the Metal device.
+    private static let nativeShareTextureFlag: UInt32 = 1 << 12
 
-    public static func open(prefix: URL) throws -> VirglRendererBackend {
-        throw VirglBackendError.eglFailure("unimplemented")
+    /// Libraries that must exist under the prefix, in the order they are reported when missing.
+    private static let requiredLibraries = [
+        "lib/libvirglrenderer.dylib",
+        "lib/libEGL.dylib",
+        "lib/libGLESv2.dylib",
+    ]
+
+    /// PIPE_TEXTURE_2D, and the binds QEMU's `virgl_cmd_create_resource_2d` uses
+    /// (RENDER_TARGET | SAMPLER_VIEW | SCANOUT).
+    private static let texture2D: UInt32 = 2
+    private static let bind2D: UInt32 = (1 << 1) | (1 << 3) | (1 << 18)
+
+    /// The renderer's init flags for Secant: RENDER_SERVER | NEPTUNE, venus off, plus
+    /// NATIVE_SHARE_TEXTURE when ANGLE exposes the Metal device.
+    static func initFlags(nativeShareTexture: Bool) -> UInt32 {
+        renderServerFlag | neptuneFlag | (nativeShareTexture ? nativeShareTextureFlag : 0)
     }
 
-    /// Red stub: close is not implemented yet.
-    func close() {}
+    /// Guest iovecs attached to a resource, copied to memory the renderer may keep a pointer to.
+    private struct Backing {
+        let iovecs: UnsafeMutablePointer<iovec>
+        let count: Int
 
-    public var capsets: [GPUCapset] { [] }
-    public func capsetData(id: UInt32, version: UInt32) -> [UInt8]? { nil }
-    public func createContext(id: UInt32, capsetID: UInt32, name: String) -> Int32 { -1 }
-    public func destroyContext(id: UInt32) {}
-    public func attachResource(context: UInt32, resource: UInt32) {}
-    public func detachResource(context: UInt32, resource: UInt32) {}
-    public func createResource3D(_ arguments: GPUResourceCreate3D) -> Int32 { -1 }
-    public func createResource2D(resourceID: UInt32, format: UInt32, width: UInt32, height: UInt32) -> Int32 { -1 }
-    public func unrefResource(_ resourceID: UInt32) {}
-    public func attachBacking(resourceID: UInt32, iovecs: [GPUHostIOVec]) -> Int32 { -1 }
-    public func detachBacking(resourceID: UInt32) {}
-    public func transferToHost3D(_ arguments: GPUTransfer3D) -> Int32 { -1 }
-    public func transferFromHost3D(_ arguments: GPUTransfer3D) -> Int32 { -1 }
-    public func submit3D(context: UInt32, commands: [UInt8]) -> Int32 { -1 }
-    public func createBlob(_ arguments: GPUBlobCreate, iovecs: [GPUHostIOVec]) -> Int32 { -1 }
-    public func mapBlob(resourceID: UInt32) -> GPUBlobMapping? { nil }
-    public func unmapBlob(resourceID: UInt32) -> Int32 { -1 }
-    public func createFence(context: UInt32?, ringIndex: UInt8, fenceID: UInt64) -> Int32 { -1 }
-    public func poll() {}
+        func free() {
+            iovecs.deallocate()
+        }
+    }
+
+    private var shim: OpaquePointer?
+    private var backings: [UInt32: Backing] = [:]
+
+    public private(set) var capsets: [GPUCapset] = []
     public var fenceRetired: ((_ context: UInt32?, _ ringIndex: UInt8, _ fenceID: UInt64) -> Void)?
+
+    private init(shim: OpaquePointer) {
+        self.shim = shim
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Opens the renderer from `prefix` (a directory with `lib/` and `libexec/`) and starts it.
+    public static func open(prefix: URL) throws -> VirglRendererBackend {
+        for name in requiredLibraries {
+            let path = prefix.appendingPathComponent(name).path
+            if !FileManager.default.fileExists(atPath: path) {
+                throw VirglBackendError.missingLibrary(path: path)
+            }
+        }
+
+        var handle: OpaquePointer?
+        var message = [CChar](repeating: 0, count: 512)
+        let rc = vshim_open(prefix.path, &handle, &message, message.count)
+        let text = String(decoding: message.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard rc == 0, let handle else {
+            if rc == -2 {
+                throw VirglBackendError.eglFailure(text)
+            }
+            throw VirglBackendError.libraryLoadFailed(text)
+        }
+
+        let backend = VirglRendererBackend(shim: handle)
+        let flags = initFlags(nativeShareTexture: vshim_has_native_device(handle) != 0)
+        let userPointer = Unmanaged.passUnretained(backend).toOpaque()
+        let initRC = vshim_init(handle, flags, { user, contextID, ringIndex, fenceID, isContextFence in
+            guard let user else { return }
+            let renderer = Unmanaged<VirglRendererBackend>.fromOpaque(user).takeUnretainedValue()
+            renderer.fenceRetired?(isContextFence != 0 ? contextID : nil,
+                                   UInt8(truncatingIfNeeded: ringIndex), fenceID)
+        }, userPointer)
+        guard initRC == 0 else {
+            backend.close()
+            throw VirglBackendError.initFailure(rc: initRC)
+        }
+        backend.capsets = backend.queryCapsets()
+        return backend
+    }
+
+    /// Releases the renderer, EGL and the libraries. Safe to call more than once.
+    public func close() {
+        guard let shim else { return }
+        self.shim = nil
+        vshim_close(shim)
+        for backing in backings.values {
+            backing.free()
+        }
+        backings.removeAll()
+    }
+
+    // MARK: - Capsets
+
+    private func queryCapsets() -> [GPUCapset] {
+        guard let shim else { return [] }
+        let queries = [1, 2, 7].map { id -> CapsetQuery in
+            var maxVersion: UInt32 = 0
+            var size: UInt32 = 0
+            vshim_get_cap_set(shim, UInt32(id), &maxVersion, &size)
+            return CapsetQuery(id: UInt32(id), maxVersion: maxVersion, size: size)
+        }
+        return selectCapsets(queries).map { query in
+            GPUCapset(id: query.id, maxVersion: query.maxVersion,
+                      data: fillCaps(id: query.id, version: query.maxVersion, size: Int(query.size)))
+        }
+    }
+
+    private func fillCaps(id: UInt32, version: UInt32, size: Int) -> [UInt8] {
+        guard let shim else { return [] }
+        var bytes = [UInt8](repeating: 0, count: size)
+        bytes.withUnsafeMutableBytes { raw in
+            vshim_fill_caps(shim, id, version, raw.baseAddress)
+        }
+        return bytes
+    }
+
+    public func capsetData(id: UInt32, version: UInt32) -> [UInt8]? {
+        guard let capset = capsets.first(where: { $0.id == id }), capset.maxVersion == version else {
+            return nil
+        }
+        return fillCaps(id: id, version: version, size: capset.data.count)
+    }
+
+    // MARK: - Contexts and resources
+
+    public func createContext(id: UInt32, capsetID: UInt32, name: String) -> Int32 {
+        guard let shim else { return -ENODEV }
+        return name.withCString { vshim_context_create(shim, id, capsetID, $0) }
+    }
+
+    public func destroyContext(id: UInt32) {
+        guard let shim else { return }
+        vshim_context_destroy(shim, id)
+    }
+
+    public func attachResource(context: UInt32, resource: UInt32) {
+        guard let shim else { return }
+        vshim_ctx_attach_resource(shim, Int32(bitPattern: context), Int32(bitPattern: resource))
+    }
+
+    public func detachResource(context: UInt32, resource: UInt32) {
+        guard let shim else { return }
+        vshim_ctx_detach_resource(shim, Int32(bitPattern: context), Int32(bitPattern: resource))
+    }
+
+    public func createResource3D(_ arguments: GPUResourceCreate3D) -> Int32 {
+        guard let shim else { return -ENODEV }
+        return vshim_resource_create(shim, arguments.resourceID, arguments.target, arguments.format,
+                                     arguments.bind, arguments.width, arguments.height, arguments.depth,
+                                     arguments.arraySize, arguments.lastLevel, arguments.samples,
+                                     arguments.flags)
+    }
+
+    public func createResource2D(resourceID: UInt32, format: UInt32, width: UInt32, height: UInt32) -> Int32 {
+        guard let shim else { return -ENODEV }
+        return vshim_resource_create(shim, resourceID, Self.texture2D, format, Self.bind2D,
+                                     width, height, 1, 1, 0, 0, 0)
+    }
+
+    public func unrefResource(_ resourceID: UInt32) {
+        guard let shim else { return }
+        vshim_resource_unref(shim, resourceID)
+        // The renderer no longer uses the resource, so its copy of the iovecs can go.
+        backings.removeValue(forKey: resourceID)?.free()
+    }
+
+    public func attachBacking(resourceID: UInt32, iovecs: [GPUHostIOVec]) -> Int32 {
+        guard let shim else { return -ENODEV }
+        backings.removeValue(forKey: resourceID)?.free()
+        let backing = makeBacking(iovecs)
+        let rc = vshim_resource_attach_iov(shim, Int32(bitPattern: resourceID), backing.iovecs,
+                                           Int32(backing.count))
+        if rc != 0 {
+            backing.free()
+            return rc
+        }
+        backings[resourceID] = backing
+        return 0
+    }
+
+    public func detachBacking(resourceID: UInt32) {
+        guard let shim, let backing = backings.removeValue(forKey: resourceID) else { return }
+        var returned: UnsafeMutablePointer<iovec>?
+        var count: Int32 = 0
+        vshim_resource_detach_iov(shim, Int32(bitPattern: resourceID), &returned, &count)
+        backing.free()
+    }
+
+    private func makeBacking(_ iovecs: [GPUHostIOVec]) -> Backing {
+        let storage = UnsafeMutablePointer<iovec>.allocate(capacity: max(iovecs.count, 1))
+        for (index, iovec) in iovecs.enumerated() {
+            storage[index] = Darwin.iovec(iov_base: iovec.base, iov_len: iovec.length)
+        }
+        return Backing(iovecs: storage, count: iovecs.count)
+    }
+
+    /// Calls `body` with the resource's attached backing, or with no iovecs when it has none.
+    private func withBacking<T>(_ resourceID: UInt32, _ body: (UnsafeMutablePointer<iovec>?, UInt32) -> T) -> T {
+        guard let backing = backings[resourceID] else {
+            return body(nil, 0)
+        }
+        return body(backing.iovecs, UInt32(backing.count))
+    }
+
+    // MARK: - Transfers and commands
+
+    public func transferToHost3D(_ arguments: GPUTransfer3D) -> Int32 {
+        guard let shim else { return -ENODEV }
+        var box = Self.box(arguments.box)
+        return withBacking(arguments.resourceID) { iov, count in
+            vshim_transfer_write_iov(shim, arguments.resourceID, arguments.context, arguments.level,
+                                     arguments.stride, arguments.layerStride, &box, arguments.offset,
+                                     iov, count)
+        }
+    }
+
+    public func transferFromHost3D(_ arguments: GPUTransfer3D) -> Int32 {
+        guard let shim else { return -ENODEV }
+        var box = Self.box(arguments.box)
+        return withBacking(arguments.resourceID) { iov, count in
+            vshim_transfer_read_iov(shim, arguments.resourceID, arguments.context, arguments.level,
+                                    arguments.stride, arguments.layerStride, &box, arguments.offset,
+                                    iov, count)
+        }
+    }
+
+    public func submit3D(context: UInt32, commands: [UInt8]) -> Int32 {
+        guard let shim else { return -ENODEV }
+        guard commands.count % 4 == 0 else { return -EINVAL }
+        var buffer = commands
+        return buffer.withUnsafeMutableBytes { raw in
+            vshim_submit_cmd(shim, raw.baseAddress, Int32(bitPattern: context), Int32(commands.count / 4))
+        }
+    }
+
+    private static func box(_ box: GPUBox) -> vshim_box_t {
+        vshim_box_t(x: box.x, y: box.y, z: box.z, width: box.width, height: box.height, depth: box.depth)
+    }
+
+    // MARK: - Blobs
+
+    public func createBlob(_ arguments: GPUBlobCreate, iovecs: [GPUHostIOVec]) -> Int32 {
+        guard let shim else { return -ENODEV }
+        backings.removeValue(forKey: arguments.resourceID)?.free()
+        let backing: Backing? = iovecs.isEmpty ? nil : makeBacking(iovecs)
+        let rc = vshim_resource_create_blob(shim, arguments.resourceID, arguments.context,
+                                            arguments.blobMemory, arguments.blobFlags, arguments.blobID,
+                                            arguments.size, backing?.iovecs,
+                                            UInt32(backing?.count ?? 0))
+        if rc != 0 {
+            backing?.free()
+            return rc
+        }
+        if let backing {
+            backings[arguments.resourceID] = backing
+        }
+        return 0
+    }
+
+    public func mapBlob(resourceID: UInt32) -> GPUBlobMapping? {
+        guard let shim else { return nil }
+        var pointer: UnsafeMutableRawPointer?
+        var size: UInt64 = 0
+        guard vshim_resource_map(shim, resourceID, &pointer, &size) == 0, let pointer else { return nil }
+        var mapInfo: UInt32 = 0
+        guard vshim_resource_get_map_info(shim, resourceID, &mapInfo) == 0 else { return nil }
+        return GPUBlobMapping(pointer: pointer, size: size, mapInfo: mapInfo)
+    }
+
+    public func unmapBlob(resourceID: UInt32) -> Int32 {
+        guard let shim else { return -ENODEV }
+        return vshim_resource_unmap(shim, resourceID)
+    }
+
+    // MARK: - Fences and display
+
+    public func createFence(context: UInt32?, ringIndex: UInt8, fenceID: UInt64) -> Int32 {
+        guard let shim else { return -ENODEV }
+        if let context {
+            return vshim_context_create_fence(shim, context, UInt32(ringIndex), fenceID)
+        }
+        return vshim_create_fence(shim, fenceID)
+    }
+
+    public func poll() {
+        guard let shim else { return }
+        vshim_poll(shim)
+    }
+
     public func readPixels(resourceID: UInt32, width: UInt32, height: UInt32,
-                           stride: Int, destination: UnsafeMutableRawPointer) -> Bool { false }
+                           stride: Int, destination: UnsafeMutableRawPointer) -> Bool {
+        guard let shim else { return false }
+        var iov = Darwin.iovec(iov_base: destination, iov_len: stride * Int(height))
+        var box = vshim_box_t(x: 0, y: 0, z: 0, width: width, height: height, depth: 1)
+        let rc = withUnsafeMutablePointer(to: &iov) { iovPointer in
+            vshim_transfer_read_iov(shim, resourceID, 0, 0, UInt32(stride), 0, &box, 0, iovPointer, 1)
+        }
+        return rc == 0
+    }
 }
