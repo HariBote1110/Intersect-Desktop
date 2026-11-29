@@ -944,12 +944,12 @@ struct VirtioGPUHostVisibleTests {
     @Test("The base of the host visible region is recorded as the transport reports it")
     func baseIsRecorded() {
         let harness = GPUHarness(threeD: .neptuneOnly)
-        #expect(harness.gpu.hostVisibleBase == nil)
+        #expect(harness.gpu.hostVisibleBaseAddress == nil)
 
         harness.gpu.sharedMemoryBaseChanged(id: 1, base: 0x8_0000_0000)
-        #expect(harness.gpu.hostVisibleBase == 0x8_0000_0000)
+        #expect(harness.gpu.hostVisibleBaseAddress == 0x8_0000_0000)
 
         harness.gpu.sharedMemoryBaseChanged(id: 1, base: nil)
-        #expect(harness.gpu.hostVisibleBase == nil)
+        #expect(harness.gpu.hostVisibleBaseAddress == nil)
     }
 }

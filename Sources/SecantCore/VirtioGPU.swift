@@ -165,6 +165,11 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Guards every mutable property below.
     private let lock = NSLock()
+    /// The shared memory region id the 3D device declares: `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`.
+    public static let hostVisibleRegionID: UInt8 = 1
+    /// Guest-physical base of the host visible region, or nil while BAR 4 is not
+    /// decoded. Guarded by `lock`.
+    private var hostVisibleBase: UInt64?
     private var resources: [UInt32: Resource] = [:]
     private var scanout: Scanout?
     /// Whether the current scanout has received a transfer to its resource since it
@@ -203,6 +208,26 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     public var deviceType: UInt16 { 16 } // VIRTIO_ID_GPU
 
     public var deviceFeatures: UInt64 { threeD == nil ? 0 : Self.threeDFeatures }
+
+    /// A 3D device declares the host visible region; a 2D device has none.
+    public var sharedMemoryRegions: [VirtioSharedMemoryRegion] {
+        guard let threeD else { return [] }
+        return [VirtioSharedMemoryRegion(id: Self.hostVisibleRegionID, size: threeD.hostVisibleSize)]
+    }
+
+    public func sharedMemoryBaseChanged(id: UInt8, base: UInt64?) {
+        guard id == Self.hostVisibleRegionID else { return }
+        lock.lock()
+        hostVisibleBase = base
+        lock.unlock()
+    }
+
+    /// The guest-physical base of the host visible region, or nil when it is not mapped.
+    public var hostVisibleBaseAddress: UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return hostVisibleBase
+    }
 
     /// Display controller, subclass 0x80 (other). Windows and edk2 match the device by
     /// its vendor and device IDs, so the subclass only tells the bus what the function is.

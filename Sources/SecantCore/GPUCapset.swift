@@ -24,9 +24,13 @@ public struct GPUCapset: Sendable, Equatable {
 /// reports one `num_capsets` per entry.
 public struct GPU3DConfiguration: Sendable {
     public var capsets: [GPUCapset]
+    /// Length of the host visible shared memory region (blob resources are mapped
+    /// into it). Defaults to 8 GiB, as UTM configures `hostmem`.
+    public var hostVisibleSize: UInt64
 
-    public init(capsets: [GPUCapset]) {
+    public init(capsets: [GPUCapset], hostVisibleSize: UInt64 = 8 << 30) {
         self.capsets = capsets
+        self.hostVisibleSize = hostVisibleSize
     }
 
     /// Neptune only: capset 7, max version 0, 60 bytes. The first word is the wire
