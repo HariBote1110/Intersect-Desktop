@@ -1,0 +1,437 @@
+#!/bin/bash
+#
+# scripts/build-gpu-deps.sh
+#
+# Builds the host-side 3D stack used by UTM 5.0.9 for the Neptune path
+# (D3D11 guest calls translated by DXMT onto Metal) from pinned sources, on an
+# Apple silicon Mac. Nothing here runs inside a virtual machine.
+#
+# Components, in build order:
+#   1. libepoxy       GL / EGL dispatch used by virglrenderer          MIT
+#   2. ANGLE          EGL / GLES on Metal (QEMU's ES display path)     BSD-3-Clause
+#   3. LLVM 15.0.7    DXMT needs exactly LLVM major 15; no targets      Apache-2.0 with LLVM exceptions
+#   4. DXMT           libdxmt-native.dylib, dlopen'd at run time        LGPL-2.1
+#   5. virglrenderer  Neptune on, Venus off, render server as a process MIT
+#
+# DXMT is LGPL-2.1. It is built as a separate dylib and must stay one:
+# virglrenderer loads it with dlopen, and nothing here links it statically
+# into the application.
+#
+# Pins are commit SHAs from utmapp/UTM main (scripts/build_dependencies.sh and
+# patches/sources). The LLVM patch is pinned to UTM commit 5f13bb3. D3DMetal
+# (d3dmetal-native) is excluded by decision. Vulkan (venus, MoltenVK,
+# KosmicKrisp, Vulkan-Loader) is out of scope for this stage.
+#
+# Deviations from UTM (each is also listed in the stage report):
+#   - virglrenderer: -Dvenus=false (UTM passes true).
+#   - LLVM: Ninja generator, and -DLLVM_INCLUDE_{TESTS,EXAMPLES,BENCHMARKS,DOCS}=Off
+#     to cut build time and disk use. The library set is unchanged.
+#   - Out-of-tree build directories under build/<name>. Sources are fetched
+#     shallowly (git init, then fetch --depth 1 <sha>), not as tree:0 clones.
+#   - ANGLE: -archivePath and -derivedDataPath live under build/angle, so
+#     nothing lands in the user's DerivedData.
+#   - Compilers: xcrun clang and clang++ directly, not UTM's gcc wrapper (on
+#     macOS, gcc is clang). PKG_CONFIG_LIBDIR is limited to this prefix so that
+#     Homebrew's libraries are not picked up by accident.
+#
+# Usage:   scripts/build-gpu-deps.sh            (re-runnable; finished steps are skipped)
+#          FORCE=1 scripts/build-gpu-deps.sh    (rebuild every step)
+#
+# Output:  vmm_research/external/gpu-deps/{src,build,prefix,logs,stamps,downloads}
+#          (vmm_research/external/ is gitignored).
+#          Step timings and sizes: vmm_research/external/gpu-deps/logs/steps.tsv
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GPU="$ROOT/vmm_research/external/gpu-deps"
+SRC="$GPU/src"
+BUILD="$GPU/build"
+PREFIX="$GPU/prefix"
+STAMPS="$GPU/stamps"
+LOGS="$GPU/logs"
+DOWNLOADS="$GPU/downloads"
+MIN_FREE_KIB=$((12 * 1024 * 1024))   # never let the free space drop below 12 GiB
+MAIN_PID=$$
+
+ARCH=arm64
+MACOS_MIN=12.0        # UTM's MAC_SDKMINVER
+DXMT_MACOS_MIN=13.0   # UTM's DXMT_SDKMINVER for macOS
+JOBS="$(sysctl -n hw.ncpu)"
+
+# ---- pins ------------------------------------------------------------------
+
+EPOXY_REPO=https://github.com/utmapp/libepoxy.git
+EPOXY_COMMIT=bf98587477fe68d07b93319ece7b40a7d0e2eabe
+
+WEBKIT_REPO=https://github.com/utmapp/WebKit.git
+WEBKIT_COMMIT=ed78ab6e1a37f4f11583a0bd038f22ec91f3ff10
+WEBKIT_SPARSE=(Source/ThirdParty/ANGLE Configurations Tools/ccache)
+
+LLVM15_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/llvm-project-15.0.7.src.tar.xz
+LLVM15_SHA256=8b5fcb24b4128cf04df1b0b9410ce8b1a729cb3c544e6da885d234280dedeac6
+LLVM15_TAG=llvmorg-15.0.7
+LLVM15_PATCH_URL=https://raw.githubusercontent.com/utmapp/UTM/5f13bb356ac3c19bae01f66d17f4959d1e798012/patches/llvm-project-15.0.7.src.patch
+LLVM15_PATCH_SHA256=0447fedc746b9875aeea4f4405fb0d8aff6faaea39bdb1584eda0e546efc4757
+
+DXMT_REPO=https://github.com/utmapp/dxmt.git
+DXMT_COMMIT=1fe2e752c98207518a99c9322482f63ebb9f0232
+
+VIRGLRENDERER_REPO=https://github.com/utmapp/virglrenderer.git
+VIRGLRENDERER_COMMIT=dd0652b13e589c4c124ea79123a3adcd85173f4f
+
+# ---- helpers ---------------------------------------------------------------
+
+log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+free_kib() { df -Pk / | awk 'NR == 2 {print $4}'; }
+
+check_disk() {
+  local f
+  f="$(free_kib)"
+  if [ "$f" -lt "$MIN_FREE_KIB" ]; then
+    die "free space ${f} KiB is below the 12 GiB floor; stopping"
+  fi
+}
+
+dir_kib() {
+  if [ -e "$1" ]; then du -sk "$1" | awk '{print $1}'; else echo 0; fi
+}
+
+retry() {
+  local n=0
+  until "$@"; do
+    n=$((n + 1))
+    if [ "$n" -ge 4 ]; then return 1; fi
+    log "retry $n: $*"
+    sleep $((n * 15))
+  done
+}
+
+# Fetch one pinned commit into src/<name>. Shallow, so no history is pulled.
+# mode "sparse" limits the checkout to WEBKIT_SPARSE (used for WebKit).
+fetch_git() {
+  local name="$1" url="$2" sha="$3" mode="${4:-full}" dir
+  dir="${SRC:?}/${name:?}"
+  if [ -d "$dir/.git" ] && [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" = "$sha" ]; then
+    log "$name: source already at $sha"
+    return 0
+  fi
+  rm -rf "${dir:?}"
+  mkdir -p "$dir"
+  git -C "$dir" init -q
+  git -C "$dir" remote add origin "$url"
+  if [ "$mode" = sparse ]; then
+    retry git -C "$dir" fetch -q --depth 1 --filter=blob:none origin "$sha"
+    git -C "$dir" sparse-checkout set --cone -- "${WEBKIT_SPARSE[@]}"
+  else
+    retry git -C "$dir" fetch -q --depth 1 origin "$sha"
+  fi
+  git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  [ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ] || die "$name: checked-out commit is not $sha"
+  log "$name: fetched $sha ($(dir_kib "$dir/.git") KiB of git data)"
+}
+
+# Download a single file. If a SHA-256 is given it must match; otherwise the
+# digest is printed so that it can be pinned.
+fetch_file() {
+  local url="$1" dest="$2" want="$3" got
+  mkdir -p "$(dirname "$dest")"
+  if [ ! -f "$dest" ]; then
+    log "downloading $url"
+    retry curl -fL --silent --show-error -o "$dest.part" "$url"
+    mv "$dest.part" "$dest"
+  fi
+  got="$(shasum -a 256 "$dest" | awk '{print $1}')"
+  if [ -n "$want" ] && [ "$got" != "$want" ]; then
+    die "SHA-256 mismatch for $dest: got $got, want $want"
+  fi
+  log "$(basename "$dest") sha256=$got"
+}
+
+# Cross file in the same shape as UTM's generate_meson_cross (darwin, macOS).
+write_meson_cross() {
+  local file="$1" min="$2"
+  local cflags="'-arch','$ARCH','-isysroot','$SDKROOT','-target','$ARCH-apple-macos$min','-I$PREFIX/include'"
+  local ldflags="'-arch','$ARCH','-isysroot','$SDKROOT','-target','$ARCH-apple-macos$min','-L$PREFIX/lib'"
+  cat > "$file" <<EOF
+# Generated by scripts/build-gpu-deps.sh. Do not edit.
+[properties]
+needs_exe_wrapper = true
+has_function_pipe2 = false
+has_function_dup3 = false
+[built-in options]
+c_args = [$cflags]
+cpp_args = [$cflags]
+objc_args = [$cflags]
+objcpp_args = [$cflags]
+c_link_args = [$ldflags]
+cpp_link_args = [$ldflags]
+objc_link_args = [$ldflags]
+objcpp_link_args = [$ldflags]
+[binaries]
+c = ['$CC_BIN']
+cpp = ['$CXX_BIN']
+objc = ['$CC_BIN']
+objcpp = ['$CC_BIN']
+ar = ['$AR_BIN']
+nm = ['$NM_BIN']
+ranlib = ['$RANLIB_BIN']
+strip = ['$STRIP_BIN', '-x']
+pkgconfig = ['$PKG_CONFIG_BIN']
+python = ['$PYTHON_BIN']
+[host_machine]
+system = 'darwin'
+kernel = 'xnu'
+subsystem = 'macos'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'
+EOF
+}
+
+# meson_build NAME MIN_MACOS MESON_ARGS...
+meson_build() {
+  local name="$1" min="$2"
+  shift 2
+  local cross="$BUILD/meson-$name.cross"
+  mkdir -p "$BUILD"
+  write_meson_cross "$cross" "$min"
+  rm -rf "${BUILD:?}/${name:?}"
+  log "$name: meson setup"
+  PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig" PKG_CONFIG_PATH="" \
+    meson setup "$BUILD/$name" "$SRC/$name" \
+      --prefix "$PREFIX" --buildtype release --cross-file "$cross" "$@"
+  log "$name: compile"
+  meson compile -C "$BUILD/$name" -j "$JOBS"
+  log "$name: install"
+  meson install -C "$BUILD/$name"
+  rm -rf "${BUILD:?}/${name:?}"
+}
+
+# ---- steps -----------------------------------------------------------------
+
+build_epoxy() {
+  fetch_git libepoxy "$EPOXY_REPO" "$EPOXY_COMMIT"
+  dir_kib "$SRC/libepoxy/.git" > "$LOGS/libepoxy.dl"
+  meson_build libepoxy "$MACOS_MIN" -Dtests=false -Dglx=no -Degl=yes
+}
+
+build_angle() {
+  fetch_git WebKit "$WEBKIT_REPO" "$WEBKIT_COMMIT" sparse
+  dir_kib "$SRC/WebKit/.git" > "$LOGS/angle.dl"
+  local angle_src="$SRC/WebKit/Source/ThirdParty/ANGLE"
+  local archive="$BUILD/angle/ANGLE" derived="$BUILD/angle/derived"
+  [ -d "$angle_src" ] || die "ANGLE sources missing from the sparse checkout"
+  rm -rf "${BUILD:?}/angle"
+  mkdir -p "$BUILD/angle"
+  # Same flags as UTM's build_angle (build_dependencies.sh:712-730), with the
+  # archive and DerivedData kept under build/angle.
+  ( cd "$angle_src" && env -i PATH="$PATH" HOME="$HOME" xcodebuild archive \
+      -archivePath "$archive" \
+      -derivedDataPath "$derived" \
+      -scheme ANGLE \
+      -sdk macosx \
+      -arch "$ARCH" \
+      -configuration Release \
+      WEBCORE_LIBRARY_DIR="/usr/local/lib" \
+      NORMAL_UMBRELLA_FRAMEWORKS_DIR="" \
+      CODE_SIGNING_ALLOWED=NO \
+      GCC_TREAT_WARNINGS_AS_ERRORS=NO \
+      MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN" )
+  mkdir -p "$PREFIX/lib" "$PREFIX/include"
+  rsync -a "$archive.xcarchive/Products/usr/local/lib/" "$PREFIX/lib/"
+  rsync -a "$angle_src/include/" "$PREFIX/include/"
+  rm -rf "${BUILD:?}/angle"
+}
+
+build_llvm15() {
+  local tarball="$DOWNLOADS/llvm-project-15.0.7.src.tar.xz"
+  local patch="$DOWNLOADS/llvm-project-15.0.7.src.patch"
+  local tree="$SRC/llvm-project-15.0.7.src"
+  fetch_file "$LLVM15_URL" "$tarball" "$LLVM15_SHA256"
+  stat -f%z "$tarball" | awk '{print int(($1 + 1023) / 1024)}' > "$LOGS/llvm15.dl"
+  fetch_file "$LLVM15_PATCH_URL" "$patch" "$LLVM15_PATCH_SHA256"
+  rm -rf "${tree:?}" "${BUILD:?}/llvm"
+  mkdir -p "$SRC"
+  tar -xf "$tarball" -C "$SRC"
+  log "llvm15: applying UTM patch"
+  patch -d "$tree" -p1 < "$patch"
+  log "llvm15: configure (LLVM_TARGETS_TO_BUILD empty)"
+  cmake -S "$tree/llvm" -B "$BUILD/llvm" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_C_COMPILER="$CC_BIN" \
+    -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+    -DCMAKE_AR="$AR_BIN" \
+    -DCMAKE_RANLIB="$RANLIB_BIN" \
+    -DCMAKE_OSX_SYSROOT="$SDKROOT" \
+    -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN" \
+    -DLLVM_ENABLE_ZSTD=Off \
+    -DLLVM_TARGETS_TO_BUILD="" \
+    -DLLVM_BUILD_TOOLS=Off \
+    -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off \
+    -DLLVM_ENABLE_TERMINFO=Off \
+    -DLLVM_INCLUDE_TESTS=Off \
+    -DLLVM_INCLUDE_EXAMPLES=Off \
+    -DLLVM_INCLUDE_BENCHMARKS=Off \
+    -DLLVM_INCLUDE_DOCS=Off
+  log "llvm15: build"
+  cmake --build "$BUILD/llvm" --parallel "$JOBS"
+  log "llvm15: install"
+  cmake --install "$BUILD/llvm"
+  rm -rf "${BUILD:?}/llvm" "${tree:?}"
+}
+
+build_dxmt() {
+  fetch_git dxmt "$DXMT_REPO" "$DXMT_COMMIT"
+  retry git -C "$SRC/dxmt" submodule update --init --depth 1 --recursive
+  dir_kib "$SRC/dxmt/.git" > "$LOGS/dxmt.dl"
+  # UTM builds DXMT with its own macOS target floor (13.0) and -Dnative_llvm_path.
+  meson_build dxmt "$DXMT_MACOS_MIN" -Dnative_llvm_path="$PREFIX"
+}
+
+build_virglrenderer() {
+  fetch_git virglrenderer "$VIRGLRENDERER_REPO" "$VIRGLRENDERER_COMMIT"
+  dir_kib "$SRC/virglrenderer/.git" > "$LOGS/virglrenderer.dl"
+  meson_build virglrenderer "$MACOS_MIN" \
+    -Dtests=false -Dcheck-gl-errors=false -Dvenus=false -Dneptune=true \
+    -Dvulkan-dload=false -Drender-server-mode=process
+}
+
+# ---- orchestration ---------------------------------------------------------
+
+monitor() {
+  # Samples free space and the build directory of the running step every 20 s.
+  # It stops the whole run if free space falls below the floor.
+  local f cur b p
+  while sleep 20; do
+    f="$(free_kib)"
+    echo "$(date +%s) $f" >> "$LOGS/disk.log"
+    cur="$(cat "$LOGS/current" 2>/dev/null || true)"
+    if [ -n "$cur" ] && [ -d "$BUILD/$cur" ]; then
+      b="$(dir_kib "$BUILD/$cur")"
+      p="$(cat "$LOGS/$cur.peak" 2>/dev/null || echo 0)"
+      if [ "$b" -gt "$p" ]; then echo "$b" > "$LOGS/$cur.peak"; fi
+    fi
+    if [ "$f" -lt "$MIN_FREE_KIB" ]; then
+      echo "disk guard tripped at $f KiB" >> "$LOGS/disk.log"
+      kill -TERM "$MAIN_PID" 2>/dev/null || true
+      exit 1
+    fi
+  done
+}
+
+# run_step NAME FUNCTION PINNED_COMMIT
+run_step() {
+  local name="$1" fn="$2" pin="$3" stamp="$STAMPS/$1.done"
+  if [ -f "$stamp" ] && [ -z "${FORCE:-}" ]; then
+    log "$name: already built ($(cat "$stamp")), skipping"
+    return 0
+  fi
+  check_disk
+  local t0 t1 pre_prefix post_prefix free_before free_after dl peak
+  t0="$(date +%s)"
+  pre_prefix="$(dir_kib "$PREFIX")"
+  free_before="$(free_kib)"
+  echo "$name" > "$LOGS/current"
+  log "$name: start, pin $pin (log: $LOGS/$name.log)"
+  "$fn" > "$LOGS/$name.log" 2>&1
+  : > "$LOGS/current"
+  t1="$(date +%s)"
+  post_prefix="$(dir_kib "$PREFIX")"
+  free_after="$(free_kib)"
+  dl="$(cat "$LOGS/$name.dl" 2>/dev/null || echo 0)"
+  peak="$(cat "$LOGS/$name.peak" 2>/dev/null || echo 0)"
+  printf '%s\twall=%ss\tdownload_kib=%s\tbuild_peak_kib=%s\tinstalled_kib=%s\tfree_before_kib=%s\tfree_after_kib=%s\tpin=%s\n' \
+    "$name" "$((t1 - t0))" "$dl" "$peak" "$((post_prefix - pre_prefix))" "$free_before" "$free_after" "$pin" \
+    >> "$LOGS/steps.tsv"
+  echo "$pin" > "$stamp"
+  log "$name: done in $((t1 - t0)) s, free $free_after KiB"
+}
+
+# ANGLE's dylibs carry @loader_path/../../../ install names from the Xcode
+# archive layout, which do not resolve inside this prefix. They are rewritten
+# to @rpath/<name> (shorter, so it fits the existing header padding; an
+# absolute path does not fit and install_name_tool refuses it). Consumers find
+# them through an LC_RPATH on the prefix's lib directory. Whatever was changed
+# is re-signed, since Apple silicon rejects modified unsigned images. Idempotent.
+fixup_install_names() {
+  local lib f old changed
+  for lib in libEGL.dylib libGLESv2.dylib; do
+    [ -f "$PREFIX/lib/$lib" ] && [ ! -L "$PREFIX/lib/$lib" ] || continue
+    install_name_tool -id "@rpath/$lib" "$PREFIX/lib/$lib"
+    codesign --force --sign - "$PREFIX/lib/$lib" >/dev/null 2>&1
+  done
+  # libEGL looks up GLESv2 as "GLESv2.framework/Versions/Current/GLESv2", and
+  # virglrenderer's winsys looks up EGL the same way (Apple framework
+  # convention). Provide those paths as symlinks into lib/.
+  local fw
+  for fw in GLESv2 EGL; do
+    if [ -f "$PREFIX/lib/lib$fw.dylib" ]; then
+      mkdir -p "$PREFIX/lib/$fw.framework/Versions/Current"
+      ln -sfn ../../../lib$fw.dylib "$PREFIX/lib/$fw.framework/Versions/Current/$fw"
+    fi
+  done
+  for f in "$PREFIX"/lib/*.dylib "$PREFIX"/libexec/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    changed=0
+    for lib in libEGL.dylib libGLESv2.dylib; do
+      old="@loader_path/../../../$lib"
+      if otool -L "$f" | grep -q -F "$old"; then
+        install_name_tool -change "$old" "@rpath/$lib" "$f"
+        changed=1
+      fi
+    done
+    if [ "$changed" = 1 ]; then
+      codesign --force --sign - "$f" >/dev/null 2>&1
+      log "install names fixed: $(basename "$f")"
+    fi
+  done
+}
+
+print_pins() {
+  log "pinned sources:"
+  log "  libepoxy       $EPOXY_REPO @ $EPOXY_COMMIT"
+  log "  ANGLE          $WEBKIT_REPO @ $WEBKIT_COMMIT (sparse: ${WEBKIT_SPARSE[*]})"
+  log "  LLVM           $LLVM15_TAG (src tarball; patch from UTM 5f13bb3)"
+  log "  DXMT           $DXMT_REPO @ $DXMT_COMMIT"
+  log "  virglrenderer  $VIRGLRENDERER_REPO @ $VIRGLRENDERER_COMMIT"
+}
+
+main() {
+  mkdir -p "$SRC" "$BUILD" "$PREFIX" "$STAMPS" "$LOGS" "$DOWNLOADS"
+  SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+  CC_BIN="$(xcrun --sdk macosx --find clang)"
+  CXX_BIN="$(xcrun --sdk macosx --find clang++)"
+  AR_BIN="$(xcrun --sdk macosx --find ar)"
+  NM_BIN="$(xcrun --sdk macosx --find nm)"
+  RANLIB_BIN="$(xcrun --sdk macosx --find ranlib)"
+  STRIP_BIN="$(xcrun --sdk macosx --find strip)"
+  PYTHON_BIN="$(command -v python3)"
+  PKG_CONFIG_BIN="$(command -v pkg-config)"
+  export SDKROOT CC_BIN CXX_BIN AR_BIN NM_BIN RANLIB_BIN STRIP_BIN PYTHON_BIN PKG_CONFIG_BIN
+
+  print_pins
+  log "free space at start: $(free_kib) KiB; floor: $MIN_FREE_KIB KiB"
+  monitor &
+  MONITOR_PID=$!
+  trap 'kill $MONITOR_PID 2>/dev/null || true' EXIT
+  trap 'log "failed; last lines of the current step log:"; tail -n 40 "$LOGS/$(cat "$LOGS/current" 2>/dev/null).log" >&2 2>/dev/null || true' ERR
+
+  # ANGLE first: its EGL headers are needed by libepoxy's EGL dispatch (UTM
+  # builds ANGLE before epoxy for the same reason, build_dependencies.sh:789-790).
+  run_step angle build_angle "$WEBKIT_COMMIT"
+  run_step libepoxy build_epoxy "$EPOXY_COMMIT"
+  run_step llvm15 build_llvm15 "$LLVM15_TAG"
+  run_step dxmt build_dxmt "$DXMT_COMMIT"
+  run_step virglrenderer build_virglrenderer "$VIRGLRENDERER_COMMIT"
+
+  fixup_install_names
+  log "all steps done; free space $(free_kib) KiB (minimum seen: $(sort -k2 -n "$LOGS/disk.log" | head -1 | awk '{print $2}') KiB)"
+  log "step table: $LOGS/steps.tsv"
+}
+
+main "$@"
