@@ -165,9 +165,8 @@ static int enter_dir(const char *dir, int *saved_fd)
 static void leave_dir(int saved_fd)
 {
     if (saved_fd >= 0) {
-        if (fchdir(saved_fd) != 0) {
-            /* Not recoverable here; the caller keeps going in the lib directory. */
-        }
+        /* A failed fchdir cannot be reported from a cleanup path; the descriptor is still closed. */
+        (void)fchdir(saved_fd);
         close(saved_fd);
     }
 }
