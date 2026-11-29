@@ -81,3 +81,26 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && git log --oneline -1
 ## 次: ハードウェアカーソル（ブランチ ux-hw-cursor）
 - viogpudo は `HWCursor`（デバイスのドライバキー HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00NN、REG_DWORD、INF の既定 0）が 0 だとハードウェアカーソルを使わない（IoOpenDeviceRegistryKey(PLUGPLAY_REGKEY_DRIVER) で読む、viogpudo.cpp の GetRegisterInfo）。
 - 上流の既知の問題: カーソル画像の TRANSFER の完了前に UPDATE_CURSOR が来る競合（virtio-win PR #990、未マージ）。Secant 側はカーソルのリソースへの TRANSFER のたびに画像を読み直して避ける。
+
+## 追記（11-29 夜 2）: ハードウェアカーソル（ブランチ ux-hw-cursor 49ae0a3）の実機の結果
+
+- ゲストの設定: `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000`（InfSection VioGpuDod_Inst）に `HWCursor` REG_DWORD 1、再起動。フレームバッファから矢印が消え、移動ごとに MOVE_CURSOR（0x0301）と cursorPresent が出る。
+- 手順の直し: キーの区間の異常（前回の base2・flush1）は、メモ帳の起動が 3 s の固定待ちより遅く、打鍵がデスクトップに行っていたため。run-baseline.sh はフレームバッファでメモ帳が前に出たのを確かめてから打つ形にした（最大 15 s、3 回まで再試行）。
+
+| ポインター 1（デスクトップの上、矢印） | cursor1 | cursor2 | 参考: flush2（ソフトウェアカーソル） |
+|---|---|---|---|
+| inputPointer → hidComplete | 0.01 / 0.08 | 0.01 / 0.01 | — |
+| hidComplete → gpuCursor（MOVE） | 0.38 / 4.31 | 0.33 / 0.52 | — |
+| gpuCursor → cursorPresent | 0.34 / 3.99 | 0.13 / 0.17 | — |
+| **入力 → 窓のカーソル** | **0.81 / 7.84** | **0.48 / 0.69** | 38.46 / 42.24（入力 → present） |
+| 区間中の gpuFlush | 1 | 0 | 約 150 |
+
+- **矢印のカーソルの遅れは 約 38 ms → 約 0.5 ms**（中央値）。ゲストの合成を通らなくなった。
+- ポインター 2（メモ帳の前に出た後、移動先がメモ帳の文字の欄の上）は、MOVE_CURSOR が 0 件、gpuFlush は約 160 で、遅れは 51〜55 ms（ソフトウェアカーソルと同じ経路）。仮説: 文字の欄の I ビームは白黒（monochrome）のカーソルで、viogpudo の SetPointerShape は monochrome を STATUS_UNSUCCESSFUL で断る → Windows がその形だけソフトウェアカーソルに戻す（未確認）。
+- キーの区間（入力 → present）: cursor1 45.14 / 77.41、40.90 / 60.78、cursor2 39.14 / 63.94、36.83 / 61.33（flush2 は 38.76 / 65.29、38.43 / 62.21）。変わらない（キーはゲストの描画を待つので当然）。
+- ホストの CPU: cursor2 は何もしないとき 0.27、ポインター 0.08〜0.10 コア。cursor1 は 0.75〜1.28 コアと高い（原因未確認）。
+- 未確認: 窓に重ねたカーソルの見た目（形・色・背景の透明）。計測の窓が画面に出ておらず、撮れなかった。
+
+### 次の一手
+- I ビームの仮説を確かめる: ポインターの区間を、デスクトップの上とメモ帳の上で分けて測る。
+- 白黒のカーソルへの対策の候補: (1) Windows の色付きのポインターの形（設定 > アクセシビリティ > マウス ポインター）で全部の形を色付きにする、(2) viogpudo に白黒 → ARGB の変換を足す（ドライバーの署名が要る）。
