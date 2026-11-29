@@ -72,6 +72,10 @@ typedef int (*fn_vr_create_fence)(int, uint32_t);
 typedef int (*fn_vr_context_create_fence)(uint32_t, uint32_t, uint32_t, uint64_t);
 typedef void (*fn_vr_poll)(void);
 
+/* GL entry points, resolved from libGLESv2 for the SECANT_GPU3D_TRACE probe only. */
+typedef uint32_t (*fn_gl_get_error)(void);
+typedef void (*fn_gl_get_integerv)(uint32_t, int32_t *);
+
 struct vshim {
     void *gles;
     void *egl;
@@ -112,6 +116,13 @@ struct vshim {
     fn_vr_create_fence vr_create_fence;
     fn_vr_context_create_fence vr_context_create_fence;
     fn_vr_poll vr_poll;
+
+    /* SECANT_GPU3D_TRACE: GL state probe run at each readback (see probe_gl_state). */
+    fn_gl_get_error gl_get_error;
+    fn_gl_get_integerv gl_get_integerv;
+    int trace;
+    int probe_pending;
+    int probe_ran;
 
     void *dpy;
     void *cfg;
@@ -343,6 +354,34 @@ static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_
     }
 }
 
+/*
+ * Trace only. Runs right after virglrenderer makes a context current for a readback, so
+ * the GL state it prints is the one the read sees. It drains the error flag first, which
+ * shows errors left by earlier commands, then prints the bindings that matter to a read.
+ * It queries only bindings: IMPLEMENTATION_COLOR_READ_* needs a complete read framebuffer and
+ * would raise GL_INVALID_OPERATION itself.
+ */
+static void probe_gl_state(struct vshim *v, const char *where)
+{
+    uint32_t err;
+    int drained = 0;
+    while ((err = v->gl_get_error()) != 0 && drained < 8) {
+        fprintf(stderr, "[gpu3d-gl] %s: stale GL error 0x%x\n", where, (unsigned)err);
+        drained++;
+    }
+    int32_t pack_buffer = 0, unpack_buffer = 0, read_fb = 0, draw_fb = 0, program = 0;
+    v->gl_get_integerv(0x88ED /* PIXEL_PACK_BUFFER_BINDING */, &pack_buffer);
+    v->gl_get_integerv(0x88EF /* PIXEL_UNPACK_BUFFER_BINDING */, &unpack_buffer);
+    v->gl_get_integerv(0x8CAA /* READ_FRAMEBUFFER_BINDING */, &read_fb);
+    v->gl_get_integerv(0x8CA6 /* DRAW_FRAMEBUFFER_BINDING */, &draw_fb);
+    v->gl_get_integerv(0x8B8D /* CURRENT_PROGRAM */, &program);
+    fprintf(stderr,
+            "[gpu3d-gl] %s: drained=%d pack_buffer=%d unpack_buffer=%d read_fb=%d draw_fb=%d "
+            "program=%d\n",
+            where, drained, (int)pack_buffer, (int)unpack_buffer, (int)read_fb, (int)draw_fb,
+            (int)program);
+}
+
 static virgl_renderer_gl_context cb_create_gl_context(void *cookie, int scanout_idx,
                                                      struct virgl_renderer_gl_ctx_param *param)
 {
@@ -364,7 +403,15 @@ static int cb_make_current(void *cookie, int scanout_idx, virgl_renderer_gl_cont
 {
     struct vshim *v = cookie;
     (void)scanout_idx;
-    return v->egl_make_current(v->dpy, NULL, NULL, ctx) == VSHIM_EGL_FALSE ? -1 : 0;
+    if (v->egl_make_current(v->dpy, NULL, NULL, ctx) == VSHIM_EGL_FALSE) {
+        return -1;
+    }
+    if (v->probe_pending) {
+        v->probe_pending = 0;
+        v->probe_ran = 1;
+        probe_gl_state(v, "readback");
+    }
+    return 0;
 }
 
 static void *cb_get_egl_display(void *cookie)
@@ -423,6 +470,11 @@ static int open_in_lib_dir(struct vshim *v, const char *prefix, char *error, siz
         free(v);
         return -1;
     }
+    v->gl_get_error = (fn_gl_get_error)dlsym(v->gles, "glGetError");
+    v->gl_get_integerv = (fn_gl_get_integerv)dlsym(v->gles, "glGetIntegerv");
+    const char *trace = getenv("SECANT_GPU3D_TRACE");
+    v->trace = trace != NULL && trace[0] != '\0' && strcmp(trace, "0") != 0
+        && v->gl_get_error != NULL && v->gl_get_integerv != NULL;
     snprintf(path, sizeof(path), "%s/lib/libEGL.dylib", prefix);
     if (load_library(path, &v->egl, error, error_len) != 0) {
         vshim_close(v);
@@ -582,8 +634,22 @@ int vshim_transfer_read_iov(vshim_t *v, uint32_t resource, uint32_t ctx_id, uint
                             uint32_t stride, uint32_t layer_stride, const vshim_box_t *box,
                             uint64_t offset, struct iovec *iov, uint32_t count)
 {
-    return v->vr_transfer_read_iov(resource, ctx_id, level, stride, layer_stride,
-                                   (struct virgl_box *)box, offset, iov, count);
+    if (v->trace) {
+        /* The context current on entry, then the one virglrenderer makes current for the read. */
+        probe_gl_state(v, "read entry");
+        v->probe_pending = 1;
+        v->probe_ran = 0;
+    }
+    int rc = v->vr_transfer_read_iov(resource, ctx_id, level, stride, layer_stride,
+                                     (struct virgl_box *)box, offset, iov, count);
+    if (v->trace) {
+        fprintf(stderr, "[gpu3d-gl] read res=%u ctx=%u rc=%d make_current_probe=%s\n",
+                (unsigned)resource, (unsigned)ctx_id, rc,
+                v->probe_ran ? "ran" : "not run (no make_current)");
+        v->probe_pending = 0;
+        v->probe_ran = 0;
+    }
+    return rc;
 }
 
 int vshim_submit_cmd(vshim_t *v, void *buffer, int ctx_id, int ndw)
