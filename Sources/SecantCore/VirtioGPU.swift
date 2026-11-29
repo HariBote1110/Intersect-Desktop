@@ -40,13 +40,13 @@ public struct GPUCursorSnapshot: Sendable {
 /// lock.
 public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Queue indices (virtio 1.2, 5.7.2).
-    private enum Queue {
+    enum Queue {
         static let control = 0
         static let cursor = 1
     }
 
     /// Control queue command types (virtio 1.2, 5.7.6.8).
-    private enum Command {
+    enum Command {
         static let getDisplayInfo: UInt32 = 0x0100
         static let getCapsetInfo: UInt32 = 0x0108
         static let getCapset: UInt32 = 0x0109
@@ -59,14 +59,27 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         static let resourceDetachBacking: UInt32 = 0x0107
         static let updateCursor: UInt32 = 0x0300
         static let moveCursor: UInt32 = 0x0301
+        static let ctxCreate: UInt32 = 0x0200
+        static let ctxDestroy: UInt32 = 0x0201
+        static let ctxAttachResource: UInt32 = 0x0202
+        static let ctxDetachResource: UInt32 = 0x0203
+        static let resourceCreate3D: UInt32 = 0x0204
+        static let transferToHost3D: UInt32 = 0x0205
+        static let transferFromHost3D: UInt32 = 0x0206
+        static let submit3D: UInt32 = 0x0207
+        static let resourceMapBlob: UInt32 = 0x0208
+        static let resourceUnmapBlob: UInt32 = 0x0209
+        static let resourceCreateBlob: UInt32 = 0x010c
+        static let setScanoutBlob: UInt32 = 0x010d
     }
 
     /// Response types (virtio 1.2, 5.7.6.7).
-    private enum Response {
+    enum Response {
         static let okNoData: UInt32 = 0x1100
         static let okDisplayInfo: UInt32 = 0x1101
         static let okCapsetInfo: UInt32 = 0x1102
         static let okCapset: UInt32 = 0x1103
+        static let okMapInfo: UInt32 = 0x1105
         static let errorUnspecified: UInt32 = 0x1200
         static let errorOutOfMemory: UInt32 = 0x1201
         static let errorInvalidScanout: UInt32 = 0x1202
@@ -75,7 +88,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// Pixel formats (virtio 1.2, 5.7.6.8). Only the 32 bit formats are accepted.
-    private enum Format {
+    enum Format {
         static let b8g8r8a8: UInt32 = 1
         static let b8g8r8x8: UInt32 = 2
         static let a8r8g8b8: UInt32 = 3
@@ -87,36 +100,42 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// `VIRTIO_GPU_FLAG_FENCE`: the reply has to echo the fence.
-    private static let flagFence: UInt32 = 1
+    static let flagFence: UInt32 = 1
+
+    /// `VIRTIO_GPU_FLAG_INFO_RING_IDX`: the fence is on the ring named by `ring_idx`.
+    static let flagInfoRingIndex: UInt32 = 2
+
+    /// `VIRTIO_GPU_BLOB_MEM_GUEST`: the blob is guest memory named by its entries.
+    static let blobMemGuest: UInt32 = 1
 
     /// `VIRTIO_GPU_EVENT_DISPLAY`: the display configuration has changed.
-    private static let eventDisplay: UInt32 = 1
+    static let eventDisplay: UInt32 = 1
 
     /// Size of `virtio_gpu_ctrl_hdr`.
-    private static let headerSize = 24
+    static let headerSize = 24
 
     /// Size of `struct virtio_gpu_display_one`, one per scanout in the reply.
-    private static let displayOneSize = 24
+    static let displayOneSize = 24
 
     /// Number of scanouts the device reports in `GET_DISPLAY_INFO`.
-    private static let scanoutLimit = 16
+    static let scanoutLimit = 16
 
     /// Largest request the device will copy out of guest memory. Every command is
     /// far smaller; anything bigger is answered with an error.
-    private static let maximumRequestBytes = 1 << 20
+    static let maximumRequestBytes = 1 << 20
 
     /// Largest frame the device will allocate for one resource.
-    private static let maximumResourceBytes: UInt64 = 256 << 20
+    static let maximumResourceBytes: UInt64 = 256 << 20
 
     /// Feature bits offered in 3D mode: VIRTIO_GPU_F_VIRGL (0),
     /// VIRTIO_GPU_F_RESOURCE_BLOB (3) and VIRTIO_GPU_F_CONTEXT_INIT (4).
-    private static let threeDFeatures: UInt64 = (1 << 0) | (1 << 3) | (1 << 4)
+    static let threeDFeatures: UInt64 = (1 << 0) | (1 << 3) | (1 << 4)
 
     /// Largest number of backing entries accepted by one attach request.
-    private static let maximumBackingEntries: UInt32 = 16_384
+    static let maximumBackingEntries: UInt32 = 16_384
 
     /// One guest-physical range of a resource's backing store.
-    private struct BackingRange {
+    struct BackingRange {
         var address: UInt64
         var length: Int
     }
@@ -124,13 +143,15 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// A 2D resource: its format, size, backing store and host pixel copy. It is a
     /// class so that a transfer writes `pixels` in place; a struct copy would make
     /// every transfer copy the whole resource first.
-    private final class Resource {
+    final class Resource {
         let format: UInt32
         let width: Int
         let height: Int
         var backing: [BackingRange] = []
         /// `width × height × 4` bytes in the resource's own format, stride `width × 4`.
         var pixels: [UInt8]
+        /// Set once the pixels came from the backend's `readPixels`: they are BGRA whatever the format.
+        var bgraPixels = false
 
         init(format: UInt32, width: Int, height: Int, pixels: [UInt8]) {
             self.format = format
@@ -141,7 +162,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// The area of a resource that scanout 0 shows.
-    private struct Scanout {
+    struct Scanout {
         var resourceID: UInt32
         var x: Int
         var y: Int
@@ -150,48 +171,79 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// A rectangle as the commands carry it: x, y, width, height (virtio 1.2, 5.7.6.8).
-    private struct Rect {
+    struct Rect {
         var x: UInt32
         var y: UInt32
         var width: UInt32
         var height: UInt32
     }
 
-    private let memory: GuestMemory
-    private let preferredWidth: UInt32
-    private let preferredHeight: UInt32
+    let memory: GuestMemory
+    let preferredWidth: UInt32
+    let preferredHeight: UInt32
     /// The capsets served in 3D mode; nil in 2D mode.
-    private let threeD: GPU3DConfiguration?
+    let threeD: GPU3DConfiguration?
 
     /// Guards every mutable property below.
-    private let lock = NSLock()
+    let lock = NSLock()
     /// The shared memory region id the 3D device declares: `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`.
     public static let hostVisibleRegionID: UInt8 = 1
     /// Guest-physical base of the host visible region, or nil while BAR 4 is not
     /// decoded. Guarded by `lock`.
-    private var hostVisibleBase: UInt64?
-    private var resources: [UInt32: Resource] = [:]
-    private var scanout: Scanout?
+    var hostVisibleBase: UInt64?
+    var resources: [UInt32: Resource] = [:]
+    var scanout: Scanout?
     /// Whether the current scanout has received a transfer to its resource since it
     /// was set. Until then the scanout holds nothing the guest drew, so a frame of it
     /// would be blank.
-    private var scanoutHasContent = false
+    var scanoutHasContent = false
     /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource.
-    private var flushes = 0
+    var flushes = 0
     /// Set by a `RESOURCE_FLUSH` of the scanout resource; taken once the lock is released.
-    private var scanoutFlushPending = false
+    var scanoutFlushPending = false
     /// See `onScanoutFlush`. Guarded by `lock`.
-    private var scanoutFlushHandler: (@Sendable () -> Void)?
+    var scanoutFlushHandler: (@Sendable () -> Void)?
     /// The hardware cursor; nil until the guest first sends one.
-    private var cursor: GPUCursorSnapshot?
+    var cursor: GPUCursorSnapshot?
     /// Set when the cursor changed; taken once the lock is released.
-    private var cursorChangePending = false
+    var cursorChangePending = false
     /// See `onCursorChange`. Guarded by `lock`.
-    private var cursorChangeHandler: (@Sendable () -> Void)?
+    var cursorChangeHandler: (@Sendable () -> Void)?
     /// Commands seen, by type, since the device was last reset.
-    private var commandCounts: [UInt32: Int] = [:]
+    var commandCounts: [UInt32: Int] = [:]
     /// `events_read`: bits raised by the device and cleared by the driver.
-    private var eventsRead: UInt32 = 0
+    var eventsRead: UInt32 = 0
+
+    // MARK: 3D with a backend (see VirtioGPU3D.swift)
+
+    /// The renderer that serves the 3D commands; nil without one.
+    let backend: GPU3DBackend?
+    /// The capsets served: the backend's list when there is a backend, else the configuration's.
+    let capsetList: [GPUCapset]
+    /// The GPU thread; nil without a backend.
+    var worker: GPU3DWorker?
+    /// Guards `controlQueue` and `usedRingSignal`, which the vCPU and the GPU thread share.
+    let threadLock = NSLock()
+    /// The control queue as the transport last handed it over. Guarded by `threadLock`.
+    var controlQueue: VirtQueue?
+    /// Tells the transport that the used ring of a queue was filled. Guarded by `threadLock`.
+    var usedRingSignal: ((Int) -> Void)?
+    /// Fenced control chains waiting for their fence. Only the GPU thread touches it.
+    var pendingFences: [PendingFence] = []
+    /// Fence retirements from the backend, waiting for the GPU thread. Guarded by `retirementLock`.
+    var retirements: [FenceRetirement] = []
+    let retirementLock = NSLock()
+    /// Contexts created on the backend, for the release after a reset. Guarded by `lock`.
+    var contextIDs: Set<UInt32> = []
+    /// Blob resources, and the blobs mapped into the host visible region. Guarded by `lock`.
+    var blobs: [UInt32: BlobResource] = [:]
+    var blobMappings: [UInt32: BlobMapping] = [:]
+    /// The scanout of `SET_SCANOUT_BLOB`, if one is set. Guarded by `lock`.
+    var blobScanout: BlobScanout?
+    /// See `blobMapped`. Guarded by `lock`.
+    var blobMappedHandler: ((_ offset: UInt64, _ mapping: GPUBlobMapping?) -> Void)?
+    /// Set by a map or unmap; taken once the lock is released. Guarded by `lock`.
+    var blobMappedPending: (offset: UInt64, mapping: GPUBlobMapping?)?
 
     /// Creates the device. `width` and `height` are the preferred size reported by
     /// `GET_DISPLAY_INFO` for scanout 0. A non-nil `threeD` makes it a 3D device with
@@ -201,6 +253,20 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         self.preferredHeight = height
         self.memory = memory
         self.threeD = threeD
+        self.backend = threeD?.backend
+        self.capsetList = threeD?.backend?.capsets ?? threeD?.capsets ?? []
+        if let backend {
+            let worker = GPU3DWorker { [weak self] in self?.serveGPUThread() ?? false }
+            self.worker = worker
+            backend.fenceRetired = { [weak self] context, ringIndex, fenceID in
+                self?.recordRetirement(context: context, ringIndex: ringIndex, fenceID: fenceID)
+            }
+            worker.start()
+        }
+    }
+
+    deinit {
+        worker?.stop()
     }
 
     // MARK: - VirtioDeviceBackend
@@ -245,7 +311,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     public func readConfig(offset: Int, size: Int) -> UInt64 {
         guard offset >= 0, size > 0, size <= 8 else { return 0 }
         lock.lock()
-        let words: [UInt32] = [eventsRead, 0, 1, UInt32(threeD?.capsets.count ?? 0)]
+        let words: [UInt32] = [eventsRead, 0, 1, UInt32(capsetList.count)]
         lock.unlock()
 
         var value: UInt64 = 0
@@ -277,6 +343,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Returns true when at least one chain was placed in the used ring.
     public func processQueue(index: Int, queue: VirtQueue) -> Bool {
         guard index == Queue.control || index == Queue.cursor else { return false }
+        if index == Queue.control, let worker {
+            // The GPU thread serves the chains and signals the transport when it places them.
+            threadLock.lock()
+            controlQueue = queue
+            threadLock.unlock()
+            worker.request()
+            return false
+        }
         var served = false
         while true {
             let chain: DescriptorChain
@@ -298,17 +372,19 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         return served
     }
 
-    /// Blocks until the GPU thread has served every request made before the call and has
-    /// polled the backend once after them. Does nothing in 2D mode and without a backend.
-    /// Tests use it in place of sleeps.
-    public func drainGPUThread() {}
-
     /// Drops every resource, disables the scanout and clears the counters and the
     /// events, as a device reset does.
     public func reset() {
         lock.lock()
-        defer { lock.unlock() }
+        let resourceIDs = Array(resources.keys) + Array(blobs.keys)
+        let mappedIDs = Array(blobMappings.keys)
+        let removedMappings = blobMappings.values.map { ($0.offset, nil as GPUBlobMapping?) }
+        let contexts = Array(contextIDs)
         resources.removeAll()
+        blobs.removeAll()
+        blobMappings.removeAll()
+        contextIDs.removeAll()
+        blobScanout = nil
         scanout = nil
         scanoutHasContent = false
         flushes = 0
@@ -316,6 +392,57 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         cursorChangePending = false
         commandCounts.removeAll()
         eventsRead = 0
+        let handler = blobMappedHandler
+        lock.unlock()
+
+        if let worker {
+            threadLock.lock()
+            controlQueue = nil
+            threadLock.unlock()
+            worker.post { [weak self] in
+                self?.releaseBackend(resourceIDs: resourceIDs, mappedIDs: mappedIDs, contexts: contexts)
+            }
+        }
+        for (offset, mapping) in removedMappings {
+            handler?(offset, mapping)
+        }
+    }
+
+    /// Stops the GPU thread and waits for it. Called when the device is destroyed; the
+    /// device serves nothing afterwards.
+    public func stop() {
+        worker?.stop()
+    }
+
+    /// Blocks until the GPU thread has served every request made before the call and has
+    /// polled the backend once after them. Does nothing without a backend.
+    public func drainGPUThread() {
+        worker?.drain()
+    }
+
+    /// Lets the transport learn that the backend filled a used ring outside a notification.
+    /// The transport calls it once, when it is created.
+    public func connectUsedRingSignal(_ signal: @escaping (Int) -> Void) {
+        threadLock.lock()
+        usedRingSignal = signal
+        threadLock.unlock()
+    }
+
+    /// Sets the handler for `RESOURCE_MAP_BLOB` and `RESOURCE_UNMAP_BLOB`. It receives the
+    /// offset in the host visible region and the mapping, or nil when it is unmapped. The
+    /// handler runs on the thread that served the command, after the device lock is released.
+    /// Set it before the guest runs.
+    public var blobMapped: ((_ offset: UInt64, _ mapping: GPUBlobMapping?) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return blobMappedHandler
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            blobMappedHandler = newValue
+        }
     }
 
     // MARK: - Frame access
@@ -326,7 +453,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     public var hasScanout: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return scanout != nil
+        return scanout != nil || blobScanout != nil
     }
 
     /// Whether the scanout has been given pixels by a transfer to its resource since
@@ -343,17 +470,18 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     public func snapshotRGBA() -> (width: Int, height: Int, pixels: [UInt8])? {
         lock.lock()
         defer { lock.unlock() }
-        guard let scanout, let resource = resources[scanout.resourceID],
-              let order = Self.channelOrder(of: resource.format) else {
+        guard let source = displaySource(), let order = Self.displayOrder(of: source.resource) else {
             return nil
         }
+        let resource = source.resource
+        let area = source.area
 
         let stride = resource.width * 4
         var pixels: [UInt8] = []
-        pixels.reserveCapacity(scanout.width * scanout.height * 4)
-        for row in 0..<scanout.height {
-            let rowStart = (scanout.y + row) * stride + scanout.x * 4
-            for column in 0..<scanout.width {
+        pixels.reserveCapacity(area.width * area.height * 4)
+        for row in 0..<area.height {
+            let rowStart = (area.y + row) * stride + area.x * 4
+            for column in 0..<area.width {
                 let source = rowStart + column * 4
                 pixels.append(resource.pixels[source + order.red])
                 pixels.append(resource.pixels[source + order.green])
@@ -361,7 +489,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
                 pixels.append(255)
             }
         }
-        return (width: scanout.width, height: scanout.height, pixels: pixels)
+        return (width: area.width, height: area.height, pixels: pixels)
     }
 
     /// Copies the area scanout 0 shows into `frame` as BGRX and returns the rows that
@@ -374,34 +502,53 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     public func captureScanout(into frame: BGRXFrame) -> ClosedRange<Int>? {
         lock.lock()
         defer { lock.unlock() }
-        guard let scanout, let resource = resources[scanout.resourceID],
-              let order = Self.channelOrder(of: resource.format),
-              !resource.pixels.isEmpty else {
+        guard let source = displaySource(), let order = Self.displayOrder(of: source.resource) else {
             return nil
         }
+        let resource = source.resource
+        let area = source.area
 
         let stride = resource.width * 4
-        let offset = scanout.y * stride + scanout.x * 4
+        let offset = area.y * stride + area.x * 4
         if order.red == 2 {
             return resource.pixels.withUnsafeBytes { raw in
-                frame.update(from: raw.baseAddress! + offset, width: scanout.width,
-                             height: scanout.height, stride: stride)
+                frame.update(from: raw.baseAddress! + offset, width: area.width,
+                             height: area.height, stride: stride)
             }
         }
-        var bgrx = [UInt8](repeating: 255, count: scanout.width * scanout.height * 4)
-        for row in 0..<scanout.height {
-            for column in 0..<scanout.width {
+        var bgrx = [UInt8](repeating: 255, count: area.width * area.height * 4)
+        for row in 0..<area.height {
+            for column in 0..<area.width {
                 let source = offset + row * stride + column * 4
-                let destination = (row * scanout.width + column) * 4
+                let destination = (row * area.width + column) * 4
                 bgrx[destination] = resource.pixels[source + order.blue]
                 bgrx[destination + 1] = resource.pixels[source + order.green]
                 bgrx[destination + 2] = resource.pixels[source + order.red]
             }
         }
         return bgrx.withUnsafeBytes { raw in
-            frame.update(from: raw.baseAddress!, width: scanout.width,
-                         height: scanout.height, stride: scanout.width * 4)
+            frame.update(from: raw.baseAddress!, width: area.width,
+                         height: area.height, stride: area.width * 4)
         }
+    }
+
+    /// What scanout 0 shows: a 2D or 3D resource, or the frame of a blob scanout, and the
+    /// area of it. Nil while no scanout is set or its pixels are not there yet. Caller holds the lock.
+    func displaySource() -> (resource: Resource, area: Scanout)? {
+        if let scanout, let resource = resources[scanout.resourceID] {
+            guard resource.pixels.count >= resource.width * resource.height * 4 else { return nil }
+            return (resource: resource, area: scanout)
+        }
+        guard let blob = blobScanout else { return nil }
+        let frame = blob.frame
+        guard frame.pixels.count >= frame.width * frame.height * 4 else { return nil }
+        let area = Scanout(resourceID: blob.resourceID, x: blob.x, y: blob.y, width: blob.width, height: blob.height)
+        return (resource: frame, area: area)
+    }
+
+    /// The byte order of a resource's pixels: BGRA after a backend read, else by its format.
+    static func displayOrder(of resource: Resource) -> (red: Int, green: Int, blue: Int)? {
+        resource.bgraPixels ? (red: 2, green: 1, blue: 0) : channelOrder(of: resource.format)
     }
 
     /// Called once after each `RESOURCE_FLUSH` that touches the scanout resource. It runs on
@@ -478,7 +625,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Serves one control chain: reads the request from the device-readable buffers,
     /// executes it and writes the reply into the device-writable buffers. Returns the
     /// number of bytes written.
-    private func handleControl(_ chain: DescriptorChain) -> UInt32 {
+    func handleControl(_ chain: DescriptorChain) -> UInt32 {
         let readable = chain.buffers.filter { !$0.deviceWritable }
         let writable = chain.buffers.filter { $0.deviceWritable }
 
@@ -496,7 +643,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Calls `onScanoutFlush` when the command just executed was a scanout flush.
     /// Runs outside the device lock, so the callback may read the device.
-    private func notifyScanoutFlushIfPending() {
+    func notifyScanoutFlushIfPending() {
         lock.lock()
         let handler = scanoutFlushPending ? scanoutFlushHandler : nil
         scanoutFlushPending = false
@@ -504,9 +651,41 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         handler?()
     }
 
+    /// Calls the `blobMapped` handler when the command just executed mapped or unmapped a blob.
+    /// Runs outside the device lock.
+    func notifyBlobMappedIfPending() {
+        lock.lock()
+        let pending = blobMappedPending
+        blobMappedPending = nil
+        let handler = blobMappedHandler
+        lock.unlock()
+        if let pending {
+            handler?(pending.offset, pending.mapping)
+        }
+    }
+
+    /// Reads a scanout resource's pixels through the backend into its host copy, in BGRA.
+    /// Returns whether the backend delivered them. Caller holds the lock.
+    func readScanoutPixels(_ backend: GPU3DBackend, resourceID: UInt32, into resource: Resource) -> Bool {
+        let count = resource.width * resource.height * 4
+        if resource.pixels.count != count {
+            resource.pixels = [UInt8](repeating: 0, count: count)
+        }
+        let stride = resource.width * 4
+        let delivered = resource.pixels.withUnsafeMutableBytes { raw in
+            backend.readPixels(resourceID: resourceID, width: UInt32(resource.width),
+                               height: UInt32(resource.height), stride: stride,
+                               destination: raw.baseAddress!)
+        }
+        if delivered {
+            resource.bgraPixels = true
+        }
+        return delivered
+    }
+
     /// Calls `onCursorChange` when the command just executed changed the cursor.
     /// Runs outside the device lock, like `notifyScanoutFlushIfPending`.
-    private func notifyCursorChangeIfPending() {
+    func notifyCursorChangeIfPending() {
         lock.lock()
         let handler = cursorChangePending ? cursorChangeHandler : nil
         cursorChangePending = false
@@ -516,7 +695,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Serves one cursor chain. `UPDATE_CURSOR` and `MOVE_CURSOR` keep the cursor's
     /// image and position; every cursor command is answered with `OK_NODATA`.
-    private func handleCursor(_ chain: DescriptorChain) -> UInt32 {
+    func handleCursor(_ chain: DescriptorChain) -> UInt32 {
         let readable = chain.buffers.filter { !$0.deviceWritable }
         let writable = chain.buffers.filter { $0.deviceWritable }
 
@@ -534,7 +713,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// Applies one cursor command under the lock, counting it first. Returns the response type.
-    private func executeCursor(_ request: [UInt8], header: ControlHeader) -> UInt32 {
+    func executeCursor(_ request: [UInt8], header: ControlHeader) -> UInt32 {
         lock.lock()
         defer { lock.unlock() }
         commandCounts[header.type, default: 0] += 1
@@ -555,7 +734,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// and `hot_y` at 48. Resource 0 hides the cursor and keeps the last image. Any other
     /// resource is copied now; the driver may send the update before its pixels arrive,
     /// so a later transfer to the resource copies them again.
-    private func updateCursor(_ request: [UInt8]) {
+    func updateCursor(_ request: [UInt8]) {
         guard request.count >= 56 else { return }
         let id = littleEndian32(request, at: 40)
         var state = cursor ?? Self.emptyCursor
@@ -581,7 +760,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// `MOVE_CURSOR`: `x` at offset 28 and `y` at 32. Nothing else changes, and a move to
     /// the place the cursor already is changes nothing.
-    private func moveCursor(_ request: [UInt8]) {
+    func moveCursor(_ request: [UInt8]) {
         guard request.count >= 40 else { return }
         let x = Int(littleEndian32(request, at: 28))
         let y = Int(littleEndian32(request, at: 32))
@@ -594,20 +773,20 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// The cursor before the guest has sent one: hidden, with no image.
-    private static let emptyCursor = GPUCursorSnapshot(
+    static let emptyCursor = GPUCursorSnapshot(
         resourceID: 0, x: 0, y: 0, hotX: 0, hotY: 0, visible: false,
         width: 0, height: 0, generation: 0, pixels: []
     )
 
     /// Formats whose fourth byte is alpha. The other formats in `channelOrder` are opaque.
-    private static let alphaFormats: Set<UInt32> = [
+    static let alphaFormats: Set<UInt32> = [
         Format.b8g8r8a8, Format.a8r8g8b8, Format.r8g8b8a8, Format.a8b8g8r8,
     ]
 
     /// The resource's pixels as a cursor image: BGRA, with alpha 255 for an X format.
     /// A missing resource gives an empty image.
-    private static func cursorImage(from resource: Resource?) -> (width: Int, height: Int, pixels: [UInt8]) {
-        guard let resource, let order = channelOrder(of: resource.format) else {
+    static func cursorImage(from resource: Resource?) -> (width: Int, height: Int, pixels: [UInt8]) {
+        guard let resource, let order = displayOrder(of: resource) else {
             return (width: 0, height: 0, pixels: [])
         }
         let hasAlpha = alphaFormats.contains(resource.format)
@@ -622,7 +801,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// The control header of a request, reduced to the fields the reply echoes.
-    private struct ControlHeader {
+    struct ControlHeader {
         var type: UInt32
         var flags: UInt32
         var fence: UInt64
@@ -630,7 +809,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         var ringIndex: UInt8
     }
 
-    private func parseHeader(_ request: [UInt8]) -> ControlHeader? {
+    func parseHeader(_ request: [UInt8]) -> ControlHeader? {
         guard request.count >= Self.headerSize else { return nil }
         return ControlHeader(
             type: littleEndian32(request, at: 0),
@@ -643,7 +822,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Executes one command under the lock, counting it first. Returns the response
     /// type and the payload that follows the reply header.
-    private func execute(_ request: [UInt8], header: ControlHeader) -> (UInt32, [UInt8]) {
+    func execute(_ request: [UInt8], header: ControlHeader) -> (UInt32, [UInt8]) {
         lock.lock()
         defer { lock.unlock() }
         commandCounts[header.type, default: 0] += 1
@@ -680,14 +859,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             return capset(request)
 
         default:
-            // EDID and the 3D commands are not offered.
-            return (Response.errorUnspecified, [])
+            // EDID is not offered; the 3D commands are served by `execute3D`.
+            return execute3D(request, header: header)
         }
     }
 
     /// The payload of `GET_DISPLAY_INFO`: `VIRTIO_GPU_MAX_SCANOUTS` entries, of which
     /// only scanout 0 is enabled, at the preferred size.
-    private func displayInfoPayload() -> [UInt8] {
+    func displayInfoPayload() -> [UInt8] {
         var payload: [UInt8] = []
         payload.reserveCapacity(Self.scanoutLimit * Self.displayOneSize)
         for index in 0..<Self.scanoutLimit {
@@ -706,12 +885,12 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// `GET_CAPSET_INFO`: `capset_index` at offset 24. The reply carries the id, the
     /// max version and the max size of that capset. Only 3D mode has capsets.
-    private func capsetInfo(_ request: [UInt8]) -> (UInt32, [UInt8]) {
-        guard let threeD else { return (Response.errorUnspecified, []) }
+    func capsetInfo(_ request: [UInt8]) -> (UInt32, [UInt8]) {
+        guard threeD != nil else { return (Response.errorUnspecified, []) }
         guard request.count >= 32 else { return (Response.errorUnspecified, []) }
         let index = Int(littleEndian32(request, at: 24))
-        guard index < threeD.capsets.count else { return (Response.errorInvalidParameter, []) }
-        let capset = threeD.capsets[index]
+        guard index < capsetList.count else { return (Response.errorInvalidParameter, []) }
+        let capset = capsetList[index]
         let payload = littleEndianBytes(capset.id)
             + littleEndianBytes(capset.maxVersion)
             + littleEndianBytes(UInt32(capset.data.count))
@@ -721,12 +900,18 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// `GET_CAPSET`: `capset_id` at offset 24 and `capset_version` at 28. The reply
     /// carries the capset's data. An unknown id or a version above the max is refused.
-    private func capset(_ request: [UInt8]) -> (UInt32, [UInt8]) {
-        guard let threeD else { return (Response.errorUnspecified, []) }
+    func capset(_ request: [UInt8]) -> (UInt32, [UInt8]) {
+        guard threeD != nil else { return (Response.errorUnspecified, []) }
         guard request.count >= 32 else { return (Response.errorUnspecified, []) }
         let id = littleEndian32(request, at: 24)
         let version = littleEndian32(request, at: 28)
-        guard let capset = threeD.capsets.first(where: { $0.id == id }),
+        if let backend {
+            guard let data = backend.capsetData(id: id, version: version) else {
+                return (Response.errorInvalidParameter, [])
+            }
+            return (Response.okCapset, data)
+        }
+        guard let capset = capsetList.first(where: { $0.id == id }),
               version <= capset.maxVersion else {
             return (Response.errorInvalidParameter, [])
         }
@@ -736,7 +921,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     // MARK: - Commands
 
     /// `RESOURCE_CREATE_2D`: `resource_id`, `format`, `width`, `height` at offset 24.
-    private func createResource(_ request: [UInt8]) -> UInt32 {
+    func createResource(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 40 else { return Response.errorUnspecified }
         let id = littleEndian32(request, at: 24)
         let format = littleEndian32(request, at: 28)
@@ -750,6 +935,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
         let byteCount = UInt64(width) * UInt64(height) * 4
         guard byteCount <= Self.maximumResourceBytes else { return Response.errorOutOfMemory }
+        if let backend, backend.createResource2D(resourceID: id, format: format, width: width, height: height) != 0 {
+            return Response.errorUnspecified
+        }
 
         resources[id] = Resource(
             format: format,
@@ -762,19 +950,28 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// `RESOURCE_UNREF`: `resource_id` at offset 24. A scanout showing the resource is
     /// disabled with it.
-    private func unrefResource(_ request: [UInt8]) -> UInt32 {
+    func unrefResource(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 32 else { return Response.errorUnspecified }
         let id = littleEndian32(request, at: 24)
-        guard resources.removeValue(forKey: id) != nil else { return Response.errorInvalidResource }
+        let was2D = resources.removeValue(forKey: id) != nil
+        let wasBlob = blobs.removeValue(forKey: id) != nil
+        guard was2D || wasBlob else { return Response.errorInvalidResource }
+        backend?.unrefResource(id)
+        if let mapping = blobMappings.removeValue(forKey: id) {
+            blobMappedPending = (offset: mapping.offset, mapping: nil)
+        }
         if scanout?.resourceID == id {
             scanout = nil
+        }
+        if blobScanout?.resourceID == id {
+            blobScanout = nil
         }
         return Response.okNoData
     }
 
     /// `SET_SCANOUT`: rectangle at offset 24, `scanout_id` at 40, `resource_id` at 44.
     /// Resource 0 disables the scanout.
-    private func setScanout(_ request: [UInt8]) -> UInt32 {
+    func setScanout(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 48 else { return Response.errorUnspecified }
         let area = readRect(request, at: 24)
         let scanoutID = littleEndian32(request, at: 40)
@@ -783,12 +980,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         guard scanoutID == 0 else { return Response.errorInvalidScanout }
         guard id != 0 else {
             scanout = nil
+            blobScanout = nil
             scanoutHasContent = false
             return Response.okNoData
         }
         guard let resource = resources[id] else { return Response.errorInvalidResource }
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
 
+        blobScanout = nil
         scanout = Scanout(
             resourceID: id,
             x: Int(area.x),
@@ -802,10 +1001,23 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// `RESOURCE_FLUSH`: rectangle at offset 24, `resource_id` at 40. A flush of the
     /// scanout resource counts as one frame.
-    private func flushResource(_ request: [UInt8]) -> UInt32 {
+    func flushResource(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 48 else { return Response.errorUnspecified }
         let area = readRect(request, at: 24)
         let id = littleEndian32(request, at: 40)
+
+        if let blob = blobScanout, blob.resourceID == id {
+            guard fits(area, width: blob.frame.width, height: blob.frame.height) else {
+                return Response.errorInvalidParameter
+            }
+            flushes += 1
+            scanoutFlushPending = true
+            LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
+            if let backend, readScanoutPixels(backend, resourceID: id, into: blob.frame) {
+                scanoutHasContent = true
+            }
+            return Response.okNoData
+        }
 
         guard let resource = resources[id] else { return Response.errorInvalidResource }
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
@@ -813,6 +1025,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             flushes += 1
             scanoutFlushPending = true
             LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
+            if let backend, readScanoutPixels(backend, resourceID: id, into: resource) {
+                scanoutHasContent = true
+            }
         }
         return Response.okNoData
     }
@@ -821,7 +1036,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// `resource_id` at 48. `offset` is the byte position of the rectangle's first
     /// pixel in the backing store (the driver computes `y × stride + x × 4`), and each
     /// following row is read `stride` bytes further on.
-    private func transferToHost(_ request: [UInt8]) -> UInt32 {
+    func transferToHost(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 56 else { return Response.errorUnspecified }
         let area = readRect(request, at: 24)
         let offset = littleEndian64(request, at: 40)
@@ -829,6 +1044,25 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
         guard let resource = resources[id] else { return Response.errorInvalidResource }
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
+
+        if let backend {
+            // The renderer reads the guest rectangle itself, as QEMU's 2D path does.
+            let stride = UInt32(resource.width * 4)
+            let arguments = GPUTransfer3D(
+                context: 0,
+                resourceID: id,
+                box: GPUBox(x: area.x, y: area.y, z: 0, width: area.width, height: area.height, depth: 1),
+                offset: offset,
+                level: 0,
+                stride: stride,
+                layerStride: 0
+            )
+            guard backend.transferToHost3D(arguments) == 0 else { return Response.errorUnspecified }
+            if scanout?.resourceID == id {
+                scanoutHasContent = true
+            }
+            return Response.okNoData
+        }
 
         let stride = resource.width * 4
         let rowBytes = Int(area.width) * 4
@@ -870,7 +1104,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// `RESOURCE_ATTACH_BACKING`: `resource_id` at 24, `nr_entries` at 28, then the
     /// entries (`addr` u64, `length` u32, padding) from offset 32. Every entry must lie
     /// in guest RAM. A new attach replaces the backing store.
-    private func attachBacking(_ request: [UInt8]) -> UInt32 {
+    func attachBacking(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 32 else { return Response.errorUnspecified }
         let id = littleEndian32(request, at: 24)
         let count = littleEndian32(request, at: 28)
@@ -890,15 +1124,28 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             guard memory.contains(address, length: length) else { return Response.errorUnspecified }
             backing.append(BackingRange(address: address, length: length))
         }
+        if let backend {
+            var iovecs: [GPUHostIOVec] = []
+            for entry in backing {
+                guard let pointer = memory.pointer(at: entry.address, length: entry.length) else {
+                    return Response.errorUnspecified
+                }
+                iovecs.append(GPUHostIOVec(base: pointer, length: entry.length))
+            }
+            guard backend.attachBacking(resourceID: id, iovecs: iovecs) == 0 else {
+                return Response.errorUnspecified
+            }
+        }
         resources[id]?.backing = backing
         return Response.okNoData
     }
 
     /// `RESOURCE_DETACH_BACKING`: `resource_id` at offset 24.
-    private func detachBacking(_ request: [UInt8]) -> UInt32 {
+    func detachBacking(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 32 else { return Response.errorUnspecified }
         let id = littleEndian32(request, at: 24)
         guard resources[id] != nil else { return Response.errorInvalidResource }
+        backend?.detachBacking(resourceID: id)
         resources[id]?.backing = []
         return Response.okNoData
     }
@@ -908,7 +1155,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Copies `count` bytes starting `offset` bytes into the backing store, reading
     /// them through guest memory. Returns `nil` when the backing store is too short
     /// or a range does not resolve.
-    private func gather(_ backing: [BackingRange], from offset: UInt64, count: Int) -> [UInt8]? {
+    func gather(_ backing: [BackingRange], from offset: UInt64, count: Int) -> [UInt8]? {
         var result: [UInt8] = []
         result.reserveCapacity(count)
         var position = offset
@@ -936,13 +1183,17 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     // MARK: - Helpers
 
     /// Whether a rectangle is non-empty and lies inside the resource.
-    private func fits(_ area: Rect, in resource: Resource) -> Bool {
-        guard area.width > 0, area.height > 0 else { return false }
-        return UInt64(area.x) + UInt64(area.width) <= UInt64(resource.width)
-            && UInt64(area.y) + UInt64(area.height) <= UInt64(resource.height)
+    func fits(_ area: Rect, in resource: Resource) -> Bool {
+        fits(area, width: resource.width, height: resource.height)
     }
 
-    private func readRect(_ request: [UInt8], at offset: Int) -> Rect {
+    func fits(_ area: Rect, width: Int, height: Int) -> Bool {
+        guard area.width > 0, area.height > 0 else { return false }
+        return UInt64(area.x) + UInt64(area.width) <= UInt64(width)
+            && UInt64(area.y) + UInt64(area.height) <= UInt64(height)
+    }
+
+    func readRect(_ request: [UInt8], at offset: Int) -> Rect {
         Rect(
             x: littleEndian32(request, at: offset),
             y: littleEndian32(request, at: offset + 4),
@@ -953,10 +1204,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Builds a reply: the control header (with the fence echoed when the request
     /// carried one) followed by the payload.
-    private func reply(type: UInt32, payload: [UInt8], to request: ControlHeader?) -> [UInt8] {
+    func reply(type: UInt32, payload: [UInt8], to request: ControlHeader?) -> [UInt8] {
         var bytes = littleEndianBytes(type)
         if let request, request.flags & Self.flagFence != 0 {
-            bytes += littleEndianBytes(Self.flagFence)
+            bytes += littleEndianBytes(Self.flagFence | (request.flags & Self.flagInfoRingIndex))
             bytes += littleEndianBytes(request.fence)
             bytes += littleEndianBytes(request.context)
             bytes += [request.ringIndex, 0, 0, 0]
@@ -971,7 +1222,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Writes `bytes` into the device-writable buffers in order. Returns the number of
     /// bytes written, which is what the used ring reports.
-    private func copyOut(_ bytes: [UInt8], to buffers: [VirtQueueBuffer]) -> UInt32 {
+    func copyOut(_ bytes: [UInt8], to buffers: [VirtQueueBuffer]) -> UInt32 {
         var written = 0
         for buffer in buffers where written < bytes.count {
             let count = min(Int(buffer.length), bytes.count - written)
@@ -988,7 +1239,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Concatenates the device-readable buffers of a request. Returns `nil` when a
     /// buffer does not resolve or the request is larger than the device accepts.
-    private func readBytes(_ buffers: [VirtQueueBuffer]) -> [UInt8]? {
+    func readBytes(_ buffers: [VirtQueueBuffer]) -> [UInt8]? {
         let total = buffers.reduce(0) { $0 + Int($1.length) }
         guard total <= Self.maximumRequestBytes else { return nil }
         var bytes: [UInt8] = []
@@ -1004,7 +1255,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Byte index of red, green and blue within one pixel of an accepted format. The
     /// alpha or padding byte is ignored: the frame is opaque.
-    private static func channelOrder(of format: UInt32) -> (red: Int, green: Int, blue: Int)? {
+    static func channelOrder(of format: UInt32) -> (red: Int, green: Int, blue: Int)? {
         switch format {
         case Format.b8g8r8a8, Format.b8g8r8x8, Format.a8r8g8b8, Format.x8r8g8b8:
             return (red: 2, green: 1, blue: 0)
@@ -1015,7 +1266,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
     }
 
-    private static func commandName(_ type: UInt32) -> String {
+    static func commandName(_ type: UInt32) -> String {
         switch type {
         case Command.getDisplayInfo: return "GET_DISPLAY_INFO"
         case Command.resourceCreate2D: return "RESOURCE_CREATE_2D"

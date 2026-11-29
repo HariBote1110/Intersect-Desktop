@@ -33,6 +33,11 @@ public protocol VirtioDeviceBackend: AnyObject {
     /// Reports the feature bits the driver accepted, once, when FEATURES_OK is
     /// set. Called with the transport lock held, so it must not call the transport.
     func driverFeaturesAccepted(_ features: UInt64)
+    /// Hands the backend a way to tell the transport that it filled the used ring of
+    /// a queue outside a notification, as a 3D device's GPU thread does. The transport
+    /// calls it once, from its initialiser. The transport then raises the queue's
+    /// interrupt when the driver wants one, under its own lock.
+    func connectUsedRingSignal(_ signal: @escaping (_ queue: Int) -> Void)
 }
 
 extension VirtioDeviceBackend {
@@ -51,6 +56,8 @@ extension VirtioDeviceBackend {
     public func sharedMemoryBaseChanged(id: UInt8, base: UInt64?) {}
 
     public func driverFeaturesAccepted(_ features: UInt64) {}
+
+    public func connectUsedRingSignal(_ signal: @escaping (_ queue: Int) -> Void) {}
 }
 
 /// A shared memory region of a virtio device (`struct virtio_pci_cap64` with
@@ -272,6 +279,9 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         self.vectorCount = vectors
         self.msixTable = Array(repeating: MSIXEntry(), count: vectors)
         self.pendingVectors = Array(repeating: false, count: vectors)
+        backend.connectUsedRingSignal { [weak self] index in
+            self?.usedRingUpdated(index: index)
+        }
     }
 
     // MARK: - PCI identity
@@ -876,6 +886,24 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         guard !interruptLineActive else { return Effects() }
         interruptLineActive = true
         return Effects(line: true)
+    }
+
+    /// Raises the interrupt of `index` after the backend filled its used ring from outside a
+    /// notification. Nothing happens unless the driver is OK, the queue is enabled and the
+    /// driver wants an interrupt for it. Called from the backend's own thread; the lock makes
+    /// the used ring's writes visible before the interrupt is raised.
+    func usedRingUpdated(index: Int) {
+        lock.lock()
+        var effects = Effects()
+        if deviceStatus & Status.driverOK != 0,
+           queues.indices.contains(index),
+           queues[index].enabled,
+           let used = queues[index].queue,
+           used.shouldInterrupt() {
+            effects = interruptLocked(queue: index)
+        }
+        lock.unlock()
+        apply(effects)
     }
 
     /// Lets the backend push data to the guest: the host side of a device calls

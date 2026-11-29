@@ -1,0 +1,587 @@
+import Foundation
+
+// The 3D side of `VirtioGPU` (stage E3, see progress/secant-virtio-gpu-3d.md): the 3D
+// commands, the fence timelines and the GPU thread that runs the control queue of a
+// device with a `GPU3DBackend`. Everything here runs on the GPU thread, except the
+// entry points `processQueue`, `reset` and `stop` that `VirtioGPU` forwards.
+
+/// A control chain whose reply waits for a fence. Only the GPU thread touches
+/// `VirtioGPU.pendingFences`.
+struct PendingFence {
+    /// The timeline: the context for a ring fence, nil for a global fence.
+    var context: UInt32?
+    var ringIndex: UInt8
+    var fenceID: UInt64
+    var chain: DescriptorChain
+    var queue: VirtQueue
+    /// The reply, header included, written when the fence retires.
+    var reply: [UInt8]
+}
+
+/// A fence retirement the backend reported, waiting for the GPU thread to apply it.
+struct FenceRetirement {
+    var context: UInt32?
+    var ringIndex: UInt8
+    var fenceID: UInt64
+}
+
+/// A blob resource made by `RESOURCE_CREATE_BLOB`.
+struct BlobResource {
+    var size: UInt64
+}
+
+/// A blob resource mapped by `RESOURCE_MAP_BLOB`, at `offset` in the host visible region.
+struct BlobMapping {
+    var offset: UInt64
+    var mapping: GPUBlobMapping
+}
+
+/// The scanout that `SET_SCANOUT_BLOB` sets, and the frame copy the renderer fills for it.
+struct BlobScanout {
+    var resourceID: UInt32
+    var x: Int
+    var y: Int
+    var width: Int
+    var height: Int
+    /// The resource's full size, which is the stride of the frame copy.
+    var frame: VirtioGPU.Resource
+}
+
+/// The thread a 3D device runs its control queue on. It calls `serve` after each request,
+/// posted job or drain, and once per millisecond while `serve` reports pending fences.
+/// Jobs run on the thread before `serve`, in the order posted.
+final class GPU3DWorker: @unchecked Sendable {
+    /// Pause between two polls while fences are pending.
+    static let pollInterval: TimeInterval = 0.001
+
+    private let condition = NSCondition()
+    private let serve: () -> Bool
+    private var jobs: [() -> Void] = []
+    /// Requests made so far, and requests served so far. Both guarded by `condition`.
+    private var requested: UInt64 = 0
+    private var served: UInt64 = 0
+    private var stopping = false
+    private var finished = false
+    /// Whether `serve` last reported pending fences. Guarded by `condition`.
+    private var polling = false
+    private var thread: Thread?
+
+    /// `serve` runs on the thread and returns whether fences are still pending.
+    init(serve: @escaping () -> Bool) {
+        self.serve = serve
+    }
+
+    /// Starts the thread. Call once.
+    func start() {
+        condition.lock()
+        let thread = Thread { [self] in self.run() }
+        thread.name = "secant.virtio-gpu.3d"
+        self.thread = thread
+        condition.unlock()
+        thread.start()
+    }
+
+    /// Asks the thread for one round of `serve`.
+    func request() {
+        condition.lock()
+        requested += 1
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Runs `job` on the thread before the next round of `serve`.
+    func post(_ job: @escaping () -> Void) {
+        condition.lock()
+        jobs.append(job)
+        requested += 1
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Blocks until the thread has run one full round that began after this call.
+    func drain() {
+        condition.lock()
+        requested += 1
+        let target = requested
+        condition.broadcast()
+        while served < target && !finished {
+            condition.wait()
+        }
+        condition.unlock()
+    }
+
+    /// Ends the thread and waits for it, unless called from the thread itself.
+    func stop() {
+        condition.lock()
+        stopping = true
+        condition.broadcast()
+        if Thread.current !== thread {
+            while !finished {
+                condition.wait()
+            }
+        }
+        condition.unlock()
+    }
+
+    private func run() {
+        condition.lock()
+        while !stopping {
+            if served == requested && !polling {
+                condition.wait()
+                continue
+            }
+            if served == requested {
+                // Only fences are pending: wait one poll interval, unless woken earlier.
+                _ = condition.wait(until: Date(timeIntervalSinceNow: Self.pollInterval))
+            }
+            let target = requested
+            let pending = jobs
+            jobs.removeAll()
+            condition.unlock()
+
+            for job in pending {
+                job()
+            }
+            let stillPolling = serve()
+
+            condition.lock()
+            polling = stillPolling
+            served = target
+            condition.broadcast()
+        }
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+extension VirtioGPU {
+    // MARK: - GPU thread
+
+    /// Runs on the GPU thread: serves the queued control chains, polls the backend while
+    /// fences are pending and completes the replies of the retired fences. Returns whether
+    /// fences are still pending.
+    func serveGPUThread() -> Bool {
+        guard let backend else { return false }
+        threadLock.lock()
+        let queue = controlQueue
+        threadLock.unlock()
+
+        if let queue {
+            drainControlQueue(queue)
+        }
+        completeRetirements()
+        if !pendingFences.isEmpty {
+            backend.poll()
+            completeRetirements()
+        }
+        return !pendingFences.isEmpty
+    }
+
+    /// Serves every available chain of the control queue. Replies that are ready go to the
+    /// used ring at once; fenced replies wait in `pendingFences`. Signals the transport once
+    /// if anything was used.
+    private func drainControlQueue(_ queue: VirtQueue) {
+        var used = false
+        while true {
+            let chain: DescriptorChain
+            do {
+                guard let next = try queue.popAvailable() else { break }
+                chain = next
+            } catch {
+                // A broken chain stops the queue until the driver resets it.
+                break
+            }
+            if let reply = serveControl(chain, queue: queue) {
+                complete(chain: chain, queue: queue, reply: reply)
+                used = true
+            }
+        }
+        completeRetirements()
+        if used {
+            signalUsedRing()
+        }
+    }
+
+    /// Executes one control chain. Returns the reply when it is ready now, or nil when the
+    /// chain was queued behind a fence.
+    private func serveControl(_ chain: DescriptorChain, queue: VirtQueue) -> [UInt8]? {
+        guard let backend else { return nil }
+        let readable = chain.buffers.filter { !$0.deviceWritable }
+        guard let request = readBytes(readable), request.count >= Self.headerSize,
+              let header = parseHeader(request) else {
+            return reply(type: Response.errorUnspecified, payload: [], to: nil)
+        }
+
+        let (type, payload) = execute(request, header: header)
+        notifyScanoutFlushIfPending()
+        notifyCursorChangeIfPending()
+        notifyBlobMappedIfPending()
+        let bytes = reply(type: type, payload: payload, to: header)
+
+        guard header.flags & Self.flagFence != 0, Self.isSuccess(type) else {
+            return bytes
+        }
+        let ringTimeline = header.flags & Self.flagInfoRingIndex != 0
+        let timeline = ringTimeline ? header.context : nil
+        let rc = backend.createFence(context: timeline, ringIndex: header.ringIndex, fenceID: header.fence)
+        guard rc == 0 else {
+            return reply(type: Response.errorUnspecified, payload: [], to: header)
+        }
+        pendingFences.append(PendingFence(
+            context: timeline,
+            ringIndex: header.ringIndex,
+            fenceID: header.fence,
+            chain: chain,
+            queue: queue,
+            reply: bytes
+        ))
+        return nil
+    }
+
+    /// Applies the fence retirements the backend reported, in arrival order. A retirement
+    /// completes every pending reply on its timeline whose fence id is at or below it, in
+    /// submission order.
+    private func completeRetirements() {
+        retirementLock.lock()
+        let incoming = retirements
+        retirements.removeAll()
+        retirementLock.unlock()
+        guard !incoming.isEmpty, !pendingFences.isEmpty else { return }
+
+        var used = false
+        for retirement in incoming {
+            var kept: [PendingFence] = []
+            for fence in pendingFences {
+                guard Self.timelineMatches(fence, retirement), fence.fenceID <= retirement.fenceID else {
+                    kept.append(fence)
+                    continue
+                }
+                complete(chain: fence.chain, queue: fence.queue, reply: fence.reply)
+                used = true
+            }
+            pendingFences = kept
+        }
+        if used {
+            signalUsedRing()
+        }
+    }
+
+    /// Writes a reply into the chain's device-writable buffers and places the chain in
+    /// the used ring. The caller signals the transport.
+    private func complete(chain: DescriptorChain, queue: VirtQueue, reply: [UInt8]) {
+        let writable = chain.buffers.filter { $0.deviceWritable }
+        let written = copyOut(reply, to: writable)
+        try? queue.pushUsed(head: chain.head, writtenLength: written)
+    }
+
+    /// Tells the transport that the control queue's used ring has new entries.
+    private func signalUsedRing() {
+        threadLock.lock()
+        let signal = usedRingSignal
+        threadLock.unlock()
+        signal?(Queue.control)
+    }
+
+    /// Records a retirement from the backend. Only queues it; the GPU thread applies it.
+    func recordRetirement(context: UInt32?, ringIndex: UInt8, fenceID: UInt64) {
+        retirementLock.lock()
+        retirements.append(FenceRetirement(context: context, ringIndex: ringIndex, fenceID: fenceID))
+        retirementLock.unlock()
+    }
+
+    /// Runs on the GPU thread after `reset`: frees what the backend holds for the device.
+    func releaseBackend(resourceIDs: [UInt32], mappedIDs: [UInt32], contexts: [UInt32]) {
+        guard let backend else { return }
+        pendingFences.removeAll()
+        retirementLock.lock()
+        retirements.removeAll()
+        retirementLock.unlock()
+        for context in contexts {
+            backend.destroyContext(id: context)
+        }
+        for id in mappedIDs {
+            _ = backend.unmapBlob(resourceID: id)
+        }
+        for id in resourceIDs {
+            backend.unrefResource(id)
+        }
+    }
+
+    /// Whether a pending fence sits on the timeline of a retirement. A global retirement
+    /// (nil context) matches the global fences only; a ring retirement matches its ring.
+    private static func timelineMatches(_ fence: PendingFence, _ retirement: FenceRetirement) -> Bool {
+        guard fence.context == retirement.context else { return false }
+        return retirement.context == nil || fence.ringIndex == retirement.ringIndex
+    }
+
+    static func isSuccess(_ type: UInt32) -> Bool {
+        type & 0xFF00 == 0x1100
+    }
+
+    // MARK: - 3D commands (called with the device lock held)
+
+    /// Serves the 3D commands. Without a backend every one of them is refused.
+    func execute3D(_ request: [UInt8], header: ControlHeader) -> (UInt32, [UInt8]) {
+        guard let backend else { return (Response.errorUnspecified, []) }
+        switch header.type {
+        case Command.ctxCreate:
+            return (createContext(request, header: header, backend: backend), [])
+        case Command.ctxDestroy:
+            guard header.context != 0 else { return (Response.errorInvalidParameter, []) }
+            backend.destroyContext(id: header.context)
+            contextIDs.remove(header.context)
+            return (Response.okNoData, [])
+        case Command.ctxAttachResource, Command.ctxDetachResource:
+            return (contextResource(request, header: header, backend: backend), [])
+        case Command.resourceCreate3D:
+            return (createResource3D(request, backend: backend), [])
+        case Command.transferToHost3D, Command.transferFromHost3D:
+            return (transfer3D(request, header: header, backend: backend), [])
+        case Command.submit3D:
+            return (submit3D(request, header: header, backend: backend), [])
+        case Command.resourceCreateBlob:
+            return (createBlob(request, backend: backend), [])
+        case Command.resourceMapBlob:
+            return mapBlob(request, backend: backend)
+        case Command.resourceUnmapBlob:
+            return (unmapBlob(request, backend: backend), [])
+        case Command.setScanoutBlob:
+            return (setScanoutBlob(request), [])
+        default:
+            return (Response.errorUnspecified, [])
+        }
+    }
+
+    /// `CTX_CREATE`: `nlen` at 24, `context_init` at 28 (its low byte is the capset),
+    /// `debug_name` from 32.
+    private func createContext(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> UInt32 {
+        guard request.count >= 32, header.context != 0 else { return Response.errorInvalidParameter }
+        let available = min(64, request.count - 32)
+        let length = min(Int(wire32(request, at: 24)), available)
+        let name = String(decoding: request[32..<(32 + length)], as: UTF8.self)
+        let capsetID = wire32(request, at: 28) & 0xFF
+        guard backend.createContext(id: header.context, capsetID: capsetID, name: name) == 0 else {
+            return Response.errorUnspecified
+        }
+        contextIDs.insert(header.context)
+        return Response.okNoData
+    }
+
+    /// `CTX_ATTACH_RESOURCE` and `CTX_DETACH_RESOURCE`: `resource_id` at 24. The resource
+    /// must exist, as QEMU requires.
+    private func contextResource(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> UInt32 {
+        guard request.count >= 28 else { return Response.errorInvalidParameter }
+        let id = wire32(request, at: 24)
+        guard resources[id] != nil || blobs[id] != nil else { return Response.errorInvalidResource }
+        if header.type == Command.ctxAttachResource {
+            backend.attachResource(context: header.context, resource: id)
+        } else {
+            backend.detachResource(context: header.context, resource: id)
+        }
+        return Response.okNoData
+    }
+
+    /// `RESOURCE_CREATE_3D` (72 bytes): `resource_id` at 24, `target` 28, `format` 32,
+    /// `bind` 36, `width` 40, `height` 44, `depth` 48, `array_size` 52, `last_level` 56,
+    /// `nr_samples` 60, `flags` 64. The host copy is allocated when first read.
+    private func createResource3D(_ request: [UInt8], backend: GPU3DBackend) -> UInt32 {
+        guard request.count >= 72 else { return Response.errorInvalidParameter }
+        let id = wire32(request, at: 24)
+        let width = wire32(request, at: 40)
+        let height = wire32(request, at: 44)
+        guard id != 0 else { return Response.errorInvalidResource }
+        guard resources[id] == nil, blobs[id] == nil else { return Response.errorUnspecified }
+        guard width > 0, height > 0 else { return Response.errorInvalidParameter }
+
+        let arguments = GPUResourceCreate3D(
+            resourceID: id,
+            target: wire32(request, at: 28),
+            format: wire32(request, at: 32),
+            bind: wire32(request, at: 36),
+            width: width,
+            height: height,
+            depth: wire32(request, at: 48),
+            arraySize: wire32(request, at: 52),
+            lastLevel: wire32(request, at: 56),
+            samples: wire32(request, at: 60),
+            flags: wire32(request, at: 64)
+        )
+        guard backend.createResource3D(arguments) == 0 else { return Response.errorUnspecified }
+        resources[id] = Resource(format: arguments.format, width: Int(width), height: Int(height), pixels: [])
+        return Response.okNoData
+    }
+
+    /// `TRANSFER_TO_HOST_3D` and `TRANSFER_FROM_HOST_3D` (72 bytes): `box` at 24 (six words),
+    /// `offset` 48, `resource_id` 56, `level` 60, `stride` 64, `layer_stride` 68.
+    private func transfer3D(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> UInt32 {
+        guard request.count >= 72 else { return Response.errorInvalidParameter }
+        let box = GPUBox(
+            x: wire32(request, at: 24),
+            y: wire32(request, at: 28),
+            z: wire32(request, at: 32),
+            width: wire32(request, at: 36),
+            height: wire32(request, at: 40),
+            depth: wire32(request, at: 44)
+        )
+        let arguments = GPUTransfer3D(
+            context: header.context,
+            resourceID: wire32(request, at: 56),
+            box: box,
+            offset: wire64(request, at: 48),
+            level: wire32(request, at: 60),
+            stride: wire32(request, at: 64),
+            layerStride: wire32(request, at: 68)
+        )
+        if header.type == Command.transferToHost3D {
+            guard backend.transferToHost3D(arguments) == 0 else { return Response.errorUnspecified }
+            if scanout?.resourceID == arguments.resourceID {
+                scanoutHasContent = true
+            }
+        } else {
+            guard backend.transferFromHost3D(arguments) == 0 else { return Response.errorUnspecified }
+        }
+        return Response.okNoData
+    }
+
+    /// `SUBMIT_3D`: `size` at 24, then the command buffer from 32. A buffer that is not a
+    /// multiple of four bytes is refused, as virglrenderer refuses it (EFAULT).
+    private func submit3D(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> UInt32 {
+        guard request.count >= 32 else { return Response.errorInvalidParameter }
+        let size = Int(wire32(request, at: 24))
+        guard size <= request.count - 32 else { return Response.errorInvalidParameter }
+        guard size % 4 == 0 else { return Response.errorUnspecified }
+        let commands = Array(request[32..<(32 + size)])
+        guard backend.submit3D(context: header.context, commands: commands) == 0 else {
+            return Response.errorUnspecified
+        }
+        return Response.okNoData
+    }
+
+    /// `RESOURCE_CREATE_BLOB` (56 bytes, then `nr_entries` entries of 16 bytes): `resource_id`
+    /// at 24, `blob_mem` 28, `blob_flags` 32, `nr_entries` 36, `blob_id` 40, `size` 48.
+    /// Guest memory entries become host iovecs for a guest blob; other blobs take none.
+    private func createBlob(_ request: [UInt8], backend: GPU3DBackend) -> UInt32 {
+        guard request.count >= 56 else { return Response.errorInvalidParameter }
+        let id = wire32(request, at: 24)
+        let blobMemory = wire32(request, at: 28)
+        let count = wire32(request, at: 36)
+        let size = wire64(request, at: 48)
+        guard id != 0 else { return Response.errorInvalidResource }
+        guard resources[id] == nil, blobs[id] == nil else { return Response.errorUnspecified }
+        guard size > 0 else { return Response.errorInvalidParameter }
+        guard count <= Self.maximumBackingEntries, request.count >= 56 + Int(count) * 16 else {
+            return Response.errorInvalidParameter
+        }
+
+        var iovecs: [GPUHostIOVec] = []
+        if blobMemory == Self.blobMemGuest {
+            for index in 0..<Int(count) {
+                let base = 56 + index * 16
+                let address = wire64(request, at: base)
+                let length = Int(wire32(request, at: base + 8))
+                guard memory.contains(address, length: length),
+                      let pointer = memory.pointer(at: address, length: length) else {
+                    return Response.errorUnspecified
+                }
+                iovecs.append(GPUHostIOVec(base: pointer, length: length))
+            }
+        }
+
+        let arguments = GPUBlobCreate(
+            context: 0,
+            resourceID: id,
+            blobMemory: blobMemory,
+            blobFlags: wire32(request, at: 32),
+            blobID: wire64(request, at: 40),
+            size: size
+        )
+        guard backend.createBlob(arguments, iovecs: iovecs) == 0 else { return Response.errorUnspecified }
+        blobs[id] = BlobResource(size: size)
+        return Response.okNoData
+    }
+
+    /// `RESOURCE_MAP_BLOB` (40 bytes): `resource_id` at 24, `offset` at 32. The mapping
+    /// must lie inside the host visible region. The reply is `OK_MAP_INFO`. The host side
+    /// of the mapping is left to `blobMapped`.
+    private func mapBlob(_ request: [UInt8], backend: GPU3DBackend) -> (UInt32, [UInt8]) {
+        guard request.count >= 40 else { return (Response.errorInvalidParameter, []) }
+        let id = wire32(request, at: 24)
+        let offset = wire64(request, at: 32)
+        guard let blob = blobs[id] else { return (Response.errorInvalidResource, []) }
+        guard blobMappings[id] == nil else { return (Response.errorUnspecified, []) }
+        let region = threeD?.hostVisibleSize ?? 0
+        guard offset <= region, blob.size <= region - offset else {
+            return (Response.errorInvalidParameter, [])
+        }
+        guard let mapping = backend.mapBlob(resourceID: id) else { return (Response.errorUnspecified, []) }
+        blobMappings[id] = BlobMapping(offset: offset, mapping: mapping)
+        blobMappedPending = (offset: offset, mapping: mapping)
+        return (Response.okMapInfo, littleEndianWords(mapping.mapInfo, 0))
+    }
+
+    /// `RESOURCE_UNMAP_BLOB` (32 bytes): `resource_id` at 24.
+    private func unmapBlob(_ request: [UInt8], backend: GPU3DBackend) -> UInt32 {
+        guard request.count >= 28 else { return Response.errorInvalidParameter }
+        let id = wire32(request, at: 24)
+        guard let mapping = blobMappings[id] else { return Response.errorUnspecified }
+        guard backend.unmapBlob(resourceID: id) == 0 else { return Response.errorUnspecified }
+        blobMappings[id] = nil
+        blobMappedPending = (offset: mapping.offset, mapping: nil)
+        return Response.okNoData
+    }
+
+    /// `SET_SCANOUT_BLOB` (96 bytes): `r` at 24, `scanout_id` 40, `resource_id` 44, `width` 48,
+    /// `height` 52, `format` 56, `strides` 64, `offsets` 80. Only the scanout is recorded:
+    /// the frame is read with the backend at each flush, using the width as the stride.
+    private func setScanoutBlob(_ request: [UInt8]) -> UInt32 {
+        guard request.count >= 96 else { return Response.errorInvalidParameter }
+        let area = readRect(request, at: 24)
+        let scanoutID = wire32(request, at: 40)
+        let id = wire32(request, at: 44)
+        let width = Int(wire32(request, at: 48))
+        let height = Int(wire32(request, at: 52))
+        let format = wire32(request, at: 56)
+
+        guard scanoutID == 0 else { return Response.errorInvalidScanout }
+        guard id != 0 else {
+            blobScanout = nil
+            scanoutHasContent = false
+            return Response.okNoData
+        }
+        guard resources[id] != nil || blobs[id] != nil else { return Response.errorInvalidResource }
+        guard width > 0, height > 0, Self.channelOrder(of: format) != nil,
+              Int(area.width) > 0, Int(area.height) > 0,
+              Int(area.x) + Int(area.width) <= width, Int(area.y) + Int(area.height) <= height else {
+            return Response.errorInvalidParameter
+        }
+
+        scanout = nil
+        scanoutHasContent = false
+        blobScanout = BlobScanout(
+            resourceID: id,
+            x: Int(area.x),
+            y: Int(area.y),
+            width: Int(area.width),
+            height: Int(area.height),
+            frame: Resource(format: format, width: width, height: height, pixels: [])
+        )
+        return Response.okNoData
+    }
+
+    // MARK: - Wire helpers (little endian)
+
+    private func wire32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+        (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[offset + $1]) << (8 * UInt32($1)) }
+    }
+
+    private func wire64(_ bytes: [UInt8], at offset: Int) -> UInt64 {
+        (0..<8).reduce(UInt64(0)) { $0 | UInt64(bytes[offset + $1]) << (8 * UInt64($1)) }
+    }
+
+    /// The `map_info` word followed by the padding word of `RESP_OK_MAP_INFO`.
+    private func littleEndianWords(_ first: UInt32, _ second: UInt32) -> [UInt8] {
+        (0..<4).map { UInt8(truncatingIfNeeded: first >> (8 * UInt32($0))) }
+            + (0..<4).map { UInt8(truncatingIfNeeded: second >> (8 * UInt32($0))) }
+    }
+}
