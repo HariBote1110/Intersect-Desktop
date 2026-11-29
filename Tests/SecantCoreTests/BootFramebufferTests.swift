@@ -53,14 +53,73 @@ struct BootFramebufferMappingTests {
         #expect(mapping.mappedBase == 0x2000_0000)
     }
 
-    @Test("Clearing Memory Space Enable unmaps the BAR and keeps the address for a later enable")
-    func disableUnmaps() {
+    @Test("Clearing Memory Space Enable keeps a mapping while the BAR stays at its address")
+    func disableKeepsMapping() {
         var mapping = BootFramebufferMapping(window: Self.window, size: Self.size)
         _ = mapping.update(barAddress: 0x2000_0000, memoryEnabled: true)
 
-        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: false) == [.unmap(base: 0x2000_0000)])
+        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: false).isEmpty)
+        #expect(mapping.mappedBase == 0x2000_0000)
+    }
+
+    @Test("Enabling decode again at the same address is a no-op while the mapping is kept")
+    func reenableAtSameAddressIsNoOp() {
+        var mapping = BootFramebufferMapping(window: Self.window, size: Self.size)
+        _ = mapping.update(barAddress: 0x2000_0000, memoryEnabled: true)
+        _ = mapping.update(barAddress: 0x2000_0000, memoryEnabled: false)
+
+        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: true).isEmpty)
+        #expect(mapping.mappedBase == 0x2000_0000)
+    }
+
+    @Test("Moving the BAR while decode is off unmaps the old base and maps nothing until decode is on")
+    func movingWhileDisabled() {
+        var mapping = BootFramebufferMapping(window: Self.window, size: Self.size)
+        _ = mapping.update(barAddress: 0x2000_0000, memoryEnabled: true)
+        _ = mapping.update(barAddress: 0x2000_0000, memoryEnabled: false)
+
+        #expect(mapping.update(barAddress: 0x1000_0000, memoryEnabled: false) == [.unmap(base: 0x2000_0000)])
         #expect(mapping.mappedBase == nil)
-        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: true) == [.map(base: 0x2000_0000)])
+        #expect(mapping.update(barAddress: 0x1000_0000, memoryEnabled: true) == [.map(base: 0x1000_0000)])
+    }
+
+    @Test("Another function's enabled BAR claiming the range unmaps it, even with decode on")
+    func claimUnmapsWithDecodeOn() {
+        var mapping = BootFramebufferMapping(window: Self.window, size: Self.size)
+        _ = mapping.update(barAddress: 0x2000_0000, memoryEnabled: true)
+
+        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: true, claimedByOthers: true)
+            == [.unmap(base: 0x2000_0000)])
+        #expect(mapping.mappedBase == nil)
+        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: true, claimedByOthers: true).isEmpty)
+    }
+
+    @Test("A claim while decode is off unmaps a kept mapping, and the claim ending maps it again")
+    func claimWhileDisabled() {
+        var mapping = BootFramebufferMapping(window: Self.window, size: Self.size)
+        _ = mapping.update(barAddress: 0x2000_0000, memoryEnabled: true)
+        _ = mapping.update(barAddress: 0x2000_0000, memoryEnabled: false)
+
+        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: false, claimedByOthers: true)
+            == [.unmap(base: 0x2000_0000)])
+        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: true, claimedByOthers: false)
+            == [.map(base: 0x2000_0000)])
+    }
+
+    @Test("A BAR claimed by another function is not mapped")
+    func claimedBARIsNotMapped() {
+        var mapping = BootFramebufferMapping(window: Self.window, size: Self.size)
+
+        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: true, claimedByOthers: true).isEmpty)
+        #expect(mapping.mappedBase == nil)
+    }
+
+    @Test("A mapping that was never made is not created while decode is off")
+    func neverMappedStaysUnmapped() {
+        var mapping = BootFramebufferMapping(window: Self.window, size: Self.size)
+
+        #expect(mapping.update(barAddress: 0x2000_0000, memoryEnabled: false).isEmpty)
+        #expect(mapping.mappedBase == nil)
     }
 
     @Test("A BAR outside the window or misaligned is not mapped")
@@ -272,6 +331,8 @@ struct BootFramebufferDiagnosticsTests {
         var maps: [UInt64] = []
         var unmaps: [UInt64] = []
         var mapResults: [Int32] = []
+        var claimed = false
+        var claimQueries: [Range<UInt64>] = []
     }
 
     private func make(_ recorder: Recorder) -> BootFramebuffer {
@@ -283,6 +344,10 @@ struct BootFramebufferDiagnosticsTests {
             },
             unmap: { base, _ in recorder.unmaps.append(base); return 0 })
         framebuffer.onEvent = { recorder.events.append($0) }
+        framebuffer.claimedByOthers = { range in
+            recorder.claimQueries.append(range)
+            return recorder.claimed
+        }
         return framebuffer
     }
 
@@ -311,12 +376,13 @@ struct BootFramebufferDiagnosticsTests {
         #expect(framebuffer.mappedBase == Self.base)
     }
 
-    @Test("An unmap is logged with its return code")
+    @Test("An unmap is logged with its return code when another BAR claims the range")
     func logsUnmap() {
         let recorder = Recorder()
         let framebuffer = make(recorder)
         framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
-        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: false)
+        recorder.claimed = true
+        framebuffer.recheckClaims()
 
         #expect(recorder.unmaps == [Self.base])
         #expect(recorder.events.contains { $0.contains("hv_vm_unmap 0x10000000 size 0x1000000 -> rc 0x0") })
@@ -338,6 +404,36 @@ struct BootFramebufferDiagnosticsTests {
         #expect(recorder.events.contains { $0.contains("not mapped at 0x8000000: outside the MMIO window") })
         #expect(recorder.events.contains { $0.contains("not mapped at 0x10004000: not aligned") })
         #expect(recorder.events.contains { $0.contains("not mapped at 0x0: address 0") })
+    }
+
+    @Test("Keeping the mapping with decode off is logged once per transition, not per write")
+    func logsKeptMappingOnce() {
+        let recorder = Recorder()
+        let framebuffer = make(recorder)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: false)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: false)
+
+        #expect(recorder.unmaps.isEmpty)
+        #expect(recorder.events.filter { $0.contains("keeping the mapping (no other BAR claims it)") }.count == 1)
+    }
+
+    @Test("A claim by another BAR is checked over the framebuffer range and unmaps it on the next recheck")
+    func claimRecheck() {
+        let recorder = Recorder()
+        let framebuffer = make(recorder)
+        framebuffer.barDecodeChanged(address: Self.base, memoryEnabled: true)
+        #expect(recorder.claimQueries.contains(Self.base..<(Self.base + 0x100_0000)))
+
+        recorder.claimed = true
+        framebuffer.recheckClaims()
+        #expect(recorder.unmaps == [Self.base])
+        #expect(recorder.events.contains { $0.contains("hv_vm_unmap 0x10000000 size 0x1000000 -> rc 0x0") })
+
+        recorder.claimed = false
+        framebuffer.recheckClaims()
+        #expect(recorder.maps == [Self.base, Self.base])
+        #expect(framebuffer.mappedBase == Self.base)
     }
 
     @Test("Every BAR 0 notification is logged with its address and Memory Space Enable")
