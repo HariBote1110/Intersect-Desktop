@@ -241,4 +241,52 @@ struct VirglRendererIntegrationTests {
         backend.detachBacking(resourceID: resource)
         backend.unrefResource(resource)
     }
+
+    @Test("the guest's primary scanout as the boot trace creates it (1024x768, bind 0x4008a) reads back on a capset 2 context")
+    func readPixelsOfGuestPrimaryScanout() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        // Boot trace run21: RESOURCE_CREATE_3D ctx=0 res=1 target=2 format=1 bind=0x4008a 1024x768,
+        // then CTX_ATTACH_RESOURCE to the VIRGL2 context "virgl-gdi-blt" (capset 2).
+        let context: UInt32 = 6
+        #expect(backend.createContext(id: context, capsetID: 2, name: "virgl-gdi-blt") == 0)
+        defer { backend.destroyContext(id: context) }
+
+        let width: UInt32 = 1024, height: UInt32 = 768
+        let stride = Int(width) * 4
+        let byteCount = stride * Int(height)
+        let source = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        let readback = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        defer {
+            source.deallocate()
+            readback.deallocate()
+        }
+        let pattern = source.bindMemory(to: UInt8.self, capacity: byteCount)
+        for index in 0..<byteCount {
+            pattern[index] = UInt8(truncatingIfNeeded: index &* 7 &+ 3)
+        }
+        readback.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+
+        let resource: UInt32 = 1
+        #expect(backend.createResource3D(GPUResourceCreate3D(
+            resourceID: resource, target: 2, format: 1, bind: 0x4008a,
+            width: width, height: height, depth: 1, arraySize: 1,
+            lastLevel: 0, samples: 0, flags: 0)) == 0)
+        #expect(backend.attachBacking(resourceID: resource,
+                                      iovecs: [GPUHostIOVec(base: source, length: byteCount)]) == 0)
+        backend.attachResource(context: context, resource: resource)
+
+        let box = GPUBox(x: 0, y: 0, z: 0, width: width, height: height, depth: 1)
+        #expect(backend.transferToHost3D(GPUTransfer3D(context: context, resourceID: resource, box: box,
+                                                       offset: 0, level: 0, stride: UInt32(stride),
+                                                       layerStride: 0)) == 0)
+        #expect(backend.readPixels(resourceID: resource, width: width, height: height,
+                                   stride: stride, destination: readback))
+        #expect(memcmp(source, readback, byteCount) == 0)
+
+        backend.detachResource(context: context, resource: resource)
+        backend.detachBacking(resourceID: resource)
+        backend.unrefResource(resource)
+    }
 }
