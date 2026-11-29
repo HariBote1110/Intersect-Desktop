@@ -171,6 +171,28 @@ struct VirglRendererIntegrationTests {
         backend.unrefResource(resource)
     }
 
+    @Test("a HOST3D blob is created on the command's context, and context 0 is refused")
+    func hostBlobNeedsItsContext() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        // dwm's blobs (ctx 7 in the boot trace) are HOST3D, mappable, 2101248 bytes.
+        let context: UInt32 = 3
+        #expect(backend.createContext(id: context, capsetID: 7, name: "secant-test-blob") == 0)
+        defer { backend.destroyContext(id: context) }
+
+        let size: UInt64 = 2_101_248
+        let refused = backend.createBlob(GPUBlobCreate(context: 0, resourceID: 21, blobMemory: 2,
+                                                       blobFlags: 1, blobID: 0, size: size), iovecs: [])
+        #expect(refused != 0)
+        let created = backend.createBlob(GPUBlobCreate(context: context, resourceID: 22, blobMemory: 2,
+                                                       blobFlags: 1, blobID: 0, size: size), iovecs: [])
+        #expect(created == 0)
+        if created == 0 {
+            backend.unrefResource(22)
+        }
+    }
+
     @Test("a scanout target attached to a VIRGL2 context reads back what the context wrote")
     func readPixelsThroughAttachedVirgl2Context() throws {
         let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
