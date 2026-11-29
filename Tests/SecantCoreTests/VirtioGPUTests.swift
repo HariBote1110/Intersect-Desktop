@@ -94,6 +94,30 @@ private final class GPUQueue {
 }
 
 /// The virtio-gpu backend with a control queue and a cursor queue in guest RAM.
+/// Records each `onScanoutFlush` call and the flush count the callback read back.
+private final class FlushNotices: @unchecked Sendable {
+    private let lock = NSLock()
+    private var framesRead: [Int] = []
+
+    func record(frames: Int) {
+        lock.lock()
+        framesRead.append(frames)
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return framesRead.count
+    }
+
+    var framesSeen: [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return framesRead
+    }
+}
+
 private final class GPUHarness {
     let ram = GPURAM()
     let control: GPUQueue
@@ -310,6 +334,32 @@ struct VirtioGPUTests {
         let expected = blank + blank + blank + blank
             + expectedPixel(4) + expectedPixel(5) + blank + blank
         #expect(snapshot.pixels == expected)
+    }
+
+    // MARK: - Flush notification
+
+    @Test("onScanoutFlush runs once per flush of the scanout resource and not for another resource")
+    func scanoutFlushNotifies() {
+        let harness = GPUHarness()
+        let notices = FlushNotices()
+        harness.gpu.onScanoutFlush = { notices.record(frames: harness.gpu.frameCount) }
+
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        _ = harness.sendControl(createResource(2, format: formatB8G8R8X8, width: 4, height: 2))
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
+
+        _ = harness.sendControl(flushResource(2, rect(0, 0, 4, 2)))
+        #expect(notices.count == 0)
+
+        _ = harness.sendControl(flushResource(1, rect(0, 0, 4, 2)))
+        #expect(notices.count == 1)
+
+        _ = harness.sendControl(flushResource(1, rect(0, 0, 4, 2)))
+        #expect(notices.count == 2)
+
+        // The callback read `frameCount`, which takes the device lock: it ran outside that lock,
+        // and the counts it saw match the flushes of the scanout.
+        #expect(notices.framesSeen == [1, 2])
     }
 
     // MARK: - Capture for the display window
