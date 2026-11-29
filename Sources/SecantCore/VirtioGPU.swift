@@ -253,8 +253,15 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Blob resources, and the blobs mapped into the host visible region. Guarded by `lock`.
     var blobs: [UInt32: BlobResource] = [:]
     var blobMappings: [UInt32: BlobMapping] = [:]
+    /// Host-only mappings of blobs that a blob scanout reads and the guest has not mapped.
+    /// At most one live backend mapping exists per blob: a guest map takes over the host one.
+    /// Guarded by `lock`.
+    var blobHostMappings: [UInt32: GPUBlobMapping] = [:]
     /// The scanout of `SET_SCANOUT_BLOB`, if one is set. Guarded by `lock`.
     var blobScanout: BlobScanout?
+    /// The last `BLOB_SCANOUT` trace line, so that a line is written when the source changes.
+    /// Guarded by `lock`.
+    var blobScanoutTraceKey: String?
     /// See `blobMapped`. Guarded by `lock`.
     var blobMappedHandler: ((_ offset: UInt64, _ mapping: GPUBlobMapping?) -> Void)?
     /// Set by a map or unmap; taken once the lock is released. Guarded by `lock`.
@@ -435,14 +442,16 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     public func reset() {
         lock.lock()
         let resourceIDs = Array(resources.keys) + Array(blobs.keys)
-        let mappedIDs = Array(blobMappings.keys)
+        let mappedIDs = Array(blobMappings.keys) + Array(blobHostMappings.keys)
         let removedMappings = blobMappings.values.map { ($0.offset, nil as GPUBlobMapping?) }
         let contexts = Array(contextIDs)
         resources.removeAll()
         blobs.removeAll()
         blobMappings.removeAll()
+        blobHostMappings.removeAll()
         contextIDs.removeAll()
         blobScanout = nil
+        blobScanoutTraceKey = nil
         scanout = nil
         scanoutHasContent = false
         flushes = 0
@@ -1042,6 +1051,11 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         let was2D = resources.removeValue(forKey: id) != nil
         let wasBlob = blobs.removeValue(forKey: id) != nil
         guard was2D || wasBlob else { return Response.errorInvalidResource }
+        // A host-only mapping is unmapped before the resource goes; the guest's mapping is not
+        // unmapped here, as before.
+        if blobHostMappings.removeValue(forKey: id) != nil {
+            _ = backend?.unmapBlob(resourceID: id)
+        }
         backend?.unrefResource(id)
         if let mapping = blobMappings.removeValue(forKey: id) {
             blobMappedPending = (offset: mapping.offset, mapping: nil)
@@ -1101,7 +1115,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             totalFlushes += 1
             scanoutFlushPending = true
             LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
-            if let backend, readScanoutPixels(backend, resourceID: id, into: blob.frame) {
+            if readBlobScanout(blob) {
                 scanoutHasContent = true
             }
             return Response.okNoData

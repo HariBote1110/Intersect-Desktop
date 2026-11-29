@@ -2,7 +2,8 @@ import Foundation
 
 /// The `SECANT_GPU3D_TRACE` log of the virtio-gpu device: one line per control command it
 /// serves (type, context, resource and the key arguments, and the reply), one line per fence
-/// created or retired, and one line per failed readback.
+/// created or retired, one line per failed readback, and one line per change of a blob scanout's
+/// source or of its refused frame copies.
 ///
 /// Off unless the variable is set to something other than empty or `0`. `SUBMIT_3D`, the 3D
 /// transfers, the fences and the readback failures are sampled: the first 200 of each kind,
@@ -81,6 +82,12 @@ public final class GPUCommandTrace: @unchecked Sendable {
     func readFailed(resourceID: UInt32, width: UInt32, height: UInt32, stride: Int) {
         guard admit(Event.readFailed) else { return }
         sink("gpu3d: READ_PIXELS failed res=\(resourceID) \(width)x\(height) stride=\(stride)")
+    }
+
+    /// Logs a blob scanout's source and layout, or why its frame copy was refused. The device
+    /// calls it only when the detail changes, so it is not sampled.
+    func blobScanout(_ detail: String) {
+        sink("gpu3d: BLOB_SCANOUT \(detail)")
     }
 
     // MARK: - Arguments

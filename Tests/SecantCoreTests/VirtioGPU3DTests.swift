@@ -1197,7 +1197,7 @@ struct VirtioGPU3DBlobTests {
         _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
         _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
         #expect(blobScanoutLines(lines) == [
-            "gpu3d: BLOB_SCANOUT res=11 source=host size=65536 1x2 stride=4 offset=0 format=1",
+            "gpu3d: BLOB_SCANOUT res=11 source=host-map size=65536 1x2 stride=4 offset=0 format=1",
         ])
 
         _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 2, stride: 0x2_0000))

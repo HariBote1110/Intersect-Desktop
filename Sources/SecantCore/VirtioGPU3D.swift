@@ -38,15 +38,26 @@ struct BlobMapping {
     var mapping: GPUBlobMapping
 }
 
-/// The scanout that `SET_SCANOUT_BLOB` sets, and the frame copy the renderer fills for it.
+/// The scanout that `SET_SCANOUT_BLOB` sets, and the frame copy the device fills for it.
 struct BlobScanout {
     var resourceID: UInt32
     var x: Int
     var y: Int
     var width: Int
     var height: Int
-    /// The resource's full size, which is the stride of the frame copy.
+    /// Plane 0's stride and offset in the blob, from `SET_SCANOUT_BLOB`.
+    var stride: Int
+    var offset: Int
+    /// The frame: the scanout's full size, in the scanout's format, with tightly packed rows.
     var frame: VirtioGPU.Resource
+}
+
+/// Where the host pointer of a blob that a scanout reads comes from, for the trace.
+enum BlobPointerSource: String {
+    /// The mapping the guest made with `RESOURCE_MAP_BLOB`.
+    case guest = "guest-map"
+    /// A host-only mapping, made for the scanout and kept until the blob is unmapped or unreferenced.
+    case host = "host-map"
 }
 
 /// The thread a 3D device runs its control queue on. It calls `serve` after each request,
@@ -559,7 +570,14 @@ extension VirtioGPU {
         guard !overlapsMapping(offset: offset, length: blob.size) else {
             return (Response.errorInvalidParameter, [])
         }
-        guard let mapping = backend.mapBlob(resourceID: id) else { return (Response.errorUnspecified, []) }
+        // A host-only mapping made for a scanout becomes the guest's: one live mapping per blob.
+        let mapping: GPUBlobMapping
+        if let host = blobHostMappings.removeValue(forKey: id) {
+            mapping = host
+        } else {
+            guard let made = backend.mapBlob(resourceID: id) else { return (Response.errorUnspecified, []) }
+            mapping = made
+        }
         blobMappings[id] = BlobMapping(offset: offset, length: blob.size, mapping: mapping)
         blobMappedPending = (offset: offset, mapping: mapping)
         return (Response.okMapInfo, littleEndianWords(mapping.mapInfo, 0))
@@ -589,8 +607,8 @@ extension VirtioGPU {
     }
 
     /// `SET_SCANOUT_BLOB` (96 bytes): `r` at 24, `scanout_id` 40, `resource_id` 44, `width` 48,
-    /// `height` 52, `format` 56, `strides` 64, `offsets` 80. Only the scanout is recorded:
-    /// the frame is read with the backend at each flush, using the width as the stride.
+    /// `height` 52, `format` 56, `strides` 64, `offsets` 80 (plane 0 is the first of each).
+    /// The frame is copied from the blob's host pointer right away, and again at each flush.
     private func setScanoutBlob(_ request: [UInt8]) -> UInt32 {
         guard request.count >= 96 else { return Response.errorInvalidParameter }
         let area = readRect(request, at: 24)
@@ -599,11 +617,14 @@ extension VirtioGPU {
         let width = Int(wire32(request, at: 48))
         let height = Int(wire32(request, at: 52))
         let format = wire32(request, at: 56)
+        let stride = Int(wire32(request, at: 64))
+        let offset = Int(wire32(request, at: 80))
 
         guard scanoutID == 0 else { return Response.errorInvalidScanout }
         guard id != 0 else {
             blobScanout = nil
             scanoutHasContent = false
+            blobScanoutTraceKey = nil
             return Response.okNoData
         }
         guard resources[id] != nil || blobs[id] != nil else { return Response.errorInvalidResource }
@@ -615,16 +636,95 @@ extension VirtioGPU {
 
         scanout = nil
         scanoutHasContent = false
+        blobScanoutTraceKey = nil
         lastScanoutSize = "\(width)x\(height)"
-        blobScanout = BlobScanout(
+        // The frame of the same resource, size and format is kept, so that a refused copy
+        // leaves the last frame on the display.
+        let frame: VirtioGPU.Resource
+        if let previous = blobScanout?.frame, blobScanout?.resourceID == id,
+           previous.width == width, previous.height == height, previous.format == format {
+            frame = previous
+        } else {
+            frame = Resource(format: format, width: width, height: height, pixels: [])
+        }
+        let blob = BlobScanout(
             resourceID: id,
             x: Int(area.x),
             y: Int(area.y),
             width: Int(area.width),
             height: Int(area.height),
-            frame: Resource(format: format, width: width, height: height, pixels: [])
+            stride: stride,
+            offset: offset,
+            frame: frame
         )
+        blobScanout = blob
+        if readBlobScanout(blob) {
+            scanoutHasContent = true
+        }
         return Response.okNoData
+    }
+
+    // MARK: - Blob scanout frames (caller holds the lock)
+
+    /// Copies a blob scanout's frame from the blob's host pointer: `width` × `height` pixels,
+    /// row `r` at `offset + r × stride`, into tightly packed rows of the frame. Returns whether
+    /// the frame was filled. A refused copy leaves the previous frame as it was.
+    func readBlobScanout(_ blob: BlobScanout) -> Bool {
+        let frame = blob.frame
+        let rowBytes = frame.width * 4
+        guard let found = hostPointer(ofBlob: blob.resourceID) else {
+            traceBlobScanout("failed res=\(blob.resourceID) reason=map")
+            return false
+        }
+        let mapping = found.mapping
+        guard blob.stride >= rowBytes else {
+            traceBlobScanout("failed res=\(blob.resourceID) reason=stride \(blob.stride)")
+            return false
+        }
+        let needed = blob.offset + (frame.height - 1) * blob.stride + rowBytes
+        guard UInt64(needed) <= mapping.size else {
+            traceBlobScanout("failed res=\(blob.resourceID) reason=bounds needed=\(needed) size=\(mapping.size)")
+            return false
+        }
+
+        if frame.pixels.count != rowBytes * frame.height {
+            frame.pixels = [UInt8](repeating: 0, count: rowBytes * frame.height)
+        }
+        let base = mapping.pointer
+        frame.pixels.withUnsafeMutableBytes { destination in
+            for row in 0..<frame.height {
+                memcpy(destination.baseAddress! + row * rowBytes,
+                       base + blob.offset + row * blob.stride, rowBytes)
+            }
+        }
+        traceBlobScanout("res=\(blob.resourceID) source=\(found.source.rawValue) size=\(mapping.size)"
+            + " \(frame.width)x\(frame.height) stride=\(blob.stride) offset=\(blob.offset) format=\(frame.format)")
+        return true
+    }
+
+    /// The host pointer a blob scanout reads: the guest's mapping when the guest mapped the blob,
+    /// else a host-only mapping that is made once and kept. Nil when the renderer cannot map it.
+    /// `mapBlob` is called only when no mapping of the blob is live.
+    private func hostPointer(ofBlob id: UInt32) -> (mapping: GPUBlobMapping, source: BlobPointerSource)? {
+        if let mapping = blobMappings[id]?.mapping {
+            return (mapping, .guest)
+        }
+        if let mapping = blobHostMappings[id] {
+            return (mapping, .host)
+        }
+        guard let backend, let mapping = backend.mapBlob(resourceID: id) else { return nil }
+        blobHostMappings[id] = mapping
+        return (mapping, .host)
+    }
+
+    /// Writes a `BLOB_SCANOUT` trace line when the detail differs from the last one written.
+    /// The detail is built only while the trace is on.
+    private func traceBlobScanout(_ detail: @autoclosure () -> String) {
+        guard let tracer else { return }
+        let text = detail()
+        guard text != blobScanoutTraceKey else { return }
+        blobScanoutTraceKey = text
+        tracer.blobScanout(text)
     }
 
     // MARK: - Wire helpers (little endian)
