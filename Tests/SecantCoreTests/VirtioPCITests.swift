@@ -10,7 +10,12 @@ private final class FakeBackend: VirtioDeviceBackend, @unchecked Sendable {
     let queueCount = 1
     let maxQueueSize: UInt16 = 256
 
+    /// Shared memory regions the backend declares; empty for a plain device.
+    var sharedMemoryRegions: [VirtioSharedMemoryRegion] = []
+
     private let lock = NSLock()
+    private var _baseChanges: [(id: UInt8, base: UInt64?)] = []
+    private var _acceptedFeatures: [UInt64] = []
     private var _processedQueues: [Int] = []
     private var _resetCount = 0
     private var _configWrites: [(offset: Int, size: Int, value: UInt64)] = []
@@ -82,6 +87,30 @@ private final class FakeBackend: VirtioDeviceBackend, @unchecked Sendable {
     func reset() {
         lock.lock()
         _resetCount += 1
+        lock.unlock()
+    }
+
+    var baseChanges: [(id: UInt8, base: UInt64?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _baseChanges
+    }
+
+    var acceptedFeatures: [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _acceptedFeatures
+    }
+
+    func sharedMemoryBaseChanged(id: UInt8, base: UInt64?) {
+        lock.lock()
+        _baseChanges.append((id: id, base: base))
+        lock.unlock()
+    }
+
+    func driverFeaturesAccepted(_ features: UInt64) {
+        lock.lock()
+        _acceptedFeatures.append(features)
         lock.unlock()
     }
 }
@@ -1089,5 +1118,121 @@ struct VirtioPCITests {
             | UInt32(bytes[offset + 1]) << 8
             | UInt32(bytes[offset + 2]) << 16
             | UInt32(bytes[offset + 3]) << 24
+    }
+}
+
+/// Reads a little-endian 32 bit value from a capability body.
+private func sharedRead32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+    (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[offset + $1]) << (8 * UInt32($1)) }
+}
+
+@Suite("VirtioPCI shared memory")
+struct VirtioPCISharedMemoryTests {
+    private static let eightGiB: UInt64 = 0x2_0000_0000
+    private static let sharedBAR = 4
+
+    private func makeDevice(
+        regions: [VirtioSharedMemoryRegion]
+    ) -> (VirtioPCIDevice, FakeBackend, MemoryOwner) {
+        let owner = MemoryOwner(base: 0x4000_0000, size: 0x1_0000)
+        let backend = FakeBackend()
+        backend.sharedMemoryRegions = regions
+        let device = VirtioPCIDevice(backend: backend, memory: owner.memory)
+        return (device, backend, owner)
+    }
+
+    @Test("Without shared memory there is no BAR 4 and only the five virtio-pci capabilities")
+    func plainDeviceHasNoSharedBAR() {
+        let (device, _, owner) = makeDevice(regions: [])
+        withExtendedLifetime(owner) {
+            #expect(device.bars.count == 6)
+            #expect(device.bars[Self.sharedBAR] == nil)
+            #expect(device.capabilities.count == 5)
+        }
+    }
+
+    @Test("A shared memory region is a 64 bit prefetchable BAR 4 of the region's size")
+    func sharedRegionBAR() {
+        let (device, _, owner) = makeDevice(regions: [VirtioSharedMemoryRegion(id: 1, size: Self.eightGiB)])
+        withExtendedLifetime(owner) {
+            #expect(device.bars[Self.sharedBAR] == PCIBar(size: Self.eightGiB, prefetchable: true, is64Bit: true))
+            // The high dword of the 64 bit BAR belongs to BAR 4 and stays empty.
+            #expect(device.bars[Self.sharedBAR + 1] == nil)
+            // BAR 0 keeps the register block.
+            #expect(device.bars[0] == PCIBar(size: VirtioPCIDevice.barSize))
+        }
+    }
+
+    @Test("The shared memory capability is cfg_type 8 with cap_len 24, BAR 4 and shmid 1")
+    func sharedCapabilityBytes() {
+        let (device, _, owner) = makeDevice(regions: [VirtioSharedMemoryRegion(id: 1, size: Self.eightGiB)])
+        withExtendedLifetime(owner) {
+            let capabilities = device.capabilities
+            #expect(capabilities.count == 6)
+            // MSI-X keeps its place at index 4; the shared memory capability follows it.
+            #expect(capabilities[4].id == 0x11)
+
+            let capability = capabilities[5]
+            #expect(capability.id == 0x09)
+            #expect(capability.body.count == 22)
+            #expect(capability.body[0] == 24)                       // cap_len
+            #expect(capability.body[1] == 8)                        // cfg_type
+            #expect(capability.body[2] == 4)                        // bar
+            #expect(capability.body[3] == 1)                        // id (shmid)
+            #expect(capability.body[4] == 0 && capability.body[5] == 0)
+            #expect(sharedRead32(capability.body, at: 6) == 0)      // offset
+            #expect(sharedRead32(capability.body, at: 10) == 0)     // length, low
+            #expect(sharedRead32(capability.body, at: 14) == 0)     // offset, high
+            #expect(sharedRead32(capability.body, at: 18) == 2)     // length, high (8 GiB)
+        }
+    }
+
+    @Test("A barDecodeChanged report of BAR 4 reaches the backend once per base and nil after decode is off")
+    func baseChangesReachBackend() {
+        let (device, backend, owner) = makeDevice(regions: [VirtioSharedMemoryRegion(id: 1, size: Self.eightGiB)])
+        withExtendedLifetime(owner) {
+            // An unassigned, disabled BAR is not a change from the initial state.
+            device.barDecodeChanged(bar: Self.sharedBAR, address: 0, memoryEnabled: false)
+            #expect(backend.baseChanges.isEmpty)
+
+            device.barDecodeChanged(bar: Self.sharedBAR, address: 0x8_0000_0000, memoryEnabled: true)
+            device.barDecodeChanged(bar: Self.sharedBAR, address: 0x8_0000_0000, memoryEnabled: true)
+            #expect(backend.baseChanges.count == 1)
+            #expect(backend.baseChanges.first?.id == 1)
+            #expect(backend.baseChanges.first?.base == 0x8_0000_0000)
+
+            device.barDecodeChanged(bar: Self.sharedBAR, address: 0x8_0000_0000, memoryEnabled: false)
+            #expect(backend.baseChanges.count == 2)
+            #expect(backend.baseChanges.last?.base == nil)
+
+            // Reports for other BARs do not concern the region.
+            device.barDecodeChanged(bar: 0, address: 0x1000_0000, memoryEnabled: true)
+            #expect(backend.baseChanges.count == 2)
+        }
+    }
+
+    @Test("A device without shared memory never reports a base")
+    func plainDeviceReportsNoBase() {
+        let (device, backend, owner) = makeDevice(regions: [])
+        withExtendedLifetime(owner) {
+            device.barDecodeChanged(bar: Self.sharedBAR, address: 0x8_0000_0000, memoryEnabled: true)
+            #expect(backend.baseChanges.isEmpty)
+        }
+    }
+
+    @Test("FEATURES_OK reports the accepted feature bits to the backend once")
+    func acceptedFeaturesReported() {
+        let (device, backend, owner) = makeDevice(regions: [])
+        withExtendedLifetime(owner) {
+            // Offer VIRTIO_BLK_F_FLUSH (bit 9) and VERSION_1 (bit 32).
+            device.barWrite(bar: 0, offset: 0x08, size: 4, value: 0)
+            device.barWrite(bar: 0, offset: 0x0C, size: 4, value: 1 << 9)
+            device.barWrite(bar: 0, offset: 0x08, size: 4, value: 1)
+            device.barWrite(bar: 0, offset: 0x0C, size: 4, value: 1)
+            device.barWrite(bar: 0, offset: 0x14, size: 1, value: 0x0B)   // ACK | DRIVER | FEATURES_OK
+            device.barWrite(bar: 0, offset: 0x14, size: 1, value: 0x0B)
+
+            #expect(backend.acceptedFeatures == [(1 << 9) | (1 << 32)])
+        }
     }
 }
