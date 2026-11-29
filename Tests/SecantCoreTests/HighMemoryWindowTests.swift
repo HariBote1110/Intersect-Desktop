@@ -41,13 +41,14 @@ private func contains(_ needle: [UInt8], in haystack: [UInt8]) -> Bool {
 
 @Suite("64 bit PCI memory window in firmware tables")
 struct HighMemoryWindowTests {
-    /// The `ranges` entry of the 64 bit window: 0x4300_0000 (64 bit prefetchable
-    /// memory), child base, parent base and size, each as two cells.
+    /// The `ranges` entry of the 64 bit window: 0x0300_0000 (64 bit memory, no
+    /// prefetchable bit, as QEMU's FDT_PCI_RANGE_MMIO_64BIT writes it), child base,
+    /// parent base and size, each as two cells.
     private let highRangeCells = bigEndianCells([
-        0x4300_0000, 0x80, 0, 0x80, 0, 0x40, 0
+        0x0300_0000, 0x80, 0, 0x80, 0, 0x40, 0
     ])
 
-    @Test("The device tree ranges carry the 64 bit prefetchable window only when the machine has one")
+    @Test("The device tree ranges carry the 64 bit memory window only when the machine has one")
     func deviceTreeRangesWithWindow() {
         let withWindow = buildDeviceTree(layout(highWindow: highWindow))
         #expect(contains(highRangeCells, in: withWindow))
@@ -59,14 +60,13 @@ struct HighMemoryWindowTests {
     func deviceTreeRangesWithoutWindow() {
         let without = buildDeviceTree(layout(highWindow: nil))
         #expect(!contains(highRangeCells, in: without))
-        #expect(!contains(bigEndianCells([0x4300_0000]), in: without))
         #expect(contains(bigEndianCells([0x0200_0000, 0, 0x1000_0000]), in: without))
     }
 
-    @Test("The ACPI QWordMemory descriptor is prefetchable and read/write, with min, max and length")
+    @Test("The ACPI QWordMemory descriptor is non-cacheable and read/write, with min, max and length")
     func qWordMemoryDescriptor() {
         let descriptor = AML.qWordMemory(min: 0x80_0000_0000, max: 0xBF_FFFF_FFFF)
-        let expectedBody: [UInt8] = [0x00, 0x0C, 0x07]             // memory, min/max fixed, cacheable prefetchable RW
+        let expectedBody: [UInt8] = [0x00, 0x0C, 0x01]             // memory, min/max fixed, non-cacheable RW (as QEMU's gpex _CRS)
             + [UInt8](repeating: 0, count: 8)                       // granularity
             + [0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]      // minimum
             + [0xFF, 0xFF, 0xFF, 0xFF, 0xBF, 0x00, 0x00, 0x00]      // maximum
