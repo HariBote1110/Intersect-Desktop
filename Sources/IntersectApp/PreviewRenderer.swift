@@ -555,12 +555,12 @@ private struct CreatePreviewBody: View {
             stepperRow("Memory", value: "\(draft.memoryMiB / 1024) GiB")
             stepperRow("Disk", value: "\(draft.diskSizeGiB) GiB")
 
-            HStack {
-                Text("Backend")
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(.secondary)
+                Text("Advanced")
                     .foregroundStyle(.primary)
                 Spacer()
-                let options = draft.guest.supportedBackends.map { ($0.displayName, $0 == draft.backend) }
-                segmentedPicker(options: options)
             }
 
             if !issues.isEmpty {

@@ -55,6 +55,8 @@
 "Display" = "Display";
 "Network" = "Network";
 "Backend" = "Backend";
+"Advanced" = "Advanced";
+"QEMU is kept for compatibility. Secant is recommended." = "QEMU is kept for compatibility. Secant is recommended.";
 
 /* Detail: snapshots */
 "Snapshots" = "Snapshots";

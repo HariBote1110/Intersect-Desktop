@@ -54,6 +54,8 @@
 "Display" = "画面";
 "Network" = "ネットワーク";
 "Backend" = "バックエンド";
+"Advanced" = "詳細設定";
+"QEMU is kept for compatibility. Secant is recommended." = "QEMU は互換性のために残しています。通常は Secant をお使いください。";
 
 /* Detail: snapshots */
 "Snapshots" = "スナップショット";

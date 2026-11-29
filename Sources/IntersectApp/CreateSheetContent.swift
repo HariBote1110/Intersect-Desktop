@@ -22,6 +22,14 @@ struct CreateSheetContent: View {
         draft.guest == .windowsARM && draft.backend == .intersect
     }
 
+    /// The Advanced section is collapsed until the user opens it.
+    @State private var isAdvancedExpanded = false
+
+    /// A Windows VM on QEMU is not the preferred choice, so the sheet says so.
+    private var showsQEMUNote: Bool {
+        draft.guest == .windowsARM && draft.backend == .qemu
+    }
+
     /// True when Create runs the unattended install rather than a plain create.
     private var usesInstall: Bool {
         showsInstall && install.isEnabled
@@ -45,7 +53,7 @@ struct CreateSheetContent: View {
                 .pickerStyle(.segmented)
                 .onChange(of: draft.guest) { _, newGuest in
                     if !newGuest.supportedBackends.contains(draft.backend) {
-                        draft.backend = newGuest.defaultBackend
+                        draft.backend = newGuest.preferredBackend
                     }
                 }
 
@@ -68,17 +76,28 @@ struct CreateSheetContent: View {
                         .foregroundStyle(.primary)
                 }
 
-                Picker("Backend", selection: $draft.backend) {
-                    ForEach(draft.guest.supportedBackends, id: \.self) { backend in
-                        Text(backend.displayName).tag(backend)
-                            .foregroundStyle(.primary)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .foregroundStyle(.primary)
-
                 if showsInstall {
                     installSection
+                }
+
+                DisclosureGroup("Advanced", isExpanded: $isAdvancedExpanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("Backend", selection: $draft.backend) {
+                            ForEach(draft.guest.supportedBackends, id: \.self) { backend in
+                                Text(backend.displayName).tag(backend)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .foregroundStyle(.primary)
+
+                        if showsQEMUNote {
+                            Text("QEMU is kept for compatibility. Secant is recommended.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 6)
                 }
 
                 if !issues.isEmpty {
