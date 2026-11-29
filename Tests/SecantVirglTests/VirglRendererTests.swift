@@ -142,4 +142,60 @@ struct VirglRendererIntegrationTests {
         }
         #expect(log.retired.contains(where: { $0.fence == 7 && $0.context == nil }))
     }
+
+    @Test("a 3D scanout target with no backing reads back through readPixels")
+    func readPixelsOf3DScanoutTarget() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        let width: UInt32 = 64, height: UInt32 = 64
+        let stride = Int(width) * 4
+        let byteCount = stride * Int(height)
+        let readback = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        defer { readback.deallocate() }
+        readback.initializeMemory(as: UInt8.self, repeating: 0xAA, count: byteCount)
+
+        // The primary viogpu3d creates with RESOURCE_CREATE_3D: PIPE_TEXTURE_2D (2),
+        // B8G8R8X8_UNORM (2), bind RENDER_TARGET | SAMPLER_VIEW | SCANOUT, no backing.
+        let resource: UInt32 = 9
+        let bind: UInt32 = (1 << 1) | (1 << 3) | (1 << 18)
+        let created = backend.createResource3D(GPUResourceCreate3D(
+            resourceID: resource, target: 2, format: 2, bind: bind,
+            width: width, height: height, depth: 1, arraySize: 1,
+            lastLevel: 0, samples: 0, flags: 0))
+        #expect(created == 0)
+        #expect(backend.readPixels(resourceID: resource, width: width, height: height,
+                                   stride: stride, destination: readback))
+        backend.unrefResource(resource)
+    }
+
+    @Test("a 3D target attached to a Neptune context reads back through that context")
+    func readPixelsOfAttachedNeptuneTarget() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        // The guest's own contexts are Neptune (capset 7); the scanout target belongs to one.
+        let context: UInt32 = 3
+        #expect(backend.createContext(id: context, capsetID: 7, name: "secant-test-readback") == 0)
+        defer { backend.destroyContext(id: context) }
+
+        let width: UInt32 = 64, height: UInt32 = 64
+        let stride = Int(width) * 4
+        let byteCount = stride * Int(height)
+        let readback = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        defer { readback.deallocate() }
+        readback.initializeMemory(as: UInt8.self, repeating: 0xAA, count: byteCount)
+
+        let resource: UInt32 = 9
+        let bind: UInt32 = (1 << 1) | (1 << 3) | (1 << 18)
+        #expect(backend.createResource3D(GPUResourceCreate3D(
+            resourceID: resource, target: 2, format: 2, bind: bind,
+            width: width, height: height, depth: 1, arraySize: 1,
+            lastLevel: 0, samples: 0, flags: 0)) == 0)
+        backend.attachResource(context: context, resource: resource)
+        #expect(backend.readPixels(resourceID: resource, width: width, height: height,
+                                   stride: stride, destination: readback))
+        backend.detachResource(context: context, resource: resource)
+        backend.unrefResource(resource)
+    }
 }
