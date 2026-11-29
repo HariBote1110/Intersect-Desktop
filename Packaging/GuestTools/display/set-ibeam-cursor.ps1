@@ -83,7 +83,7 @@ if ($LASTEXITCODE -ne 0) {
         if ($unloaded) {
             Write-Output "unloaded $defaultHive"
         } else {
-            Write-Output "could not unload $defaultHive: it stays loaded until restart"
+            Write-Output "could not unload $($defaultHive): it stays loaded until restart"
             $script:failed++
         }
     }
@@ -104,7 +104,7 @@ if ($applied) {
 }
 
 if ($script:failed -gt 0) {
-    Write-Output "$script:failed step(s) failed"
+    Write-Output "$($script:failed) step(s) failed"
     exit 1
 }
 exit 0
