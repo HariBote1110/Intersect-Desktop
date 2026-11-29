@@ -219,7 +219,8 @@ private final class GPU3DHarness {
 
     init(backend: FakeGPU3DBackend? = FakeGPU3DBackend(),
          capsets: [GPUCapset] = GPU3DConfiguration.neptuneOnly.capsets,
-         makeBackend: (@Sendable () throws -> any GPU3DBackend)? = nil) {
+         makeBackend: (@Sendable () throws -> any GPU3DBackend)? = nil,
+         blobMapGranule: UInt64 = BlobMapGranule.sixteenKiB) {
         control = GPUQueue(ram: ram, descriptorOffset: 0x1000, availableOffset: 0x2000, usedOffset: 0x3000)
         cursor = GPUQueue(ram: ram, descriptorOffset: 0x4000, availableOffset: 0x5000, usedOffset: 0x6000)
         self.backend = backend
@@ -228,7 +229,8 @@ private final class GPU3DHarness {
             width: 1920,
             height: 1080,
             memory: ram.memory,
-            threeD: GPU3DConfiguration(capsets: capsets, backend: backend, makeBackend: makeBackend)
+            threeD: GPU3DConfiguration(capsets: capsets, backend: backend, makeBackend: makeBackend,
+                                       blobMapGranule: blobMapGranule)
         )
     }
 
@@ -947,6 +949,37 @@ struct VirtioGPU3DBlobTests {
         let harness = GPU3DHarness()
         _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
         #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: 0x1000))) == 0x1200)
+        #expect(harness.backend?.calls.contains(.mapBlob(11)) == false)
+    }
+
+    @Test("With a 4 KiB granule a map at 0x1_0020_1000 (4 KiB aligned only) replies OK_MAP_INFO")
+    func mapAtFourKiBGranule() {
+        let harness = GPU3DHarness(blobMapGranule: BlobMapGranule.fourKiB)
+        let log = SignalLog()
+        harness.gpu.blobMapped = { offset, mapping in log.blob(offset: offset, mapping: mapping) }
+        let pointer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: pointer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x20_1000))
+
+        let reply = harness.sendControl(mapBlob(resource: 11, offset: 0x1_0020_1000), responseLength: 32)
+        #expect(replyType(reply) == 0x1105)
+        #expect(log.blobs.first?.offset == 0x1_0020_1000)
+        #expect(log.blobs.first?.mapped == true)
+    }
+
+    @Test("With a 16 KiB granule a map at 0x1_0020_1000 is refused without a backend call")
+    func mapAtFourKiBOffsetRefusedAtSixteenKiB() {
+        let harness = GPU3DHarness(blobMapGranule: BlobMapGranule.sixteenKiB)
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x20_1000))
+        #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: 0x1_0020_1000))) == 0x1200)
+        #expect(harness.backend?.calls.contains(.mapBlob(11)) == false)
+    }
+
+    @Test("With a 4 KiB granule a map at an offset that is not 4 KiB aligned is refused")
+    func mapUnalignedAtFourKiBGranule() {
+        let harness = GPU3DHarness(blobMapGranule: BlobMapGranule.fourKiB)
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1000))
+        #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: 0x800))) == 0x1200)
         #expect(harness.backend?.calls.contains(.mapBlob(11)) == false)
     }
 
