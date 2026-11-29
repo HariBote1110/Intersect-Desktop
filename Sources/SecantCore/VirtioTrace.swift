@@ -104,6 +104,14 @@ public final class VirtioTracer: @unchecked Sendable {
         emit("driver features accepted " + virtioHex(features, digits: 16))
     }
 
+    public func msixEnableChange(old: Bool, new: Bool) {
+        emit("MSI-X enable \(old ? 1 : 0) -> \(new ? 1 : 0)")
+    }
+
+    public func msixFunctionMaskChange(old: Bool, new: Bool) {
+        emit("MSI-X function mask \(old ? 1 : 0) -> \(new ? 1 : 0)")
+    }
+
     public func deviceFeatureSelectWrite(_ select: UInt32) {
         emit("device_feature_select \(select)")
     }

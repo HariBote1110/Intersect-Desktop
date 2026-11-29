@@ -344,14 +344,19 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             let writable = UInt32(0xC000) & fieldMask
             let insertion = (value << shift) & writable
             let wasEnabled = msixEnabled
+            let wasMasked = msixFunctionMasked
             msixControl = UInt16(truncatingIfNeeded: (UInt32(msixControl) & ~writable) | insertion)
             if wasEnabled && !msixEnabled {
-                // MSI-X gave way to INTx: held messages are dropped and the
-                // vectors are cleared, so the driver must assign them again.
+                // MSI-X gave way to INTx: held messages are dropped. The stored
+                // vectors stay, as in QEMU, and are used again once MSI-X is enabled.
                 pendingVectors = Array(repeating: false, count: vectorCount)
-                configVector = Self.noVector
-                for index in queues.indices {
-                    queues[index].msixVector = Self.noVector
+            }
+            if let trace {
+                if wasEnabled != msixEnabled {
+                    trace.msixEnableChange(old: wasEnabled, new: msixEnabled)
+                }
+                if wasMasked != msixFunctionMasked {
+                    trace.msixFunctionMaskChange(old: wasMasked, new: msixFunctionMasked)
                 }
             }
             effects.messages = deliverPendingLocked()
@@ -597,19 +602,17 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             setQueueEnabledLocked(UInt16(truncatingIfNeeded: value) != 0)
 
         case Common.configMSIXVector:
-            // Assignments are accepted only while MSI-X is enabled. Otherwise
-            // the register reads NO_VECTOR and ignores the write.
-            if msixEnabled {
-                configVector = storedVector(UInt16(truncatingIfNeeded: value))
-            }
+            // As QEMU does: the vector is stored and read back whatever the MSI-X
+            // Enable state; only a value past the table reads NO_VECTOR. Delivery
+            // waits for MSI-X Enable (see `interruptLocked`).
+            configVector = storedVector(UInt16(truncatingIfNeeded: value))
             trace?.msixConfigWrite(written: UInt16(truncatingIfNeeded: value), readBack: configVector)
 
         case Common.queueMSIXVector:
-            if msixEnabled {
-                let vector = storedVector(UInt16(truncatingIfNeeded: value))
-                withSelectedQueueLocked { queue in
-                    queue.msixVector = vector
-                }
+            // Stored whatever the MSI-X Enable state, as for `config_msix_vector`.
+            let vector = storedVector(UInt16(truncatingIfNeeded: value))
+            withSelectedQueueLocked { queue in
+                queue.msixVector = vector
             }
             trace?.queueMSIXVectorWrite(
                 queue: Int(queueSelect),
