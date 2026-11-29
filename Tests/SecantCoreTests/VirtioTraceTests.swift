@@ -178,6 +178,7 @@ struct VirtioTraceTests {
 
         let recorded = lines.lines
         let expected = [
+            "MSI-X enable 0 -> 1",
             "device_status 0x00 (none) -> 0x01 (ACK)",
             "device_status 0x01 (ACK) -> 0x03 (ACK|DRIVER)",
             "device_feature_select 0",
@@ -204,6 +205,27 @@ struct VirtioTraceTests {
             "notifications queue 0: 5 (first 4 logged)",
         ]
         #expect(recorded == expected.map { "virtio-pci[slot 4]: " + $0 })
+    }
+
+    @Test("Each change of MSI-X Enable or Function Mask is recorded on its own line")
+    func msixCapabilityChangesAreRecorded() {
+        let lines = TraceLines()
+        let device = VirtioPCIDevice(
+            backend: TraceBackend(),
+            memory: TraceMemory().memory,
+            trace: VirtioTracer(slot: 4, sink: lines.append)
+        )
+        device.capabilityWrite(capabilityIndex: 4, offset: 0, size: 2, value: 0x8000)
+        device.capabilityWrite(capabilityIndex: 4, offset: 0, size: 2, value: 0xC000)
+        device.capabilityWrite(capabilityIndex: 4, offset: 0, size: 2, value: 0xC000)
+        device.capabilityWrite(capabilityIndex: 4, offset: 0, size: 2, value: 0x0000)
+
+        #expect(lines.lines == [
+            "virtio-pci[slot 4]: MSI-X enable 0 -> 1",
+            "virtio-pci[slot 4]: MSI-X function mask 0 -> 1",
+            "virtio-pci[slot 4]: MSI-X enable 1 -> 0",
+            "virtio-pci[slot 4]: MSI-X function mask 1 -> 0",
+        ])
     }
 
     @Test("A refused FEATURES_OK without VERSION_1 is recorded")

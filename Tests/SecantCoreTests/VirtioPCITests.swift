@@ -864,16 +864,63 @@ struct VirtioPCITests {
         #expect(read16(body, at: 0) == 0xC001)
     }
 
-    @Test("With MSI-X disabled the vector registers read NO_VECTOR and ignore writes")
-    func msixDisabledVectorRegisters() {
+    // QEMU (hw/virtio/virtio-pci.c, virtio_pci_common_write) stores a written
+    // config or queue vector and reads it back whatever the MSI-X Enable state,
+    // so the stored value is still there when the driver later enables MSI-X.
+    // Only a value at or past the table size reads back as NO_VECTOR.
+    @Test("With MSI-X disabled a vector in range is stored and reads back, as in QEMU")
+    func msixDisabledVectorStored() {
         let harness = Harness()
         let device = harness.device
 
         device.barWrite(bar: 0, offset: Harness.Common.configMSIXVector, size: 2, value: 0)
         harness.setQueueVector(queue: 0, vector: 1)
 
+        #expect(device.barRead(bar: 0, offset: Harness.Common.configMSIXVector, size: 2) == 0)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.queueMSIXVector, size: 2) == 1)
+    }
+
+    @Test("With MSI-X disabled an out of range vector reads NO_VECTOR")
+    func msixDisabledOutOfRangeVector() {
+        let harness = Harness()
+        let device = harness.device
+
+        device.barWrite(bar: 0, offset: Harness.Common.configMSIXVector, size: 2, value: 0x100)
+        harness.setQueueVector(queue: 0, vector: 0x100)
+
         #expect(device.barRead(bar: 0, offset: Harness.Common.configMSIXVector, size: 2) == 0xFFFF)
         #expect(device.barRead(bar: 0, offset: Harness.Common.queueMSIXVector, size: 2) == 0xFFFF)
+    }
+
+    @Test("A vector stored while MSI-X was disabled carries a message once MSI-X is enabled")
+    func msixStoredVectorUsedAfterEnable() {
+        let harness = Harness()
+        let device = harness.device
+        harness.setQueueVector(queue: 0, vector: 1)
+        harness.setMSIXEntry(vector: 1, address: 0x0802_0000, data: 81, masked: false)
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+
+        harness.enableMSIX()
+        device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+
+        #expect(harness.messages.messages == [MSIMessage(address: 0x0802_0000, data: 81)])
+        #expect(harness.recorder.states.isEmpty)
+    }
+
+    @Test("With MSI-X disabled a stored vector does not stop the queue using INTx")
+    func msixDisabledStoredVectorUsesINTx() {
+        let harness = Harness()
+        let device = harness.device
+        harness.setQueueVector(queue: 0, vector: 1)
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+
+        device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+
+        #expect(harness.messages.messages.isEmpty)
+        #expect(harness.recorder.states == [true])
+        #expect(device.barRead(bar: 0, offset: Harness.Register.isr, size: 1) == 1)
     }
 
     @Test("With MSI-X enabled the vectors are stored, and out of range values read NO_VECTOR")
