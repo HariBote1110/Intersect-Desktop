@@ -129,3 +129,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && git log --oneline -1
 - Packaging/GuestTools/install.cmd の手順 1b が display/enable-hwcursor.ps1 を実行する。表示クラスの下で InfSection = VioGpuDod_Inst（または MatchingDeviceId が pci\ven_1af4&dev_1050）のキーに HWCursor=1 を設定し、`pnputil /restart-device` で virtio-gpu を再起動する。
 - win-ux で確かめた: HWCursor を 0 に戻してからこのスクリプトだけを実行すると、再起動なしで MOVE_CURSOR が 0 件 → 21 件（20 回の移動）になった。画面はデバイスの再起動の後も戻った。
 - 未確認: 自動インストールの最初のログオンで install.cmd 全体を通したときの動き。
+
+## 追記（11-29 夜 5）: I ビームを色付きの .cur に差し替える（main 529f84b〜fc5e30b）
+- ゲストツールの手順 1c（display/set-ibeam-cursor.ps1）が、`HKCU\Control Panel\Cursors\IBeam` が空のとき（＝標準の白黒）だけ、白に 1 px の黒の縁の 32 bpp の I ビーム（cursors/intersect-ibeam.cur、32・48・64 px、scripts/make-ibeam-cursor.py で生成）に差し替える。既定のユーザーのプロファイル（Users\Default\NTUSER.DAT）にも入れる。
+- win-ux（ポインターを標準の白に戻した後）: メモ帳の本文の上での 40 回の移動で、MOVE_CURSOR は適用前 0 件 → 適用後 42 件（UPDATE_CURSOR 2 件）。I ビームでもハードウェアカーソルの経路に乗る。
+- SystemParametersInfo(SPI_SETCURSORS) は、カーソルが変わっているのに FALSE（GetLastError 0）を返した。警告の扱いにした。
+- 標準の Windows で値が空（組み込みの白黒とみられる）だったのは IBeam と Crosshair（精密選択）。Crosshair はまだ差し替えていない。
+- ゲストツールの手書きのファイルは scripts/guest-tools/ が元。build-guest-tools.sh はそこから写す（以前は install.cmd を中に書き込んでいて、今日の手順を消すところだった）。
+- 未確認: 自動インストールで install.cmd 全体を通したとき。色付きの I ビームの見た目（窓に重ねたもの）。新しいユーザーへの反映。
