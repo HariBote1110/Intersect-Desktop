@@ -66,3 +66,30 @@ private func manifestPaths() -> Set<String> {
     #expect(crlfPairs == lineFeeds)
     #expect(bytes.allSatisfy { $0 < 0x80 })
 }
+
+@Test func installScriptEnablesHWCursorAfterTheDriverSteps() throws {
+    let text = try String(contentsOf: GuestToolsPaths.installScript, encoding: .utf8)
+    let lines = text.components(separatedBy: "\r\n")
+    let viofs = try #require(lines.firstIndex(of: #"call :pnp "%SRC%drivers\viofs\viofs.inf""#))
+    let step = try #require(lines.firstIndex(of: "call :hwcursor"))
+    #expect(step > viofs)
+    #expect(lines.contains(":hwcursor"))
+    #expect(lines.contains(#"call :report "enable viogpudo HWCursor" %errorlevel%"#))
+    #expect(lines.contains { $0.contains("enable-hwcursor.ps1") && $0.contains("-File") })
+}
+
+@Test func hwCursorScriptIsASCIIAndTargetsViogpudo() throws {
+    let script = GuestToolsPaths.guestTools.appendingPathComponent("display/enable-hwcursor.ps1")
+    let bytes = [UInt8](try Data(contentsOf: script))
+    #expect(bytes.allSatisfy { $0 < 0x80 })
+    let text = String(decoding: bytes, as: UTF8.self)
+    for token in [
+        "VioGpuDod_Inst",
+        "{4d36e968-e325-11ce-bfc1-08002be10318}",
+        "HWCursor",
+        "restart-device",
+        #"PCI\VEN_1AF4&DEV_1050"#,
+    ] {
+        #expect(text.localizedCaseInsensitiveContains(token))
+    }
+}
