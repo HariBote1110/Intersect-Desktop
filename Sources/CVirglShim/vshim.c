@@ -431,8 +431,15 @@ static virgl_renderer_gl_context cb_create_gl_context(void *cookie, int scanout_
     struct vshim *v = cookie;
     (void)scanout_idx;
     int32_t client = (param->major_ver == 2 || param->major_ver == 3) ? param->major_ver : 3;
-    void *share = param->shared ? v->main_ctx : NULL;
-    return (virgl_renderer_gl_context)v->egl_create_context(v->dpy, v->cfg, share, context_attributes(v, client));
+    /*
+     * Every context shares the main context's objects, whatever virglrenderer asks for. A texture
+     * is made in whichever context is current when its resource is created, and the guest creates
+     * the scanout in ctx 0 before its VIRGL2 context exists. A context outside that namespace
+     * cannot attach the texture to a framebuffer, so its readback fails with GL_INVALID_OPERATION.
+     */
+    (void)param->shared;
+    return (virgl_renderer_gl_context)v->egl_create_context(v->dpy, v->cfg, v->main_ctx,
+                                                            context_attributes(v, client));
 }
 
 static void cb_destroy_gl_context(void *cookie, virgl_renderer_gl_context ctx)
