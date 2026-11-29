@@ -270,6 +270,28 @@ private func expectedPixel(_ index: Int) -> [UInt8] {
     [UInt8(index * 10 + 3), UInt8(index * 10 + 2), UInt8(index * 10 + 1), 255]
 }
 
+/// `virtio_gpu_update_cursor`: position, resource and hot spot (virtio 1.2, 5.7.6.10).
+private func updateCursor(x: UInt32, y: UInt32, resource: UInt32, hotX: UInt32 = 0, hotY: UInt32 = 0) -> [UInt8] {
+    ctrlHeader(0x0300) + le32(0) + le32(x) + le32(y) + le32(0)
+        + le32(resource) + le32(hotX) + le32(hotY) + le32(0)
+}
+
+/// `virtio_gpu_move_cursor`: the same layout as the update, with only the position read.
+private func moveCursor(x: UInt32, y: UInt32, resource: UInt32 = 0xDEAD) -> [UInt8] {
+    ctrlHeader(0x0301) + le32(0) + le32(x) + le32(y) + le32(0)
+        + le32(resource) + le32(0) + le32(0) + le32(0)
+}
+
+/// Creates a resource of `format`, backs it with `pixels` at guest offset 0x8000 and
+/// transfers the whole of it to the host.
+private func uploadResource(_ harness: GPUHarness, id: UInt32, format: UInt32,
+                            width: UInt32, height: UInt32, pixels: [UInt8]) {
+    harness.ram.write(pixels, at: 0x8000)
+    _ = harness.sendControl(createResource(id, format: format, width: width, height: height))
+    _ = harness.sendControl(attachBacking(id, entries: [(harness.ram.address(0x8000), UInt32(pixels.count))]))
+    _ = harness.sendControl(transferToHost(id, rect(0, 0, width, height), offset: 0))
+}
+
 @Suite("VirtioGPU")
 struct VirtioGPUTests {
     // MARK: - Display information
@@ -540,6 +562,122 @@ struct VirtioGPUTests {
         #expect(u32(update, 0) == Response.okNoData)
         let move = harness.sendCursor(cursorCommand(0x0301))
         #expect(u32(move, 0) == Response.okNoData)
+    }
+
+    // MARK: - Hardware cursor
+
+    @Test("UPDATE_CURSOR stores the resource, hot spot and position, and shows the cursor")
+    func updateCursorSetsState() {
+        let harness = GPUHarness()
+        #expect(harness.gpu.cursorSnapshot() == nil)
+        uploadResource(harness, id: 5, format: 1, width: 2, height: 1, pixels: [UInt8](repeating: 9, count: 8))
+
+        _ = harness.sendCursor(updateCursor(x: 100, y: 200, resource: 5, hotX: 3, hotY: 4))
+        let cursor = harness.gpu.cursorSnapshot()
+        #expect(cursor?.resourceID == 5)
+        #expect(cursor?.x == 100)
+        #expect(cursor?.y == 200)
+        #expect(cursor?.hotX == 3)
+        #expect(cursor?.hotY == 4)
+        #expect(cursor?.width == 2)
+        #expect(cursor?.height == 1)
+        #expect(cursor?.visible == true)
+    }
+
+    @Test("UPDATE_CURSOR with resource 0 hides the cursor")
+    func resourceZeroHidesCursor() {
+        let harness = GPUHarness()
+        uploadResource(harness, id: 5, format: 1, width: 2, height: 1, pixels: [UInt8](repeating: 9, count: 8))
+        _ = harness.sendCursor(updateCursor(x: 100, y: 200, resource: 5))
+        #expect(harness.gpu.cursorSnapshot()?.visible == true)
+
+        let reply = harness.sendCursor(updateCursor(x: 100, y: 200, resource: 0))
+        #expect(u32(reply, 0) == Response.okNoData)
+        #expect(harness.gpu.cursorSnapshot()?.visible == false)
+    }
+
+    @Test("MOVE_CURSOR changes only the position")
+    func moveCursorChangesOnlyPosition() {
+        let harness = GPUHarness()
+        uploadResource(harness, id: 5, format: 1, width: 2, height: 1, pixels: [UInt8](repeating: 9, count: 8))
+        _ = harness.sendCursor(updateCursor(x: 10, y: 20, resource: 5, hotX: 3, hotY: 4))
+        let before = harness.gpu.cursorSnapshot()
+
+        let reply = harness.sendCursor(moveCursor(x: 40, y: 50))
+        #expect(u32(reply, 0) == Response.okNoData)
+        let after = harness.gpu.cursorSnapshot()
+        #expect(after?.x == 40)
+        #expect(after?.y == 50)
+        #expect(after?.resourceID == before?.resourceID)
+        #expect(after?.hotX == 3)
+        #expect(after?.hotY == 4)
+        #expect(after?.visible == true)
+        #expect(after?.generation == before?.generation)
+        #expect(after?.pixels == before?.pixels)
+    }
+
+    @Test("The cursor image is BGRA, with alpha 255 for X formats and the channels reordered for RGB formats")
+    func cursorImageConversion() {
+        let cases: [(format: UInt32, memory: [UInt8], expected: [UInt8])] = [
+            (1, [10, 20, 30, 40, 50, 60, 70, 80], [10, 20, 30, 40, 50, 60, 70, 80]),       // B8G8R8A8
+            (3, [10, 20, 30, 40, 50, 60, 70, 80], [10, 20, 30, 40, 50, 60, 70, 80]),       // A8R8G8B8
+            (67, [10, 20, 30, 40, 50, 60, 70, 80], [30, 20, 10, 40, 70, 60, 50, 80]),      // R8G8B8A8
+            (2, [10, 20, 30, 0xEE, 50, 60, 70, 0xEE], [10, 20, 30, 255, 50, 60, 70, 255]), // B8G8R8X8
+            (134, [10, 20, 30, 0xEE, 50, 60, 70, 0xEE], [30, 20, 10, 255, 70, 60, 50, 255]), // R8G8B8X8
+        ]
+        for testCase in cases {
+            let harness = GPUHarness()
+            uploadResource(harness, id: 5, format: testCase.format, width: 2, height: 1, pixels: testCase.memory)
+            _ = harness.sendCursor(updateCursor(x: 0, y: 0, resource: 5))
+            #expect(harness.gpu.cursorSnapshot()?.pixels == testCase.expected, "format \(testCase.format)")
+        }
+    }
+
+    @Test("A transfer to the cursor resource refreshes its image and bumps the generation")
+    func transferRefreshesCursorImage() {
+        let harness = GPUHarness()
+        uploadResource(harness, id: 5, format: 1, width: 2, height: 1, pixels: [UInt8](repeating: 0, count: 8))
+        _ = harness.sendCursor(updateCursor(x: 0, y: 0, resource: 5))
+        let before = harness.gpu.cursorSnapshot()
+
+        // The guest writes new pixels, then transfers them: the update may have
+        // arrived first, so the image must follow the transfer.
+        harness.ram.write([1, 2, 3, 4, 5, 6, 7, 8], at: 0x8000)
+        _ = harness.sendControl(transferToHost(5, rect(0, 0, 2, 1), offset: 0))
+        let after = harness.gpu.cursorSnapshot()
+        #expect(after?.pixels == [1, 2, 3, 4, 5, 6, 7, 8])
+        #expect(after?.generation == (before?.generation ?? 0) + 1)
+
+        // A transfer to another resource leaves the cursor alone.
+        uploadResource(harness, id: 6, format: 1, width: 2, height: 1, pixels: [UInt8](repeating: 0, count: 8))
+        #expect(harness.gpu.cursorSnapshot()?.generation == after?.generation)
+    }
+
+    @Test("onCursorChange fires once per change, after the lock is released, and the callback can read the cursor")
+    func cursorChangeNotifies() {
+        let harness = GPUHarness()
+        uploadResource(harness, id: 5, format: 1, width: 2, height: 1, pixels: [UInt8](repeating: 0, count: 8))
+        let gpu = harness.gpu
+        let notices = FlushNotices()
+        gpu.onCursorChange = { notices.record(frames: gpu.cursorSnapshot()?.x ?? -1) }
+
+        _ = harness.sendCursor(updateCursor(x: 10, y: 20, resource: 5))   // shows: change 1
+        _ = harness.sendCursor(moveCursor(x: 10, y: 20))                  // same place: no change
+        _ = harness.sendCursor(moveCursor(x: 30, y: 40))                  // change 2
+        uploadResource(harness, id: 5, format: 1, width: 2, height: 1, pixels: [UInt8](repeating: 7, count: 8))
+        _ = harness.sendCursor(updateCursor(x: 30, y: 40, resource: 0))   // hides: change 4 (the transfer was change 3)
+
+        #expect(notices.count == 4)
+        #expect(notices.framesSeen == [10, 30, 30, 30])
+    }
+
+    @Test("onCursorChange is not fired by a control command that touches no cursor")
+    func unrelatedCommandDoesNotNotify() {
+        let harness = GPUHarness()
+        let notices = FlushNotices()
+        harness.gpu.onCursorChange = { notices.record(frames: 0) }
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        #expect(notices.count == 0)
     }
 
     // MARK: - Configuration space
