@@ -51,10 +51,13 @@ enum {
 #define TITLE_INTERVAL_SECONDS 0.5
 #define BUFFER_COUNT 2
 #define TRIS_INSTANCES 20000u
-#define FILL_QUAD_INSTANCES 16u
+#define FILL_QUADS_DEFAULT 16
+#define FILL_QUADS_MAX 1024
+#define TIMELINE_SLACK_BUCKETS 3
 #define MAX_PATH_CHARS 1024
 
 static const char *const kSceneKey[SCENE_COUNT] = {"present", "tris", "fill"};
+static const wchar_t *const kSceneKeyW[SCENE_COUNT] = {L"present", L"tris", L"fill"};
 static const wchar_t *const kSceneTitle[SCENE_COUNT] = {
     L"present",
     L"tris (20000 instances)",
@@ -100,7 +103,7 @@ static const char kTrisHlsl[] =
     "    return i.col;\n"
     "}\n";
 
-/* Sixteen alpha-blended full-screen quads with a 64-step ALU loop per pixel. */
+/* Alpha-blended full-screen quads (count in params.w) with a 64-step ALU loop per pixel. */
 static const char kFillHlsl[] =
     "cbuffer Params : register(b0)\n"
     "{\n"
@@ -117,7 +120,7 @@ static const char kFillHlsl[] =
     "    float y = ((vid == 1u) || (vid == 2u) || (vid == 4u)) ? 1.0f : -1.0f;\n"
     "    VSOut o;\n"
     "    o.pos = float4(x, y, 0.0f, 1.0f);\n"
-    "    o.layer = (float)iid / 16.0f;\n"
+    "    o.layer = (float)iid / max(params.w, 1.0f);\n"
     "    return o;\n"
     "}\n"
     "float4 PSFill(VSOut i) : SV_TARGET\n"
@@ -139,6 +142,10 @@ typedef struct Bench {
     int width;
     int height;
     double seconds;
+    int timeline;
+    int fillQuads;
+    int sceneOn[SCENE_COUNT];
+    const char *failedCall;
     wchar_t outPath[MAX_PATH_CHARS];
     FILE *out;
 
@@ -208,8 +215,19 @@ static void flush_all(Bench *b)
     }
 }
 
+/* Local time as ISO 8601 with seconds, e.g. 2026-11-30T09:15:02. */
+static void emit_local_time(Bench *b, const char *key)
+{
+    SYSTEMTIME st;
+
+    GetLocalTime(&st);
+    emit(b, "%s=%04d-%02d-%02dT%02d:%02d:%02d\n", key,
+         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+}
+
 static int finish_fail(Bench *b, const char *status, HRESULT hr, int code)
 {
+    emit_local_time(b, "end_time");
     emit(b, "status=%s\nhresult=0x%08lx\n", status, (unsigned long)hr);
     flush_all(b);
     return code;
@@ -220,8 +238,42 @@ static int finish_fail(Bench *b, const char *status, HRESULT hr, int code)
 static int usage(void)
 {
     fputs("usage: d3d11bench.exe [--warp] [--out PATH] [--seconds N] "
-          "[--width W] [--height H]\n", stderr);
+          "[--width W] [--height H] [--timeline] [--scenes LIST] "
+          "[--fill-quads N]\n"
+          "  LIST: comma separated subset of present,tris,fill (order is fixed)\n",
+          stderr);
     return 0;
+}
+
+/* Parses a comma separated scene list into b->sceneOn. Returns 0 on any unknown or empty name. */
+static int parse_scenes(Bench *b, const wchar_t *list)
+{
+    const wchar_t *p = list;
+    int on[SCENE_COUNT];
+
+    memset(on, 0, sizeof on);
+    for (;;) {
+        const wchar_t *comma = wcschr(p, L',');
+        size_t len = comma ? (size_t)(comma - p) : wcslen(p);
+        int found = -1;
+        int i;
+
+        for (i = 0; i < SCENE_COUNT; ++i) {
+            if (len == wcslen(kSceneKeyW[i]) && wcsncmp(p, kSceneKeyW[i], len) == 0) {
+                found = i;
+            }
+        }
+        if (found < 0) {
+            return 0;
+        }
+        on[found] = 1;
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    memcpy(b->sceneOn, on, sizeof on);
+    return 1;
 }
 
 static int parse_args(Bench *b, int argc, wchar_t **argv, const wchar_t **outArg)
@@ -233,6 +285,20 @@ static int parse_args(Bench *b, int argc, wchar_t **argv, const wchar_t **outArg
 
         if (wcscmp(a, L"--warp") == 0) {
             b->warp = 1;
+        } else if (wcscmp(a, L"--timeline") == 0) {
+            b->timeline = 1;
+        } else if (wcscmp(a, L"--scenes") == 0 && i + 1 < argc) {
+            if (!parse_scenes(b, argv[++i])) {
+                return usage();
+            }
+        } else if (wcscmp(a, L"--fill-quads") == 0 && i + 1 < argc) {
+            wchar_t *end = NULL;
+            long v = wcstol(argv[++i], &end, 10);
+
+            if (end == argv[i] || *end != L'\0' || v < 1 || v > FILL_QUADS_MAX) {
+                return usage();
+            }
+            b->fillQuads = (int)v;
         } else if (wcscmp(a, L"--out") == 0 && i + 1 < argc) {
             *outArg = argv[++i];
         } else if (wcscmp(a, L"--seconds") == 0 && i + 1 < argc) {
@@ -774,9 +840,11 @@ static HRESULT gpu_sync(Bench *b)
             return S_OK;
         }
         if (FAILED(hr)) {
+            b->failedCall = "query_GetData";
             return hr;
         }
         if (now_s(b) - start > SYNC_TIMEOUT_SECONDS) {
+            b->failedCall = "gpu_sync_timeout";
             return E_FAIL;
         }
         Sleep(0);
@@ -788,6 +856,7 @@ static HRESULT draw_frame(Bench *b, int scene, double t)
     ID3D11DeviceContext *c = b->ctx;
     /* In D3D11 only buffer 0 is accessible; the runtime rotates it on Present. */
     ID3D11RenderTargetView *rtv = b->rtv[0];
+    HRESULT hr = S_OK;
 
     ID3D11DeviceContext_OMSetRenderTargets(c, 1, &rtv, NULL);
 
@@ -803,17 +872,17 @@ static HRESULT draw_frame(Bench *b, int scene, double t)
     } else {
         D3D11_MAPPED_SUBRESOURCE m;
         float params[4];
-        HRESULT hr;
 
         params[0] = (float)(t * 0.7);
         params[1] = (float)b->width / (float)b->height;
         params[2] = (float)t;
-        params[3] = 0.0f;
+        params[3] = (float)b->fillQuads;
 
         memset(&m, 0, sizeof m);
         hr = ID3D11DeviceContext_Map(c, (ID3D11Resource *)b->cb, 0,
                                      D3D11_MAP_WRITE_DISCARD, 0, &m);
         if (FAILED(hr)) {
+            b->failedCall = "Map";
             return hr;
         }
         memcpy(m.pData, params, sizeof params);
@@ -822,11 +891,15 @@ static HRESULT draw_frame(Bench *b, int scene, double t)
         if (scene == SCENE_TRIS) {
             ID3D11DeviceContext_DrawInstanced(c, 3, TRIS_INSTANCES, 0, 0);
         } else {
-            ID3D11DeviceContext_DrawInstanced(c, 6, FILL_QUAD_INSTANCES, 0, 0);
+            ID3D11DeviceContext_DrawInstanced(c, 6, (UINT)b->fillQuads, 0, 0);
         }
     }
 
-    return IDXGISwapChain_Present(b->swap, 0, 0);
+    hr = IDXGISwapChain_Present(b->swap, 0, 0);
+    if (FAILED(hr)) {
+        b->failedCall = "Present";
+    }
+    return hr;
 }
 
 static int runtime_fail(Bench *b, const char *where, HRESULT hr)
@@ -837,6 +910,7 @@ static int runtime_fail(Bench *b, const char *where, HRESULT hr)
         emit(b, "device_removed_reason=0x%08lx\n", (unsigned long)removed);
     }
     emit(b, "failed_at=%s\n", where);
+    emit(b, "failed_call=%s\n", b->failedCall ? b->failedCall : "unknown");
     return finish_fail(b, "render_failed", hr, EXIT_RUNTIME);
 }
 
@@ -848,6 +922,11 @@ static int run_scene(Bench *b, int scene)
     double median = 0.0, p95 = 0.0, cpuRatio = 0.0;
     size_t windowFrames = 0;
     size_t n;
+    size_t *buckets = NULL;
+    size_t nb = 0;
+    size_t sec;
+    size_t whole;
+    HRESULT removed;
     int rc = EXIT_OK;
     const char *key = kSceneKey[scene];
 
@@ -873,7 +952,15 @@ static int run_scene(Bench *b, int scene)
         goto done;
     }
 
-    /* Measured window. */
+    /* Measured window. Timeline buckets count frames by completion time, bucket k = [k, k+1) seconds. */
+    if (b->timeline) {
+        nb = (size_t)b->seconds + TIMELINE_SLACK_BUCKETS;
+        buckets = calloc(nb, sizeof *buckets);
+        if (!buckets) {
+            rc = finish_fail(b, "out_of_memory", E_OUTOFMEMORY, EXIT_RUNTIME);
+            goto done;
+        }
+    }
     cpu0 = process_cpu_seconds();
     t0 = now_s(b);
     lastTitle = t0;
@@ -888,6 +975,13 @@ static int run_scene(Bench *b, int scene)
         if (!push_sample(&s, (z - a) * 1000.0)) {
             rc = finish_fail(b, "out_of_memory", E_OUTOFMEMORY, EXIT_RUNTIME);
             goto done;
+        }
+        if (buckets) {
+            size_t k = (size_t)(z - t0);
+
+            if (k < nb) {
+                ++buckets[k];
+            }
         }
         ++windowFrames;
         if (z - lastTitle >= TITLE_INTERVAL_SECONDS) {
@@ -927,9 +1021,23 @@ static int run_scene(Bench *b, int scene)
     emit(b, "scene.%s.median_ms=%.4f\n", key, median);
     emit(b, "scene.%s.p95_ms=%.4f\n", key, p95);
     emit(b, "scene.%s.cpu_ratio=%.3f\n", key, cpuRatio);
+    if (buckets) {
+        /* Only whole seconds that have fully elapsed are reported. */
+        whole = (size_t)elapsed;
+        for (sec = 0; sec < whole && sec < nb; ++sec) {
+            emit(b, "scene.%s.t%02u=%llu\n", key, (unsigned)sec,
+                 (unsigned long long)buckets[sec]);
+        }
+    }
+    emit(b, "scene.%s.end_tick_ms=%llu\n", key, (unsigned long long)GetTickCount64());
+    removed = ID3D11Device_GetDeviceRemovedReason(b->dev);
+    if (removed != S_OK) {
+        emit(b, "scene.%s.device_removed_reason=0x%08lx\n", key, (unsigned long)removed);
+    }
     flush_all(b);
 
 done:
+    free(buckets);
     free(s.ms);
     return rc;
 }
@@ -941,16 +1049,27 @@ static int bench_main(Bench *b)
     HRESULT hr;
     SYSTEMTIME st;
     int scene;
+    int first = 1;
 
     GetLocalTime(&st);
     emit(b, "run_started=%04d-%02d-%02dT%02d:%02d:%02d\n",
          st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    emit_local_time(b, "start_time");
+    emit(b, "tick_ms_start=%llu\n", (unsigned long long)GetTickCount64());
     emit(b, "run_mode=%s\n", b->warp ? "warp" : "hardware");
     emit(b, "process_arch=%s\n", PROCESS_ARCH);
     report_native_machine(b);
     report_os_version(b);
     emit(b, "width=%d\nheight=%d\nseconds_per_scene=%.2f\n",
          b->width, b->height, b->seconds);
+    emit(b, "fill_quads=%d\ntimeline=%d\nscenes=", b->fillQuads, b->timeline);
+    for (scene = 0; scene < SCENE_COUNT; ++scene) {
+        if (b->sceneOn[scene]) {
+            emit(b, "%s%s", first ? "" : ",", kSceneKey[scene]);
+            first = 0;
+        }
+    }
+    emit(b, "\n");
     flush_all(b);
 
     b->benchStart = now_s(b);
@@ -996,13 +1115,18 @@ static int bench_main(Bench *b)
     }
 
     for (scene = 0; scene < SCENE_COUNT; ++scene) {
-        int rc = run_scene(b, scene);
+        int rc;
 
+        if (!b->sceneOn[scene]) {
+            continue;
+        }
+        rc = run_scene(b, scene);
         if (rc != EXIT_OK) {
             return rc;
         }
     }
 
+    emit_local_time(b, "end_time");
     emit(b, "status=ok\n");
     flush_all(b);
     return EXIT_OK;
@@ -1045,11 +1169,16 @@ int wmain(int argc, wchar_t **argv)
     Bench b;
     const wchar_t *outArg = NULL;
     int rc;
+    int scene;
 
     memset(&b, 0, sizeof b);
     b.width = 1280;
     b.height = 720;
     b.seconds = DEFAULT_SECONDS;
+    b.fillQuads = FILL_QUADS_DEFAULT;
+    for (scene = 0; scene < SCENE_COUNT; ++scene) {
+        b.sceneOn[scene] = 1;
+    }
 
     if (!parse_args(&b, argc, argv, &outArg)) {
         return EXIT_USAGE;

@@ -15,7 +15,7 @@ WARP（ソフトウェアラスタライザ）と準仮想 3D GPU ドライバ�
 | :--- | :--- |
 | `present` | 画面クリアと `Present` のみ（スワップチェーンの下限コスト） |
 | `tris` | 小さな三角形 20,000 個を `DrawInstanced` 1 回で描画。頂点シェーダが `SV_InstanceID` から 200 x 100 の格子上に配置し、定数バッファの回転角で毎フレーム回転。単色ピクセルシェーダ |
-| `fill` | 全画面の四角形 16 枚（6 頂点 x 16 インスタンス）をアルファブレンド付きで描画。ピクセルシェーダは 64 回の sin/cos ループ（フィルレート・ALU 律速） |
+| `fill` | 全画面の四角形（既定 16 枚、`--fill-quads` で変更）を 6 頂点 x N インスタンスでアルファブレンド付きで描画。ピクセルシェーダは 64 回の sin/cos ループ（フィルレート・ALU 律速） |
 
 各シーンで記録する値は次のとおりです。
 
@@ -30,6 +30,7 @@ WARP（ソフトウェアラスタライザ）と準仮想 3D GPU ドライバ�
 
 ```
 d3d11bench.exe [--warp] [--out PATH] [--seconds N] [--width W] [--height H]
+               [--timeline] [--scenes LIST] [--fill-quads N]
 ```
 
 | オプション | 既定値 | 内容 |
@@ -38,6 +39,50 @@ d3d11bench.exe [--warp] [--out PATH] [--seconds N] [--width W] [--height H]
 | `--out PATH` | `%PUBLIC%\e0\result-YYYYMMDD-HHMMSS[-warp].txt` | 結果ファイルのパス。フォルダは既定パスの場合に作成する |
 | `--seconds N` | 10 | シーンごとの計測秒数（0 より大きく 3600 以下） |
 | `--width W` / `--height H` | 1280 / 720 | ウィンドウのクライアント領域サイズ（64〜8192） |
+| `--timeline` | なし（オフ） | 計測区間の 1 秒ごとのフレーム数を `scene.<名前>.tNN=` で出す（下記） |
+| `--scenes LIST` | `present,tris,fill`（全部） | 実行するシーンのカンマ区切り。部分集合のみ可。実行順は `present` → `tris` → `fill` に固定。未知の名前や空要素は引数エラー |
+| `--fill-quads N` | 16 | `fill` シーンの四角形の枚数（1〜1024）。少なくすると軽い fill になる |
+
+### 秒ごとの timeline（`--timeline`）
+
+計測区間の各フレームを、`Present` が終わった時刻（`QueryPerformanceCounter`）で 1 秒の区間に振り分けます。区間 `k` は計測開始から `[k, k+1)` 秒です。
+
+```
+scene.present.t00=412
+scene.present.t01=409
+...
+```
+
+- 添字は 2 桁の 10 進数（`t00`〜`t99`、100 秒以上は 3 桁になる）。
+- 経過した完全な 1 秒の区間だけを出します。最後の不完全な区間は出さないので、`t` 行の合計は `frames` と一致しないことがあります。
+- ウォームアップ中のフレームは数えません。
+
+## 出力形式（追加分）
+
+既存のキーは変更していません。追加されたキーは次のとおりです。
+
+| キー | 内容 |
+| :--- | :--- |
+| `start_time=YYYY-MM-DDTHH:MM:SS` | 開始時のローカル時刻（ISO 8601、秒まで）。`run_started` と同じ時刻 |
+| `tick_ms_start=` | 開始時の `GetTickCount64()`（ミリ秒） |
+| `end_time=YYYY-MM-DDTHH:MM:SS` | 終了時のローカル時刻。正常終了でも異常終了でも `status=` の直前に出る |
+| `fill_quads=` / `timeline=` / `scenes=` | 実行時の設定（`timeline` は 0 か 1） |
+| `scene.<名前>.t<NN>=` | `--timeline` 指定時の 1 秒ごとのフレーム数 |
+| `scene.<名前>.end_tick_ms=` | そのシーンの終了時の `GetTickCount64()` |
+| `scene.<名前>.device_removed_reason=0x........` | そのシーンの終了後に `GetDeviceRemovedReason` が `S_OK` 以外だった場合のみ出す |
+| `failed_call=` | `render_failed` のとき、失敗した呼び出し名。下表 |
+
+`failed_call` の値は次のとおりです。
+
+| 値 | 失敗した箇所 |
+| :--- | :--- |
+| `Map` | 定数バッファへの `ID3D11DeviceContext::Map` |
+| `Present` | `IDXGISwapChain::Present`（`DXGI_ERROR_DEVICE_REMOVED` などもここに出る） |
+| `query_GetData` | GPU 完了待ちの `GetData`（イベントクエリ）がエラーを返した |
+| `gpu_sync_timeout` | GPU 完了待ちが 30 秒以内に終わらなかった（`hresult` は `E_FAIL`） |
+| `unknown` | 上記以外（通常は起きない） |
+
+`ClearRenderTargetView`、`DrawInstanced`、`OMSetRenderTargets` などは戻り値がないため、失敗はここでは検出できません。その影響は後続の `Present` や `GetData` の失敗として現れます。
 
 デバイスは機能レベル 11_1、11_0、10_1、10_0 の順で作成し、得られたレベルを記録します。
 ハードウェアでの作成に失敗した場合は HRESULT を結果ファイルに書いて終了コード 2 で終了します。WARP へは自動で切り替えません。
@@ -75,7 +120,7 @@ status=ok
 - `native_machine` は `IsWow64Process2` で取得し、取得できない場合は `unavailable` と出します。`0xaa64` が ARM64 です。
 - フリップモデルのスワップチェーン作成に失敗した場合は `DISCARD` にフォールバックし、`swap_effect=discard` と `swap_flip_hresult=` を記録します。
 - シェーダのコンパイルに失敗した場合は、`shader_error_begin` と `shader_error_end` で囲んだ位置にコンパイラのログを書いて終了コード 3 で終了します。
-- 異常終了時の `status` は次のとおりです（`hresult` 行を伴います）。`device_create_failed`（2）、`swapchain_failed`（4）、`render_failed`（5、`device_removed_reason` を併記）、`aborted`（6、ウィンドウを閉じた場合）。
+- 異常終了時の `status` は次のとおりです（`hresult` 行を伴います）。`device_create_failed`（2）、`swapchain_failed`（4）、`render_failed`（5、`failed_at`、`failed_call`、`device_removed_reason` を併記）、`aborted`（6、ウィンドウを閉じた場合）。
 
 終了コード: 0 は正常終了、1 は引数またはファイルの誤り、2 はデバイス作成失敗、3 はシェーダ失敗、4 はスワップチェーン失敗、5 は描画実行時の失敗、6 は中断。
 
