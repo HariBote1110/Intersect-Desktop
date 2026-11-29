@@ -212,6 +212,13 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     var cursorChangeHandler: (@Sendable () -> Void)?
     /// Commands seen, by type, since the device was last reset.
     var commandCounts: [UInt32: Int] = [:]
+    /// Commands and scanout frames since the device was created: not cleared by a reset,
+    /// so the console summary still shows them when the guest resets the device at shutdown.
+    var totalCommandCounts: [UInt32: Int] = [:]
+    var totalFlushes = 0
+    /// Device resets since creation, and the size of the last scanout set.
+    var resetCount = 0
+    var lastScanoutSize: String?
     /// `events_read`: bits raised by the device and cleared by the driver.
     var eventsRead: UInt32 = 0
 
@@ -418,6 +425,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         scanout = nil
         scanoutHasContent = false
         flushes = 0
+        resetCount += 1
         cursor = nil
         cursorChangePending = false
         commandCounts.removeAll()
@@ -644,12 +652,15 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     public func summary() -> String {
         lock.lock()
         defer { lock.unlock() }
-        let commands = commandCounts.sorted { $0.key < $1.key }
+        let commands = totalCommandCounts.sorted { $0.key < $1.key }
             .map { "\(Self.commandName($0.key))=\($0.value)" }
             .joined(separator: " ")
-        let size = scanout.map { "\($0.width)x\($0.height)" } ?? "none"
+        let current = scanout.map { "\($0.width)x\($0.height)" }
+            ?? blobScanout.map { "\($0.frame.width)x\($0.frame.height)" }
+        let size = current
+            ?? lastScanoutSize.map { "none (last \($0))" } ?? "none"
         return "virtio-gpu: commands [\(commands.isEmpty ? "none" : commands)],"
-            + " scanout \(size), \(flushes) frame(s) flushed"
+            + " scanout \(size), \(totalFlushes) frame(s) flushed, \(resetCount) reset(s)"
     }
 
     // MARK: - Control queue
@@ -749,6 +760,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         commandCounts[header.type, default: 0] += 1
+        totalCommandCounts[header.type, default: 0] += 1
 
         switch header.type {
         case Command.updateCursor:
@@ -858,6 +870,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         commandCounts[header.type, default: 0] += 1
+        totalCommandCounts[header.type, default: 0] += 1
 
         switch header.type {
         case Command.getDisplayInfo:
@@ -1020,6 +1033,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
 
         blobScanout = nil
+        lastScanoutSize = "\(area.width)x\(area.height)"
         scanout = Scanout(
             resourceID: id,
             x: Int(area.x),
@@ -1043,6 +1057,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
                 return Response.errorInvalidParameter
             }
             flushes += 1
+            totalFlushes += 1
             scanoutFlushPending = true
             LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
             if let backend, readScanoutPixels(backend, resourceID: id, into: blob.frame) {
@@ -1055,6 +1070,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
         if scanout?.resourceID == id {
             flushes += 1
+            totalFlushes += 1
             scanoutFlushPending = true
             LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
             if let backend, readScanoutPixels(backend, resourceID: id, into: resource) {

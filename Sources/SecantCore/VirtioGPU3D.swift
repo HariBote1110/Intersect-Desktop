@@ -581,6 +581,7 @@ extension VirtioGPU {
 
         scanout = nil
         scanoutHasContent = false
+        lastScanoutSize = "\(width)x\(height)"
         blobScanout = BlobScanout(
             resourceID: id,
             x: Int(area.x),
