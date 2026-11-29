@@ -17,3 +17,8 @@
 - 受理された機能ビットは、いまは backend に渡らない（`VirtioPCI.swift` の driverFeatures は transport の中だけ）。ring_idx や blob の動きを機能の受理で変えるなら、E2b か E3 で通知の経路を足す。
 - UTM の 3D は `hostmem=8G`。Secant の PCI の窓は 32 ビット（0x1000_0000〜0x3F00_0000、約 752 MiB）だけで、入らない。hv_vm_create(nil) の既定の IPA は 36 ビット（64 GiB）なので、窓は 64 GiB より下に置くか、IPA を広げる。
 - viogpu3d が入ったゲストを、3D の機能ビット無しの `--virtio-gpu` で起動すると、起動ロゴで止まる（win-e0 で観測）。
+
+## E2a の結果（2026-11-30）
+- KMD は virtio の初期化を終えた（DRIVER_OK）。そのために VMM の 2 か所を直した: 起動 framebuffer はデコードが切れても割り当てを保つ（99a5be2）、MSI-X のベクターは Enable に関係なく受け付ける（f633a27、QEMU と同じ）。
+- viogpu3d は主画面の資源も `RESOURCE_CREATE_3D` で作る。だから 3D の資源に答えられるまで（E3）、`--virtio-gpu-3d` では画面が出ない。
+- 調べるときは `SECANT_VIRTIO_TRACE=<slot>` で virtio-pci の手続きが記録できる（virtio-gpu は slot 4）。
