@@ -128,7 +128,7 @@ private final class GPUHarness {
     init(width: UInt32 = 1920, height: UInt32 = 1080, threeD: GPU3DConfiguration? = nil) {
         control = GPUQueue(ram: ram, descriptorOffset: 0x1000, availableOffset: 0x2000, usedOffset: 0x3000)
         cursor = GPUQueue(ram: ram, descriptorOffset: 0x4000, availableOffset: 0x5000, usedOffset: 0x6000)
-        gpu = VirtioGPU(width: width, height: height, memory: ram.memory, threeD: threeD)
+        gpu = try! VirtioGPU(width: width, height: height, memory: ram.memory, threeD: threeD)
     }
 
     /// Hands out a fresh, zeroed guest buffer in the scratch area.
@@ -789,7 +789,7 @@ struct VirtioGPUTests {
             spiForSlotPin: { _, _ in 3 },
             raiseSPI: { _, _ in }
         )
-        let gpu = VirtioGPU(width: 1920, height: 1080, memory: ram.memory)
+        let gpu = try! VirtioGPU(width: 1920, height: 1080, memory: ram.memory)
         bridge.attach(VirtioPCIDevice(backend: gpu, memory: ram.memory), slot: 4)
 
         #expect(configRead(bridge, slot: 4, register: 0x00, size: 2) == 0x1AF4)

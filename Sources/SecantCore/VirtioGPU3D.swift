@@ -98,6 +98,29 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.unlock()
     }
 
+    /// Runs `body` on the thread and blocks until it returns; a throw from `body` is thrown here.
+    func runAndWait(_ body: @escaping () throws -> Void) throws {
+        let done = DispatchSemaphore(value: 0)
+        let failure = FailureBox()
+        post {
+            do {
+                try body()
+            } catch {
+                failure.error = error
+            }
+            done.signal()
+        }
+        done.wait()
+        if let error = failure.error {
+            throw error
+        }
+    }
+
+    /// The error a job on the GPU thread threw. Written there, read after its signal.
+    private final class FailureBox: @unchecked Sendable {
+        var error: Error?
+    }
+
     /// Blocks until the thread has run one full round that began after this call.
     func drain() {
         condition.lock()

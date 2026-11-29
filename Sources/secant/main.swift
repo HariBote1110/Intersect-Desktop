@@ -166,6 +166,9 @@ private func printUsage() {
                            commands are not served yet
       --virtio-gpu-hostmem <size>  with --virtio-gpu-3d: length of the host visible shared memory
                            region (power of two, 64M...64G, default 8G); blobs map into it
+      --gpu-deps <dir>     with --virtio-gpu-3d: the gpu-deps prefix (scripts/build-gpu-deps.sh)
+                           the 3D renderer (virglrenderer and ANGLE) is opened from; without it,
+                           SECANT_GPU_DEPS is used, else the device has the Neptune capset only
       --gpu-boot-framebuffer  with --virtio-gpu: BAR 0 of the virtio-gpu function is the boot
                            framebuffer the firmware sets up (fw_cfg opt/org.secant/gpu-fb), shown
                            until the guest's virtio-gpu driver sets a scanout
@@ -325,6 +328,8 @@ private func parseOptions() -> Options {
                 exit(2)
             }
             options.machine.virtioGPUHostMemory = bytes
+        case "--gpu-deps":
+            options.machine.gpuDepsPrefix = URL(fileURLWithPath: value(), isDirectory: true)
         case "--display-size":
             let text = value()
             guard let size = RamFBDisplaySize.parse(text) else {
@@ -367,6 +372,7 @@ private func parseOptions() -> Options {
     } catch {
         exitWithConfigurationError(error)
     }
+    options.machine = options.machine.resolvingGPUDeps(environment: ProcessInfo.processInfo.environment)
     return options
 }
 

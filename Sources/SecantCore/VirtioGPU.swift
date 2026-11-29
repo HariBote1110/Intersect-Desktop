@@ -217,10 +217,12 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     // MARK: 3D with a backend (see VirtioGPU3D.swift)
 
-    /// The renderer that serves the 3D commands; nil without one.
-    let backend: GPU3DBackend?
+    /// The renderer that serves the 3D commands; nil without one. Set once, while the device
+    /// is created, and read on the GPU thread after that.
+    var backend: GPU3DBackend?
     /// The capsets served: the backend's list when there is a backend, else the configuration's.
-    let capsetList: [GPUCapset]
+    /// Set once, while the device is created.
+    var capsetList: [GPUCapset]
     /// The GPU thread; nil without a backend.
     var worker: GPU3DWorker?
     /// Guards `controlQueue` and `usedRingSignal`, which the vCPU and the GPU thread share.
@@ -248,8 +250,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Creates the device. `width` and `height` are the preferred size reported by
     /// `GET_DISPLAY_INFO` for scanout 0. A non-nil `threeD` makes it a 3D device with
-    /// those capsets; nil keeps the 2D device.
-    public init(width: UInt32, height: UInt32, memory: GuestMemory, threeD: GPU3DConfiguration? = nil) {
+    /// those capsets; nil keeps the 2D device. With `threeD.makeBackend` (and no `backend`)
+    /// the renderer is made on the GPU thread, and this returns only after it is made: a
+    /// throw from the factory is thrown from here.
+    public init(width: UInt32, height: UInt32, memory: GuestMemory, threeD: GPU3DConfiguration? = nil) throws {
         self.preferredWidth = width
         self.preferredHeight = height
         self.memory = memory
@@ -259,10 +263,35 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         if let backend {
             let worker = GPU3DWorker { [weak self] in self?.serveGPUThread() ?? false }
             self.worker = worker
-            backend.fenceRetired = { [weak self] context, ringIndex, fenceID in
-                self?.recordRetirement(context: context, ringIndex: ringIndex, fenceID: fenceID)
-            }
+            connectRetirements(to: backend)
             worker.start()
+        } else if let makeBackend = threeD?.makeBackend {
+            let worker = GPU3DWorker { [weak self] in self?.serveGPUThread() ?? false }
+            self.worker = worker
+            worker.start()
+            do {
+                try worker.runAndWait { [self] in try self.openRenderer(makeBackend) }
+            } catch {
+                worker.stop()
+                self.worker = nil
+                throw error
+            }
+        }
+    }
+
+    /// Runs on the GPU thread, from `init`, before the device serves anything. The state is
+    /// published here, on that thread, so the thread's own later calls see it in order.
+    private func openRenderer(_ makeBackend: @Sendable () throws -> any GPU3DBackend) throws {
+        let made = try makeBackend()
+        backend = made
+        capsetList = made.capsets
+        connectRetirements(to: made)
+    }
+
+    /// Routes the backend's fence retirements to the GPU thread's queue.
+    private func connectRetirements(to backend: GPU3DBackend) {
+        backend.fenceRetired = { [weak self] context, ringIndex, fenceID in
+            self?.recordRetirement(context: context, ringIndex: ringIndex, fenceID: fenceID)
         }
     }
 
@@ -1281,6 +1310,18 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         case Command.resourceDetachBacking: return "RESOURCE_DETACH_BACKING"
         case Command.updateCursor: return "UPDATE_CURSOR"
         case Command.moveCursor: return "MOVE_CURSOR"
+        case Command.ctxCreate: return "CTX_CREATE"
+        case Command.ctxDestroy: return "CTX_DESTROY"
+        case Command.ctxAttachResource: return "CTX_ATTACH_RESOURCE"
+        case Command.ctxDetachResource: return "CTX_DETACH_RESOURCE"
+        case Command.resourceCreate3D: return "RESOURCE_CREATE_3D"
+        case Command.transferToHost3D: return "TRANSFER_TO_HOST_3D"
+        case Command.transferFromHost3D: return "TRANSFER_FROM_HOST_3D"
+        case Command.submit3D: return "SUBMIT_3D"
+        case Command.resourceMapBlob: return "RESOURCE_MAP_BLOB"
+        case Command.resourceUnmapBlob: return "RESOURCE_UNMAP_BLOB"
+        case Command.resourceCreateBlob: return "RESOURCE_CREATE_BLOB"
+        case Command.setScanoutBlob: return "SET_SCANOUT_BLOB"
         default: return "0x" + String(type, radix: 16)
         }
     }

@@ -3,6 +3,7 @@ import Foundation
 import Hypervisor
 import SecantCore
 import SecantNAT
+import SecantVirgl
 
 // MARK: - Set-up (S6)
 //
@@ -1001,16 +1002,34 @@ extension SecantMachine {
 
         // virtio-gpu (V4f): a 2D display on PCI slot 4.
         if let size = configuration.virtioGPUSize {
-            let backend = VirtioGPU(
-                width: size.width,
-                height: size.height,
-                memory: memory,
-                threeD: configuration.virtioGPU3D ? GPU3DConfiguration(
-                    capsets: GPU3DConfiguration.neptuneOnly.capsets,
-                    hostVisibleSize: configuration.virtioGPUHostMemory
-                        ?? GPU3DConfiguration.neptuneOnly.hostVisibleSize
-                ) : nil
-            )
+            let threeD: GPU3DConfiguration?
+            if configuration.virtioGPU3D {
+                let hostVisibleSize = configuration.virtioGPUHostMemory
+                    ?? GPU3DConfiguration.neptuneOnly.hostVisibleSize
+                if let prefix = configuration.gpuDepsPrefix {
+                    // virglrenderer is opened on the device's GPU thread, which owns its EGL context.
+                    threeD = GPU3DConfiguration(
+                        capsets: GPU3DConfiguration.neptuneOnly.capsets,
+                        hostVisibleSize: hostVisibleSize,
+                        makeBackend: { try VirglRendererBackend.open(prefix: prefix) }
+                    )
+                } else {
+                    log("[v2] 3D: no renderer given (--gpu-deps or SECANT_GPU_DEPS): Neptune capset only,"
+                        + " 3D commands refused")
+                    threeD = GPU3DConfiguration(
+                        capsets: GPU3DConfiguration.neptuneOnly.capsets,
+                        hostVisibleSize: hostVisibleSize
+                    )
+                }
+            } else {
+                threeD = nil
+            }
+            let backend: VirtioGPU
+            do {
+                backend = try VirtioGPU(width: size.width, height: size.height, memory: memory, threeD: threeD)
+            } catch {
+                throw SecantMachineError.failed("virtio-gpu 3D renderer failed to start: \(error)")
+            }
             let device = VirtioPCIDevice(
                 backend: backend,
                 memory: memory,

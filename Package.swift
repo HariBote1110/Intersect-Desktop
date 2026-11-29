@@ -47,7 +47,7 @@ let package = Package(
         // Machine options as a value type, shared by the CLI and later by the app.
         .target(
             name: "SecantMachine",
-            dependencies: ["SecantCore", "SecantNAT", "SecantTPM"],
+            dependencies: ["SecantCore", "SecantNAT", "SecantTPM", "SecantVirgl"],
             linkerSettings: [.linkedFramework("Hypervisor")]
         ),
         // Display window and clipboard bridge (S9). Used by the CLI and, later, by the app's main thread.

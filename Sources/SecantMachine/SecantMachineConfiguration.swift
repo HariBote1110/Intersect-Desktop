@@ -25,6 +25,7 @@ public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible 
     case gpuBootFramebufferNeedsVirtioGPU
     case virtioGPU3DNeedsVirtioGPU
     case virtioGPUHostMemoryNeeds3D
+    case gpuDepsNeeds3D
     case cpuCountOutOfRange(Int)
     case memoryBelowMinimum
     case tpmRequiresFirmwareWithACPI
@@ -47,6 +48,8 @@ public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible 
             return "--virtio-gpu-3d needs --virtio-gpu"
         case .virtioGPUHostMemoryNeeds3D:
             return "--virtio-gpu-hostmem needs --virtio-gpu-3d"
+        case .gpuDepsNeeds3D:
+            return "--gpu-deps needs --virtio-gpu-3d"
         case .cpuCountOutOfRange(let count):
             return "--cpus expects 1...\(SecantMachineConfiguration.maximumCPUCount), got \(count)"
         case .memoryBelowMinimum:
@@ -114,6 +117,10 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
     /// `--virtio-gpu-hostmem <size>`: length of the host visible shared memory region
     /// of the 3D device. Nil means the default (8 GiB); needs `virtioGPU3D`.
     public var virtioGPUHostMemory: UInt64?
+    /// `--gpu-deps <dir>`: the prefix `scripts/build-gpu-deps.sh` filled. With `virtioGPU3D`
+    /// the renderer (virglrenderer and ANGLE) is opened from it; nil keeps the Neptune-only
+    /// 3D device. `resolvingGPUDeps` fills it from `SECANT_GPU_DEPS` when it is nil.
+    public var gpuDepsPrefix: URL?
     /// `--display-size WxH`: the initial ramfb frame size, handed to the firmware
     /// through fw_cfg (`opt/org.secant/ramfb-resolution`).
     public var displaySize: SecantDisplaySize?
@@ -171,6 +178,18 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
         }
     }
 
+    /// The configuration with the renderer prefix filled from `SECANT_GPU_DEPS` in
+    /// `environment`: only when `virtioGPU3D` is set, no `gpuDepsPrefix` was given, and the
+    /// variable is not empty. Passed in, so tests do not read the real environment.
+    public func resolvingGPUDeps(environment: [String: String]) -> SecantMachineConfiguration {
+        guard virtioGPU3D, gpuDepsPrefix == nil, let value = environment["SECANT_GPU_DEPS"], !value.isEmpty else {
+            return self
+        }
+        var resolved = self
+        resolved.gpuDepsPrefix = URL(fileURLWithPath: value, isDirectory: true)
+        return resolved
+    }
+
     /// The GPU flag rule alone. The CLI runs it straight after parsing, before the
     /// `--window` check, so that its error keeps winning over that one.
     public func validateGPUFlags() throws(SecantConfigurationError) {
@@ -182,6 +201,9 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
         }
         guard virtioGPUHostMemory == nil || virtioGPU3D else {
             throw .virtioGPUHostMemoryNeeds3D
+        }
+        guard gpuDepsPrefix == nil || virtioGPU3D else {
+            throw .gpuDepsNeeds3D
         }
     }
 }

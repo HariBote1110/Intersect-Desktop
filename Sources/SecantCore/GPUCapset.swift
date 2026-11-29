@@ -30,11 +30,20 @@ public struct GPU3DConfiguration: @unchecked Sendable {
     /// The renderer that serves the 3D commands and the capsets. Nil keeps the 3D
     /// device without a renderer: static capsets and every 3D command refused.
     public var backend: (any GPU3DBackend)?
+    /// Makes the renderer on the device's GPU thread. The device runs it once, while it is
+    /// created, and waits for it: the capsets must be known before the guest boots. A throw
+    /// fails the device's creation. Used when `backend` is nil; Secant opens virglrenderer
+    /// here, since its EGL context is current only on the thread that made it.
+    public var makeBackend: (@Sendable () throws -> any GPU3DBackend)?
 
-    public init(capsets: [GPUCapset], hostVisibleSize: UInt64 = 8 << 30, backend: (any GPU3DBackend)? = nil) {
+    public init(capsets: [GPUCapset],
+                hostVisibleSize: UInt64 = 8 << 30,
+                backend: (any GPU3DBackend)? = nil,
+                makeBackend: (@Sendable () throws -> any GPU3DBackend)? = nil) {
         self.capsets = capsets
         self.hostVisibleSize = hostVisibleSize
         self.backend = backend
+        self.makeBackend = makeBackend
     }
 
     /// Neptune only: capset 7, max version 0, 60 bytes. The first word is the wire
