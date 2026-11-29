@@ -242,12 +242,13 @@ public func buildDeviceTree(_ layout: MachineLayout) -> [UInt8] {
         0, UInt32(truncatingIfNeeded: layout.pcieMMIOBase),
         0, UInt32(truncatingIfNeeded: layout.pcieMMIOSize),
     ]
-    // The 64 bit window: space code 0x4300_0000 (64 bit prefetchable memory), with
-    // child, parent and size each written as two cells, high cell first.
+    // The 64 bit window: space code 0x0300_0000 (64 bit memory, not prefetchable),
+    // as QEMU's FDT_PCI_RANGE_MMIO_64BIT writes it. edk2 ignores any other code.
+    // Child, parent and size are each written as two cells, high cell first.
     if let window = layout.pcieHighWindow {
         let size = window.upperBound - window.lowerBound
         ranges += [
-            0x4300_0000,
+            0x0300_0000,
             UInt32(truncatingIfNeeded: window.lowerBound >> 32), UInt32(truncatingIfNeeded: window.lowerBound),
             UInt32(truncatingIfNeeded: window.lowerBound >> 32), UInt32(truncatingIfNeeded: window.lowerBound),
             UInt32(truncatingIfNeeded: size >> 32), UInt32(truncatingIfNeeded: size),

@@ -289,11 +289,11 @@ enum AML {
         return [0x87] + largeDescriptorLength(body.count) + body
     }
 
-    /// QWordMemory with fixed minimum and maximum: memory, cacheable and
-    /// prefetchable, read/write. Used for the 64 bit window above 4 GiB.
+    /// QWordMemory with fixed minimum and maximum: memory, non-cacheable and
+    /// read/write, as QEMU's gpex _CRS writes the 64 bit window above 4 GiB.
     static func qWordMemory(min minimum: UInt64, max maximum: UInt64) -> [UInt8] {
         let length = maximum - minimum &+ 1
-        let body = [0x00, 0x0C, 0x07]                       // memory, min/max fixed, prefetchable RW
+        let body = [0x00, 0x0C, 0x01]                       // memory, min/max fixed, non-cacheable RW
             + littleEndian(0, width: 8)                     // granularity
             + littleEndian(minimum, width: 8)
             + littleEndian(maximum, width: 8)
