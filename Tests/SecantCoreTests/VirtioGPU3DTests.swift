@@ -872,7 +872,8 @@ struct VirtioGPU3DBlobTests {
         let request = blobCreate(resource: 11, memory: 1, blobID: 3, size: 128,
                                  entries: [(address: harness.ram.address(at), length: 128)])
         #expect(replyType(harness.sendControl(request)) == 0x1100)
-        let expected = GPUBlobCreate(context: 0, resourceID: 11, blobMemory: 1, blobFlags: 0, blobID: 3, size: 128)
+        // The blob belongs to the command's context (here 5, the helper's default).
+        let expected = GPUBlobCreate(context: 5, resourceID: 11, blobMemory: 1, blobFlags: 0, blobID: 3, size: 128)
         #expect(harness.backend?.calls.last == .createBlob(expected, iovecs: [
             GPUHostIOVec(base: harness.ram.pointer.advanced(by: at), length: 128),
         ]))
@@ -883,7 +884,7 @@ struct VirtioGPU3DBlobTests {
         let harness = GPU3DHarness()
         #expect(replyType(harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))) == 0x1100)
         #expect(harness.backend?.calls.last == .createBlob(
-            GPUBlobCreate(context: 0, resourceID: 11, blobMemory: 2, blobFlags: 0, blobID: 0, size: 4096), iovecs: []))
+            GPUBlobCreate(context: 5, resourceID: 11, blobMemory: 2, blobFlags: 0, blobID: 0, size: 4096), iovecs: []))
     }
 
     @Test("A guest blob entry outside guest RAM is answered with an error and the backend is not called")
