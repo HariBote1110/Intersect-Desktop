@@ -1031,20 +1031,180 @@ struct VirtioGPU3DBlobTests {
         #expect(harness.backend?.calls.contains(.unmapBlob(11)) == true)
     }
 
-    @Test("SET_SCANOUT_BLOB sets the scanout, and a flush reads its frame through the backend")
+    /// `SET_SCANOUT_BLOB` (96 bytes) for scanout 0: the shown area is the whole frame, plane 0
+    /// has `stride` and `offset`, and the frame is `width` × `height`.
+    private func setScanoutBlob(resource: UInt32, width: UInt32, height: UInt32, format: UInt32 = 1,
+                                stride: UInt32, offset: UInt32 = 0) -> [UInt8] {
+        header(0x010d) + rectangle(0, 0, width, height) + w32(0) + w32(resource) + w32(width) + w32(height)
+            + w32(format) + w32(0) + w32(stride) + [UInt8](repeating: 0, count: 12)
+            + w32(offset) + [UInt8](repeating: 0, count: 12)
+    }
+
+    /// The `BLOB_SCANOUT` trace lines of a run (the commands themselves are logged as `SET_SCANOUT_BLOB`).
+    private func blobScanoutLines(_ lines: LineBox) -> [String] {
+        lines.all.filter { $0.hasPrefix("gpu3d: BLOB_SCANOUT") }
+    }
+
+    private func isReadPixels(_ call: FakeGPU3DBackend.Call) -> Bool {
+        if case .readPixels = call { return true }
+        return false
+    }
+
+    @Test("SET_SCANOUT_BLOB sets the scanout, and a flush copies its frame from the host pointer")
     func scanoutBlobFlush() {
         let harness = GPU3DHarness()
         _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))
+        let buffer = harness.allocate(32)
+        harness.ram.write([0x10, 0x20, 0x30, 0xFF] + [0x10, 0x20, 0x30, 0xFF]
+                          + [0x10, 0x20, 0x30, 0xFF] + [0x10, 0x20, 0x30, 0xFF]
+                          + [UInt8](repeating: 0, count: 16), at: buffer)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
         let area = rectangle(0, 0, 4, 2)
-        let request = header(0x010d) + area + w32(0) + w32(11) + w32(4) + w32(2) + w32(2) + w32(0)
-            + [UInt8](repeating: 0, count: 32)
-        #expect(replyType(harness.sendControl(request)) == 0x1100)
+        #expect(replyType(harness.sendControl(setScanoutBlob(resource: 11, width: 4, height: 2, stride: 16))) == 0x1100)
         #expect(harness.gpu.hasScanout)
 
         #expect(replyType(harness.sendControl(flush(11, area))) == 0x1100)
-        #expect(harness.backend?.calls.last == .readPixels(resourceID: 11, width: 4, height: 2, stride: 16))
+        #expect(harness.backend?.calls.contains(where: isReadPixels) == false)
         let snapshot = harness.gpu.snapshotRGBA()
         #expect(snapshot?.pixels.prefix(4) == [0x30, 0x20, 0x10, 255])
+    }
+
+    @Test("A blob frame copies width x height pixels with the plane's stride and offset")
+    func blobFrameUsesStrideAndOffset() {
+        let harness = GPU3DHarness()
+        let buffer = harness.allocate(128)
+        // 8 bytes of junk, then three rows of four pixels, each row followed by 16 bytes of junk.
+        harness.ram.write([UInt8](repeating: 0xEE, count: 8), at: buffer)
+        for row in 0..<3 {
+            var pixels: [UInt8] = []
+            for column in 0..<4 {
+                pixels += [0x40, 0x20, UInt8(row * 0x10 + column), 0xFF]
+            }
+            harness.ram.write(pixels, at: buffer + 8 + row * 32)
+            harness.ram.write([UInt8](repeating: 0xEE, count: 16), at: buffer + 8 + row * 32 + 16)
+        }
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        #expect(replyType(harness.sendControl(setScanoutBlob(resource: 11, width: 4, height: 3, stride: 32, offset: 8))) == 0x1100)
+        #expect(replyType(harness.sendControl(flush(11, rectangle(0, 0, 4, 3)))) == 0x1100)
+
+        var expected: [UInt8] = []
+        for row in 0..<3 {
+            for column in 0..<4 {
+                expected += [UInt8(row * 0x10 + column), 0x20, 0x40, 255]
+            }
+        }
+        let snapshot = harness.gpu.snapshotRGBA()
+        #expect(snapshot?.width == 4)
+        #expect(snapshot?.height == 3)
+        #expect(snapshot?.pixels == expected)
+    }
+
+    @Test("Blob frames convert the scanout's format like the 2D path: BGRA-ordered formats and RGBA-ordered formats")
+    func blobFrameFormats() {
+        let bgraOrdered: [UInt32] = [1, 2, 3, 4]
+        let rgbaOrdered: [UInt32] = [67, 68, 121, 134]
+        for format in bgraOrdered + rgbaOrdered {
+            let harness = GPU3DHarness()
+            let buffer = harness.allocate(4)
+            harness.ram.write([0x40, 0x20, 0x10, 0xFF], at: buffer)
+            _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))
+            harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+            _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 1, format: format, stride: 4))
+            _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+            let expected: [UInt8] = bgraOrdered.contains(format) ? [0x10, 0x20, 0x40, 255] : [0x40, 0x20, 0x10, 255]
+            #expect(harness.gpu.snapshotRGBA()?.pixels == expected, "format \(format)")
+        }
+    }
+
+    @Test("A guest-mapped blob is read through the guest's mapping, and mapBlob is not called again")
+    func guestMappedBlobIsReadThroughGuestMapping() {
+        let harness = GPU3DHarness()
+        let buffer = harness.allocate(16)
+        harness.ram.write([0x40, 0x20, 0x10, 0xFF], at: buffer)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: 0x10000), responseLength: 32)) == 0x1105)
+
+        #expect(replyType(harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 1, stride: 4))) == 0x1100)
+        #expect(replyType(harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))) == 0x1100)
+        #expect(harness.gpu.snapshotRGBA()?.pixels == [0x10, 0x20, 0x40, 255])
+        #expect(harness.backend?.calls.filter { $0 == .mapBlob(11) }.count == 1)
+    }
+
+    @Test("A host-mapped blob is mapped once for all flushes, and unmapped before its resource is unreferenced")
+    func hostMappedBlobIsMappedOnceAndUnmappedOnUnref() {
+        let harness = GPU3DHarness()
+        let buffer = harness.allocate(16)
+        harness.ram.write([0x40, 0x20, 0x10, 0xFF], at: buffer)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 1, stride: 4))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+        #expect(harness.backend?.calls.filter { $0 == .mapBlob(11) }.count == 1)
+        #expect(harness.gpu.snapshotRGBA()?.pixels == [0x10, 0x20, 0x40, 255])
+
+        #expect(replyType(harness.sendControl(header(0x0102) + w32(11) + w32(0))) == 0x1100)
+        #expect(harness.backend?.calls.suffix(2) == [.unmapBlob(11), .unrefResource(11)])
+    }
+
+    @Test("A guest map of a host-mapped blob reuses that mapping instead of calling mapBlob again")
+    func guestMapReusesHostMapping() {
+        let harness = GPU3DHarness()
+        let buffer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 1, stride: 4))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+        #expect(harness.backend?.calls.filter { $0 == .mapBlob(11) }.count == 1)
+
+        let reply = harness.sendControl(mapBlob(resource: 11, offset: 0x10000), responseLength: 32)
+        #expect(replyType(reply) == 0x1105)
+        #expect(harness.backend?.calls.filter { $0 == .mapBlob(11) }.count == 1)
+        #expect(replyType(harness.sendControl(unmapBlob(resource: 11))) == 0x1100)
+        #expect(harness.backend?.calls.last == .unmapBlob(11))
+    }
+
+    @Test("A blob frame that runs past the mapping keeps the previous frame")
+    func outOfBoundsKeepsPreviousFrame() {
+        let harness = GPU3DHarness()
+        let buffer = harness.allocate(16)
+        harness.ram.write([0x40, 0x20, 0x10, 0xFF, 0x40, 0x20, 0x11, 0xFF], at: buffer)
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 2, stride: 4))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
+        let good: [UInt8] = [0x10, 0x20, 0x40, 255, 0x11, 0x20, 0x40, 255]
+        #expect(harness.gpu.snapshotRGBA()?.pixels == good)
+
+        // The second row starts 128 KiB in, past the 64 KiB mapping: the copy is refused.
+        _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 2, stride: 0x2_0000))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
+        #expect(harness.gpu.snapshotRGBA()?.pixels == good)
+        #expect(harness.gpu.hasScanoutContent == false)
+    }
+
+    @Test("The trace logs one BLOB_SCANOUT line per source and one per failure, not one per flush")
+    func blobScanoutTraceLines() {
+        let harness = GPU3DHarness()
+        let lines = LineBox()
+        harness.gpu.commandTrace = GPUCommandTrace(sink: { lines.add($0) })
+        let buffer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 2, stride: 4))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
+        #expect(blobScanoutLines(lines) == [
+            "gpu3d: BLOB_SCANOUT res=11 source=host size=65536 1x2 stride=4 offset=0 format=1",
+        ])
+
+        _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 2, stride: 0x2_0000))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
+        let failures = blobScanoutLines(lines).dropFirst()
+        #expect(failures.count == 1)
+        #expect(failures.first?.hasPrefix("gpu3d: BLOB_SCANOUT failed res=11 reason=bounds") == true)
     }
 
     @Test("SET_SCANOUT_BLOB on another scanout is an invalid scanout, and an oversize rectangle is refused")
