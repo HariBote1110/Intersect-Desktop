@@ -104,6 +104,11 @@ public final class VirtioTracer: @unchecked Sendable {
         emit("driver features accepted " + virtioHex(features, digits: 16))
     }
 
+    public func sharedMemoryBaseChanged(id: UInt8, base: UInt64?) {
+        let text = base.map { virtioHex($0, digits: 16) } ?? "none"
+        emit("shared memory \(id) base \(text)")
+    }
+
     public func msixEnableChange(old: Bool, new: Bool) {
         emit("MSI-X enable \(old ? 1 : 0) -> \(new ? 1 : 0)")
     }

@@ -22,6 +22,17 @@ public protocol VirtioDeviceBackend: AnyObject {
     /// used rings the backend filled during that call. The transport signals
     /// them as well. Called with the transport lock held.
     func takeExtraUsedQueues() -> [Int]
+    /// Shared memory regions (virtio 1.2, 4.1.4.7) the device declares. The
+    /// transport places them on BAR 4 as 64 bit prefetchable memory. At most one
+    /// region is supported; it sits at offset 0 of the BAR.
+    var sharedMemoryRegions: [VirtioSharedMemoryRegion] { get }
+    /// Reports the guest-physical base of a shared memory region whenever it
+    /// changes, or nil when the BAR is not decoded. Called with the transport
+    /// lock released.
+    func sharedMemoryBaseChanged(id: UInt8, base: UInt64?)
+    /// Reports the feature bits the driver accepted, once, when FEATURES_OK is
+    /// set. Called with the transport lock held, so it must not call the transport.
+    func driverFeaturesAccepted(_ features: UInt64)
 }
 
 extension VirtioDeviceBackend {
@@ -33,6 +44,26 @@ extension VirtioDeviceBackend {
 
     /// Most backends use only the queue that was notified.
     public func takeExtraUsedQueues() -> [Int] { [] }
+
+    /// Most devices have no shared memory.
+    public var sharedMemoryRegions: [VirtioSharedMemoryRegion] { [] }
+
+    public func sharedMemoryBaseChanged(id: UInt8, base: UInt64?) {}
+
+    public func driverFeaturesAccepted(_ features: UInt64) {}
+}
+
+/// A shared memory region of a virtio device (`struct virtio_pci_cap64` with
+/// `cfg_type` 8). `id` is the shmid the driver selects the region by; `size` is
+/// the region's length in bytes, a power of two of at least 64 KiB.
+public struct VirtioSharedMemoryRegion: Equatable, Sendable {
+    public var id: UInt8
+    public var size: UInt64
+
+    public init(id: UInt8, size: UInt64) {
+        self.id = id
+        self.size = size
+    }
 }
 
 /// Modern virtio-pci transport (virtio 1.2, section 4.1) on a single 32-bit
@@ -119,7 +150,11 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         case notify = 2
         case ISR = 3
         case device = 4
+        case sharedMemory = 8
     }
+
+    /// BAR that holds the shared memory region, when the device has one.
+    static let sharedMemoryBAR = 4
 
     /// Value read from the MSI-X vector registers when no vector is assigned.
     private static let noVector: UInt16 = 0xFFFF
@@ -170,6 +205,10 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     private let backend: VirtioDeviceBackend
     private let memory: GuestMemory
     private let lock = NSLock()
+    /// The shared memory regions of the device, at most one; see `VirtioDeviceBackend`.
+    private let sharedMemoryRegions: [VirtioSharedMemoryRegion]
+    /// Last base reported for the shared memory region; nil when not decoded.
+    private var sharedMemoryBase: UInt64?
     /// The boot framebuffer that BAR 0 exposes, or `nil` for the plain layout in
     /// which BAR 0 holds the register block.
     private let bootFramebuffer: BootFramebuffer?
@@ -218,10 +257,15 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         trace: VirtioTracer? = nil
     ) {
         let vectors = max(backend.queueCount + 1, 2)
+        let regions = backend.sharedMemoryRegions
+        precondition(regions.count <= 1, "virtio-pci supports one shared memory region")
+        precondition(regions.allSatisfy { $0.size >= 0x1_0000 && $0.size & ($0.size - 1) == 0 },
+                     "a shared memory region is a power of two of at least 64 KiB")
         self.backend = backend
         self.memory = memory
         self.bootFramebuffer = bootFramebuffer
         self.trace = trace
+        self.sharedMemoryRegions = regions
         self.queues = (0..<max(backend.queueCount, 0)).map { _ in
             QueueState(size: backend.maxQueueSize)
         }
@@ -247,16 +291,22 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     }
 
     public var bars: [PCIBar?] {
+        var bars: [PCIBar?]
         if bootFramebuffer != nil {
-            return [
+            bars = [
                 PCIBar(size: BootFramebuffer.size, prefetchable: true),
                 nil,
                 PCIBar(size: Self.barSize),
                 nil, nil, nil
             ]
+        } else {
+            bars = [PCIBar(size: Self.barSize)]
+            bars.append(contentsOf: Array(repeating: nil, count: 5))
         }
-        var bars: [PCIBar?] = [PCIBar(size: Self.barSize)]
-        bars.append(contentsOf: Array(repeating: nil, count: 5))
+        // The shared memory region is one 64 bit prefetchable BAR (BAR 4 and 5).
+        if let region = sharedMemoryRegions.first {
+            bars[Self.sharedMemoryBAR] = PCIBar(size: region.size, prefetchable: true, is64Bit: true)
+        }
         return bars
     }
 
@@ -288,7 +338,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
                 id: 0x11,
                 body: msixCapabilityBody(control: UInt16(vectorCount - 1))
             )
-        ]
+        ] + sharedMemoryRegions.map(sharedMemoryCapability)
     }
 
     public func connectInterrupt(_ setLevel: @escaping (Bool) -> Void) {
@@ -385,10 +435,25 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
 
     // MARK: - BAR access
 
-    /// Forwards the decoding state of BAR 0 to the boot framebuffer, which maps it.
+    /// Forwards the decoding state of BAR 0 to the boot framebuffer, which maps it,
+    /// and reports the base of the shared memory region to the backend when it changes.
     public func barDecodeChanged(bar: Int, address: UInt64, memoryEnabled: Bool) {
-        guard bar == 0, let bootFramebuffer else { return }
-        bootFramebuffer.barDecodeChanged(address: address, memoryEnabled: memoryEnabled)
+        if bar == 0, let bootFramebuffer {
+            bootFramebuffer.barDecodeChanged(address: address, memoryEnabled: memoryEnabled)
+        }
+        guard bar == Self.sharedMemoryBAR, let region = sharedMemoryRegions.first else { return }
+        let base: UInt64? = memoryEnabled && address != 0 ? address : nil
+
+        lock.lock()
+        guard base != sharedMemoryBase else {
+            lock.unlock()
+            return
+        }
+        sharedMemoryBase = base
+        trace?.sharedMemoryBaseChanged(id: region.id, base: base)
+        lock.unlock()
+
+        backend.sharedMemoryBaseChanged(id: region.id, base: base)
     }
 
     public func barRead(bar: Int, offset: UInt64, size: Int) -> UInt64 {
@@ -655,6 +720,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         trace?.deviceStatusWrite(old: previous, requested: value, applied: status)
         if status & Status.featuresOK != 0, previous & Status.featuresOK == 0 {
             trace?.driverFeaturesAccepted(driverFeatures)
+            backend.driverFeaturesAccepted(driverFeatures)
         }
         return Effects()
     }
@@ -981,6 +1047,18 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         if let multiplier = notifyMultiplier {
             body.append(contentsOf: littleEndian(multiplier))
         }
+        return PCICapability(id: 0x09 /* vendor specific */, body: body)
+    }
+
+    /// Builds the shared memory capability: `virtio_pci_cap64` with cfg_type 8,
+    /// the region at offset 0 of BAR 4, and its length split in two dwords.
+    private func sharedMemoryCapability(_ region: VirtioSharedMemoryRegion) -> PCICapability {
+        // cap_len 24, cfg_type 8, bar, id (shmid), padding[2]
+        var body: [UInt8] = [24, 8, UInt8(Self.sharedMemoryBAR), region.id, 0, 0]
+        body.append(contentsOf: littleEndian(0))                                             // offset
+        body.append(contentsOf: littleEndian(UInt32(truncatingIfNeeded: region.size)))       // length
+        body.append(contentsOf: littleEndian(0))                                             // offset_hi
+        body.append(contentsOf: littleEndian(UInt32(truncatingIfNeeded: region.size >> 32))) // length_hi
         return PCICapability(id: 0x09 /* vendor specific */, body: body)
     }
 
