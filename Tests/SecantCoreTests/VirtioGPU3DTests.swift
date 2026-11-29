@@ -141,8 +141,11 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
         let pointer = blobPointer
         lock.unlock()
         guard code == 0, let pointer else { return nil }
-        return GPUBlobMapping(pointer: pointer, size: 0x1_0000, mapInfo: 0x01)
+        return GPUBlobMapping(pointer: pointer, size: blobMappingSize, mapInfo: 0x01)
     }
+
+    /// The size `mapBlob` reports for the mapping (default 64 KiB).
+    var blobMappingSize: UInt64 = 0x1_0000
 
     /// Sets the pointer `mapBlob` returns.
     func setBlobPointer(_ pointer: UnsafeMutableRawPointer?) {
@@ -937,6 +940,62 @@ struct VirtioGPU3DBlobTests {
         #expect(harness.backend?.calls.last == .unmapBlob(11))
         #expect(log.blobs.last?.offset == 0x10000)
         #expect(log.blobs.last?.mapped == false)
+    }
+
+    @Test("RESOURCE_MAP_BLOB at an offset that is not 16 KiB aligned is refused without a backend call")
+    func mapUnalignedOffset() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: 0x1000))) == 0x1200)
+        #expect(harness.backend?.calls.contains(.mapBlob(11)) == false)
+    }
+
+    @Test("A map that overlaps an existing mapping is refused with invalid parameter")
+    func mapOverlap() {
+        let harness = GPU3DHarness()
+        let pointer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: pointer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        _ = harness.sendControl(blobCreate(resource: 12, memory: 2, size: 0x1_0000))
+        #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: 0x10000), responseLength: 32)) == 0x1105)
+        #expect(replyType(harness.sendControl(mapBlob(resource: 12, offset: 0x18000))) == 0x1205)
+        #expect(harness.backend?.calls.contains(.mapBlob(12)) == false)
+        #expect(replyType(harness.sendControl(mapBlob(resource: 12, offset: 0x20000), responseLength: 32)) == 0x1105)
+    }
+
+    @Test("Moving the host visible region unmaps each mapping, then maps it again at the new base")
+    func baseMoveRemaps() {
+        let harness = GPU3DHarness()
+        let log = SignalLog()
+        harness.gpu.blobMapped = { offset, mapping in log.blob(offset: offset, mapping: mapping) }
+        let pointer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: pointer))
+        harness.gpu.sharedMemoryBaseChanged(id: 1, base: 0x80_0000_0000)
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        _ = harness.sendControl(mapBlob(resource: 11, offset: 0x10000), responseLength: 32)
+        let before = log.blobs.count
+        harness.gpu.sharedMemoryBaseChanged(id: 1, base: 0x90_0000_0000)
+        let moved = Array(log.blobs.dropFirst(before))
+        #expect(moved.map(\.mapped) == [false, true])
+        #expect(moved.map(\.offset) == [0x10000, 0x10000])
+        harness.gpu.sharedMemoryBaseChanged(id: 1, base: nil)
+        #expect(log.blobs.last?.mapped == false)
+    }
+
+    @Test("A device reset unmaps every mapping through the hook and the backend")
+    func resetUnmapsMappings() {
+        let harness = GPU3DHarness()
+        let log = SignalLog()
+        harness.gpu.blobMapped = { offset, mapping in log.blob(offset: offset, mapping: mapping) }
+        let pointer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: pointer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        _ = harness.sendControl(mapBlob(resource: 11, offset: 0x10000), responseLength: 32)
+        harness.gpu.reset()
+        harness.gpu.drainGPUThread()
+        #expect(log.blobs.last?.offset == 0x10000)
+        #expect(log.blobs.last?.mapped == false)
+        #expect(harness.backend?.calls.contains(.unmapBlob(11)) == true)
     }
 
     @Test("SET_SCANOUT_BLOB sets the scanout, and a flush reads its frame through the backend")
