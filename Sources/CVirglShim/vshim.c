@@ -34,6 +34,8 @@
 #define VSHIM_EGL_VENDOR 0x3053
 #define VSHIM_EGL_DEVICE_EXT 0x322C
 #define VSHIM_EGL_METAL_DEVICE_ANGLE 0x34A6
+#define VSHIM_EGL_CONTEXT_OPENGL_DEBUG 0x31B0
+#define VSHIM_EGL_TRUE 1
 
 typedef void *(*fn_egl_get_display)(void *);
 typedef uint32_t (*fn_egl_initialize)(void *, int32_t *, int32_t *);
@@ -75,6 +77,8 @@ typedef void (*fn_vr_poll)(void);
 /* GL entry points, resolved from libGLESv2 for the SECANT_GPU3D_TRACE probe only. */
 typedef uint32_t (*fn_gl_get_error)(void);
 typedef void (*fn_gl_get_integerv)(uint32_t, int32_t *);
+typedef void (*fn_gl_enable)(uint32_t);
+typedef void (*fn_gl_debug_message_callback)(void *, const void *);
 
 struct vshim {
     void *gles;
@@ -120,6 +124,8 @@ struct vshim {
     /* SECANT_GPU3D_TRACE: GL state probe run at each readback (see probe_gl_state). */
     fn_gl_get_error gl_get_error;
     fn_gl_get_integerv gl_get_integerv;
+    fn_gl_enable gl_enable;
+    fn_gl_debug_message_callback gl_debug_message_callback;
     int trace;
     int probe_pending;
     int probe_ran;
@@ -293,6 +299,28 @@ static int query_native_device(struct vshim *v)
     return metal_device != 0;
 }
 
+/*
+ * The context attributes. With tracing on, the context is a debug context, so ANGLE reports
+ * the reason for each GL error through KHR_debug (see cb_gl_debug). Otherwise it is the plain one.
+ */
+static const int32_t *context_attributes(const struct vshim *v, int32_t client)
+{
+    static int32_t plain[3];
+    static int32_t debug[5];
+    if (v->trace) {
+        debug[0] = VSHIM_EGL_CONTEXT_CLIENT_VERSION;
+        debug[1] = client;
+        debug[2] = VSHIM_EGL_CONTEXT_OPENGL_DEBUG;
+        debug[3] = VSHIM_EGL_TRUE;
+        debug[4] = VSHIM_EGL_NONE;
+        return debug;
+    }
+    plain[0] = VSHIM_EGL_CONTEXT_CLIENT_VERSION;
+    plain[1] = client;
+    plain[2] = VSHIM_EGL_NONE;
+    return plain;
+}
+
 static int start_egl(struct vshim *v, char *error, size_t error_len)
 {
     v->dpy = v->egl_get_display(NULL);
@@ -322,8 +350,7 @@ static int start_egl(struct vshim *v, char *error, size_t error_len)
                   (unsigned)v->egl_get_error());
         return -2;
     }
-    const int32_t ctx_attr[] = { VSHIM_EGL_CONTEXT_CLIENT_VERSION, 3, VSHIM_EGL_NONE };
-    v->main_ctx = v->egl_create_context(v->dpy, v->cfg, NULL, ctx_attr);
+    v->main_ctx = v->egl_create_context(v->dpy, v->cfg, NULL, context_attributes(v, 3));
     if (v->main_ctx == NULL) {
         set_error(error, error_len, "eglCreateContext (main) failed (0x%x)", (unsigned)v->egl_get_error());
         return -2;
@@ -354,6 +381,17 @@ static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_
     }
 }
 
+/* KHR_debug messages of the current context (trace only): ANGLE gives the reason for a GL error here. */
+static void cb_gl_debug(uint32_t source, uint32_t type, uint32_t id, uint32_t severity, int length,
+                        const char *message, const void *user)
+{
+    (void)source;
+    (void)id;
+    (void)user;
+    fprintf(stderr, "[gpu3d-gl] message type=0x%x severity=0x%x: %.*s\n", (unsigned)type,
+            (unsigned)severity, length, message);
+}
+
 /*
  * Trace only. Runs right after virglrenderer makes a context current for a readback, so
  * the GL state it prints is the one the read sees. It drains the error flag first, which
@@ -363,6 +401,11 @@ static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_
  */
 static void probe_gl_state(struct vshim *v, const char *where)
 {
+    if (v->gl_debug_message_callback != NULL && v->gl_enable != NULL) {
+        v->gl_enable(0x92E0 /* GL_DEBUG_OUTPUT */);
+        v->gl_enable(0x8242 /* GL_DEBUG_OUTPUT_SYNCHRONOUS */);
+        v->gl_debug_message_callback((void *)cb_gl_debug, NULL);
+    }
     uint32_t err;
     int drained = 0;
     while ((err = v->gl_get_error()) != 0 && drained < 8) {
@@ -388,9 +431,8 @@ static virgl_renderer_gl_context cb_create_gl_context(void *cookie, int scanout_
     struct vshim *v = cookie;
     (void)scanout_idx;
     int32_t client = (param->major_ver == 2 || param->major_ver == 3) ? param->major_ver : 3;
-    const int32_t attr[] = { VSHIM_EGL_CONTEXT_CLIENT_VERSION, client, VSHIM_EGL_NONE };
     void *share = param->shared ? v->main_ctx : NULL;
-    return (virgl_renderer_gl_context)v->egl_create_context(v->dpy, v->cfg, share, attr);
+    return (virgl_renderer_gl_context)v->egl_create_context(v->dpy, v->cfg, share, context_attributes(v, client));
 }
 
 static void cb_destroy_gl_context(void *cookie, virgl_renderer_gl_context ctx)
@@ -472,6 +514,11 @@ static int open_in_lib_dir(struct vshim *v, const char *prefix, char *error, siz
     }
     v->gl_get_error = (fn_gl_get_error)dlsym(v->gles, "glGetError");
     v->gl_get_integerv = (fn_gl_get_integerv)dlsym(v->gles, "glGetIntegerv");
+    v->gl_enable = (fn_gl_enable)dlsym(v->gles, "glEnable");
+    v->gl_debug_message_callback = (fn_gl_debug_message_callback)dlsym(v->gles, "glDebugMessageCallback");
+    if (v->gl_debug_message_callback == NULL) {
+        v->gl_debug_message_callback = (fn_gl_debug_message_callback)dlsym(v->gles, "glDebugMessageCallbackKHR");
+    }
     const char *trace = getenv("SECANT_GPU3D_TRACE");
     v->trace = trace != NULL && trace[0] != '\0' && strcmp(trace, "0") != 0
         && v->gl_get_error != NULL && v->gl_get_integerv != NULL;
