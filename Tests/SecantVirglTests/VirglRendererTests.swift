@@ -71,7 +71,9 @@ struct VirglRendererUnitTests {
 
 // MARK: - Integration (runs only when the gpu-deps prefix is built)
 
-@Suite("VirglRendererBackend against the built prefix", .enabled(if: integrationLibrariesPresent))
+// virglrenderer is process-wide: a second renderer opened while one is live fails with EBUSY,
+// so these run one at a time.
+@Suite("VirglRendererBackend against the built prefix", .serialized, .enabled(if: integrationLibrariesPresent))
 struct VirglRendererIntegrationTests {
 
     /// Fence notifications recorded from the renderer.
