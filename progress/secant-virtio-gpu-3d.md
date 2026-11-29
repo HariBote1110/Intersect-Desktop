@@ -46,6 +46,8 @@
 ## E3b: 黒画面の原因（要約の件数と表示先の読み出し）
 - 要約が [none] だった原因: ゲストは停止時にデバイスをリセットし（`device_status` を 0 に書く）、リセットが件数と scanout を消していた。総数は別に持つようにした（bbb81c4）。要約には fence の作成数・完了数とリセット回数も出る。
 - 表示先の読み出しの失敗（trace で確認、run19）: `READ_PIXELS failed` は全部、VIRGL2 の文脈（gdi-blt、ctx 6）に `CTX_ATTACH_RESOURCE` された 3D の表示先（res 1、1024x768、BGRA）だった。読み出しは文脈 0 で行っていたため、GL error 1282 になり、画面は黒のまま。attach された文脈を記録し、その文脈で読むようにした（cd43bbc）。
-- Gotcha: Neptune の文脈に付いた資源は、in-process の経路（`transfer_read_iov` を Neptune の文脈で呼ぶ）では読めない。Neptune の source に transfer の経路が無いため。文脈 0 で読むと「成功」を返すが中身は定まらない。dwm の表示先の扱いは未確認。
+- Gotcha: Neptune の文脈に付いた資源を、その文脈で読むと失敗する（統合テストで確認）。Neptune の source に transfer の経路が無いのが理由らしい。文脈 0 で読むと true を返すが、内容は確かめていない。dwm の表示先の扱いは未解決。
 - trace の使い方: `SECANT_GPU3D_TRACE=1` で GPU スレッドのコマンドを 1 行ずつ出す（ctx・資源・主な引数・応答）。SUBMIT_3D と 3D の転送と fence と読み出し失敗は先頭 200 件のあと 1000 件ごとに間引く。
 - 注意: 統合テストは同じプロセスで renderer を 2 つ開けない（EBUSY）。suite は serialized。
+- HOST3D の blob: `RESOURCE_CREATE_BLOB` の文脈を 0 にしていたため renderer に拒否され（0x1200）、dwm の blob が作れなかった。コマンドの ctx を渡すよう直した（6441b5a）。修正後は blob も map も通る（run21）。
+- 残る問題（未解決）: 修正後も表示先（res 1、gdi-blt の文脈）の読み出しは全部失敗し（GL error 1282）、画面は 98.4% 黒のまま。`SET_SCANOUT_BLOB` は届かなかった。原因は未特定。候補は読み出し前に残った GL の状態（PIXEL_PACK_BUFFER など）。確認していない。
