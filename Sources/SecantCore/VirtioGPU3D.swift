@@ -33,6 +33,8 @@ struct BlobResource {
 /// A blob resource mapped by `RESOURCE_MAP_BLOB`, at `offset` in the host visible region.
 struct BlobMapping {
     var offset: UInt64
+    /// The blob's size in the guest, which is the range the mapping takes in the region.
+    var length: UInt64
     var mapping: GPUBlobMapping
 }
 
@@ -539,20 +541,25 @@ extension VirtioGPU {
     }
 
     /// `RESOURCE_MAP_BLOB` (40 bytes): `resource_id` at 24, `offset` at 32. The mapping
-    /// must lie inside the host visible region. The reply is `OK_MAP_INFO`. The host side
-    /// of the mapping is left to `blobMapped`.
+    /// must lie inside the host visible region, at a multiple of `blobMapGranule`, and must
+    /// not overlap another mapping. The reply is `OK_MAP_INFO`. The host side of the
+    /// mapping is left to `blobMapped`.
     private func mapBlob(_ request: [UInt8], backend: GPU3DBackend) -> (UInt32, [UInt8]) {
         guard request.count >= 40 else { return (Response.errorInvalidParameter, []) }
         let id = wire32(request, at: 24)
         let offset = wire64(request, at: 32)
         guard let blob = blobs[id] else { return (Response.errorInvalidResource, []) }
-        guard blobMappings[id] == nil else { return (Response.errorUnspecified, []) }
+        guard blobMapping(id) == nil else { return (Response.errorUnspecified, []) }
         let region = threeD?.hostVisibleSize ?? 0
         guard offset <= region, blob.size <= region - offset else {
             return (Response.errorInvalidParameter, [])
         }
+        guard offset % GPU3DConfiguration.blobMapGranule == 0 else { return (Response.errorUnspecified, []) }
+        guard !overlapsMapping(offset: offset, length: blob.size) else {
+            return (Response.errorInvalidParameter, [])
+        }
         guard let mapping = backend.mapBlob(resourceID: id) else { return (Response.errorUnspecified, []) }
-        blobMappings[id] = BlobMapping(offset: offset, mapping: mapping)
+        blobMappings[id] = BlobMapping(offset: offset, length: blob.size, mapping: mapping)
         blobMappedPending = (offset: offset, mapping: mapping)
         return (Response.okMapInfo, littleEndianWords(mapping.mapInfo, 0))
     }
@@ -561,11 +568,23 @@ extension VirtioGPU {
     private func unmapBlob(_ request: [UInt8], backend: GPU3DBackend) -> UInt32 {
         guard request.count >= 28 else { return Response.errorInvalidParameter }
         let id = wire32(request, at: 24)
-        guard let mapping = blobMappings[id] else { return Response.errorUnspecified }
+        guard let mapping = blobMapping(id) else { return Response.errorUnspecified }
         guard backend.unmapBlob(resourceID: id) == 0 else { return Response.errorUnspecified }
         blobMappings[id] = nil
         blobMappedPending = (offset: mapping.offset, mapping: nil)
         return Response.okNoData
+    }
+
+    /// The mapping of a blob, or nil when it is not mapped. Runs under the device lock
+    /// that `execute` holds, so it must not take the lock itself.
+    func blobMapping(_ id: UInt32) -> BlobMapping? {
+        blobMappings[id]
+    }
+
+    /// Whether `offset..<offset + length` meets a mapping in the region. Runs under the
+    /// device lock that `execute` holds.
+    private func overlapsMapping(offset: UInt64, length: UInt64) -> Bool {
+        blobMappings.values.contains { $0.offset < offset + length && offset < $0.offset + $0.length }
     }
 
     /// `SET_SCANOUT_BLOB` (96 bytes): `r` at 24, `scanout_id` 40, `resource_id` 44, `width` 48,

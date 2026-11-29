@@ -323,11 +323,27 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         return [VirtioSharedMemoryRegion(id: Self.hostVisibleRegionID, size: threeD.hostVisibleSize)]
     }
 
+    /// Records the new base, then tells `blobMapped` about every mapping: unmapped from the
+    /// old base (if it had one) and mapped at the new base (if it has one). Runs on the
+    /// thread that moved the BAR; the hook runs outside the device lock.
     public func sharedMemoryBaseChanged(id: UInt8, base: UInt64?) {
         guard id == Self.hostVisibleRegionID else { return }
         lock.lock()
+        let previous = hostVisibleBase
+        guard previous != base else {
+            lock.unlock()
+            return
+        }
         hostVisibleBase = base
+        let moved = blobMappings.values.map { ($0.offset, $0.mapping) }
+        let handler = blobMappedHandler
         lock.unlock()
+
+        guard let handler else { return }
+        for (offset, mapping) in moved {
+            if previous != nil { handler(offset, nil) }
+            if base != nil { handler(offset, mapping) }
+        }
     }
 
     /// The guest-physical base of the host visible region, or nil when it is not mapped.

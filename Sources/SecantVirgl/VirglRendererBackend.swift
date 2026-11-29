@@ -313,6 +313,12 @@ public final class VirglRendererBackend: GPU3DBackend {
         var pointer: UnsafeMutableRawPointer?
         var size: UInt64 = 0
         guard vshim_resource_map(shim, resourceID, &pointer, &size) == 0, let pointer else { return nil }
+        // The hypervisor maps the pointer in granules. Refusing here turns the guest's
+        // MAP_BLOB into an error instead of an OK_MAP_INFO for memory that cannot be mapped.
+        guard UInt(bitPattern: pointer) % UInt(GPU3DConfiguration.blobMapGranule) == 0 else {
+            _ = vshim_resource_unmap(shim, resourceID)
+            return nil
+        }
         var mapInfo: UInt32 = 0
         guard vshim_resource_get_map_info(shim, resourceID, &mapInfo) == 0 else { return nil }
         return GPUBlobMapping(pointer: pointer, size: size, mapInfo: mapInfo)

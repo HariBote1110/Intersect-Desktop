@@ -1054,6 +1054,15 @@ extension SecantMachine {
                     framebuffer?.recheckClaims()
                 }
             }
+            // RESOURCE_MAP_BLOB: the renderer's memory goes to guest BAR4 + offset (see GuestBlobMapper).
+            let blobMapper = GuestBlobMapper(
+                hostVisibleBase: { [weak backend] in backend?.hostVisibleBaseAddress },
+                map: { pointer, ipa, size in
+                    hv_vm_map(pointer, ipa, Int(size), hv_memory_flags_t(HV_MEMORY_READ) | hv_memory_flags_t(HV_MEMORY_WRITE))
+                },
+                unmap: { ipa, size in hv_vm_unmap(ipa, Int(size)) },
+                log: { [weak self] line in self?.log("[v2] \(line)") })
+            backend.blobMapped = { offset, mapping in blobMapper.blobMapped(offset: offset, mapping: mapping) }
             virtioGPUBackend = backend
             virtioGPUPCIDevice = device
             screenshot.attach(gpu: backend)

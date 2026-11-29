@@ -46,6 +46,12 @@ public struct GPU3DConfiguration: @unchecked Sendable {
         self.makeBackend = makeBackend
     }
 
+    /// The alignment of a blob mapping: its offset in the host visible region, its
+    /// length and its host pointer are multiples of it. The hypervisor maps guest memory
+    /// in 16 KiB granules on Apple silicon, so the device refuses a map at any other
+    /// offset, and the host side maps whole granules only.
+    public static let blobMapGranule: UInt64 = 16 * 1024
+
     /// Neptune only: capset 7, max version 0, 60 bytes. The first word is the wire
     /// format version (2); caps_flags and the rest are zero.
     public static let neptuneOnly = GPU3DConfiguration(capsets: [
