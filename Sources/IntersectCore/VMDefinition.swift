@@ -15,11 +15,20 @@ public enum GuestOS: String, Codable, Sendable {
         }
     }
 
-    /// The backends this guest may run on, in the documented order.
+    /// The backend offered first for a NEW VM. Not a decoding default: a document that
+    /// omits its backend still decodes to `defaultBackend`.
+    public var preferredBackend: VMBackend {
+        switch self {
+        case .linuxARM: return .vz
+        case .windowsARM: return .intersect
+        }
+    }
+
+    /// The backends this guest may run on. The preferred backend comes first.
     public var supportedBackends: [VMBackend] {
         switch self {
         case .linuxARM: return [.vz, .intersect]
-        case .windowsARM: return [.qemu, .intersect]
+        case .windowsARM: return [.intersect, .qemu]
         }
     }
 }

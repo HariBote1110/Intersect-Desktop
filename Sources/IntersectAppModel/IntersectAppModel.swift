@@ -616,7 +616,7 @@ public struct VMDraft: Equatable, Sendable {
         return VMDraft(
             name: untakenName(basedOn: baseName, existingNames: existingNames),
             guest: guest,
-            backend: guest.defaultBackend,
+            backend: guest.preferredBackend,
             cpuCount: limits.cpu.clamping(preferredCPU),
             memoryMiB: limits.memoryMiB.clamping(preferredMemoryMiB),
             diskSizeGiB: limits.diskGiB.clamping(preferredDiskGiB),

@@ -869,7 +869,7 @@ struct DraftDefinitionTests {
 
         #expect(definition.name == "Windows 11")
         #expect(definition.guest == .windowsARM)
-        #expect(definition.backend == .qemu)
+        #expect(definition.backend == .intersect)
         #expect(definition.cpuCount == 4)
         #expect(definition.memoryMiB == 4096)
         #expect(definition.disks == [DiskDefinition(path: "disk.img", sizeGiB: 64)])
