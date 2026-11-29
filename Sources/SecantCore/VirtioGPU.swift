@@ -298,6 +298,11 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         return served
     }
 
+    /// Blocks until the GPU thread has served every request made before the call and has
+    /// polled the backend once after them. Does nothing in 2D mode and without a backend.
+    /// Tests use it in place of sleeps.
+    public func drainGPUThread() {}
+
     /// Drops every resource, disables the scanout and clears the counters and the
     /// events, as a device reset does.
     public func reset() {

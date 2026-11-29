@@ -4,7 +4,7 @@ import Testing
 @testable import SecantCore
 
 /// Guest RAM for the virtio-gpu tests: a page aligned host allocation.
-private final class GPURAM {
+final class GPURAM {
     static let base: UInt64 = 0x4000_0000
     static let size = 0x4_0000
 
@@ -39,7 +39,7 @@ private final class GPURAM {
 }
 
 /// A split virtqueue of 64 descriptors laid out in `GPURAM`, driven from the test.
-private final class GPUQueue {
+final class GPUQueue {
     static let size = 64
 
     let queue: VirtQueue

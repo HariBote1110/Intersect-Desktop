@@ -1,0 +1,576 @@
+import Foundation
+import Testing
+
+@testable import SecantCore
+
+/// A `GPU3DBackend` that records every call. Return codes are set per method name
+/// (`returnCodes["submit3D"] = -22`); fences retire only when a test schedules them, and
+/// `poll()` delivers the scheduled retirements on the calling thread (the GPU thread).
+final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
+    enum Call: Equatable {
+        case createContext(id: UInt32, capsetID: UInt32, name: String)
+        case destroyContext(UInt32)
+        case attachResource(context: UInt32, resource: UInt32)
+        case detachResource(context: UInt32, resource: UInt32)
+        case createResource3D(GPUResourceCreate3D)
+        case createResource2D(resourceID: UInt32, format: UInt32, width: UInt32, height: UInt32)
+        case unrefResource(UInt32)
+        case attachBacking(resourceID: UInt32, iovecs: [GPUHostIOVec])
+        case detachBacking(UInt32)
+        case transferToHost3D(GPUTransfer3D)
+        case transferFromHost3D(GPUTransfer3D)
+        case submit3D(context: UInt32, commands: [UInt8])
+        case createBlob(GPUBlobCreate, iovecs: [GPUHostIOVec])
+        case mapBlob(UInt32)
+        case unmapBlob(UInt32)
+        case createFence(context: UInt32?, ringIndex: UInt8, fenceID: UInt64)
+        case readPixels(resourceID: UInt32, width: UInt32, height: UInt32, stride: Int)
+    }
+
+    /// The pixel `readPixels` writes: blue, green, red, alpha.
+    static let pixel: [UInt8] = [0x10, 0x20, 0x30, 0xFF]
+
+    private let lock = NSLock()
+    private var recorded: [Call] = []
+    private var codes: [String: Int32] = [:]
+    private var scheduled: [(context: UInt32?, ringIndex: UInt8, fenceID: UInt64)] = []
+    private var retiredHandler: ((UInt32?, UInt8, UInt64) -> Void)?
+    private var polls = 0
+    private var blobPointer: UnsafeMutableRawPointer?
+
+    var capsetList: [GPUCapset] = []
+    var capsetPayloads: [UInt32: [UInt8]] = [:]
+
+    var calls: [Call] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    var pollCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return polls
+    }
+
+    func setReturnCode(_ code: Int32, for method: String) {
+        lock.lock()
+        codes[method] = code
+        lock.unlock()
+    }
+
+    /// Makes the next `poll()` retire the fence on this timeline.
+    func scheduleRetirement(context: UInt32?, ringIndex: UInt8 = 0, fenceID: UInt64) {
+        lock.lock()
+        scheduled.append((context: context, ringIndex: ringIndex, fenceID: fenceID))
+        lock.unlock()
+    }
+
+    private func record(_ call: Call, method: String) -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        recorded.append(call)
+        return codes[method] ?? 0
+    }
+
+    // MARK: GPU3DBackend
+
+    var capsets: [GPUCapset] { capsetList }
+
+    func capsetData(id: UInt32, version: UInt32) -> [UInt8]? {
+        capsetPayloads[id]
+    }
+
+    func createContext(id: UInt32, capsetID: UInt32, name: String) -> Int32 {
+        record(.createContext(id: id, capsetID: capsetID, name: name), method: "createContext")
+    }
+
+    func destroyContext(id: UInt32) {
+        _ = record(.destroyContext(id), method: "destroyContext")
+    }
+
+    func attachResource(context: UInt32, resource: UInt32) {
+        _ = record(.attachResource(context: context, resource: resource), method: "attachResource")
+    }
+
+    func detachResource(context: UInt32, resource: UInt32) {
+        _ = record(.detachResource(context: context, resource: resource), method: "detachResource")
+    }
+
+    func createResource3D(_ arguments: GPUResourceCreate3D) -> Int32 {
+        record(.createResource3D(arguments), method: "createResource3D")
+    }
+
+    func createResource2D(resourceID: UInt32, format: UInt32, width: UInt32, height: UInt32) -> Int32 {
+        record(.createResource2D(resourceID: resourceID, format: format, width: width, height: height),
+               method: "createResource2D")
+    }
+
+    func unrefResource(_ resourceID: UInt32) {
+        _ = record(.unrefResource(resourceID), method: "unrefResource")
+    }
+
+    func attachBacking(resourceID: UInt32, iovecs: [GPUHostIOVec]) -> Int32 {
+        record(.attachBacking(resourceID: resourceID, iovecs: iovecs), method: "attachBacking")
+    }
+
+    func detachBacking(resourceID: UInt32) {
+        _ = record(.detachBacking(resourceID), method: "detachBacking")
+    }
+
+    func transferToHost3D(_ arguments: GPUTransfer3D) -> Int32 {
+        record(.transferToHost3D(arguments), method: "transferToHost3D")
+    }
+
+    func transferFromHost3D(_ arguments: GPUTransfer3D) -> Int32 {
+        record(.transferFromHost3D(arguments), method: "transferFromHost3D")
+    }
+
+    func submit3D(context: UInt32, commands: [UInt8]) -> Int32 {
+        record(.submit3D(context: context, commands: commands), method: "submit3D")
+    }
+
+    func createBlob(_ arguments: GPUBlobCreate, iovecs: [GPUHostIOVec]) -> Int32 {
+        record(.createBlob(arguments, iovecs: iovecs), method: "createBlob")
+    }
+
+    func mapBlob(resourceID: UInt32) -> GPUBlobMapping? {
+        lock.lock()
+        let code = codes["mapBlob"] ?? 0
+        recorded.append(.mapBlob(resourceID))
+        let pointer = blobPointer
+        lock.unlock()
+        guard code == 0, let pointer else { return nil }
+        return GPUBlobMapping(pointer: pointer, size: 0x1_0000, mapInfo: 0x01)
+    }
+
+    /// Sets the pointer `mapBlob` returns.
+    func setBlobPointer(_ pointer: UnsafeMutableRawPointer?) {
+        lock.lock()
+        blobPointer = pointer
+        lock.unlock()
+    }
+
+    func unmapBlob(resourceID: UInt32) -> Int32 {
+        record(.unmapBlob(resourceID), method: "unmapBlob")
+    }
+
+    func createFence(context: UInt32?, ringIndex: UInt8, fenceID: UInt64) -> Int32 {
+        record(.createFence(context: context, ringIndex: ringIndex, fenceID: fenceID), method: "createFence")
+    }
+
+    func poll() {
+        lock.lock()
+        polls += 1
+        let due = scheduled
+        scheduled.removeAll()
+        let handler = retiredHandler
+        lock.unlock()
+        for retirement in due {
+            handler?(retirement.context, retirement.ringIndex, retirement.fenceID)
+        }
+    }
+
+    var fenceRetired: ((_ context: UInt32?, _ ringIndex: UInt8, _ fenceID: UInt64) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return retiredHandler
+        }
+        set {
+            lock.lock()
+            retiredHandler = newValue
+            lock.unlock()
+        }
+    }
+
+    func readPixels(resourceID: UInt32, width: UInt32, height: UInt32,
+                    stride: Int, destination: UnsafeMutableRawPointer) -> Bool {
+        lock.lock()
+        recorded.append(.readPixels(resourceID: resourceID, width: width, height: height, stride: stride))
+        let code = codes["readPixels"] ?? 0
+        lock.unlock()
+        guard code == 0 else { return false }
+        for row in 0..<Int(height) {
+            for column in 0..<Int(width) {
+                let offset = row * stride + column * 4
+                for (index, byte) in Self.pixel.enumerated() {
+                    destination.storeBytes(of: byte, toByteOffset: offset + index, as: UInt8.self)
+                }
+            }
+        }
+        return true
+    }
+}
+
+// MARK: - Harness
+
+/// A 3D device with a fake backend, its control and cursor queues in guest RAM.
+private final class GPU3DHarness {
+    let ram = GPURAM()
+    let control: GPUQueue
+    let cursor: GPUQueue
+    let backend: FakeGPU3DBackend?
+    let gpu: VirtioGPU
+    private var scratch = 0x1_0000
+
+    init(backend: FakeGPU3DBackend? = FakeGPU3DBackend(), capsets: [GPUCapset] = GPU3DConfiguration.neptuneOnly.capsets) {
+        control = GPUQueue(ram: ram, descriptorOffset: 0x1000, availableOffset: 0x2000, usedOffset: 0x3000)
+        cursor = GPUQueue(ram: ram, descriptorOffset: 0x4000, availableOffset: 0x5000, usedOffset: 0x6000)
+        self.backend = backend
+        gpu = VirtioGPU(
+            width: 1920,
+            height: 1080,
+            memory: ram.memory,
+            threeD: GPU3DConfiguration(capsets: capsets, backend: backend)
+        )
+    }
+
+    /// Hands out a fresh, zeroed guest buffer in the scratch area.
+    func allocate(_ count: Int) -> Int {
+        let offset = scratch
+        scratch += (max(count, 1) + 63) & ~63
+        return offset
+    }
+
+    /// Sends one controlq request, waits for the GPU thread and returns the reply bytes.
+    func sendControl(_ request: [UInt8], responseLength: Int = 24) -> [UInt8] {
+        let requestAt = allocate(request.count)
+        let responseAt = allocate(responseLength)
+        ram.write(request, at: requestAt)
+        control.submit([
+            VirtQueueBuffer(address: ram.address(requestAt), length: UInt32(request.count), deviceWritable: false),
+            VirtQueueBuffer(address: ram.address(responseAt), length: UInt32(responseLength), deviceWritable: true),
+        ])
+        _ = gpu.processQueue(index: 0, queue: control.queue)
+        gpu.drainGPUThread()
+        return ram.read(at: responseAt, count: responseLength)
+    }
+}
+
+// MARK: - Request builders (little endian, virtio 1.2 section 5.7.6)
+
+private func w32(_ value: UInt32) -> [UInt8] {
+    withUnsafeBytes(of: value.littleEndian) { Array($0) }
+}
+
+private func w64(_ value: UInt64) -> [UInt8] {
+    withUnsafeBytes(of: value.littleEndian) { Array($0) }
+}
+
+/// `virtio_gpu_ctrl_hdr`.
+private func header(_ type: UInt32, flags: UInt32 = 0, fence: UInt64 = 0, context: UInt32 = 0, ring: UInt8 = 0) -> [UInt8] {
+    w32(type) + w32(flags) + w64(fence) + w32(context) + [ring, 0, 0, 0]
+}
+
+private func word(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+    (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[offset + $1]) << (8 * UInt32($1)) }
+}
+
+private func replyType(_ bytes: [UInt8]) -> UInt32 {
+    word(bytes, 0)
+}
+
+private func ctxCreate(context: UInt32, contextInit: UInt32, name: String) -> [UInt8] {
+    let nameBytes = Array(name.utf8)
+    var debug = nameBytes + [UInt8](repeating: 0, count: 64 - nameBytes.count)
+    debug = Array(debug.prefix(64))
+    return header(0x0200, context: context) + w32(UInt32(nameBytes.count)) + w32(contextInit) + debug
+}
+
+private func ctxDestroy(context: UInt32) -> [UInt8] {
+    header(0x0201, context: context)
+}
+
+private func ctxResource(_ type: UInt32, context: UInt32, resource: UInt32) -> [UInt8] {
+    header(type, context: context) + w32(resource) + w32(0)
+}
+
+private func createResource3D(_ id: UInt32, format: UInt32, width: UInt32, height: UInt32) -> [UInt8] {
+    header(0x0204) + w32(id) + w32(2) + w32(format) + w32(0x2) + w32(width) + w32(height)
+        + w32(1) + w32(1) + w32(0) + w32(0) + w32(0) + w32(0)
+}
+
+private func transfer3D(_ type: UInt32, context: UInt32, box: [UInt32], offset: UInt64,
+                        resource: UInt32, level: UInt32, stride: UInt32, layerStride: UInt32) -> [UInt8] {
+    header(type, context: context) + box.flatMap { w32($0) } + w64(offset) + w32(resource)
+        + w32(level) + w32(stride) + w32(layerStride)
+}
+
+private func submit3D(context: UInt32, size: UInt32, commands: [UInt8]) -> [UInt8] {
+    header(0x0207, context: context) + w32(size) + w32(0) + commands
+}
+
+private func createResource2D(_ id: UInt32, format: UInt32, width: UInt32, height: UInt32) -> [UInt8] {
+    header(0x0101) + w32(id) + w32(format) + w32(width) + w32(height)
+}
+
+private func rectangle(_ x: UInt32, _ y: UInt32, _ width: UInt32, _ height: UInt32) -> [UInt8] {
+    w32(x) + w32(y) + w32(width) + w32(height)
+}
+
+private func transferToHost2D(_ id: UInt32, _ area: [UInt8], offset: UInt64) -> [UInt8] {
+    header(0x0105) + area + w64(offset) + w32(id) + w32(0)
+}
+
+private func attachBacking(_ id: UInt32, entries: [(address: UInt64, length: UInt32)]) -> [UInt8] {
+    var bytes = header(0x0106) + w32(id) + w32(UInt32(entries.count))
+    for entry in entries {
+        bytes += w64(entry.address) + w32(entry.length) + w32(0)
+    }
+    return bytes
+}
+
+private func flush(_ id: UInt32, _ area: [UInt8]) -> [UInt8] {
+    header(0x0104) + area + w32(id) + w32(0)
+}
+
+private func setScanout(_ scanout: UInt32, _ area: [UInt8], resource: UInt32) -> [UInt8] {
+    header(0x0103) + area + w32(scanout) + w32(resource)
+}
+
+private func getCapsetInfo(_ index: UInt32) -> [UInt8] {
+    header(0x0108) + w32(index) + w32(0)
+}
+
+private func getCapset(_ id: UInt32, version: UInt32) -> [UInt8] {
+    header(0x0109) + w32(id) + w32(version)
+}
+
+// MARK: - Contexts and 3D resources
+
+@Suite("VirtioGPU3D contexts and resources")
+struct VirtioGPU3DContextTests {
+    @Test("CTX_CREATE passes the context, the capset in the low byte of context_init and the debug name")
+    func contextCreate() {
+        let harness = GPU3DHarness()
+        let reply = harness.sendControl(ctxCreate(context: 5, contextInit: 0x0104, name: "abcd"))
+        #expect(replyType(reply) == 0x1100)
+        #expect(harness.backend?.calls == [.createContext(id: 5, capsetID: 4, name: "abcd")])
+    }
+
+    @Test("A context the backend refuses is answered with an unspecified error")
+    func contextCreateRefused() {
+        let harness = GPU3DHarness()
+        harness.backend?.setReturnCode(-22, for: "createContext")
+        #expect(replyType(harness.sendControl(ctxCreate(context: 5, contextInit: 0, name: "x"))) == 0x1200)
+    }
+
+    @Test("CTX_CREATE with context id 0 is an invalid parameter and the backend is not called")
+    func contextCreateZero() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(ctxCreate(context: 0, contextInit: 0, name: "x"))) == 0x1205)
+        #expect(harness.backend?.calls == [])
+    }
+
+    @Test("CTX_DESTROY calls destroyContext and answers OK")
+    func contextDestroy() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(ctxDestroy(context: 5))) == 0x1100)
+        #expect(harness.backend?.calls == [.destroyContext(5)])
+    }
+
+    @Test("CTX_ATTACH_RESOURCE of a known resource calls the backend; of an unknown one it is an invalid resource")
+    func contextAttach() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(createResource3D(7, format: 1, width: 4, height: 4))
+        #expect(replyType(harness.sendControl(ctxResource(0x0202, context: 5, resource: 7))) == 0x1100)
+        #expect(replyType(harness.sendControl(ctxResource(0x0202, context: 5, resource: 9))) == 0x1203)
+        #expect(harness.backend?.calls.contains(.attachResource(context: 5, resource: 7)) == true)
+        #expect(harness.backend?.calls.contains(.attachResource(context: 5, resource: 9)) == false)
+    }
+
+    @Test("CTX_DETACH_RESOURCE calls detachResource for a known resource")
+    func contextDetach() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(createResource3D(7, format: 1, width: 4, height: 4))
+        #expect(replyType(harness.sendControl(ctxResource(0x0203, context: 5, resource: 7))) == 0x1100)
+        #expect(harness.backend?.calls.contains(.detachResource(context: 5, resource: 7)) == true)
+    }
+
+    @Test("RESOURCE_CREATE_3D passes every field to the backend; a second create of the same id is an error")
+    func resourceCreate3D() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(createResource3D(7, format: 67, width: 64, height: 32))) == 0x1100)
+        let expected = GPUResourceCreate3D(resourceID: 7, target: 2, format: 67, bind: 2,
+                                           width: 64, height: 32, depth: 1, arraySize: 1,
+                                           lastLevel: 0, samples: 0, flags: 0)
+        #expect(harness.backend?.calls == [.createResource3D(expected)])
+        #expect(replyType(harness.sendControl(createResource3D(7, format: 67, width: 64, height: 32))) == 0x1200)
+    }
+
+    @Test("RESOURCE_CREATE_3D with resource id 0 is an invalid resource")
+    func resourceCreate3DZero() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(createResource3D(0, format: 1, width: 4, height: 4))) == 0x1203)
+        #expect(harness.backend?.calls == [])
+    }
+
+    @Test("TRANSFER_TO_HOST_3D and TRANSFER_FROM_HOST_3D pass the box, offset, level, stride and layer stride")
+    func transfers3D() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(createResource3D(7, format: 1, width: 4, height: 4))
+        let box: [UInt32] = [1, 2, 0, 3, 2, 1]
+        let to = transfer3D(0x0205, context: 5, box: box, offset: 0x40, resource: 7, level: 1, stride: 16, layerStride: 64)
+        #expect(replyType(harness.sendControl(to)) == 0x1100)
+        let from = transfer3D(0x0206, context: 5, box: box, offset: 0x80, resource: 7, level: 0, stride: 8, layerStride: 0)
+        #expect(replyType(harness.sendControl(from)) == 0x1100)
+        let boxValue = GPUBox(x: 1, y: 2, z: 0, width: 3, height: 2, depth: 1)
+        #expect(harness.backend?.calls.contains(.transferToHost3D(GPUTransfer3D(
+            context: 5, resourceID: 7, box: boxValue, offset: 0x40, level: 1, stride: 16, layerStride: 64))) == true)
+        #expect(harness.backend?.calls.contains(.transferFromHost3D(GPUTransfer3D(
+            context: 5, resourceID: 7, box: boxValue, offset: 0x80, level: 0, stride: 8, layerStride: 0))) == true)
+    }
+
+    @Test("SUBMIT_3D hands the command buffer to submit3D")
+    func submit() {
+        let harness = GPU3DHarness()
+        let commands: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        #expect(replyType(harness.sendControl(submit3D(context: 5, size: 8, commands: commands))) == 0x1100)
+        #expect(harness.backend?.calls == [.submit3D(context: 5, commands: commands)])
+    }
+
+    @Test("SUBMIT_3D with a size past the request is an invalid parameter")
+    func submitTooLong() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(submit3D(context: 5, size: 16, commands: [1, 2, 3, 4]))) == 0x1205)
+        #expect(harness.backend?.calls == [])
+    }
+
+    @Test("SUBMIT_3D of a size that is not a multiple of 4 is an error without a backend call")
+    func submitUnaligned() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(submit3D(context: 5, size: 6, commands: [1, 2, 3, 4, 5, 6]))) == 0x1200)
+        #expect(harness.backend?.calls == [])
+    }
+
+    @Test("A backend failure in SUBMIT_3D is answered with an unspecified error")
+    func submitRefused() {
+        let harness = GPU3DHarness()
+        harness.backend?.setReturnCode(-14, for: "submit3D")
+        #expect(replyType(harness.sendControl(submit3D(context: 5, size: 4, commands: [1, 2, 3, 4]))) == 0x1200)
+    }
+
+    @Test("3D commands on a 3D device without a backend are answered with an error and reach nothing")
+    func threeDWithoutBackend() {
+        let harness = GPU3DHarness(backend: nil)
+        #expect(replyType(harness.sendControl(ctxCreate(context: 5, contextInit: 0, name: "x"))) == 0x1200)
+        #expect(replyType(harness.sendControl(createResource3D(7, format: 1, width: 4, height: 4))) == 0x1200)
+        #expect(replyType(harness.sendControl(submit3D(context: 5, size: 4, commands: [1, 2, 3, 4]))) == 0x1200)
+    }
+}
+
+// MARK: - 2D commands through the backend
+
+@Suite("VirtioGPU3D 2D commands through the backend")
+struct VirtioGPU3D2DTests {
+    @Test("RESOURCE_CREATE_2D reaches createResource2D; a refused create leaves no resource behind")
+    func create2D() {
+        let harness = GPU3DHarness()
+        #expect(replyType(harness.sendControl(createResource2D(3, format: 1, width: 4, height: 2))) == 0x1100)
+        #expect(harness.backend?.calls == [.createResource2D(resourceID: 3, format: 1, width: 4, height: 2)])
+
+        harness.backend?.setReturnCode(-12, for: "createResource2D")
+        #expect(replyType(harness.sendControl(createResource2D(4, format: 1, width: 4, height: 2))) == 0x1200)
+        #expect(replyType(harness.sendControl(header(0x0102) + w32(4) + w32(0))) == 0x1203)
+    }
+
+    @Test("ATTACH_BACKING passes the guest ranges to the backend as host iovecs; DETACH_BACKING reaches the backend")
+    func backing() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(createResource2D(3, format: 1, width: 4, height: 2))
+        let first = harness.allocate(64)
+        let second = harness.allocate(32)
+        let request = attachBacking(3, entries: [
+            (address: harness.ram.address(first), length: 32),
+            (address: harness.ram.address(second), length: 16),
+        ])
+        #expect(replyType(harness.sendControl(request)) == 0x1100)
+        let iovecs = [
+            GPUHostIOVec(base: harness.ram.pointer.advanced(by: first), length: 32),
+            GPUHostIOVec(base: harness.ram.pointer.advanced(by: second), length: 16),
+        ]
+        #expect(harness.backend?.calls.last == .attachBacking(resourceID: 3, iovecs: iovecs))
+
+        #expect(replyType(harness.sendControl(header(0x0107) + w32(3) + w32(0))) == 0x1100)
+        #expect(harness.backend?.calls.last == .detachBacking(3))
+    }
+
+    @Test("TRANSFER_TO_HOST_2D is a 3D transfer of the rectangle with the resource's stride")
+    func transfer2D() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(createResource2D(3, format: 1, width: 8, height: 4))
+        let area = rectangle(2, 1, 3, 2)
+        #expect(replyType(harness.sendControl(transferToHost2D(3, area, offset: 0x44))) == 0x1100)
+        let expected = GPUTransfer3D(context: 0, resourceID: 3,
+                                     box: GPUBox(x: 2, y: 1, z: 0, width: 3, height: 2, depth: 1),
+                                     offset: 0x44, level: 0, stride: 32, layerStride: 0)
+        #expect(harness.backend?.calls.last == .transferToHost3D(expected))
+    }
+
+    @Test("RESOURCE_UNREF reaches unrefResource")
+    func unref() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(createResource2D(3, format: 1, width: 4, height: 2))
+        #expect(replyType(harness.sendControl(header(0x0102) + w32(3) + w32(0))) == 0x1100)
+        #expect(harness.backend?.calls.last == .unrefResource(3))
+    }
+
+    @Test("A flush of the scanout resource reads its pixels through the backend into the snapshot")
+    func flushReadsPixels() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(createResource2D(3, format: 2, width: 4, height: 2))
+        _ = harness.sendControl(setScanout(0, rectangle(0, 0, 4, 2), resource: 3))
+        let area = rectangle(0, 0, 4, 2)
+        #expect(replyType(harness.sendControl(flush(3, area))) == 0x1100)
+        #expect(harness.backend?.calls.last == .readPixels(resourceID: 3, width: 4, height: 2, stride: 16))
+
+        let snapshot = harness.gpu.snapshotRGBA()
+        #expect(snapshot?.width == 4)
+        #expect(snapshot?.pixels.prefix(4) == [0x30, 0x20, 0x10, 255])
+    }
+
+    @Test("A flush of a resource that is not the scanout does not read pixels")
+    func flushOfOtherResource() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(createResource2D(3, format: 2, width: 4, height: 2))
+        _ = harness.sendControl(createResource2D(5, format: 2, width: 4, height: 2))
+        _ = harness.sendControl(setScanout(0, rectangle(0, 0, 4, 2), resource: 3))
+        #expect(replyType(harness.sendControl(flush(5, rectangle(0, 0, 4, 2)))) == 0x1100)
+        #expect(harness.backend?.calls.contains(.readPixels(resourceID: 5, width: 4, height: 2, stride: 16)) == false)
+    }
+}
+
+// MARK: - Capsets from the backend
+
+@Suite("VirtioGPU3D capsets from the backend")
+struct VirtioGPU3DCapsetTests {
+    private static let venus = GPUCapset(id: 4, maxVersion: 0, data: [9, 8, 7, 6])
+
+    @Test("GET_CAPSET_INFO reports the backend's capsets and num_capsets counts them")
+    func capsetInfoFromBackend() {
+        let backend = FakeGPU3DBackend()
+        backend.capsetList = [Self.venus]
+        let harness = GPU3DHarness(backend: backend, capsets: [Self.venus])
+        #expect(harness.gpu.readConfig(offset: 12, size: 4) == 1)
+
+        let reply = harness.sendControl(getCapsetInfo(0), responseLength: 40)
+        #expect(replyType(reply) == 0x1102)
+        #expect(word(reply, 24) == 4)
+        #expect(word(reply, 28) == 0)
+        #expect(word(reply, 32) == 4)
+    }
+
+    @Test("GET_CAPSET returns the backend's data, and an unknown id is an invalid parameter")
+    func capsetFromBackend() {
+        let backend = FakeGPU3DBackend()
+        backend.capsetList = [Self.venus]
+        backend.capsetPayloads = [4: [9, 8, 7, 6]]
+        let harness = GPU3DHarness(backend: backend, capsets: [Self.venus])
+
+        let reply = harness.sendControl(getCapset(4, version: 0), responseLength: 28)
+        #expect(replyType(reply) == 0x1103)
+        #expect(Array(reply[24..<28]) == [9, 8, 7, 6])
+        #expect(replyType(harness.sendControl(getCapset(9, version: 0))) == 0x1205)
+    }
+}

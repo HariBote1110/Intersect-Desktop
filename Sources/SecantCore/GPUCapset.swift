@@ -22,15 +22,19 @@ public struct GPUCapset: Sendable, Equatable {
 /// The 3D side of a virtio-gpu device: the capsets it offers. A device with a 3D
 /// configuration offers the VIRGL, RESOURCE_BLOB and CONTEXT_INIT feature bits and
 /// reports one `num_capsets` per entry.
-public struct GPU3DConfiguration: Sendable {
+public struct GPU3DConfiguration: @unchecked Sendable {
     public var capsets: [GPUCapset]
     /// Length of the host visible shared memory region (blob resources are mapped
     /// into it). Defaults to 8 GiB, as UTM configures `hostmem`.
     public var hostVisibleSize: UInt64
+    /// The renderer that serves the 3D commands and the capsets. Nil keeps the 3D
+    /// device without a renderer: static capsets and every 3D command refused.
+    public var backend: (any GPU3DBackend)?
 
-    public init(capsets: [GPUCapset], hostVisibleSize: UInt64 = 8 << 30) {
+    public init(capsets: [GPUCapset], hostVisibleSize: UInt64 = 8 << 30, backend: (any GPU3DBackend)? = nil) {
         self.capsets = capsets
         self.hostVisibleSize = hostVisibleSize
+        self.backend = backend
     }
 
     /// Neptune only: capset 7, max version 0, 60 bytes. The first word is the wire
