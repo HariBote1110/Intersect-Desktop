@@ -120,13 +120,17 @@ private struct Harness {
     let bridge: PCIHostBridge
     let recorder: SPIRecorder
 
-    init(spiForSlotPin: @escaping (Int, UInt8) -> UInt32 = Harness.swizzledSPI) {
+    init(
+        spiForSlotPin: @escaping (Int, UInt8) -> UInt32 = Harness.swizzledSPI,
+        mmioWindow64: Range<UInt64>? = nil
+    ) {
         let recorder = SPIRecorder()
         self.recorder = recorder
         self.bridge = PCIHostBridge(
             ecamBase: Self.ecamBase,
             busCount: 16,
             mmioWindow: Self.mmioWindow,
+            mmioWindow64: mmioWindow64,
             spiForSlotPin: spiForSlotPin,
             raiseSPI: { recorder.record($0, $1) }
         )
@@ -745,5 +749,134 @@ struct PCITests {
         #expect(harness.read(device: 1, register: Register.bar0) == 0x1000_0000)
         #expect(harness.bridge.mmioWrite(address: 0x1000_0040, size: 4, value: 0x1234))
         #expect(harness.bridge.mmioRead(address: 0x1000_0040, size: 4) == 0x1234)
+    }
+}
+
+@Suite("PCI 64 bit memory BARs")
+struct PCI64BitBARTests {
+    private enum Register {
+        static let bar0: Int = 0x10
+        static let bar0High: Int = 0x14
+        static let command: Int = 0x04
+    }
+
+    private static let memorySpaceEnable: UInt64 = 1 << 1
+    private static let window64: Range<UInt64> = 0x8_0000_0000..<0xC_0000_0000
+    private static let size8G: UInt64 = 0x2_0000_0000
+
+    /// A 64 bit prefetchable BAR at BAR0 and BAR1, with the 64 bit window on.
+    private func harnessWithBAR() -> (Harness, FakePCIDevice) {
+        let harness = Harness(mmioWindow64: Self.window64)
+        let device = FakePCIDevice(barSize: 0x4000)
+        device.bars[0] = PCIBar(size: Self.size8G, prefetchable: true, is64Bit: true)
+        harness.bridge.attach(device, slot: 1)
+        return (harness, device)
+    }
+
+    @Test("A 64 bit BAR reports the type bits in the low dword and the mask in the high dword")
+    func sizeProbeBothHalves() {
+        let (harness, _) = harnessWithBAR()
+
+        #expect(harness.write(device: 1, register: Register.bar0, value: 0xFFFF_FFFF))
+        #expect(harness.read(device: 1, register: Register.bar0) == 0x0000_000C)
+        #expect(harness.write(device: 1, register: Register.bar0High, value: 0xFFFF_FFFF))
+        #expect(harness.read(device: 1, register: Register.bar0High) == 0xFFFF_FFFE)
+    }
+
+    @Test("A 64 bit BAR with a size below 4 GiB reports all ones in the high dword")
+    func smallBARHighMask() {
+        let harness = Harness()
+        let device = FakePCIDevice()
+        device.bars[0] = PCIBar(size: 0x10_0000, is64Bit: true)
+        harness.bridge.attach(device, slot: 1)
+
+        #expect(harness.write(device: 1, register: Register.bar0, value: 0xFFFF_FFFF))
+        #expect(harness.read(device: 1, register: Register.bar0) == 0xFFF0_0004)
+        #expect(harness.write(device: 1, register: Register.bar0High, value: 0xFFFF_FFFF))
+        #expect(harness.read(device: 1, register: Register.bar0High) == 0xFFFF_FFFF)
+    }
+
+    @Test("The guest assigns the two halves of a 64 bit BAR separately")
+    func assignedAddressIsCombined() {
+        let (harness, _) = harnessWithBAR()
+
+        #expect(harness.write(device: 1, register: Register.bar0, value: 0x0000_0000))
+        #expect(harness.write(device: 1, register: Register.bar0High, value: 0x0000_0008))
+        #expect(harness.read(device: 1, register: Register.bar0) == 0x0000_000C)
+        #expect(harness.read(device: 1, register: Register.bar0High) == 0x8)
+    }
+
+    @Test("A 64 bit BAR answers accesses at its combined address inside the 64 bit window")
+    func decodesCombinedAddress() {
+        let (harness, device) = harnessWithBAR()
+        _ = harness.write(device: 1, register: Register.bar0, value: 0x0000_0000)
+        _ = harness.write(device: 1, register: Register.bar0High, value: 0x8)
+        _ = harness.write(device: 1, register: Register.command, size: 2, value: Self.memorySpaceEnable)
+
+        #expect(harness.bridge.mmioWrite(address: 0x8_0000_0040, size: 4, value: 0xDEAD_BEEF))
+        #expect(device.barWrites.first?.bar == 0)
+        #expect(device.barWrites.first?.offset == 0x40)
+        #expect(harness.bridge.mmioRead(address: 0x8_0000_0040, size: 4) == 0xDEAD_BEEF)
+        // The low 4 GiB alias of the same offset is not this BAR.
+        #expect(harness.bridge.mmioRead(address: 0x0000_0040, size: 4) == nil)
+    }
+
+    @Test("A 64 bit BAR outside both windows is not decoded")
+    func outsideBothWindows() {
+        let (harness, device) = harnessWithBAR()
+        _ = harness.write(device: 1, register: Register.bar0, value: 0x0000_0000)
+        _ = harness.write(device: 1, register: Register.bar0High, value: 0x20)
+        _ = harness.write(device: 1, register: Register.command, size: 2, value: Self.memorySpaceEnable)
+
+        #expect(harness.bridge.mmioRead(address: 0x20_0000_0040, size: 4) == nil)
+        #expect(!harness.bridge.mmioWrite(address: 0x20_0000_0040, size: 4, value: 0))
+        #expect(device.barWrites.isEmpty)
+    }
+
+    @Test("A 64 bit BAR inside the 32 bit window is decoded")
+    func insideLowWindow() {
+        let harness = Harness(mmioWindow64: Self.window64)
+        let device = FakePCIDevice()
+        device.bars[0] = PCIBar(size: 0x4000, is64Bit: true)
+        harness.bridge.attach(device, slot: 1)
+        _ = harness.write(device: 1, register: Register.bar0, value: 0x1000_0000)
+        _ = harness.write(device: 1, register: Register.bar0High, value: 0)
+        _ = harness.write(device: 1, register: Register.command, size: 2, value: Self.memorySpaceEnable)
+
+        #expect(harness.bridge.mmioRead(address: 0x1000_0000, size: 4) == 0)
+    }
+
+    @Test("Without a 64 bit window, a 64 bit BAR above 4 GiB is not decoded")
+    func noHighWindow() {
+        let harness = Harness()
+        let device = FakePCIDevice()
+        device.bars[0] = PCIBar(size: 0x4000, is64Bit: true)
+        harness.bridge.attach(device, slot: 1)
+        _ = harness.write(device: 1, register: Register.bar0, value: 0)
+        _ = harness.write(device: 1, register: Register.bar0High, value: 0x8)
+        _ = harness.write(device: 1, register: Register.command, size: 2, value: Self.memorySpaceEnable)
+
+        #expect(harness.bridge.mmioRead(address: 0x8_0000_0000, size: 4) == nil)
+    }
+
+    @Test("The function hears the combined address of a 64 bit BAR")
+    func decodeReportCombinesHalves() {
+        let (harness, device) = harnessWithBAR()
+        _ = harness.write(device: 1, register: Register.bar0, value: 0x0000_0000)
+        _ = harness.write(device: 1, register: Register.bar0High, value: 0x8)
+        _ = harness.write(device: 1, register: Register.command, size: 2, value: Self.memorySpaceEnable)
+
+        #expect(device.decodeReports.last?.bar == 0)
+        #expect(device.decodeReports.last?.address == 0x8_0000_0000)
+        #expect(device.decodeReports.last?.enabled == true)
+    }
+
+    @Test("Byte writes to the high dword of a 64 bit BAR update bits 32 to 39")
+    func byteWriteToHighDword() {
+        let (harness, _) = harnessWithBAR()
+        _ = harness.write(device: 1, register: Register.bar0, value: 0)
+        _ = harness.write(device: 1, register: Register.bar0High, size: 1, value: 0x9)
+
+        #expect(harness.read(device: 1, register: Register.bar0High) == 0x9)
     }
 }
