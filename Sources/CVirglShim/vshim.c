@@ -449,7 +449,6 @@ void vshim_close(vshim_t *v)
     if (v == NULL) {
         return;
     }
-    IN_LIB_DIR(v);
     if (v->initialized) {
         v->vr_cleanup(v);
     }
@@ -503,19 +502,16 @@ int vshim_init(vshim_t *v, uint32_t flags, vshim_fence_cb cb, void *user)
 
 void vshim_get_cap_set(vshim_t *v, uint32_t set, uint32_t *max_version, uint32_t *max_size)
 {
-    IN_LIB_DIR(v);
     v->vr_get_cap_set(set, max_version, max_size);
 }
 
 void vshim_fill_caps(vshim_t *v, uint32_t set, uint32_t version, void *caps)
 {
-    IN_LIB_DIR(v);
     v->vr_fill_caps(set, version, caps);
 }
 
 int vshim_context_create(vshim_t *v, uint32_t ctx_id, uint32_t capset_id, const char *name)
 {
-    IN_LIB_DIR(v);
     uint32_t nlen = (uint32_t)strlen(name);
     if (capset_id == 0) {
         return v->vr_context_create(ctx_id, nlen, name);
@@ -525,19 +521,16 @@ int vshim_context_create(vshim_t *v, uint32_t ctx_id, uint32_t capset_id, const 
 
 void vshim_context_destroy(vshim_t *v, uint32_t ctx_id)
 {
-    IN_LIB_DIR(v);
     v->vr_context_destroy(ctx_id);
 }
 
 void vshim_ctx_attach_resource(vshim_t *v, int ctx_id, int resource)
 {
-    IN_LIB_DIR(v);
     v->vr_ctx_attach_resource(ctx_id, resource);
 }
 
 void vshim_ctx_detach_resource(vshim_t *v, int ctx_id, int resource)
 {
-    IN_LIB_DIR(v);
     v->vr_ctx_detach_resource(ctx_id, resource);
 }
 
@@ -546,7 +539,6 @@ int vshim_resource_create(vshim_t *v, uint32_t handle, uint32_t target, uint32_t
                           uint32_t array_size, uint32_t last_level, uint32_t samples,
                           uint32_t flags)
 {
-    IN_LIB_DIR(v);
     struct virgl_renderer_resource_create_args args = {
         .handle = handle,
         .target = target,
@@ -565,19 +557,16 @@ int vshim_resource_create(vshim_t *v, uint32_t handle, uint32_t target, uint32_t
 
 void vshim_resource_unref(vshim_t *v, uint32_t handle)
 {
-    IN_LIB_DIR(v);
     v->vr_resource_unref(handle);
 }
 
 int vshim_resource_attach_iov(vshim_t *v, int resource, struct iovec *iov, int count)
 {
-    IN_LIB_DIR(v);
     return v->vr_resource_attach_iov(resource, iov, count);
 }
 
 void vshim_resource_detach_iov(vshim_t *v, int resource, struct iovec **iov, int *count)
 {
-    IN_LIB_DIR(v);
     v->vr_resource_detach_iov(resource, iov, count);
 }
 
@@ -585,7 +574,6 @@ int vshim_transfer_write_iov(vshim_t *v, uint32_t resource, uint32_t ctx_id, uin
                              uint32_t stride, uint32_t layer_stride, const vshim_box_t *box,
                              uint64_t offset, struct iovec *iov, uint32_t count)
 {
-    IN_LIB_DIR(v);
     return v->vr_transfer_write_iov(resource, ctx_id, level, stride, layer_stride,
                                     (struct virgl_box *)box, offset, iov, count);
 }
@@ -594,14 +582,12 @@ int vshim_transfer_read_iov(vshim_t *v, uint32_t resource, uint32_t ctx_id, uint
                             uint32_t stride, uint32_t layer_stride, const vshim_box_t *box,
                             uint64_t offset, struct iovec *iov, uint32_t count)
 {
-    IN_LIB_DIR(v);
     return v->vr_transfer_read_iov(resource, ctx_id, level, stride, layer_stride,
                                    (struct virgl_box *)box, offset, iov, count);
 }
 
 int vshim_submit_cmd(vshim_t *v, void *buffer, int ctx_id, int ndw)
 {
-    IN_LIB_DIR(v);
     return v->vr_submit_cmd(buffer, ctx_id, ndw);
 }
 
@@ -609,7 +595,6 @@ int vshim_resource_create_blob(vshim_t *v, uint32_t resource, uint32_t ctx_id, u
                                uint32_t blob_flags, uint64_t blob_id, uint64_t size,
                                const struct iovec *iovecs, uint32_t count)
 {
-    IN_LIB_DIR(v);
     struct virgl_renderer_resource_create_blob_args args = {
         .res_handle = resource,
         .ctx_id = ctx_id,
@@ -625,36 +610,30 @@ int vshim_resource_create_blob(vshim_t *v, uint32_t resource, uint32_t ctx_id, u
 
 int vshim_resource_map(vshim_t *v, uint32_t resource, void **map, uint64_t *size)
 {
-    IN_LIB_DIR(v);
     return v->vr_resource_map(resource, map, size);
 }
 
 int vshim_resource_unmap(vshim_t *v, uint32_t resource)
 {
-    IN_LIB_DIR(v);
     return v->vr_resource_unmap(resource);
 }
 
 int vshim_resource_get_map_info(vshim_t *v, uint32_t resource, uint32_t *map_info)
 {
-    IN_LIB_DIR(v);
     return v->vr_resource_get_map_info(resource, map_info);
 }
 
 int vshim_create_fence(vshim_t *v, uint64_t fence_id)
 {
-    IN_LIB_DIR(v);
     return v->vr_create_fence((int)fence_id, 0);
 }
 
 int vshim_context_create_fence(vshim_t *v, uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
 {
-    IN_LIB_DIR(v);
     return v->vr_context_create_fence(ctx_id, 0, ring_idx, fence_id);
 }
 
 void vshim_poll(vshim_t *v)
 {
-    IN_LIB_DIR(v);
     v->vr_poll();
 }
