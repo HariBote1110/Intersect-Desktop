@@ -214,15 +214,18 @@ private final class GPU3DHarness {
     let gpu: VirtioGPU
     private var scratch = 0x1_0000
 
-    init(backend: FakeGPU3DBackend? = FakeGPU3DBackend(), capsets: [GPUCapset] = GPU3DConfiguration.neptuneOnly.capsets) {
+    init(backend: FakeGPU3DBackend? = FakeGPU3DBackend(),
+         capsets: [GPUCapset] = GPU3DConfiguration.neptuneOnly.capsets,
+         makeBackend: (@Sendable () throws -> any GPU3DBackend)? = nil) {
         control = GPUQueue(ram: ram, descriptorOffset: 0x1000, availableOffset: 0x2000, usedOffset: 0x3000)
         cursor = GPUQueue(ram: ram, descriptorOffset: 0x4000, availableOffset: 0x5000, usedOffset: 0x6000)
         self.backend = backend
-        gpu = VirtioGPU(
+        // The fake factories never throw; a test that expects a throw builds VirtioGPU itself.
+        gpu = try! VirtioGPU(
             width: 1920,
             height: 1080,
             memory: ram.memory,
-            threeD: GPU3DConfiguration(capsets: capsets, backend: backend)
+            threeD: GPU3DConfiguration(capsets: capsets, backend: backend, makeBackend: makeBackend)
         )
     }
 
@@ -587,6 +590,70 @@ struct VirtioGPU3DCapsetTests {
         #expect(replyType(reply) == 0x1103)
         #expect(Array(reply[24..<28]) == [9, 8, 7, 6])
         #expect(replyType(harness.sendControl(getCapset(9, version: 0))) == 0x1205)
+    }
+}
+
+/// The renderer is made on the GPU thread, before the device serves anything.
+@Suite("VirtioGPU3D renderer made on the GPU thread")
+struct VirtioGPU3DMakeBackendTests {
+    private static let venus = GPUCapset(id: 4, maxVersion: 0, data: [9, 8, 7, 6])
+
+    /// The name of the thread each factory call ran on.
+    private final class ThreadLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var names: [String?] = []
+
+        func record() {
+            lock.lock()
+            names.append(Thread.current.name)
+            lock.unlock()
+        }
+
+        var all: [String?] {
+            lock.lock()
+            defer { lock.unlock() }
+            return names
+        }
+    }
+
+    private struct RendererRefused: Error, Equatable {}
+
+    @Test("makeBackend runs once on the GPU thread, and its capsets are the ones GET_CAPSET_INFO serves")
+    func makeBackendOnGPUThread() {
+        let log = ThreadLog()
+        let made = FakeGPU3DBackend()
+        made.capsetList = [Self.venus]
+        let harness = GPU3DHarness(backend: nil, capsets: [Self.venus]) {
+            log.record()
+            return made
+        }
+
+        #expect(log.all == ["secant.virtio-gpu.3d"])
+        #expect(harness.gpu.readConfig(offset: 12, size: 4) == 1)
+        let reply = harness.sendControl(getCapsetInfo(0), responseLength: 40)
+        #expect(replyType(reply) == 0x1102)
+        #expect(word(reply, 24) == 4)
+        #expect(log.all.count == 1)
+    }
+
+    @Test("a makeBackend that throws fails device creation with that error")
+    func makeBackendThrows() {
+        #expect(throws: RendererRefused()) {
+            _ = try VirtioGPU(
+                width: 1920,
+                height: 1080,
+                memory: GPURAM().memory,
+                threeD: GPU3DConfiguration(capsets: [Self.venus], makeBackend: { throw RendererRefused() })
+            )
+        }
+    }
+
+    @Test("the summary counts the 3D commands the GPU thread serves")
+    func summaryCountsGPUThreadCommands() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(ctxCreate(context: 5, contextInit: 0, name: "x"))
+        _ = harness.sendControl(ctxCreate(context: 6, contextInit: 0, name: "y"))
+        #expect(harness.gpu.summary().contains("commands [CTX_CREATE=2]"))
     }
 }
 

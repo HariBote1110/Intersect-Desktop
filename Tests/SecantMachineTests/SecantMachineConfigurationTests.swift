@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import SecantMachine
@@ -176,6 +177,44 @@ struct SecantMachineConfigurationTests {
         configuration.virtioGPU3D = true
         configuration.virtioGPUSize = SecantDisplaySize(width: 1920, height: 1080)
         #expect(validationError(configuration) == nil)
+    }
+
+    @Test("--gpu-deps needs --virtio-gpu-3d")
+    func gpuDepsNeeds3D() {
+        var configuration = firmwareConfiguration()
+        configuration.virtioGPUSize = SecantDisplaySize(width: 1920, height: 1080)
+        configuration.gpuDepsPrefix = URL(fileURLWithPath: "/opt/gpu-deps", isDirectory: true)
+        #expect(validationError(configuration) == .gpuDepsNeeds3D)
+        #expect(SecantConfigurationError.gpuDepsNeeds3D.description == "--gpu-deps needs --virtio-gpu-3d")
+    }
+
+    @Test("--gpu-deps passes with virtio-gpu 3D")
+    func validGPUDeps() {
+        var configuration = firmwareConfiguration()
+        configuration.virtioGPU3D = true
+        configuration.virtioGPUSize = SecantDisplaySize(width: 1920, height: 1080)
+        configuration.gpuDepsPrefix = URL(fileURLWithPath: "/opt/gpu-deps", isDirectory: true)
+        #expect(validationError(configuration) == nil)
+    }
+
+    @Test("SECANT_GPU_DEPS fills the prefix only for 3D, and an explicit prefix wins")
+    func gpuDepsEnvironmentFallback() {
+        var threeD = kernelConfiguration()
+        threeD.virtioGPUSize = SecantDisplaySize(width: 1920, height: 1080)
+        threeD.virtioGPU3D = true
+        let environment = ["SECANT_GPU_DEPS": "/opt/from-env"]
+
+        #expect(threeD.resolvingGPUDeps(environment: environment).gpuDepsPrefix?.path == "/opt/from-env")
+        #expect(threeD.resolvingGPUDeps(environment: [:]).gpuDepsPrefix == nil)
+        #expect(threeD.resolvingGPUDeps(environment: ["SECANT_GPU_DEPS": ""]).gpuDepsPrefix == nil)
+
+        var explicit = threeD
+        explicit.gpuDepsPrefix = URL(fileURLWithPath: "/opt/explicit", isDirectory: true)
+        #expect(explicit.resolvingGPUDeps(environment: environment).gpuDepsPrefix?.path == "/opt/explicit")
+
+        var twoD = kernelConfiguration()
+        twoD.virtioGPUSize = SecantDisplaySize(width: 1920, height: 1080)
+        #expect(twoD.resolvingGPUDeps(environment: environment).gpuDepsPrefix == nil)
     }
 
     @Test("the gpu flag is checked before the boot source")
