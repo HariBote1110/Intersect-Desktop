@@ -392,6 +392,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         let type: UInt32
         switch header.type {
         case Command.updateCursor, Command.moveCursor:
+            LatencyTrace.shared?.record(.gpuCursor, Int(header.type))
             type = Response.okNoData
         default:
             type = Response.errorUnspecified
@@ -552,6 +553,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         guard fits(area, in: resource) else { return Response.errorInvalidParameter }
         if scanout?.resourceID == id {
             flushes += 1
+            LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
         }
         return Response.okNoData
     }
@@ -591,6 +593,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
         if scanout?.resourceID == id {
             scanoutHasContent = true
+            LatencyTrace.shared?.record(.gpuTransfer, Int(area.width) * Int(area.height))
         }
         return Response.okNoData
     }

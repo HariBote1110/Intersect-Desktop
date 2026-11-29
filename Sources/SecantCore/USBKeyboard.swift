@@ -366,7 +366,7 @@ public final class USBKeyboard: USBDevice, @unchecked Sendable {
         } else if usage != 0, !heldKeys.contains(usage) {
             heldKeys.append(usage)
         }
-        callback = recordCurrentStateLocked()
+        callback = recordCurrentStateLocked(usage: Int(usage))
         lock.unlock()
         callback?(self)
     }
@@ -380,7 +380,7 @@ public final class USBKeyboard: USBDevice, @unchecked Sendable {
         } else if let index = heldKeys.firstIndex(of: usage) {
             heldKeys.remove(at: index)
         }
-        callback = recordCurrentStateLocked()
+        callback = recordCurrentStateLocked(usage: Int(usage))
         lock.unlock()
         callback?(self)
     }
@@ -420,7 +420,7 @@ public final class USBKeyboard: USBDevice, @unchecked Sendable {
     /// Appends the current report when it differs from the last produced one.
     /// Returns the data-ready callback when the queue left the empty state, so
     /// the caller can invoke it after unlocking.
-    private func recordCurrentStateLocked() -> (@Sendable (USBDevice) -> Void)? {
+    private func recordCurrentStateLocked(usage: Int = 0) -> (@Sendable (USBDevice) -> Void)? {
         let report = currentReportLocked()
         guard report != lastReport else { return nil }
         lastReport = report
@@ -429,6 +429,7 @@ public final class USBKeyboard: USBDevice, @unchecked Sendable {
         if queue.count > USBKeyboard.queueDepth {
             queue.removeFirst(queue.count - USBKeyboard.queueDepth)
         }
+        LatencyTrace.shared?.record(.inputKey, usage)
         return wasEmpty ? dataReady : nil
     }
 }

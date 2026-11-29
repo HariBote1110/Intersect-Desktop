@@ -84,6 +84,8 @@ private struct Options {
     var stateDumpDirectory: String?
     /// `--control-fifo <path>`: a FIFO that takes one control command per line.
     var controlFIFOPath: String?
+    /// `--trace-latency <path>`: write the host-input-to-guest latency events here.
+    var latencyTracePath: String?
     /// `--window`: show the guest display in a window on the main thread.
     var window = false
 }
@@ -97,7 +99,7 @@ private func printUsage() {
               [--disk <file>] [--disk-readonly] [--trace-mmio-stats] [--trace-fw-cfg]
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
               [--usb-cdrom <iso>] [--usb-answer-media <file>] [--usb-input] [--usb-net]
-              [--control-fifo <path>]
+              [--control-fifo <path>] [--trace-latency <path>]
               [--window] [--virtio-gpu [<WxH>]] [--clipboard] [--share <dir>]
               [--share-readonly] [--display-size <WxH>] [--no-reboot]
               [--boot-menu-wait-ms <n>]
@@ -144,6 +146,9 @@ private func printUsage() {
                            ctrl+alt+delete), type <text>, move <x> <y>, click [left|right]
                            [<x> <y>], dblclick [<x> <y>], hold <ms>, power (the power button,
                            ACPI only); the input verbs need --usb-input
+      --trace-latency <path>
+                           write the latency trace (host input to guest reaction, one
+                           tab-separated event per line) to this file; off by default
       --usb-net            attach a USB CDC-NCM network adapter (MAC 52:54:00:12:34:56)
                            to the same xHCI controller; SecantNAT gives the guest a
                            user-mode NAT on 10.0.2.0/24 (gateway 10.0.2.2, DNS 10.0.2.3)
@@ -282,6 +287,8 @@ private func parseOptions() -> Options {
             options.machine.usbInput = true
         case "--control-fifo":
             options.controlFIFOPath = value()
+        case "--trace-latency":
+            options.latencyTracePath = value()
         case "--usb-net":
             options.machine.usbNet = true
         case "--window":
@@ -382,6 +389,11 @@ extension SecantMachine {
         exitWithConfigurationError(error)
     }
 
+    // Opt-in latency trace: set before the machine is built, so no device runs without it.
+    if let path = options.latencyTracePath {
+        LatencyTrace.shared = try LatencyTrace(path: path)
+    }
+
     // -- 1 to 7c. Set-up: the library builds the machine and every device.
     try build(diagnostics: SecantDiagnostics(
         traceFwCfg: options.traceFwCfg,
@@ -464,6 +476,8 @@ extension SecantMachine {
         pthread_join(controlThreadID, nil)
     }
     restoreTerminal()
+    // `exit` does not run deinit, so the latency trace is flushed here.
+    LatencyTrace.shared?.flush()
     if signalReceived != 0 {
         exit(128 + signalReceived)
     }

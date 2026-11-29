@@ -520,7 +520,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                     slot: slot,
                     slotID: index + 1,
                     endpoint: endpoint,
-                    effects: &effects
+                    effects: &effects,
+                    fromPoll: true
                 )
             }
         }
@@ -1873,7 +1874,8 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         slot: Slot,
         slotID: Int,
         endpoint: EndpointState,
-        effects: inout Effects
+        effects: inout Effects,
+        fromPoll: Bool = false
     ) {
         guard let device = slot.device else { return }
         guard !endpoint.halted, !endpoint.stopped else { return }
@@ -1885,7 +1887,14 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
         while iterations < Self.maximumRingWalk {
             iterations += 1
             guard !halted else { return }
-            guard let trb = readyTRBLocked(slotID: slotID, endpoint: endpoint) else { return }
+            guard let trb = readyTRBLocked(slotID: slotID, endpoint: endpoint) else {
+                // Latency trace: the device announced data, but the guest has no TD.
+                if iterations == 1, fromPoll, endpoint.isIn,
+                   let trace = LatencyTrace.shared, device is USBKeyboard || device is USBTablet {
+                    trace.record(.hidNoTD)
+                }
+                return
+            }
 
             switch trb.type {
             case XHCITRBType.noOpTransfer:
@@ -1986,6 +1995,10 @@ public final class XHCIController: PCIDevice, @unchecked Sendable {
                             endpoint.awaitingDevice = false
                             endpoint.discardPending()
                             endpoint.pendingData.append(contentsOf: payload)
+                            // Latency trace: HID data is taken into a TD; detail 1 when a TD was waiting.
+                            if let trace = LatencyTrace.shared, device is USBKeyboard || device is USBTablet {
+                                trace.record(.hidComplete, fromPoll ? 1 : 0)
+                            }
                         }
                     }
 

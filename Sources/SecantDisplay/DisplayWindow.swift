@@ -43,7 +43,8 @@ final class FramePump: @unchecked Sendable {
 
     private func tick() {
         // nil: no row changed, or no frame is available; the window keeps its image.
-        guard captureSource(frame) != nil else { return }
+        guard let changedRows = captureSource(frame) else { return }
+        LatencyTrace.shared?.record(.captureChanged, changedRows.count)
         guard let image = frame.makeImage() else { return }
         deliver(FrameImage(image: image, width: frame.width, height: frame.height))
     }
@@ -183,6 +184,7 @@ final class DisplayView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.contents = packet.image
+        LatencyTrace.shared?.record(.present)
         CATransaction.commit()
         if sizeChanged {
             layoutImageLayer()
