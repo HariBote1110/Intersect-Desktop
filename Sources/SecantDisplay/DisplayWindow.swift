@@ -176,12 +176,16 @@ final class DisplayView: NSView {
     var skipsTimerTick: (@Sendable () -> Bool)?
     /// Scanout flushes request a capture through this relay. Nil: timer only.
     var flushRelay: CaptureRequestRelay?
+    /// The guest's hardware cursor, drawn over the frame. Nil: no overlay.
+    var cursorOverlay: CursorOverlaySource?
 
     private let keyboard: USBKeyboard?
     private let tablet: USBTablet?
     /// The size of the frame on screen, nil before the first image.
     private var frameSize: (width: Int, height: Int)?
     private var pump: FramePump?
+    /// The generation of the cursor image on `cursorLayer`; nil until one is drawn.
+    private var cursorImageGeneration: UInt64?
     /// Non-modifier usages the guest sees as held.
     private var pressedKeys = Set<UInt8>()
     /// Modifier usages the guest sees as held.
@@ -217,20 +221,30 @@ final class DisplayView: NSView {
         imageLayer.contentsGravity = .resize
         imageLayer.magnificationFilter = .linear
         layer?.addSublayer(imageLayer)
+        // Above the image: the guest's hardware cursor, hidden until the guest shows one.
+        cursorLayer.isHidden = true
+        cursorLayer.magnificationFilter = .nearest
+        layer?.addSublayer(cursorLayer)
     }
 
     /// Holds the guest image. Its frame is set by `layoutImageLayer()`. Its actions
     /// switch off implicit animation, so new frames do not crossfade into each other.
     private let imageLayer = DisplayImageLayer.make()
 
+    /// Holds the guest's hardware cursor, drawn over `imageLayer`. Its actions are off too, so
+    /// a moved cursor jumps to its new place rather than sliding.
+    private let cursorLayer = DisplayImageLayer.make()
+
     /// Places the image layer on the aspect-fit rectangle of the current frame size.
-    /// Implicit animations are off, so a resize does not slide the image.
+    /// Implicit animations are off, so a resize does not slide the image. The cursor
+    /// overlay follows the new rectangle.
     private func layoutImageLayer() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.frame = imageRectInView() ?? .zero
         imageLayer.contentsScale = window?.backingScaleFactor ?? imageLayer.contentsScale
         CATransaction.commit()
+        presentCursor()
     }
 
     required init?(coder: NSCoder) {
@@ -261,11 +275,75 @@ final class DisplayView: NSView {
         }, skipsTimerTick: skipsTimerTick ?? { false }, flushRelay: flushRelay)
         self.pump = pump
         pump.start()
+        if let overlay = cursorOverlay {
+            let box = ViewBox(self)
+            let coalescer = CursorChangeCoalescer()
+            // Runs on the vCPU thread: it only schedules one main-thread update at a time.
+            overlay.relay.bind {
+                guard coalescer.request() else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        coalescer.take()
+                        box.view?.presentCursor()
+                    }
+                }
+            }
+        }
     }
 
     func stop() {
         pump?.stop()
         pump = nil
+        cursorOverlay?.relay.bind(nil)
+        hideCursorLayer()
+    }
+
+    /// Shows the guest's hardware cursor over the image while the frame is the virtio-gpu
+    /// scanout, and hides it otherwise. Runs on the main thread, on every cursor change and
+    /// after every frame. Its image is rebuilt only when the guest changed it.
+    fileprivate func presentCursor() {
+        // The snapshot comes first: it is cheap, and the source check takes the frame gate's lock.
+        guard let overlay = cursorOverlay,
+              let cursor = overlay.snapshot(), cursor.visible, cursor.width > 0, cursor.height > 0,
+              overlay.isScanoutSource() else {
+            hideCursorLayer()
+            return
+        }
+        if cursorImageGeneration != cursor.generation {
+            guard let image = CursorOverlayImage.make(cursor) else {
+                hideCursorLayer()
+                return
+            }
+            cursorImageGeneration = cursor.generation
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            cursorLayer.contents = image
+            CATransaction.commit()
+        }
+        guard let size = frameSize,
+              let rect = viewportMapping(width: size.width, height: size.height).cursorRect(
+                  x: cursor.x, y: cursor.y, hotX: cursor.hotX, hotY: cursor.hotY,
+                  width: cursor.width, height: cursor.height) else {
+            hideCursorLayer()
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer.frame = NSRect(x: rect.x, y: Double(bounds.height) - rect.y - rect.height,
+                                   width: rect.width, height: rect.height)
+        cursorLayer.contentsScale = window?.backingScaleFactor ?? cursorLayer.contentsScale
+        cursorLayer.isHidden = false
+        CATransaction.commit()
+        LatencyTrace.shared?.record(.cursorPresent, 1)
+    }
+
+    private func hideCursorLayer() {
+        guard !cursorLayer.isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer.isHidden = true
+        CATransaction.commit()
+        LatencyTrace.shared?.record(.cursorPresent, 0)
     }
 
     /// Shows a new image. Runs on the main thread.
@@ -282,6 +360,9 @@ final class DisplayView: NSView {
             layoutImageLayer()
             window?.title = frameWindowTitle(width: packet.width, height: packet.height)
             window?.invalidateCursorRects(for: self)
+        } else {
+            // Also after a frame, so the overlay follows the source once it changes to or from the scanout.
+            presentCursor()
         }
     }
 
@@ -553,12 +634,14 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
     /// `title` names the window instead of "Secant Engine", and `installsMenu: false` leaves
     /// the application's menu bar alone (the app has its own).
     /// `skipsTimerTick` and `flushRelay` come from a `DisplayFrameGate`: they let a scanout
-    /// source be captured on guest flushes instead of on every timer tick.
+    /// source be captured on guest flushes instead of on every timer tick. `cursorOverlay`
+    /// (also from the gate) draws the guest's hardware cursor over a scanout frame.
     public static func open(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
                             keyboard: USBKeyboard?, tablet: USBTablet?,
                             title: String? = nil, installsMenu: Bool = true,
                             skipsTimerTick: (@Sendable () -> Bool)? = nil,
                             flushRelay: CaptureRequestRelay? = nil,
+                            cursorOverlay: CursorOverlaySource? = nil,
                             onStop: @escaping () -> Void) -> DisplayWindowController {
         let probe = BGRXFrame()
         _ = captureSource(probe)
@@ -587,6 +670,7 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
         view.captureSource = captureSource
         view.skipsTimerTick = skipsTimerTick
         view.flushRelay = flushRelay
+        view.cursorOverlay = cursorOverlay
         view.titlePrefix = title
         window.title = view.frameWindowTitle(width: width, height: height)
 
@@ -693,12 +777,26 @@ public final class DisplayFrameGate: @unchecked Sendable {
         self.isPaused = isPaused
         let relay = CaptureRequestRelay()
         self.flushRelay = relay
+        let cursorRelay = CaptureRequestRelay()
+        self.cursorRelay = cursorRelay
         // Set before the guest runs: the gate is created before the machine starts.
         gpu?.onScanoutFlush = { relay.fire() }
+        gpu?.onCursorChange = { cursorRelay.fire() }
     }
 
     /// Fires on every guest flush of the scanout. The window's pump binds to it while it runs.
     public let flushRelay: CaptureRequestRelay
+    /// Fires on every change of the guest's hardware cursor. The window's overlay binds to it while it runs.
+    private let cursorRelay: CaptureRequestRelay
+
+    /// What the window needs to draw the guest's hardware cursor, or nil without a virtio-gpu.
+    public var cursorOverlay: CursorOverlaySource? {
+        guard let gpu else { return nil }
+        return CursorOverlaySource(
+            relay: cursorRelay,
+            snapshot: { gpu.cursorSnapshot() },
+            isScanoutSource: { [weak self] in self?.isScanoutSource ?? false })
+    }
 
     /// Whether the frame comes from the virtio-gpu scanout right now. Its pixels change only
     /// when the guest flushes, so the window captures it on flushes rather than on every tick.

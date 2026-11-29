@@ -461,6 +461,7 @@ extension SecantMachine {
                     keyboard: devices.usbKeyboard, tablet: devices.usbTablet,
                     skipsTimerTick: { displayFrames.isScanoutSource },
                     flushRelay: displayFrames.flushRelay,
+                    cursorOverlay: displayFrames.cursorOverlay,
                     onStop: { self.stop() })
             }
         }
