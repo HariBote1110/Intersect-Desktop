@@ -23,6 +23,10 @@ call :pnp "%SRC%drivers\viogpudo\viogpudo.inf"
 call :pnp "%SRC%drivers\vioser\vioser.inf"
 call :pnp "%SRC%drivers\viofs\viofs.inf"
 
+REM 1b. viogpudo: turn on the hardware cursor (HWCursor = 1 on its driver key) and restart
+REM    the display device so the driver reads it. Logged as its own step.
+call :hwcursor
+
 REM 2. WinFsp: install silently, unless the WinFsp launcher service is already there.
 call :winfsp
 
@@ -61,6 +65,12 @@ goto :eof
 REM %~1: an INF file to add to the driver store and install where it matches.
 pnputil /add-driver "%~1" /install >nul
 call :report "pnputil %~nx1" %errorlevel%
+goto :eof
+
+:hwcursor
+REM Runs display\enable-hwcursor.ps1. Exit code 1 when no viogpudo driver key is found.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SRC%display\enable-hwcursor.ps1"
+call :report "enable viogpudo HWCursor" %errorlevel%
 goto :eof
 
 :winfsp
