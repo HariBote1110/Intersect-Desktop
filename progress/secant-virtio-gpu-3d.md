@@ -30,4 +30,6 @@
 - fence: `VIRTIO_GPU_FLAG_FENCE` の付いたコマンドは、実行したあと `createFence`（INFO_RING_IDX があればコンテキストと ring、無ければ全体）を作り、応答は `fenceRetired` が呼ばれるまで遅らせる。fence の無いコマンドはその場で応答する。
 - 画面: 最初の版は CPU で写す。3D の資源は `transferFromHost3D`／読み出しで、blob は `mapBlob` の指す先から、走査出力の枠に写す。EGL から Metal の装置が取れない（EGL_METAL_DEVICE_ANGLE が無い）ので、テクスチャの直接共有は後回し。
 - blob の割り当て: `mapBlob` が返すホストのポインタを、BAR4 の基底 + ゲストの指定した offset に `hv_vm_map` する。ホストのページは 16 KiB。offset か大きさが 16 KiB にそろわないときは、まず記録して失敗を返し、頻度を見てから IPA の granule（macOS 26 の `hv_vm_config_set_ipa_granule`）を考える。
+- U1 で分かった落とし穴（b9da3e9）: ANGLE の libEGL は GLESv2 を相対名（`GLESv2.framework/...`）で dlopen するので、カレントディレクトリが prefix/lib でないと読み込みで落ちる。shim は各呼び出しの間だけ prefix/lib に移って戻す。`virgl_renderer_callbacks` は virglrenderer がポインタを持ち続けるので、スタックに置くと後で壊れる（shim の状態に置く）。`virgl_renderer_create_fence` の fence id は int に切り詰められる。
+- U2 の構成（96b8cde）: GPU スレッドは `GPU3DWorker`。完了は VirtioPCI の `usedRingUpdated` で割り込みを上げる（transport のロック下）。`fenceRetired` は積むだけで、poll の後に適用する（再入しない）。
 - 単位: U1 = CVirglShim と SecantVirgl（読み込み、init、capset、各 API の包み）。U2 = VirtioGPU の 3D のコマンドと GPU スレッドと fence（偽の backend でテスト）。U3 = blob と BAR4 への割り当てと SET_SCANOUT_BLOB。U4 = 3D の走査出力を画面へ写す。U1 と U2 は並行。
