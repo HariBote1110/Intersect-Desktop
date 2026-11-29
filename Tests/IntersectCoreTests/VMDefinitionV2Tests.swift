@@ -55,10 +55,29 @@ struct VMDefinitionBackendTableTests {
         #expect(GuestOS.windowsARM.defaultBackend == .qemu)
     }
 
-    @Test("each guest supports the documented backends")
+    @Test("each guest supports the documented backends, preferred one first")
     func supportedBackends() {
         #expect(GuestOS.linuxARM.supportedBackends == [.vz, .intersect])
-        #expect(GuestOS.windowsARM.supportedBackends == [.qemu, .intersect])
+        #expect(GuestOS.windowsARM.supportedBackends == [.intersect, .qemu])
+    }
+
+    @Test("each guest prefers its backend for a new VM")
+    func preferredBackends() {
+        #expect(GuestOS.linuxARM.preferredBackend == .vz)
+        #expect(GuestOS.windowsARM.preferredBackend == .intersect)
+    }
+
+    @Test("the preferred backend is offered first")
+    func preferredBackendLeadsSupported() {
+        for guest in [GuestOS.linuxARM, .windowsARM] {
+            #expect(guest.supportedBackends.first == guest.preferredBackend)
+        }
+    }
+
+    @Test("the decoding default stays QEMU for Windows, separate from the preferred backend")
+    func decodingDefaultIsUnchangedForWindows() {
+        #expect(GuestOS.windowsARM.defaultBackend == .qemu)
+        #expect(GuestOS.windowsARM.preferredBackend != GuestOS.windowsARM.defaultBackend)
     }
 
     @Test("the backend raw values are the documented strings")

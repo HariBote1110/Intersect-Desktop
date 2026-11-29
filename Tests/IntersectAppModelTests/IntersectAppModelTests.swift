@@ -692,13 +692,13 @@ struct DraftLimitsTests {
 @Suite("VMDraft defaults")
 struct DraftDefaultsTests {
 
-    @Test("Windows defaults to QEMU with 4 CPUs, 4 GiB and 64 GiB")
+    @Test("Windows defaults to the Secant Engine with 4 CPUs, 4 GiB and 64 GiB")
     func windowsDefaults() {
         let draft = VMDraft.defaults(for: .windowsARM, limits: defaultLimits, existingNames: [])
 
         #expect(draft.name == "Windows 11")
         #expect(draft.guest == .windowsARM)
-        #expect(draft.backend == .qemu)
+        #expect(draft.backend == .intersect)
         #expect(draft.cpuCount == 4)
         #expect(draft.memoryMiB == 4096)
         #expect(draft.diskSizeGiB == 64)
