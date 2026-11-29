@@ -95,3 +95,35 @@
 
 ### 次の一手
 - 4 KiB 境界の blob を張る方法が要る。候補は (a) 張れない範囲を MMIO として trap し、renderer のメモリへ中継する（遅い）、(b) ゲストが 16 KiB 境界で割り当てるよう KMD 側の offset 決めを確かめる。どちらも未検討。
+
+## E3f: 4 KiB の IPA granule（run27、2026-11-30）
+
+### 手順と API
+- SDK（MacOSX.sdk の Hypervisor.framework/Headers/hv_vm_config.h）: `hv_ipa_granule` の `HV_IPA_GRANULE_4KB` / `HV_IPA_GRANULE_16KB`、`hv_vm_config_set_ipa_granule(config, granule)`、`hv_vm_config_get_ipa_granule`、`hv_vm_config_get_default_ipa_granule`。すべて `API_AVAILABLE(macos(26.0))`。このホストの SDK（Darwin 25.6）に存在する。
+- 決め: 3D の VM だけ 4 KiB を設定し、`hv_vm_create` の前に行う。失敗または API が無いときは 16 KiB のまま動かし、ログに理由を出す（`chooseBlobMapGranule`）。
+- `GPU3DConfiguration.blobMapGranule`（static から、device ごとの値へ）。VirtioGPU の offset 検査、VirglRendererBackend の host pointer の整列、GuestBlobMapper の大きさの切り下げと整列が、同じ値を使う。
+- 配布の下限は macOS 15 のまま。API の呼び出しは `#available(macOS 26.0, *)` の中だけ。テストは各テストで availability を確かめる。
+- 16 KiB のフォールバックは単体テストで確かめた（4 KiB で 0x1_0020_1000 / 0x201000 を張る、16 KiB では拒否）。
+
+### run27 の結果
+- ログ: 3D の granule は `[v2] 3D: IPA granule 4 KiB`（16 KiB への戻しは無し）。
+- RESOURCE_MAP_BLOB 95 件、すべて OK_MAP_INFO。拒否 0。run26 は 32 件中 16 件が ERR_UNSPEC だった。
+- うち 85 件は offset が 4 KiB 境界のみ（16 KiB の外）。4 KiB granule で初めて張れた分。
+- RESOURCE_UNMAP_BLOB 83 件。blob の hv_vm_map / hv_vm_unmap の失敗は 0 件。
+- 画面（1920x1080）: 2 分・4 分・6 分の 3 枚は MD5 が同じ（b9b2a808...）。黒 98.38%、色 256、平均輝度 2.48。黒でない部分は中央の 368x509 の一塊（x 776〜1143、y 354〜862）。run26 は黒 60.8%、色 4000 超（README の数字。run26 の PNG は残っていない）。
+- スキャンアウト: 2 分の時点で SET_SCANOUT_BLOB の res 14、4 分も res 14、6 分は res 15。停止時に SET_SCANOUT res 0 で無効化。boot framebuffer（BAR0）は "decode disabled" のまま。run26 は SET_SCANOUT 34 件で SET_SCANOUT_BLOB は無し。run27 は SET_SCANOUT_BLOB 3887 件。
+- CTX_CREATE: run27 は 105 件。virgl-shadow-win32 51、名前無し 14、msedgewebview2.exe 11、msedge.exe 11、LogonUI.exe 3（ログの 1608 行目が初出）、Explorer.EXE 1（11799 行目）、msedge の初出は 13498 行目、dwm.exe 2、dxdiag.exe 2。run26 は 34 件（virgl-shadow 16、dwm.exe 16、virgl-gdi-blt 1。LogonUI や Explorer は無し）。run25 は 106 件（virgl-shadow 52、dwm.exe 20、Explorer 4、LogonUI 3 は 5595 行目）。
+- guest の異常: vCPU の終了は CANCELED と EXCEPTION（esr=0x5a000000、HVC の EC）。data abort は 434,470 件（run26 は 541,944、run25 は 1,595,688）。hang や例外を示す行は無い。
+- 所要: run27 は 382.57 s で停止、run26 は 420.53 s、run25 は 934.99 s。ログに時刻が無いため、Windows の logon の時刻は測れなかった。
+- 停止: power を 08:45:20 に送り、secant は SIGTERM 無しで自然終了（done は 08:46:23）。残りのプロセス無し。
+
+### 事実と推測
+- 事実: 4 KiB の granule は VM に設定できた。16 KiB 境界の外の blob（85 件）も張れ、張った blob に hv_vm_map の失敗は無い。
+- 事実: 画面は黒 98% に変わり、3 枚は同じ。run26 の黒 61%、色 4000 超よりも黒が多い。
+- 推測（未確認）: guest は run26 より先へ進んだ（LogonUI と msedge の contexts が出る）が、表示に使われる res 14/15 の中身が読まれていない。
+- 推測（未確認）: 中央の一塊が Intersect のスプラッシュかどうかは、画像検査（sub-agent）で確かめるまで分からない。
+- 推測（未確認）: 2 分と 4 分の画面が同じことから、6 分まで表示が更新されなかった。
+
+### 次の一手
+- res 14 と 15 について、SET_SCANOUT_BLOB の後の TRANSFER と READ_PIXELS の trace を調べ、guest がそこへ描いているかを確かめる。
+- 中央の一塊の中身は、画像検査の sub-agent に頼む（この段階では未確認）。
