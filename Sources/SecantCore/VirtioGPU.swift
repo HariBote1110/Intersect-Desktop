@@ -25,7 +25,7 @@ public struct GPUCursorSnapshot: Sendable {
 /// `GPU3DConfiguration` it offers the 3D feature bits and serves the capsets of that
 /// configuration; the 3D commands themselves are not implemented yet.
 ///
-/// The device offers no feature bits beyond those the transport adds. Two queues
+/// In 2D form the device offers no feature bits beyond those the transport adds. Two queues
 /// are served: the control queue (0), which carries the 2D commands, and the cursor
 /// queue (1), whose commands keep the cursor's image and position for the display,
 /// which draws the cursor over the frame.
