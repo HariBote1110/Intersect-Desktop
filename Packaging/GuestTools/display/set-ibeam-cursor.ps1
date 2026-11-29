@@ -8,7 +8,8 @@
 # new users (through the Default profile), but only where no pointer is set yet: a pointer that
 # the user chose is left alone. The current user's pointers are reloaded at once with
 # SystemParametersInfo(SPI_SETCURSORS).
-# Run elevated. Exit code 0: every step succeeded (or was already done). Exit code 1: a step failed.
+# Run elevated. Exit code 0: the registry steps succeeded (or were already done). The SPI_SETCURSORS
+# reload is only a warning. Exit code 1: a registry step or the file copy failed.
 
 param(
     [string]$Source = (Join-Path $PSScriptRoot '..\cursors\intersect-ibeam.cur')
@@ -99,8 +100,9 @@ $applied = [Intersect.CursorNative]::SystemParametersInfo($SPI_SETCURSORS, 0, [I
 if ($applied) {
     Write-Output 'pointers reloaded (SPI_SETCURSORS)'
 } else {
-    Write-Output "SPI_SETCURSORS failed: Win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())"
-    $script:failed++
+    # Only a warning: the registry value is what counts, and the cursor changed in testing even so.
+    $spiError = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    Write-Output "SPI_SETCURSORS returned FALSE (Win32 error $spiError); the change applies at the next sign-in if not already applied"
 }
 
 if ($script:failed -gt 0) {
