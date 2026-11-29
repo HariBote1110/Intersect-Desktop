@@ -124,3 +124,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && git log --oneline -1
 ### 製品にするときの選択肢
 1. ゲスト側の設定（インストール時）: `HWCursor=1` と、色付きのポインターのスタイル（色を白にすれば見た目は既定に近い）。手早いが、ユーザーのポインターの好みに触れる。
 2. viogpudo を直す: SetPointerShape で白黒の形を ARGB に変換して受け付ける。見た目は変わらないが、ドライバーの作り直しと署名が要る。上流への提案にもなる。
+
+## 追記（11-29 夜 4）: ゲストツールで HWCursor=1 を入れる（main cf2ab37）
+- Packaging/GuestTools/install.cmd の手順 1b が display/enable-hwcursor.ps1 を実行する。表示クラスの下で InfSection = VioGpuDod_Inst（または MatchingDeviceId が pci\ven_1af4&dev_1050）のキーに HWCursor=1 を設定し、`pnputil /restart-device` で virtio-gpu を再起動する。
+- win-ux で確かめた: HWCursor を 0 に戻してからこのスクリプトだけを実行すると、再起動なしで MOVE_CURSOR が 0 件 → 21 件（20 回の移動）になった。画面はデバイスの再起動の後も戻った。
+- 未確認: 自動インストールの最初のログオンで install.cmd 全体を通したときの動き。
