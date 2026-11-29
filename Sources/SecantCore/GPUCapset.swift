@@ -1,0 +1,45 @@
+import Foundation
+
+/// The capset id of Neptune, the host side of the virtio-gpu 3D path (virglrenderer
+/// with Neptune, see progress/secant-virtio-gpu-3d.md).
+public let neptuneCapsetID: UInt32 = 7
+
+/// One capability set the device serves through `GET_CAPSET_INFO` and `GET_CAPSET`
+/// (virtio-gpu, `struct virtio_gpu_get_capset_info`). `data.count` is the
+/// `capset_max_size` the device reports.
+public struct GPUCapset: Sendable, Equatable {
+    public var id: UInt32
+    public var maxVersion: UInt32
+    public var data: [UInt8]
+
+    public init(id: UInt32, maxVersion: UInt32, data: [UInt8]) {
+        self.id = id
+        self.maxVersion = maxVersion
+        self.data = data
+    }
+}
+
+/// The 3D side of a virtio-gpu device: the capsets it offers. A device with a 3D
+/// configuration offers the VIRGL, RESOURCE_BLOB and CONTEXT_INIT feature bits and
+/// reports one `num_capsets` per entry.
+public struct GPU3DConfiguration: Sendable {
+    public var capsets: [GPUCapset]
+
+    public init(capsets: [GPUCapset]) {
+        self.capsets = capsets
+    }
+
+    /// Neptune only: capset 7, max version 0, 60 bytes. The first word is the wire
+    /// format version (2); caps_flags and the rest are zero.
+    public static let neptuneOnly = GPU3DConfiguration(capsets: [
+        GPUCapset(
+            id: neptuneCapsetID,
+            maxVersion: 0,
+            data: littleEndianWord(2) + [UInt8](repeating: 0, count: 56)
+        ),
+    ])
+}
+
+private func littleEndianWord(_ value: UInt32) -> [UInt8] {
+    (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * UInt32($0))) }
+}

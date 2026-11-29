@@ -20,8 +20,10 @@ public struct GPUCursorSnapshot: Sendable {
     public var pixels: [UInt8]
 }
 
-/// Backend for a virtio GPU device (virtio 1.2 specification, section 5.7) in its
-/// 2D form: one scanout, no 3D, no capsets and no EDID.
+/// Backend for a virtio GPU device (virtio 1.2 specification, section 5.7): one
+/// scanout and no EDID. In its 2D form it offers no 3D and no capsets. With a
+/// `GPU3DConfiguration` it offers the 3D feature bits and serves the capsets of that
+/// configuration; the 3D commands themselves are not implemented yet.
 ///
 /// The device offers no feature bits beyond those the transport adds. Two queues
 /// are served: the control queue (0), which carries the 2D commands, and the cursor
@@ -46,6 +48,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Control queue command types (virtio 1.2, 5.7.6.8).
     private enum Command {
         static let getDisplayInfo: UInt32 = 0x0100
+        static let getCapsetInfo: UInt32 = 0x0108
+        static let getCapset: UInt32 = 0x0109
         static let resourceCreate2D: UInt32 = 0x0101
         static let resourceUnref: UInt32 = 0x0102
         static let setScanout: UInt32 = 0x0103
@@ -61,6 +65,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     private enum Response {
         static let okNoData: UInt32 = 0x1100
         static let okDisplayInfo: UInt32 = 0x1101
+        static let okCapsetInfo: UInt32 = 0x1102
+        static let okCapset: UInt32 = 0x1103
         static let errorUnspecified: UInt32 = 0x1200
         static let errorOutOfMemory: UInt32 = 0x1201
         static let errorInvalidScanout: UInt32 = 0x1202
@@ -101,6 +107,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Largest frame the device will allocate for one resource.
     private static let maximumResourceBytes: UInt64 = 256 << 20
+
+    /// Feature bits offered in 3D mode: VIRTIO_GPU_F_VIRGL (0),
+    /// VIRTIO_GPU_F_RESOURCE_BLOB (3) and VIRTIO_GPU_F_CONTEXT_INIT (4).
+    private static let threeDFeatures: UInt64 = (1 << 0) | (1 << 3) | (1 << 4)
 
     /// Largest number of backing entries accepted by one attach request.
     private static let maximumBackingEntries: UInt32 = 16_384
@@ -150,6 +160,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     private let memory: GuestMemory
     private let preferredWidth: UInt32
     private let preferredHeight: UInt32
+    /// The capsets served in 3D mode; nil in 2D mode.
+    private let threeD: GPU3DConfiguration?
 
     /// Guards every mutable property below.
     private let lock = NSLock()
@@ -177,18 +189,20 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     private var eventsRead: UInt32 = 0
 
     /// Creates the device. `width` and `height` are the preferred size reported by
-    /// `GET_DISPLAY_INFO` for scanout 0.
-    public init(width: UInt32, height: UInt32, memory: GuestMemory) {
+    /// `GET_DISPLAY_INFO` for scanout 0. A non-nil `threeD` makes it a 3D device with
+    /// those capsets; nil keeps the 2D device.
+    public init(width: UInt32, height: UInt32, memory: GuestMemory, threeD: GPU3DConfiguration? = nil) {
         self.preferredWidth = width
         self.preferredHeight = height
         self.memory = memory
+        self.threeD = threeD
     }
 
     // MARK: - VirtioDeviceBackend
 
     public var deviceType: UInt16 { 16 } // VIRTIO_ID_GPU
 
-    public var deviceFeatures: UInt64 { 0 }
+    public var deviceFeatures: UInt64 { threeD == nil ? 0 : Self.threeDFeatures }
 
     /// Display controller, subclass 0x80 (other). Windows and edk2 match the device by
     /// its vendor and device IDs, so the subclass only tells the bus what the function is.
@@ -206,7 +220,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     public func readConfig(offset: Int, size: Int) -> UInt64 {
         guard offset >= 0, size > 0, size <= 8 else { return 0 }
         lock.lock()
-        let words: [UInt32] = [eventsRead, 0, 1, 0]
+        let words: [UInt32] = [eventsRead, 0, 1, UInt32(threeD?.capsets.count ?? 0)]
         lock.unlock()
 
         var value: UInt64 = 0
@@ -629,8 +643,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         case Command.resourceDetachBacking:
             return (detachBacking(request), [])
 
+        case Command.getCapsetInfo:
+            return capsetInfo(request)
+
+        case Command.getCapset:
+            return capset(request)
+
         default:
-            // Capsets, EDID and the 3D commands are not offered.
+            // EDID and the 3D commands are not offered.
             return (Response.errorUnspecified, [])
         }
     }
@@ -650,6 +670,37 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             payload += littleEndianBytes(UInt32(0))
         }
         return payload
+    }
+
+    // MARK: - Capsets
+
+    /// `GET_CAPSET_INFO`: `capset_index` at offset 24. The reply carries the id, the
+    /// max version and the max size of that capset. Only 3D mode has capsets.
+    private func capsetInfo(_ request: [UInt8]) -> (UInt32, [UInt8]) {
+        guard let threeD else { return (Response.errorUnspecified, []) }
+        guard request.count >= 32 else { return (Response.errorUnspecified, []) }
+        let index = Int(littleEndian32(request, at: 24))
+        guard index < threeD.capsets.count else { return (Response.errorInvalidParameter, []) }
+        let capset = threeD.capsets[index]
+        let payload = littleEndianBytes(capset.id)
+            + littleEndianBytes(capset.maxVersion)
+            + littleEndianBytes(UInt32(capset.data.count))
+            + littleEndianBytes(UInt32(0))
+        return (Response.okCapsetInfo, payload)
+    }
+
+    /// `GET_CAPSET`: `capset_id` at offset 24 and `capset_version` at 28. The reply
+    /// carries the capset's data. An unknown id or a version above the max is refused.
+    private func capset(_ request: [UInt8]) -> (UInt32, [UInt8]) {
+        guard let threeD else { return (Response.errorUnspecified, []) }
+        guard request.count >= 32 else { return (Response.errorUnspecified, []) }
+        let id = littleEndian32(request, at: 24)
+        let version = littleEndian32(request, at: 28)
+        guard let capset = threeD.capsets.first(where: { $0.id == id }),
+              version <= capset.maxVersion else {
+            return (Response.errorInvalidParameter, [])
+        }
+        return (Response.okCapset, capset.data)
     }
 
     // MARK: - Commands

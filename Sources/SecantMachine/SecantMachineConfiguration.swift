@@ -23,6 +23,7 @@ public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible 
     case varsOnlyWithFirmware
     case noACPIOnlyWithFirmware
     case gpuBootFramebufferNeedsVirtioGPU
+    case virtioGPU3DNeedsVirtioGPU
     case cpuCountOutOfRange(Int)
     case memoryBelowMinimum
     case tpmRequiresFirmwareWithACPI
@@ -41,6 +42,8 @@ public enum SecantConfigurationError: Error, Equatable, CustomStringConvertible 
             return "--no-acpi is only valid with --firmware"
         case .gpuBootFramebufferNeedsVirtioGPU:
             return "--gpu-boot-framebuffer needs --virtio-gpu"
+        case .virtioGPU3DNeedsVirtioGPU:
+            return "--virtio-gpu-3d needs --virtio-gpu"
         case .cpuCountOutOfRange(let count):
             return "--cpus expects 1...\(SecantMachineConfiguration.maximumCPUCount), got \(count)"
         case .memoryBelowMinimum:
@@ -102,6 +105,9 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
     /// `--gpu-boot-framebuffer`: BAR 0 of the virtio-gpu function is a 16 MiB boot
     /// framebuffer that the firmware configures through fw_cfg; needs virtio-gpu.
     public var gpuBootFramebuffer = false
+    /// `--virtio-gpu-3d`: the virtio-gpu offers the 3D feature bits and the Neptune
+    /// capset; needs virtio-gpu.
+    public var virtioGPU3D = false
     /// `--display-size WxH`: the initial ramfb frame size, handed to the firmware
     /// through fw_cfg (`opt/org.secant/ramfb-resolution`).
     public var displaySize: SecantDisplaySize?
@@ -164,6 +170,9 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
     public func validateGPUFlags() throws(SecantConfigurationError) {
         guard !gpuBootFramebuffer || virtioGPUSize != nil else {
             throw .gpuBootFramebufferNeedsVirtioGPU
+        }
+        guard !virtioGPU3D || virtioGPUSize != nil else {
+            throw .virtioGPU3DNeedsVirtioGPU
         }
     }
 }

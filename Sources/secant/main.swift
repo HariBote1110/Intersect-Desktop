@@ -100,7 +100,7 @@ private func printUsage() {
               [--cpus <n>] [--screenshot <path.png>] [--nvme <file>] [--nvme-readonly]
               [--usb-cdrom <iso>] [--usb-answer-media <file>] [--usb-input] [--usb-net]
               [--control-fifo <path>] [--trace-latency <path>]
-              [--window] [--virtio-gpu [<WxH>]] [--clipboard] [--share <dir>]
+              [--window] [--virtio-gpu [<WxH>]] [--virtio-gpu-3d] [--clipboard] [--share <dir>]
               [--share-readonly] [--display-size <WxH>] [--no-reboot]
               [--boot-menu-wait-ms <n>]
 
@@ -160,6 +160,9 @@ private func printUsage() {
                            screenshots then show its scanout instead of ramfb
       --display-size <WxH> the only frame size ramfb offers (firmware mode): width 320...7680
                            and a multiple of 8, height 240...4320; the firmware starts at it
+      --virtio-gpu-3d     with --virtio-gpu: the device offers the VIRGL, RESOURCE_BLOB and
+                           CONTEXT_INIT feature bits and the Neptune capset (7); 3D
+                           commands are not served yet
       --gpu-boot-framebuffer  with --virtio-gpu: BAR 0 of the virtio-gpu function is the boot
                            framebuffer the firmware sets up (fw_cfg opt/org.secant/gpu-fb), shown
                            until the guest's virtio-gpu driver sets a scanout
@@ -308,6 +311,8 @@ private func parseOptions() -> Options {
             options.machine.virtioGPUSize = SecantDisplaySize(width: size.width, height: size.height)
         case "--gpu-boot-framebuffer":
             options.machine.gpuBootFramebuffer = true
+        case "--virtio-gpu-3d":
+            options.machine.virtioGPU3D = true
         case "--display-size":
             let text = value()
             guard let size = RamFBDisplaySize.parse(text) else {

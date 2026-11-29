@@ -959,7 +959,12 @@ extension SecantMachine {
 
         // virtio-gpu (V4f): a 2D display on PCI slot 4.
         if let size = configuration.virtioGPUSize {
-            let backend = VirtioGPU(width: size.width, height: size.height, memory: memory)
+            let backend = VirtioGPU(
+                width: size.width,
+                height: size.height,
+                memory: memory,
+                threeD: configuration.virtioGPU3D ? .neptuneOnly : nil
+            )
             let device = VirtioPCIDevice(backend: backend, memory: memory, bootFramebuffer: bootFramebuffer)
             device.connectMSI(virtioMSISink)
             pciBridge.attach(device, slot: 4)
