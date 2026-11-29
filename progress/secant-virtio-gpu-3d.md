@@ -42,3 +42,10 @@
 - 概要の件数: 3D のコマンドは GPU スレッドからも `execute()` で数えられている。名前の無いコマンドは 16 進で出ていたので、3D の名前（CTX_CREATE、SUBMIT_3D など）を付けた。E2a の実機で `[none]` だった原因は、数えた経路の欠落ではなく、コマンドが解析されなかったことの可能性があり、未確認。
 - 署名: `scripts/build-secant.sh` は ad-hoc 署名で hardened runtime を付けない（flags=0x2）。gpu-deps の dylib は `secant --probe-gpu <prefix>` で開け、capset 1・2・7 が出る。entitlements は変えていない。
 - ゲストを起動せずに試す方法: `--kernel` の読み込みは機械の作成より前なので、機械の作成まで進んで止まる設定は無い。そのため隠しフラグ `--probe-gpu <dir>` を置いた。
+
+## E3b: 黒画面の原因（要約の件数と表示先の読み出し）
+- 要約が [none] だった原因: ゲストは停止時にデバイスをリセットし（`device_status` を 0 に書く）、リセットが件数と scanout を消していた。総数は別に持つようにした（bbb81c4）。要約には fence の作成数・完了数とリセット回数も出る。
+- 表示先の読み出しの失敗（trace で確認、run19）: `READ_PIXELS failed` は全部、VIRGL2 の文脈（gdi-blt、ctx 6）に `CTX_ATTACH_RESOURCE` された 3D の表示先（res 1、1024x768、BGRA）だった。読み出しは文脈 0 で行っていたため、GL error 1282 になり、画面は黒のまま。attach された文脈を記録し、その文脈で読むようにした（cd43bbc）。
+- Gotcha: Neptune の文脈に付いた資源は、in-process の経路（`transfer_read_iov` を Neptune の文脈で呼ぶ）では読めない。Neptune の source に transfer の経路が無いため。文脈 0 で読むと「成功」を返すが中身は定まらない。dwm の表示先の扱いは未確認。
+- trace の使い方: `SECANT_GPU3D_TRACE=1` で GPU スレッドのコマンドを 1 行ずつ出す（ctx・資源・主な引数・応答）。SUBMIT_3D と 3D の転送と fence と読み出し失敗は先頭 200 件のあと 1000 件ごとに間引く。
+- 注意: 統合テストは同じプロセスで renderer を 2 つ開けない（EBUSY）。suite は serialized。
