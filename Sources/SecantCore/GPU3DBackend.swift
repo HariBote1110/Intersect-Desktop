@@ -2,7 +2,7 @@ import Foundation
 
 /// A host memory range backing part of a guest resource: guest RAM translated to
 /// host addresses by the device before it calls the backend.
-public struct GPUHostIOVec: Sendable, Equatable {
+public struct GPUHostIOVec: @unchecked Sendable, Equatable {
     public var base: UnsafeMutableRawPointer
     public var length: Int
 
