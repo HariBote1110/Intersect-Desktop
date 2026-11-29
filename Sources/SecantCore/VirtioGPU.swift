@@ -1,11 +1,32 @@
 import Foundation
 
+/// The hardware cursor as the guest last set it.
+public struct GPUCursorSnapshot: Sendable {
+    /// The resource the image was copied from; 0 when the cursor is hidden.
+    public var resourceID: UInt32
+    /// Position in scanout pixels: the point the pointer is at, not the image's corner.
+    public var x: Int
+    public var y: Int
+    public var hotX: Int
+    public var hotY: Int
+    /// False after `UPDATE_CURSOR` with resource 0, or while the resource is missing.
+    public var visible: Bool
+    public var width: Int
+    public var height: Int
+    /// Changes whenever the image changes: an `UPDATE_CURSOR`, or a transfer to the cursor resource.
+    public var generation: UInt64
+    /// `width × height × 4` bytes, BGRA, top row first, stride `width × 4`. Alpha is the
+    /// resource's own, or 255 when the resource's format has none.
+    public var pixels: [UInt8]
+}
+
 /// Backend for a virtio GPU device (virtio 1.2 specification, section 5.7) in its
 /// 2D form: one scanout, no 3D, no capsets and no EDID.
 ///
 /// The device offers no feature bits beyond those the transport adds. Two queues
 /// are served: the control queue (0), which carries the 2D commands, and the cursor
-/// queue (1), whose commands are consumed and answered without rendering a cursor.
+/// queue (1), whose commands keep the cursor's image and position for the display,
+/// which draws the cursor over the frame.
 ///
 /// Each resource keeps a host copy of its pixels in the format the driver created
 /// it with. `TRANSFER_TO_HOST_2D` copies the rectangle from the guest pages named by
@@ -144,6 +165,12 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     private var scanoutFlushPending = false
     /// See `onScanoutFlush`. Guarded by `lock`.
     private var scanoutFlushHandler: (@Sendable () -> Void)?
+    /// The hardware cursor; nil until the guest first sends one.
+    private var cursor: GPUCursorSnapshot?
+    /// Set when the cursor changed; taken once the lock is released.
+    private var cursorChangePending = false
+    /// See `onCursorChange`. Guarded by `lock`.
+    private var cursorChangeHandler: (@Sendable () -> Void)?
     /// Commands seen, by type, since the device was last reset.
     private var commandCounts: [UInt32: Int] = [:]
     /// `events_read`: bits raised by the device and cleared by the driver.
@@ -241,6 +268,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         scanout = nil
         scanoutHasContent = false
         flushes = 0
+        cursor = nil
+        cursorChangePending = false
         commandCounts.removeAll()
         eventsRead = 0
     }
@@ -347,6 +376,31 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
     }
 
+    /// Called once after each control or cursor command that changed the hardware cursor:
+    /// an `UPDATE_CURSOR` or `MOVE_CURSOR` that changed it, or a transfer to its resource.
+    /// It runs on the thread that served the notify, after the device lock is released, so
+    /// the callback may call `cursorSnapshot()`. Set it before the guest runs.
+    public var onCursorChange: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return cursorChangeHandler
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            cursorChangeHandler = newValue
+        }
+    }
+
+    /// The hardware cursor as the guest last set it, or nil before the first
+    /// `UPDATE_CURSOR`. The image is copied out, so the snapshot stays valid after later commands.
+    public func cursorSnapshot() -> GPUCursorSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cursor
+    }
+
     /// Number of `RESOURCE_FLUSH` commands that touched the scanout resource since the
     /// device was last reset.
     public var frameCount: Int {
@@ -392,6 +446,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
         let (type, payload) = execute(request, header: header)
         notifyScanoutFlushIfPending()
+        notifyCursorChangeIfPending()
         return copyOut(reply(type: type, payload: payload, to: header), to: writable)
     }
 
@@ -405,8 +460,18 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         handler?()
     }
 
-    /// Serves one cursor chain. `UPDATE_CURSOR` and `MOVE_CURSOR` are answered with
-    /// `OK_NODATA`; no cursor is rendered.
+    /// Calls `onCursorChange` when the command just executed changed the cursor.
+    /// Runs outside the device lock, like `notifyScanoutFlushIfPending`.
+    private func notifyCursorChangeIfPending() {
+        lock.lock()
+        let handler = cursorChangePending ? cursorChangeHandler : nil
+        cursorChangePending = false
+        lock.unlock()
+        handler?()
+    }
+
+    /// Serves one cursor chain. `UPDATE_CURSOR` and `MOVE_CURSOR` keep the cursor's
+    /// image and position; every cursor command is answered with `OK_NODATA`.
     private func handleCursor(_ chain: DescriptorChain) -> UInt32 {
         let readable = chain.buffers.filter { !$0.deviceWritable }
         let writable = chain.buffers.filter { $0.deviceWritable }
@@ -416,19 +481,100 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             return copyOut(reply(type: Response.errorUnspecified, payload: [], to: nil), to: writable)
         }
 
-        lock.lock()
-        commandCounts[header.type, default: 0] += 1
-        lock.unlock()
-
-        let type: UInt32
-        switch header.type {
-        case Command.updateCursor, Command.moveCursor:
+        if header.type == Command.updateCursor || header.type == Command.moveCursor {
             LatencyTrace.shared?.record(.gpuCursor, Int(header.type))
-            type = Response.okNoData
-        default:
-            type = Response.errorUnspecified
         }
+        let type = executeCursor(request, header: header)
+        notifyCursorChangeIfPending()
         return copyOut(reply(type: type, payload: [], to: header), to: writable)
+    }
+
+    /// Applies one cursor command under the lock, counting it first. Returns the response type.
+    private func executeCursor(_ request: [UInt8], header: ControlHeader) -> UInt32 {
+        lock.lock()
+        defer { lock.unlock() }
+        commandCounts[header.type, default: 0] += 1
+
+        switch header.type {
+        case Command.updateCursor:
+            updateCursor(request)
+            return Response.okNoData
+        case Command.moveCursor:
+            moveCursor(request)
+            return Response.okNoData
+        default:
+            return Response.errorUnspecified
+        }
+    }
+
+    /// `UPDATE_CURSOR`: `x` at offset 28, `y` at 32, `resource_id` at 40, `hot_x` at 44
+    /// and `hot_y` at 48. Resource 0 hides the cursor and keeps the last image. Any other
+    /// resource is copied now; the driver may send the update before its pixels arrive,
+    /// so a later transfer to the resource copies them again.
+    private func updateCursor(_ request: [UInt8]) {
+        guard request.count >= 56 else { return }
+        let id = littleEndian32(request, at: 40)
+        var state = cursor ?? Self.emptyCursor
+        state.x = Int(littleEndian32(request, at: 28))
+        state.y = Int(littleEndian32(request, at: 32))
+        state.hotX = Int(littleEndian32(request, at: 44))
+        state.hotY = Int(littleEndian32(request, at: 48))
+        state.resourceID = id
+        if id == 0 {
+            state.visible = false
+        } else {
+            let resource = resources[id]
+            let image = Self.cursorImage(from: resource)
+            state.visible = resource != nil
+            state.width = image.width
+            state.height = image.height
+            state.pixels = image.pixels
+            state.generation &+= 1
+        }
+        cursor = state
+        cursorChangePending = true
+    }
+
+    /// `MOVE_CURSOR`: `x` at offset 28 and `y` at 32. Nothing else changes, and a move to
+    /// the place the cursor already is changes nothing.
+    private func moveCursor(_ request: [UInt8]) {
+        guard request.count >= 40 else { return }
+        let x = Int(littleEndian32(request, at: 28))
+        let y = Int(littleEndian32(request, at: 32))
+        var state = cursor ?? Self.emptyCursor
+        guard state.x != x || state.y != y else { return }
+        state.x = x
+        state.y = y
+        cursor = state
+        cursorChangePending = true
+    }
+
+    /// The cursor before the guest has sent one: hidden, with no image.
+    private static let emptyCursor = GPUCursorSnapshot(
+        resourceID: 0, x: 0, y: 0, hotX: 0, hotY: 0, visible: false,
+        width: 0, height: 0, generation: 0, pixels: []
+    )
+
+    /// Formats whose fourth byte is alpha. The other formats in `channelOrder` are opaque.
+    private static let alphaFormats: Set<UInt32> = [
+        Format.b8g8r8a8, Format.a8r8g8b8, Format.r8g8b8a8, Format.a8b8g8r8,
+    ]
+
+    /// The resource's pixels as a cursor image: BGRA, with alpha 255 for an X format.
+    /// A missing resource gives an empty image.
+    private static func cursorImage(from resource: Resource?) -> (width: Int, height: Int, pixels: [UInt8]) {
+        guard let resource, let order = channelOrder(of: resource.format) else {
+            return (width: 0, height: 0, pixels: [])
+        }
+        let hasAlpha = alphaFormats.contains(resource.format)
+        var pixels = [UInt8](repeating: 255, count: resource.pixels.count)
+        for start in stride(from: 0, to: resource.pixels.count, by: 4) {
+            pixels[start] = resource.pixels[start + order.blue]
+            pixels[start + 1] = resource.pixels[start + order.green]
+            pixels[start + 2] = resource.pixels[start + order.red]
+            pixels[start + 3] = hasAlpha ? resource.pixels[start + 3] : 255
+        }
+        return (width: resource.width, height: resource.height, pixels: pixels)
     }
 
     /// The control header of a request, reduced to the fields the reply echoes.
@@ -626,6 +772,16 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         if scanout?.resourceID == id {
             scanoutHasContent = true
             LatencyTrace.shared?.record(.gpuTransfer, Int(area.width) * Int(area.height))
+        }
+        if var state = cursor, state.resourceID == id {
+            // The cursor shows the resource, so its image follows the new pixels.
+            let image = Self.cursorImage(from: resource)
+            state.width = image.width
+            state.height = image.height
+            state.pixels = image.pixels
+            state.generation &+= 1
+            cursor = state
+            cursorChangePending = true
         }
         return Response.okNoData
     }

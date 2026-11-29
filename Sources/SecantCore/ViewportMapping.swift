@@ -46,6 +46,19 @@ public struct ViewportMapping: Equatable, Sendable {
                          width: width, height: height)
     }
 
+    /// The rectangle a hardware cursor covers, in view coordinates with the origin at the top
+    /// left, or nil when the mapping has no image. `x` and `y` are the pointer's position in
+    /// frame pixels; the image's top left corner is `hotX` and `hotY` pixels up and left of it.
+    /// `width` and `height` are the image's size in frame pixels.
+    public func cursorRect(x: Int, y: Int, hotX: Int, hotY: Int, width: Int, height: Int) -> ImageRect? {
+        guard width > 0, height > 0, let image = imageRect else { return nil }
+        let scale = image.width / Double(frameWidth)
+        return ImageRect(x: image.x + Double(x - hotX) * scale,
+                         y: image.y + Double(y - hotY) * scale,
+                         width: Double(width) * scale,
+                         height: Double(height) * scale)
+    }
+
     /// The guest frame pixel under a view point, or nil when the point lies in
     /// a bar outside the image. The right and bottom edges are excluded, so a
     /// point maps into 0..<frameWidth and 0..<frameHeight.

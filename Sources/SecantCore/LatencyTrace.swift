@@ -22,6 +22,8 @@ public enum LatencyEvent: String, Sendable {
     case captureChanged
     /// The main thread assigned new layer contents.
     case present
+    /// The main thread placed the hardware cursor overlay for a cursor change (detail: 1 if shown, 0 if hidden).
+    case cursorPresent
 }
 
 public enum LatencyTraceError: Error, CustomStringConvertible {
