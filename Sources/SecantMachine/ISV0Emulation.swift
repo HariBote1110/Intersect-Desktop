@@ -1,6 +1,49 @@
 import Hypervisor
 import SecantCore
 
+/// The two kinds of ISV=0 message, each limited on its own.
+package enum ISV0LogKind {
+    /// The access was emulated.
+    case emulated
+    /// The access could not be emulated and the instruction was skipped.
+    case skipped
+}
+
+/// Limits the ISV=0 log lines per guest PC, so a store trapped millions of times does
+/// not flood the log. The first `limit` occurrences at a PC are logged, the next one
+/// yields a suppression notice, and the rest are only counted.
+package struct ISV0LogLimiter {
+    package enum Decision: Equatable {
+        /// Log the message.
+        case log
+        /// Log the suppression notice in place of the message.
+        case suppressionNotice
+        /// Log nothing; the occurrence is counted.
+        case silent
+    }
+
+    /// The number of messages logged per PC before suppression starts.
+    package static let defaultLimit = 8
+
+    package let limit: Int
+    /// The occurrences not logged, per PC.
+    package private(set) var suppressedByPC: [UInt64: Int] = [:]
+    private var countByPC: [UInt64: Int] = [:]
+
+    package init(limit: Int) {
+        self.limit = limit
+    }
+
+    /// Records one occurrence at `pc` and says what to log for it.
+    package mutating func note(pc: UInt64) -> Decision {
+        let count = (countByPC[pc] ?? 0) + 1
+        countByPC[pc] = count
+        guard count > limit else { return .log }
+        suppressedByPC[pc] = count - limit
+        return count == limit + 1 ? .suppressionNotice : .silent
+    }
+}
+
 /// The vCPU and machine state the ISV=0 emulator reads and writes, backed by
 /// Hypervisor.framework. The stage-1 controls are read once, when the environment is made.
 package final class HypervisorISV0Environment: ISV0Environment {
@@ -106,9 +149,14 @@ extension SecantMachine {
             let environment = try HypervisorISV0Environment(machine: self, vcpu: vcpu, devices: devices)
             let emulation = try ISV0Emulator.emulate(pc: pc, faultAddress: faultAddress,
                                                      environment: environment)
-            if control.firstISV0Emulation(pc: pc) {
+            switch control.noteISV0(.emulated, pc: pc) {
+            case .log:
                 log("[v2] mmio: emulated ISV=0 \(emulation.transfer.summary) at pc=\(hex(pc))"
                       + " ipa=\(hex(emulation.firstIPA))")
+            case .suppressionNotice:
+                log("[v2] further ISV=0 emulations at pc=\(hex(pc)) suppressed")
+            case .silent:
+                break
             }
         } catch let failure as ISV0EmulationFailure {
             // A vars-bank access that could not be emulated stays visible in the summary.
@@ -116,8 +164,15 @@ extension SecantMachine {
                faultAddress < flashBase + 2 * flashBankSize {
                 varsFlashMapping?.noteDataAbort(isWrite: isWrite, validSyndrome: false)
             }
-            log("[v2] data abort without a valid syndrome register (ISV=0) at \(hex(faultAddress));"
-                  + " skipping the instruction (pc=\(hex(pc)), \(describe(failure)))")
+            switch control.noteISV0(.skipped, pc: pc) {
+            case .log:
+                log("[v2] data abort without a valid syndrome register (ISV=0) at \(hex(faultAddress));"
+                      + " skipping the instruction (pc=\(hex(pc)), \(describe(failure)))")
+            case .suppressionNotice:
+                log("[v2] further ISV=0 aborts at pc=\(hex(pc)) suppressed")
+            case .silent:
+                break
+            }
         }
     }
 

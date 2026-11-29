@@ -45,8 +45,18 @@ public struct BootFramebufferMapping: Sendable {
 
     /// Records the BAR address and Memory Space Enable, and returns the host
     /// mapping work needed to follow them, unmap before map.
-    public mutating func update(barAddress: UInt64, memoryEnabled: Bool) -> [Action] {
-        let wanted: UInt64? = isUsable(barAddress, memoryEnabled: memoryEnabled) ? barAddress : nil
+    ///
+    /// Clearing Memory Space Enable keeps a mapping made at the same address. On
+    /// real hardware writes to a disabled BAR are dropped quickly, whereas a trapped
+    /// store costs a hypervisor exit, and the guest's boot display writes the whole
+    /// frame; trapping every store makes that unusably slow. Nothing else can use
+    /// the range while no other BAR claims it, so the mapping is kept. It is
+    /// unmapped when the BAR moves, or when another function's enabled memory BAR
+    /// overlaps the range (`claimedByOthers`), so that device's MMIO still traps.
+    public mutating func update(barAddress: UInt64, memoryEnabled: Bool,
+                                claimedByOthers: Bool = false) -> [Action] {
+        let wanted = wantedBase(barAddress: barAddress, memoryEnabled: memoryEnabled,
+                                claimedByOthers: claimedByOthers)
         guard wanted != mappedBase else { return [] }
 
         var actions: [Action] = []
@@ -58,6 +68,17 @@ public struct BootFramebufferMapping: Sendable {
         }
         mappedBase = wanted
         return actions
+    }
+
+    /// The base that should be mapped for the given state, or `nil`. See ``update(barAddress:memoryEnabled:claimedByOthers:)``.
+    private func wantedBase(barAddress: UInt64, memoryEnabled: Bool, claimedByOthers: Bool) -> UInt64? {
+        guard !claimedByOthers else { return nil }
+        if memoryEnabled {
+            return isUsable(barAddress, memoryEnabled: true) ? barAddress : nil
+        }
+        // Decode off: only a mapping already made at this very address is kept.
+        guard mappedBase == barAddress, isUsable(barAddress, memoryEnabled: true) else { return nil }
+        return barAddress
     }
 
     private func isUsable(_ address: UInt64, memoryEnabled: Bool) -> Bool {
@@ -188,6 +209,7 @@ public final class BootFramebuffer: @unchecked Sendable {
     private var eventHandler: ((String) -> Void)?
     /// The last BAR state reported, so a skipped mapping is logged once per change.
     private var lastReported: (address: UInt64, enabled: Bool)?
+    private var claimCheck: ((Range<UInt64>) -> Bool)?
 
     /// Creates the buffer. `window` is the MMIO window the BAR is assigned from.
     public init(window: Range<UInt64>, map: @escaping MapHandler, unmap: @escaping UnmapHandler) {
@@ -248,6 +270,22 @@ public final class BootFramebuffer: @unchecked Sendable {
         return barAddress
     }
 
+    /// Returns whether another function claims a range of guest addresses, that is,
+    /// has an enabled memory BAR overlapping it. Installed by the owner of the VM.
+    /// Called under this buffer's lock, so it must not call back into the buffer.
+    public var claimedByOthers: ((Range<UInt64>) -> Bool)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return claimCheck
+        }
+        set {
+            lock.lock()
+            claimCheck = newValue
+            lock.unlock()
+        }
+    }
+
     /// Called by the PCI function when BAR 0 moves or Memory Space Enable changes.
     /// Performs the mapping work under the lock, so two updates never interleave.
     /// A mapping the host refuses is forgotten, so the next notification retries it.
@@ -258,11 +296,46 @@ public final class BootFramebuffer: @unchecked Sendable {
         lastReported = (address, memoryEnabled)
         barAddress = address
         events.append("BAR 0 at \(hexString(address)), decoding \(memoryEnabled ? "on" : "off")")
+        applyLocked(address: address, memoryEnabled: memoryEnabled, changed: changed, events: &events)
+        let handler = eventHandler
+        lock.unlock()
+        for event in events {
+            handler?("boot framebuffer: " + event)
+        }
+    }
 
-        let actions = mapping.update(barAddress: address, memoryEnabled: memoryEnabled)
-        if mapping.mappedBase == nil, changed,
-           let reason = mapping.unusableReason(barAddress: address, memoryEnabled: memoryEnabled) {
-            events.append("not mapped at \(hexString(address)): \(reason)")
+    /// Re-checks the mapping after another function's BAR or Command register changed,
+    /// so a claim that appeared or went away takes effect on the same BAR state.
+    public func recheckClaims() {
+        var events: [String] = []
+        lock.lock()
+        guard let last = lastReported else {
+            lock.unlock()
+            return
+        }
+        applyLocked(address: last.address, memoryEnabled: last.enabled, changed: false, events: &events)
+        let handler = eventHandler
+        lock.unlock()
+        for event in events {
+            handler?("boot framebuffer: " + event)
+        }
+    }
+
+    /// Makes the host mapping follow the BAR state and the claims of other functions,
+    /// appending a log line for each host call and for each state change. Called under the lock.
+    private func applyLocked(address: UInt64, memoryEnabled: Bool, changed: Bool, events: inout [String]) {
+        let claimed = claimCheck?(address..<(address &+ Self.size)) ?? false
+        let actions = mapping.update(barAddress: address, memoryEnabled: memoryEnabled, claimedByOthers: claimed)
+        if changed, mapping.mappedBase == nil {
+            let reason = claimed
+                ? "claimed by another BAR"
+                : mapping.unusableReason(barAddress: address, memoryEnabled: memoryEnabled)
+            if let reason {
+                events.append("not mapped at \(hexString(address)): \(reason)")
+            }
+        }
+        if changed, !memoryEnabled, mapping.mappedBase == address {
+            events.append("decode disabled at \(hexString(address)); keeping the mapping (no other BAR claims it)")
         }
         for action in actions {
             switch action {
@@ -276,11 +349,6 @@ public final class BootFramebuffer: @unchecked Sendable {
                 let status = unmapHandler(base, Int(Self.size))
                 events.append("hv_vm_unmap \(hexString(base)) size \(hexString(Self.size)) -> rc \(hexString(UInt32(bitPattern: status)))")
             }
-        }
-        let handler = eventHandler
-        lock.unlock()
-        for event in events {
-            handler?("boot framebuffer: " + event)
         }
     }
 

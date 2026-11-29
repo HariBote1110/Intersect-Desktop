@@ -73,8 +73,9 @@ package final class Control: @unchecked Sendable {
     private var loggedUnknownMMIO = false
     private var loggedSystemRegister = false
     private var loggedCodeWrite = false
-    /// The PCs of ISV=0 accesses already logged as emulated, so each instruction is named once.
-    private var loggedISV0PCs = Set<UInt64>()
+    /// Per-PC limits on the ISV=0 log lines, one for emulations and one for skipped accesses.
+    private var isv0Emulations = ISV0LogLimiter(limit: ISV0LogLimiter.defaultLimit)
+    private var isv0Skips = ISV0LogLimiter(limit: ISV0LogLimiter.defaultLimit)
 
     package var cpuCount: Int {
         mutex.withLock { slots.count }
@@ -348,9 +349,32 @@ package final class Control: @unchecked Sendable {
     }
 
     /// True the first time the guest writes to the read-only code flash.
-    /// True the first time an ISV=0 access at `pc` is emulated, so the log names each instruction once.
-    package func firstISV0Emulation(pc: UInt64) -> Bool {
-        mutex.withLock { loggedISV0PCs.insert(pc).inserted }
+    /// Decides whether an ISV=0 message for `pc` is logged, is replaced by the
+    /// suppression notice, or is counted silently. See ``ISV0LogLimiter``.
+    package func noteISV0(_ kind: ISV0LogKind, pc: UInt64) -> ISV0LogLimiter.Decision {
+        mutex.withLock {
+            switch kind {
+            case .emulated: return isv0Emulations.note(pc: pc)
+            case .skipped: return isv0Skips.note(pc: pc)
+            }
+        }
+    }
+
+    /// One line per guest PC whose ISV=0 messages were suppressed, the busiest first,
+    /// at most 16 PCs. Empty when nothing was suppressed.
+    package func isv0SuppressedSummary() -> [String] {
+        mutex.withLock {
+            let emulated = isv0Emulations.suppressedByPC
+            let skipped = isv0Skips.suppressedByPC
+            func total(_ pc: UInt64) -> Int { (emulated[pc] ?? 0) + (skipped[pc] ?? 0) }
+            let pcs = Set(emulated.keys).union(skipped.keys).sorted { lhs, rhs in
+                total(lhs) != total(rhs) ? total(lhs) > total(rhs) : lhs < rhs
+            }
+            return pcs.prefix(16).map { pc in
+                "ISV=0 messages suppressed at pc=\(hex(pc)):"
+                    + " emulations \(emulated[pc] ?? 0), aborts \(skipped[pc] ?? 0)"
+            }
+        }
     }
 
     package func firstCodeWrite() -> Bool {

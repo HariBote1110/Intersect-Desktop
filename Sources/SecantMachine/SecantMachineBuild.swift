@@ -968,6 +968,18 @@ extension SecantMachine {
             let device = VirtioPCIDevice(backend: backend, memory: memory, bootFramebuffer: bootFramebuffer)
             device.connectMSI(virtioMSISink)
             pciBridge.attach(device, slot: 4)
+            if let framebuffer = bootFramebuffer {
+                // The boot framebuffer stays mapped with decode off unless another BAR
+                // claims its range, so the bridge tells it when any claim may have changed.
+                let bridge: PCIHostBridge = pciBridge
+                let owner = ObjectIdentifier(device)
+                framebuffer.claimedByOthers = { [weak bridge] range in
+                    bridge?.claimsMemory(range, excludingDevice: owner) ?? false
+                }
+                bridge.onBARClaimsChanged = { [weak framebuffer] in
+                    framebuffer?.recheckClaims()
+                }
+            }
             virtioGPUBackend = backend
             virtioGPUPCIDevice = device
             screenshot.attach(gpu: backend)

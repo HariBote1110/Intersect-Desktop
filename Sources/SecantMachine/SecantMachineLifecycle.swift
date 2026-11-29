@@ -362,6 +362,9 @@ extension SecantMachine {
         for line in control.perVCpuSummary() {
             log("[v2] \(line)")
         }
+        for line in control.isv0SuppressedSummary() {
+            log("[v2] \(line)")
+        }
         if let store = variableStore {
             log("[v2] variable store: \(store.summary())")
         }

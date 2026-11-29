@@ -251,6 +251,10 @@ public final class PCIHostBridge: @unchecked Sendable {
     private var slots = [Slot?](repeating: nil, count: PCIHostBridge.slotCount)
     /// Number of functions currently asserting each SPI.
     private var assertedCounts: [UInt32: Int] = [:]
+    /// Called after a configuration write or a reset that may have moved a BAR or
+    /// changed Memory Space Enable, so that a function which maps guest memory can
+    /// re-check its claims. Called with the lock released.
+    private var claimsChanged: (() -> Void)?
 
     /// Creates a host bridge.
     /// - Parameters:
@@ -275,6 +279,39 @@ public final class PCIHostBridge: @unchecked Sendable {
 
         let hostBridge = HostBridgeFunction()
         slots[0] = Slot(device: hostBridge, interruptSPI: 0)
+    }
+
+    /// Receives a notice after each configuration write to a BAR or Command register,
+    /// and after a reset, so that a function can re-check ``claimsMemory(_:excludingDevice:)``.
+    public var onBARClaimsChanged: (() -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return claimsChanged
+        }
+        set {
+            lock.lock()
+            claimsChanged = newValue
+            lock.unlock()
+        }
+    }
+
+    /// Whether an enabled memory BAR of a function other than `excludingDevice` overlaps
+    /// `range`. A BAR at address zero is unassigned and claims nothing.
+    public func claimsMemory(_ range: Range<UInt64>, excludingDevice: ObjectIdentifier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        for slot in slots {
+            guard let slot, ObjectIdentifier(slot.device) != excludingDevice,
+                  slot.command & Self.commandMemorySpace != 0 else { continue }
+            for bar in slot.bars {
+                guard let bar, bar.address != 0 else { continue }
+                if bar.address < range.upperBound, range.lowerBound < bar.address + bar.size {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     // MARK: - Attachment
@@ -327,6 +364,7 @@ public final class PCIHostBridge: @unchecked Sendable {
             var accesses: [CapabilityAccess] = []
             writeConfiguration(decoded, size: size, value: value, accesses: &accesses)
             let reports = decodeReportsAfterWrite(decoded)
+            let notify = decoded.register < 0x28 ? claimsChanged : nil
             lock.unlock()
             // The function hears about BAR moves and Command changes first, then
             // sees the writes in the order the guest made them, and any INTx
@@ -334,6 +372,7 @@ public final class PCIHostBridge: @unchecked Sendable {
             for report in reports {
                 report.device.barDecodeChanged(bar: report.bar, address: report.address, memoryEnabled: report.enabled)
             }
+            notify?()
             for access in accesses {
                 access.device.capabilityWrite(
                     capabilityIndex: access.capabilityIndex,
@@ -639,6 +678,7 @@ public final class PCIHostBridge: @unchecked Sendable {
         var reports: [DecodeReport] = []
 
         lock.lock()
+        let notify = claimsChanged
         for slot in slots {
             guard let slot else { continue }
             for bar in slot.bars {
@@ -666,6 +706,7 @@ public final class PCIHostBridge: @unchecked Sendable {
         for report in reports {
             report.device.barDecodeChanged(bar: report.bar, address: report.address, memoryEnabled: report.enabled)
         }
+        notify?()
         for event in events {
             raiseSPI(event.spi, event.level)
         }
