@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [gpu-3d-e0-utm.md](gpu-3d-e0-utm.md) — E0 結果: UTM 5.0.9 で viogpu-wddm v0.6 が Windows 11 arm64 の D3D11 を GPU（virtio 0x1af4、FL 11_1、D3DMetal）で描いた。testsigning は不要。fill は 48.5 fps で Secant の WARP（0.6〜0.7）の約 70 倍、tris は 1.4 倍、present だけは往復の重さで WARP より遅い（279 対 2200 fps）。2 回目は 1/10 以下に落ちゲストも止まりかけ、安定しない
 - [gpu-3d-feasibility.md](gpu-3d-feasibility.md) — 3D GPU の下調べ: 上流の viogpu3d（PR #943）は未マージだが、その上の utmapp/viogpu-wddm（BSD-2、v0.6、ARM64、D3D12/D3D11/Venus）が本命。ホストは UTM の virglrenderer の neptune ブランチ → DXMT（arm64、D3D11）／D3DMetal（x86_64）→ Metal。既存の部品を組み合わせる道を勧め、VMM には context_init・blob・共有メモリ・ring_idx の fence が要る。最初は UTM で天井を測る（E0）
 - [ux-input-latency.md](ux-input-latency.md) — UX 基準値: 入力から窓への反映まで中央値 約 45 ms（p95 53〜72）。内訳は HID 0.01 ms、ゲストの反応（hidComplete→FLUSH）約 35 ms、16 ms 周期の取り込み待ち 約 9 ms、反映 0.5 ms。ハードウェアカーソルは未使用（gpuCursor 0）
 - [t2-tpm-swift-engine.md](t2-tpm-swift-engine.md) — T2 結果: SecantTPMCore.xcframework（11 MB、参照実装 v1.83r1 + OpenSSL 3.5.7 + グルー）と SecantTPM（TPMEngine・TPMStateFile）。NV はメモリだけ、乱数は arc4random_buf。テスト 11 件（起動・GetRandom・GetCapability・PCR_Extend の SHA-256 連鎖・NV の保存と読み直し・2 つ目のエンジンの拒否・状態ファイル）が通り、全体は 2053 件が通過。arm64 のみ、SIMULATION=YES のまま
