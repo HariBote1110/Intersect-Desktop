@@ -927,6 +927,19 @@ extension SecantMachine {
 
     // MARK: Phase: virtio devices (block, GPU, clipboard console, shared directory)
 
+    /// The virtio-pci handshake trace for `slot`, selected by `SECANT_VIRTIO_TRACE`.
+    private func virtioTracer(slot: Int) -> VirtioTracer? {
+        let selection = VirtioTraceSelection.parse(ProcessInfo.processInfo.environment["SECANT_VIRTIO_TRACE"])
+        return selection.makeTracer(slot: slot) { [weak self] line in self?.log(line) }
+    }
+
+    /// Prints the notification counts of every traced virtio-pci transport. Called at exit.
+    package func emitVirtioTraceSummaries() {
+        for device in [virtioPCIDevice, virtioGPUPCIDevice, virtioFSPCIDevice, virtioConsolePCIDevice] {
+            device?.emitTraceSummary()
+        }
+    }
+
     private func attachVirtioDevices() throws {
         // Virtio-pci MSI-X messages. The guest writes the INTID into the table, so
         // the data goes to the GIC unchanged, as for NVMe.
@@ -944,7 +957,7 @@ extension SecantMachine {
                 let backend = try VirtioBlockBackend(fileDescriptor: diskDescriptor,
                                                      readOnly: configuration.diskReadOnly,
                                                      memory: memory)
-                let device = VirtioPCIDevice(backend: backend, memory: memory)
+                let device = VirtioPCIDevice(backend: backend, memory: memory, trace: virtioTracer(slot: 1))
                 device.connectMSI(virtioMSISink)
                 pciBridge.attach(device, slot: 1)
                 blockBackend = backend
@@ -965,7 +978,12 @@ extension SecantMachine {
                 memory: memory,
                 threeD: configuration.virtioGPU3D ? .neptuneOnly : nil
             )
-            let device = VirtioPCIDevice(backend: backend, memory: memory, bootFramebuffer: bootFramebuffer)
+            let device = VirtioPCIDevice(
+                backend: backend,
+                memory: memory,
+                bootFramebuffer: bootFramebuffer,
+                trace: virtioTracer(slot: 4)
+            )
             device.connectMSI(virtioMSISink)
             pciBridge.attach(device, slot: 4)
             if let framebuffer = bootFramebuffer {
@@ -999,7 +1017,7 @@ extension SecantMachine {
         // ClipboardBridge on `clipboardConsole` once the set-up has returned.
         if configuration.clipboard {
             let backend = VirtioConsole(memory: memory)
-            let device = VirtioPCIDevice(backend: backend, memory: memory)
+            let device = VirtioPCIDevice(backend: backend, memory: memory, trace: virtioTracer(slot: 6))
             device.connectMSI(virtioMSISink)
             pciBridge.attach(device, slot: 6)
             // The bridge answers `send` by asking the transport to service port 1's
@@ -1016,7 +1034,7 @@ extension SecantMachine {
         if let sharePath = configuration.sharePath {
             do {
                 let backend = try VirtioFS(shareRoot: sharePath, readOnly: configuration.shareReadOnly, memory: memory)
-                let device = VirtioPCIDevice(backend: backend, memory: memory)
+                let device = VirtioPCIDevice(backend: backend, memory: memory, trace: virtioTracer(slot: 5))
                 device.connectMSI(virtioMSISink)
                 pciBridge.attach(device, slot: 5)
                 virtioFSBackend = backend

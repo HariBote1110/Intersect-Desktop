@@ -355,6 +355,7 @@ extension SecantMachine {
         if let mapping = varsFlashMapping {
             log("[v2] vars flash mapping: \(mapping.summary())")
         }
+        emitVirtioTraceSummaries()
 
         let exitCode = control.currentExitCode()
         log("")

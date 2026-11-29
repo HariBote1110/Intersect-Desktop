@@ -202,17 +202,26 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     /// `config_msix_vector`, or NO_VECTOR.
     private var configVector: UInt16 = VirtioPCIDevice.noVector
     private var msiSignal: ((UInt64, UInt32) -> Void)?
+    /// Records the handshake when `SECANT_VIRTIO_TRACE` selects this slot; nil otherwise.
+    private let trace: VirtioTracer?
 
     /// Creates the transport.
     /// - Parameters:
     ///   - bootFramebuffer: when given, BAR 0 is the 16 MiB boot framebuffer and
     ///     the register block moves to BAR 2. Every capability and the MSI-X
     ///     table and PBA name BAR 2 then.
-    public init(backend: VirtioDeviceBackend, memory: GuestMemory, bootFramebuffer: BootFramebuffer? = nil) {
+    ///   - trace: when given, the handshake is recorded through it.
+    public init(
+        backend: VirtioDeviceBackend,
+        memory: GuestMemory,
+        bootFramebuffer: BootFramebuffer? = nil,
+        trace: VirtioTracer? = nil
+    ) {
         let vectors = max(backend.queueCount + 1, 2)
         self.backend = backend
         self.memory = memory
         self.bootFramebuffer = bootFramebuffer
+        self.trace = trace
         self.queues = (0..<max(backend.queueCount, 0)).map { _ in
             QueueState(size: backend.maxQueueSize)
         }
@@ -361,6 +370,14 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         apply(effects)
     }
 
+    /// Prints the notification counts of a traced transport. Does nothing when
+    /// the transport is not traced.
+    public func emitTraceSummary() {
+        lock.lock()
+        trace?.emitSummary()
+        lock.unlock()
+    }
+
     // MARK: - BAR access
 
     /// Forwards the decoding state of BAR 0 to the boot framebuffer, which maps it.
@@ -396,6 +413,11 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             value = backend.readConfig(
                 offset: Int(offset - UInt64(Region.deviceOffset)),
                 size: size
+            )
+            trace?.deviceConfigRead(
+                offset: Int(offset - UInt64(Region.deviceOffset)),
+                size: size,
+                value: mask(value, size: size)
             )
 
         case UInt64(Region.msixTableOffset)..<UInt64(Region.msixPBAOffset):
@@ -474,6 +496,13 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         for position in start..<end {
             value |= UInt64(bytes[position]) << (8 * UInt64(position - start))
         }
+        if let trace {
+            if offset == Common.deviceFeature {
+                trace.deviceFeatureRead(select: deviceFeatureSelect, value: value)
+            } else if offset == Common.queueSize {
+                trace.queueSizeRead(queue: Int(queueSelect), value: value)
+            }
+        }
         return value
     }
 
@@ -524,11 +553,14 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         switch offset {
         case Common.deviceFeatureSelect:
             deviceFeatureSelect = UInt32(truncatingIfNeeded: value)
+            trace?.deviceFeatureSelectWrite(deviceFeatureSelect)
 
         case Common.driverFeatureSelect:
             driverFeatureSelect = UInt32(truncatingIfNeeded: value)
+            trace?.driverFeatureSelectWrite(driverFeatureSelect)
 
         case Common.driverFeature:
+            trace?.driverFeatureWrite(select: driverFeatureSelect, value: value & 0xFFFF_FFFF)
             let offered = backend.deviceFeatures | Self.version1Feature
             guard driverFeatureSelect < 2 else { return Effects() }
             let shift = 32 * UInt64(driverFeatureSelect)
@@ -541,6 +573,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
 
         case Common.queueSelect:
             queueSelect = UInt16(truncatingIfNeeded: value)
+            trace?.queueSelectWrite(queueSelect)
 
         case Common.queueSize:
             // The driver chooses the queue size. Only a power of two between
@@ -549,12 +582,16 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             let requested = UInt16(truncatingIfNeeded: value)
             let maximum = backend.maxQueueSize
             guard requested > 0, requested <= maximum, requested & (requested &- 1) == 0 else {
+                trace?.queueSizeWrite(queue: Int(queueSelect), written: requested, adopted: false)
                 return Effects()
             }
+            var adopted = false
             withSelectedQueueLocked { queue in
                 guard !queue.enabled else { return }
                 queue.size = requested
+                adopted = true
             }
+            trace?.queueSizeWrite(queue: Int(queueSelect), written: requested, adopted: adopted)
 
         case Common.queueEnable:
             setQueueEnabledLocked(UInt16(truncatingIfNeeded: value) != 0)
@@ -565,6 +602,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             if msixEnabled {
                 configVector = storedVector(UInt16(truncatingIfNeeded: value))
             }
+            trace?.msixConfigWrite(written: UInt16(truncatingIfNeeded: value), readBack: configVector)
 
         case Common.queueMSIXVector:
             if msixEnabled {
@@ -573,6 +611,11 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
                     queue.msixVector = vector
                 }
             }
+            trace?.queueMSIXVectorWrite(
+                queue: Int(queueSelect),
+                written: UInt16(truncatingIfNeeded: value),
+                readBack: selectedQueueLocked()?.msixVector ?? Self.noVector
+            )
 
         case Common.queueDescriptor..<(Common.queueDescriptor + 8):
             writeQueueAddressLocked(field: .descriptor, offset: offset, size: size, value: value)
@@ -592,8 +635,10 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     }
 
     private func writeDeviceStatusLocked(_ value: UInt8) -> Effects {
+        let previous = deviceStatus
         // A write of zero resets the whole transport.
         guard value != 0 else {
+            trace?.deviceStatusWrite(old: previous, requested: 0, applied: 0)
             return resetLocked()
         }
 
@@ -604,6 +649,10 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             status &= ~Status.featuresOK
         }
         deviceStatus = status
+        trace?.deviceStatusWrite(old: previous, requested: value, applied: status)
+        if status & Status.featuresOK != 0, previous & Status.featuresOK == 0 {
+            trace?.driverFeaturesAccepted(driverFeatures)
+        }
         return Effects()
     }
 
@@ -679,6 +728,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     }
 
     private func setQueueEnabledLocked(_ enabled: Bool) {
+        let index = Int(queueSelect)
         withSelectedQueueLocked { queue in
             if enabled {
                 guard !queue.enabled else { return }
@@ -690,9 +740,18 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
                     availableRing: queue.driverAddress,
                     usedRing: queue.deviceAddress
                 )
+                trace?.queueEnable(
+                    queue: index,
+                    size: queue.size,
+                    descriptor: queue.descriptorAddress,
+                    driver: queue.driverAddress,
+                    device: queue.deviceAddress
+                )
             } else {
+                guard queue.enabled else { return }
                 queue.enabled = false
                 queue.queue = nil
+                trace?.queueDisable(queue: index)
             }
         }
     }
@@ -710,8 +769,10 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         // The address selects the queue (`queue_notify_off` = queue index).
         let index = Int((offset - base) / multiplier)
         guard queues.indices.contains(index), queues[index].enabled, let queue = queues[index].queue else {
+            trace?.notification(queue: index, handled: false)
             return Effects()
         }
+        trace?.notification(queue: index, handled: true)
         return serviceLocked(index: index, queue: queue)
     }
 
