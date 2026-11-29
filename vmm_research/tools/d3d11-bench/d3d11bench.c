@@ -591,7 +591,9 @@ static HRESULT create_rtvs(Bench *b)
 {
     UINT i;
 
-    for (i = 0; i < BUFFER_COUNT; ++i) {
+    /* D3D11 swap chains (DISCARD and FLIP_DISCARD) expose only buffer 0;
+     * GetBuffer with a higher index returns DXGI_ERROR_INVALID_CALL. */
+    for (i = 0; i < 1; ++i) {
         ID3D11Texture2D *tex = NULL;
         HRESULT hr = IDXGISwapChain_GetBuffer(b->swap, i, &IID_ID3D11Texture2D,
                                               (void **)&tex);
@@ -784,8 +786,8 @@ static HRESULT gpu_sync(Bench *b)
 static HRESULT draw_frame(Bench *b, int scene, double t)
 {
     ID3D11DeviceContext *c = b->ctx;
-    UINT index = IDXGISwapChain3_GetCurrentBackBufferIndex(b->swap3);
-    ID3D11RenderTargetView *rtv = b->rtv[index];
+    /* In D3D11 only buffer 0 is accessible; the runtime rotates it on Present. */
+    ID3D11RenderTargetView *rtv = b->rtv[0];
 
     ID3D11DeviceContext_OMSetRenderTargets(c, 1, &rtv, NULL);
 
