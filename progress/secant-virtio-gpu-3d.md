@@ -22,3 +22,12 @@
 - KMD は virtio の初期化を終えた（DRIVER_OK）。そのために VMM の 2 か所を直した: 起動 framebuffer はデコードが切れても割り当てを保つ（99a5be2）、MSI-X のベクターは Enable に関係なく受け付ける（f633a27、QEMU と同じ）。
 - viogpu3d は主画面の資源も `RESOURCE_CREATE_3D` で作る。だから 3D の資源に答えられるまで（E3）、`--virtio-gpu-3d` では画面が出ない。
 - 調べるときは `SECANT_VIRTIO_TRACE=<slot>` で virtio-pci の手続きが記録できる（virtio-gpu は slot 4）。
+
+## E3 の設計（2026-11-30）
+- ホスト部品は `scripts/build-gpu-deps.sh` が `vmm_research/external/gpu-deps/prefix` に作る（ANGLE、libepoxy、LLVM 15、DXMT、virglrenderer dd0652b1 の neptune・venus なし、render server）。VM なしの確認は `vmm_research/tools/virgl-probe`（init、capset 1・2・7、Neptune と VIRGL2 のコンテキスト）。
+- 境目: SecantCore に `GPU3DBackend` のプロトコルを置き、VirtioGPU はそれだけを呼ぶ。実装は新しいモジュール `SecantVirgl`（Swift）と C の `CVirglShim`。shim は virglrenderer と ANGLE を **実行時に dlopen** する（gpu-deps が無くても Secant はビルドでき、3D 無しで動く）。virglrenderer.h は固定のコミットから写して同梱する（MIT）。
+- スレッド: virglrenderer と EGL のコンテキストは 1 本の GPU 専用スレッドだけが触る（QEMU が BQL 下のメインループで全部を呼ぶのと同じ考え）。VirtioGPU は 3D モードのとき、制御キューの処理をこのスレッドに渡し、1 ms ごとに `poll()` を呼ぶ。完了（used ring と割り込み）もこのスレッドから出す。
+- fence: `VIRTIO_GPU_FLAG_FENCE` の付いたコマンドは、実行したあと `createFence`（INFO_RING_IDX があればコンテキストと ring、無ければ全体）を作り、応答は `fenceRetired` が呼ばれるまで遅らせる。fence の無いコマンドはその場で応答する。
+- 画面: 最初の版は CPU で写す。3D の資源は `transferFromHost3D`／読み出しで、blob は `mapBlob` の指す先から、走査出力の枠に写す。EGL から Metal の装置が取れない（EGL_METAL_DEVICE_ANGLE が無い）ので、テクスチャの直接共有は後回し。
+- blob の割り当て: `mapBlob` が返すホストのポインタを、BAR4 の基底 + ゲストの指定した offset に `hv_vm_map` する。ホストのページは 16 KiB。offset か大きさが 16 KiB にそろわないときは、まず記録して失敗を返し、頻度を見てから IPA の granule（macOS 26 の `hv_vm_config_set_ipa_granule`）を考える。
+- 単位: U1 = CVirglShim と SecantVirgl（読み込み、init、capset、各 API の包み）。U2 = VirtioGPU の 3D のコマンドと GPU スレッドと fence（偽の backend でテスト）。U3 = blob と BAR4 への割り当てと SET_SCANOUT_BLOB。U4 = 3D の走査出力を画面へ写す。U1 と U2 は並行。
