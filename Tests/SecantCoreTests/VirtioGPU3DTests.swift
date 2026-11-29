@@ -655,6 +655,17 @@ struct VirtioGPU3DMakeBackendTests {
         _ = harness.sendControl(ctxCreate(context: 6, contextInit: 0, name: "y"))
         #expect(harness.gpu.summary().contains("commands [CTX_CREATE=2]"))
     }
+
+    @Test("the summary keeps the command counts and the reset count after the guest resets the device")
+    func summarySurvivesReset() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(ctxCreate(context: 5, contextInit: 0, name: "x"))
+        harness.gpu.reset()
+        harness.gpu.drainGPUThread()
+        let summary = harness.gpu.summary()
+        #expect(summary.contains("commands [CTX_CREATE=1]"))
+        #expect(summary.contains("1 reset(s)"))
+    }
 }
 
 /// Counts the used-ring signals the GPU thread sends, and records blob map hooks.
