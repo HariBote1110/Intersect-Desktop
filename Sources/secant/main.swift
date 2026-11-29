@@ -230,6 +230,22 @@ private func parseVirtioGPUSize(_ text: String) -> (width: UInt32, height: UInt3
     return (width: width, height: height)
 }
 
+/// `--probe-gpu <dir>`: prints the capsets the renderer offers, then exits.
+private func runGPUProbe(_ prefix: URL) -> Never {
+    do {
+        let capsets = try probeGPU3DRenderer(prefix: prefix)
+        print("probe-gpu: renderer opened from \(prefix.path) on the GPU thread")
+        for capset in capsets {
+            let head = capset.data.prefix(8).map { String(format: "%02x", $0) }.joined(separator: " ")
+            print("probe-gpu: capset \(capset.id) max_version \(capset.maxVersion) size \(capset.data.count) data \(head)")
+        }
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("ERROR: probe-gpu: \(error)\n".utf8))
+        exit(1)
+    }
+}
+
 private func parseOptions() -> Options {
     var options = Options()
     var arguments = Array(CommandLine.arguments.dropFirst())
@@ -330,6 +346,10 @@ private func parseOptions() -> Options {
             options.machine.virtioGPUHostMemory = bytes
         case "--gpu-deps":
             options.machine.gpuDepsPrefix = URL(fileURLWithPath: value(), isDirectory: true)
+        case "--probe-gpu":
+            // Hidden: opens the 3D renderer from a gpu-deps prefix on the GPU thread and prints its
+            // capsets. Starts no guest.
+            runGPUProbe(URL(fileURLWithPath: value(), isDirectory: true))
         case "--display-size":
             let text = value()
             guard let size = RamFBDisplaySize.parse(text) else {
