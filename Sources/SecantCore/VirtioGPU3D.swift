@@ -376,7 +376,7 @@ extension VirtioGPU {
         case Command.submit3D:
             return (submit3D(request, header: header, backend: backend), [])
         case Command.resourceCreateBlob:
-            return (createBlob(request, backend: backend), [])
+            return (createBlob(request, context: header.context, backend: backend), [])
         case Command.resourceMapBlob:
             return mapBlob(request, backend: backend)
         case Command.resourceUnmapBlob:
@@ -496,7 +496,9 @@ extension VirtioGPU {
     /// `RESOURCE_CREATE_BLOB` (56 bytes, then `nr_entries` entries of 16 bytes): `resource_id`
     /// at 24, `blob_mem` 28, `blob_flags` 32, `nr_entries` 36, `blob_id` 40, `size` 48.
     /// Guest memory entries become host iovecs for a guest blob; other blobs take none.
-    private func createBlob(_ request: [UInt8], backend: GPU3DBackend) -> UInt32 {
+    /// The blob belongs to the command's context: a HOST3D blob made on context 0 is refused
+    /// by the renderer.
+    private func createBlob(_ request: [UInt8], context: UInt32, backend: GPU3DBackend) -> UInt32 {
         guard request.count >= 56 else { return Response.errorInvalidParameter }
         let id = wire32(request, at: 24)
         let blobMemory = wire32(request, at: 28)
@@ -524,7 +526,7 @@ extension VirtioGPU {
         }
 
         let arguments = GPUBlobCreate(
-            context: 0,
+            context: context,
             resourceID: id,
             blobMemory: blobMemory,
             blobFlags: wire32(request, at: 32),
