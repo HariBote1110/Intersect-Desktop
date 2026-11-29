@@ -52,3 +52,11 @@
 - 注意: 統合テストは同じプロセスで renderer を 2 つ開けない（EBUSY）。suite は serialized。
 - HOST3D の blob: `RESOURCE_CREATE_BLOB` の文脈を 0 にしていたため renderer に拒否され（0x1200）、dwm の blob が作れなかった。コマンドの ctx を渡すよう直した（6441b5a）。修正後は blob も map も通る（run21）。
 - 残る問題（未解決）: 修正後も表示先（res 1、gdi-blt の文脈）の読み出しは全部失敗し（GL error 1282）、画面は 98.4% 黒のまま。`SET_SCANOUT_BLOB` は届かなかった。原因は未特定。候補は読み出し前に残った GL の状態（PIXEL_PACK_BUFFER など）。確認していない。
+
+## E3d: Metal のテクスチャ共有（run25、2026-11-30）
+- 決定: ANGLE の EGL_DEFAULT_DISPLAY は CGL の装置で EGL_ANGLE_device_metal が無い。`ANGLE_DEFAULT_PLATFORM=metal`（未設定時のみ）で Metal の装置を取り、`NATIVE_SHARE_TEXTURE`（flags 0x9200）を立てた。probe は available=yes、init rc=0。
+- 読み出し: SCANOUT の資源は MTLTexture から、glFinish の後に blit で共有バッファへ写して読む。テストは通る（統合テスト 14 件）。
+- run25: res 1 と res 10 は metal 経路、読み出し失敗 0 件。画面は 3 枚とも 100% 黒、色 1 種、MD5 dc92591000b555efd2209032defd7ec6（run24 と同一）。
+- Gotcha: テクスチャ共有を有効にしても、画面の黒は直らなかった。黒の原因は読み出しの経路ではない（ゲストが描いた内容が res 1 に届いていない可能性が高い、未確認）。
+- Gotcha: `secant` の停止は SIGTERM を pid で送ること（`pgrep -n` は caffeinate を拾う）。run25 では誤った pid に送られ、手動で止めた。
+
