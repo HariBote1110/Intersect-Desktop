@@ -136,4 +136,5 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && git log --oneline -1
 - SystemParametersInfo(SPI_SETCURSORS) は、カーソルが変わっているのに FALSE（GetLastError 0）を返した。警告の扱いにした。
 - 標準の Windows で値が空（組み込みの白黒とみられる）だったのは IBeam と Crosshair（精密選択）。Crosshair はまだ差し替えていない。
 - ゲストツールの手書きのファイルは scripts/guest-tools/ が元。build-guest-tools.sh はそこから写す（以前は install.cmd を中に書き込んでいて、今日の手順を消すところだった）。
-- 未確認: 自動インストールで install.cmd 全体を通したとき。色付きの I ビームの見た目（窓に重ねたもの）。新しいユーザーへの反映。
+- 色付きの I ビームの見た目は、ユーザーが窓で目で確かめて問題なし（11-29）。
+- 未確認: 自動インストールで install.cmd 全体を通したとき。新しいユーザーへの反映。
