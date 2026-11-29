@@ -3,10 +3,11 @@
 
 Each line is `<ns>\t<event>\t<detail>`, stamped on CLOCK_UPTIME_RAW.
 
-For every stimulus (inputKey, inputPointer) the script follows the first
-hidComplete, gpuFlush, captureChanged and present that come after it, in that
-order, before the next stimulus or within the window (500 ms by default). A
-stimulus whose chain breaks part way counts towards the earlier segments only.
+For every stimulus (each pointer report, and each key press; see
+stimulus_events) the script follows the first hidComplete, gpuFlush,
+captureChanged and present that come after it, in that order, before the next
+stimulus or within the window (500 ms by default). A stimulus whose chain breaks
+part way counts towards the earlier segments only.
 
 Usage:
     analyse.py <trace-file> [--window-ms 500]
@@ -73,6 +74,31 @@ def parse_trace(lines: Iterable[str]) -> tuple[list[Event], int]:
     return events, skipped
 
 
+def stimulus_events(events: list[Event]) -> list[Event]:
+    """The events that start a chain: every pointer report, and each key press.
+
+    A keyboard report is recorded for both the press and the release of a usage,
+    and both carry the usage code as detail. The two are told apart by tracking
+    which usages are held: the first report for a usage that is not held is a
+    press, the next report for that usage is its release. A release-all (detail 0)
+    clears the held set and is not a press.
+    """
+    held: set[int] = set()
+    stimuli: list[Event] = []
+    for event in events:
+        if event.name == "inputPointer":
+            stimuli.append(event)
+        elif event.name == "inputKey" and event.detail != 0:
+            if event.detail in held:
+                held.discard(event.detail)
+            else:
+                held.add(event.detail)
+                stimuli.append(event)
+        elif event.name == "inputKey":
+            held.clear()
+    return stimuli
+
+
 def analyse(events: list[Event], window_ns: int) -> Report:
     report = Report()
     report.counts.update(event.name for event in events)
@@ -83,7 +109,7 @@ def analyse(events: list[Event], window_ns: int) -> Report:
     for event in events:
         stamps[event.name].append(event.stamp)
 
-    stimuli = [event for event in events if event.name in STIMULI]
+    stimuli = stimulus_events(events)
     for index, stimulus in enumerate(stimuli):
         kind = stimulus.name
         report.stimuli[kind] += 1
@@ -173,8 +199,11 @@ def selftest() -> None:
         t_flush = t_hid + d_flush
         t_capture = t_flush + d_capture
         t_present = t_capture + d_present
+        lines.append(f"{start}\t{kind}\t4")
+        if kind == "inputKey":
+            # The release of that press: same usage, not a stimulus.
+            lines.append(f"{start + 500_000}\tinputKey\t4")
         lines += [
-            f"{start}\t{kind}\t4",
             f"{t_hid}\thidComplete\t1",
             f"{t_flush}\tgpuFlush\t307200",
             f"{t_capture}\tcaptureChanged\t12",
@@ -222,6 +251,17 @@ def selftest() -> None:
     expected_rate = report.counts["gpuFlush"] / ((last_stamp - base) / 1e9)
     check(abs(expected_rate - report.counts["gpuFlush"] / report.duration_s) < 1e-9,
           "gpuFlush rate wrong")
+
+    # Press and release both carry the usage. Win+R, then a release-all, then the same
+    # usage pressed again: only the four presses may start a chain.
+    keys = [(1_000, 227), (2_000, 21), (3_000, 21), (4_000, 227),
+            (5_000, 4), (6_000, 0), (7_000, 4)]
+    key_events, _ = parse_trace(f"{stamp}\tinputKey\t{usage}" for stamp, usage in keys)
+    presses = stimulus_events(key_events)
+    check([event.detail for event in presses] == [227, 21, 4, 4],
+          f"press/release split wrong: {[event.detail for event in presses]}")
+    check(analyse(key_events, window_ns=int(DEFAULT_WINDOW_MS * 1_000_000)).stimuli["inputKey"] == 4,
+          "releases counted as stimuli")
 
     table = render(report, skipped, DEFAULT_WINDOW_MS)
     check("| inputKey |" in table and "| inputPointer |" in table, "table lacks stimulus rows")
