@@ -141,11 +141,13 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
         let pointer = blobPointer
         lock.unlock()
         guard code == 0, let pointer else { return nil }
-        return GPUBlobMapping(pointer: pointer, size: blobMappingSize, mapInfo: 0x01)
+        return GPUBlobMapping(pointer: pointer, size: blobMappingSize, mapInfo: blobMapInfo)
     }
 
     /// The size `mapBlob` reports for the mapping (default 64 KiB).
     var blobMappingSize: UInt64 = 0x1_0000
+    /// The map info `mapBlob` reports (default CACHED, 0x01). 0 is a blob with no cache mode.
+    var blobMapInfo: UInt32 = 0x01
 
     /// Sets the pointer `mapBlob` returns.
     func setBlobPointer(_ pointer: UnsafeMutableRawPointer?) {
@@ -1164,6 +1166,24 @@ struct VirtioGPU3DBlobTests {
         #expect(harness.backend?.calls.filter { $0 == .mapBlob(11) }.count == 1)
         #expect(replyType(harness.sendControl(unmapBlob(resource: 11))) == 0x1100)
         #expect(harness.backend?.calls.last == .unmapBlob(11))
+    }
+
+    @Test("A blob without a cache mode is refused for a guest map, and its mapping stays for the scanout")
+    func noCacheModeMappingStaysForScanout() {
+        let harness = GPU3DHarness()
+        let buffer = harness.allocate(16)
+        harness.ram.write([0x40, 0x20, 0x10, 0xFF], at: buffer)
+        harness.backend?.blobMapInfo = 0
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        #expect(replyType(harness.sendControl(mapBlob(resource: 11, offset: 0x10000), responseLength: 32)) == 0x1200)
+        #expect(harness.gpu.blobMapping(11) == nil)
+
+        #expect(replyType(harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 1, stride: 4))) == 0x1100)
+        #expect(replyType(harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))) == 0x1100)
+        #expect(harness.gpu.snapshotRGBA()?.pixels == [0x10, 0x20, 0x40, 255])
+        #expect(harness.backend?.calls.filter { $0 == .mapBlob(11) }.count == 1)
+        #expect(harness.backend?.calls.contains(.unmapBlob(11)) == false)
     }
 
     @Test("A blob frame that runs past the mapping keeps the previous frame")
