@@ -372,8 +372,8 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         if msixEnabled, configVector != Self.noVector {
             effects = signalVectorLocked(Int(configVector))
         }
-        lock.unlock()
         apply(effects)
+        lock.unlock()
     }
 
     /// The MSI-X body is live, so the Message Control word reflects the driver's
@@ -422,8 +422,8 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             effects.messages = deliverPendingLocked()
             effects.line = lowerLineForMSIXLocked()
         }
-        lock.unlock()
         apply(effects)
+        lock.unlock()
     }
 
     /// Resets the transport and the backend, as a write of zero to
@@ -431,8 +431,8 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     public func reset() {
         lock.lock()
         let effects = resetLocked()
-        lock.unlock()
         apply(effects)
+        lock.unlock()
     }
 
     /// Prints the notification counts of a traced transport. Does nothing when
@@ -518,9 +518,8 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             // The notification area is write only.
             value = 0
         }
-        lock.unlock()
-
         apply(effects)
+        lock.unlock()
         return mask(value, size: size)
     }
 
@@ -559,9 +558,8 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
             // The pending bit array is read only.
             break
         }
-        lock.unlock()
-
         apply(effects)
+        lock.unlock()
     }
 
     // MARK: - Common configuration
@@ -902,8 +900,8 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
            used.shouldInterrupt() {
             effects = interruptLocked(queue: index)
         }
-        lock.unlock()
         apply(effects)
+        lock.unlock()
     }
 
     /// Lets the backend push data to the guest: the host side of a device calls
@@ -920,8 +918,8 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
            let queue = queues[index].queue {
             effects = serviceLocked(index: index, queue: queue)
         }
-        lock.unlock()
         apply(effects)
+        lock.unlock()
     }
 
     // MARK: - MSI-X
@@ -1025,6 +1023,9 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     // MARK: - Helpers
 
     /// Performs the work collected under the lock. Called with the lock released.
+    /// Sends the effects. Called with the lock held, so that the line levels reach the
+    /// handler in the order the state changed them: a level delivered after the lock is
+    /// released can overtake a later one, which leaves the line low while the state is high.
     private func apply(_ effects: Effects) {
         for message in effects.messages {
             msiSignal?(message.address, message.data)
