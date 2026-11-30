@@ -1164,6 +1164,71 @@ struct VirtioGPU3DBlobTests {
         #expect(snapshot?.pixels == expected)
     }
 
+    /// Writes a 4 × 3 blob frame (stride 32, offset 0) whose pixel (row, column) is
+    /// `[0x40, row × 4 + column, generation, 0xFF]` in BGRA; each row's bytes after its four
+    /// pixels hold 0xEE, which no frame ever reads.
+    private func writeBlobFrame(_ harness: GPU3DHarness, at buffer: Int, generation: UInt8) {
+        for row in 0..<3 {
+            var bytes: [UInt8] = []
+            for column in 0..<4 {
+                bytes += [generation, UInt8(row * 4 + column), 0x40, 0xFF]
+            }
+            bytes += [UInt8](repeating: 0xEE, count: 16)
+            harness.ram.write(bytes, at: buffer + row * 32)
+        }
+    }
+
+    /// The RGBA frame that `writeBlobFrame` gives, with the pixels of `generation` where `inside` holds.
+    private func expectedBlobFrame(_ generation: (Int, Int) -> UInt8) -> [UInt8] {
+        var expected: [UInt8] = []
+        for row in 0..<3 {
+            for column in 0..<4 {
+                expected += [0x40, UInt8(row * 4 + column), generation(row, column), 255]
+            }
+        }
+        return expected
+    }
+
+    @Test("the first flush after SET_SCANOUT_BLOB copies the whole frame; later flushes copy only their rectangle")
+    func blobFlushCopiesRectangle() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))
+        let buffer = harness.allocate(128)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        writeBlobFrame(harness, at: buffer, generation: 0x11)
+        #expect(replyType(harness.sendControl(setScanoutBlob(resource: 11, width: 4, height: 3, stride: 32))) == 0x1100)
+
+        // The guest changes the whole blob, but the first flush names only one pixel: it copies all of it.
+        writeBlobFrame(harness, at: buffer, generation: 0x22)
+        #expect(replyType(harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))) == 0x1100)
+        #expect(harness.gpu.snapshotRGBA()?.pixels == expectedBlobFrame { _, _ in 0x22 })
+
+        // A later flush of row 1, columns 1 and 2 copies only those pixels; the rest keeps its pixels.
+        writeBlobFrame(harness, at: buffer, generation: 0x33)
+        #expect(replyType(harness.sendControl(flush(11, rectangle(1, 1, 2, 1)))) == 0x1100)
+        #expect(harness.gpu.snapshotRGBA()?.pixels == expectedBlobFrame { row, column in
+            row == 1 && (column == 1 || column == 2) ? 0x33 : 0x22
+        })
+    }
+
+    @Test("a flush copies only its rectangle from the host pointer, so the rest of the frame keeps its earlier pixels")
+    func dirtyRectangleCopiesNothingElse() {
+        let harness = GPU3DHarness()
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 4096))
+        let buffer = harness.allocate(128)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        writeBlobFrame(harness, at: buffer, generation: 0x11)
+        #expect(replyType(harness.sendControl(setScanoutBlob(resource: 11, width: 4, height: 3, stride: 32))) == 0x1100)
+        #expect(replyType(harness.sendControl(flush(11, rectangle(0, 0, 4, 3)))) == 0x1100)
+
+        // Only the bottom-right 2 x 2 rectangle is flushed; everything outside it changes in the blob only.
+        writeBlobFrame(harness, at: buffer, generation: 0x44)
+        #expect(replyType(harness.sendControl(flush(11, rectangle(2, 1, 2, 2)))) == 0x1100)
+        #expect(harness.gpu.snapshotRGBA()?.pixels == expectedBlobFrame { row, column in
+            row >= 1 && column >= 2 ? 0x44 : 0x11
+        })
+    }
+
     @Test("Blob frames convert the scanout's format like the 2D path: BGRA-ordered formats and RGBA-ordered formats")
     func blobFrameFormats() {
         let bgraOrdered: [UInt32] = [1, 2, 3, 4]
