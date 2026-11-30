@@ -1,11 +1,13 @@
 import AppKit
 import Foundation
+import IOSurface
 import SecantCore
 
 /// A frame ready for the window: the image, which holds its own copy of the bytes,
 /// and its size. Built on the capture queue, shown on the main thread.
 struct FrameImage: @unchecked Sendable {
-    let image: CGImage
+    /// The frame's front surface. The layer takes it directly, with no copy of the pixels.
+    let surface: IOSurfaceRef
     let width: Int
     let height: Int
 }
@@ -133,8 +135,8 @@ final class FramePump: @unchecked Sendable {
         // nil: no row changed, or no frame is available; the window keeps its image.
         guard let changedRows = captureSource(frame) else { return }
         LatencyTrace.shared?.record(.captureChanged, changedRows.count)
-        guard let image = frame.makeImage() else { return }
-        deliver(FrameImage(image: image, width: frame.width, height: frame.height))
+        guard let surface = frame.surface else { return }
+        deliver(FrameImage(surface: surface, width: frame.width, height: frame.height))
     }
 }
 
@@ -353,7 +355,7 @@ final class DisplayView: NSView {
         // No implicit animation for the new image, even if the layer's actions change.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        imageLayer.contents = packet.image
+        imageLayer.contents = packet.surface
         LatencyTrace.shared?.record(.present)
         CATransaction.commit()
         if sizeChanged {
