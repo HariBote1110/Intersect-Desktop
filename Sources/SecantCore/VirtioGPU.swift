@@ -1146,8 +1146,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             totalFlushes += 1
             scanoutFlushPending = true
             LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
-            if readBlobScanout(blob) {
+            if readBlobScanout(blob, area: blob.needsFullCopy ? nil : area) {
                 scanoutHasContent = true
+                blobScanout?.needsFullCopy = false
             }
             return Response.okNoData
         }

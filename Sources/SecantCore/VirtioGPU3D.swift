@@ -259,6 +259,9 @@ struct BlobScanout {
     var offset: Int
     /// The frame: the scanout's full size, in the scanout's format, with tightly packed rows.
     var frame: VirtioGPU.Resource
+    /// True until a flush has copied the frame: the first flush after `SET_SCANOUT_BLOB` copies the
+    /// whole frame, later flushes copy only the rectangle they name.
+    var needsFullCopy = true
 }
 
 /// Where the host pointer of a blob that a scanout reads comes from, for the trace.
@@ -1070,9 +1073,11 @@ extension VirtioGPU {
     // MARK: - Blob scanout frames (caller holds the lock)
 
     /// Copies a blob scanout's frame from the blob's host pointer: `width` × `height` pixels,
-    /// row `r` at `offset + r × stride`, into tightly packed rows of the frame. Returns whether
-    /// the frame was filled. A refused copy leaves the previous frame as it was.
-    func readBlobScanout(_ blob: BlobScanout) -> Bool {
+    /// row `r` at `offset + r × stride`, into tightly packed rows of the frame. With `area` (the
+    /// rectangle of a flush) only its rows and columns are copied, unless the frame has no pixels
+    /// yet; nil copies the whole frame. Returns whether the frame was filled. A refused copy leaves
+    /// the previous frame as it was.
+    func readBlobScanout(_ blob: BlobScanout, area: Rect? = nil) -> Bool {
         let frame = blob.frame
         let rowBytes = frame.width * 4
         guard let found = hostPointer(ofBlob: blob.resourceID) else {
@@ -1090,14 +1095,27 @@ extension VirtioGPU {
             return false
         }
 
+        var partial = area != nil
         if frame.pixels.count != rowBytes * frame.height {
             frame.pixels = [UInt8](repeating: 0, count: rowBytes * frame.height)
+            partial = false
+        }
+        let columns: Range<Int>
+        let rows: Range<Int>
+        if let area, partial {
+            columns = Int(area.x)..<(Int(area.x) + Int(area.width))
+            rows = Int(area.y)..<(Int(area.y) + Int(area.height))
+        } else {
+            columns = 0..<frame.width
+            rows = 0..<frame.height
         }
         let base = mapping.pointer
+        let firstByte = columns.lowerBound * 4
+        let byteCount = columns.count * 4
         frame.pixels.withUnsafeMutableBytes { destination in
-            for row in 0..<frame.height {
-                memcpy(destination.baseAddress! + row * rowBytes,
-                       base + blob.offset + row * blob.stride, rowBytes)
+            for row in rows {
+                memcpy(destination.baseAddress! + row * rowBytes + firstByte,
+                       base + blob.offset + row * blob.stride + firstByte, byteCount)
             }
         }
         traceBlobScanout("res=\(blob.resourceID) source=\(found.source.rawValue) size=\(mapping.size)"
