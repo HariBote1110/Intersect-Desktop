@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [gpu-3d-e3-secant-bench.md](gpu-3d-e3-secant-bench.md) — E3 結果: Secant の virtio-gpu 3D 経路（viogpu3d）で d3d11bench を 5 回（hw）と 3 回（WARP）。hw は Red Hat VirtIO GPU 3D controller で安定（fill 75.9 fps は UTM の GPU とほぼ同じ、present は UTM の約 1/3、tris は約 0.45 倍）。WARP の present は約 9,300 fps で E0 当時より速い。2 台目のディスクは付けられず、結果は NTFS から読み取り専用で回収
 - [gpu-3d-e2a-secant.md](gpu-3d-e2a-secant.md) — E2a 結果: 機能ビットと Neptune の capset に加え、起動 framebuffer の割り当てを保つ修正（99a5be2）と MSI-X のベクターを QEMU と同じく受け付ける修正（f633a27）で、viogpu3d の KMD が DRIVER_OK まで進みコマンドが届いた。主画面を RESOURCE_CREATE_3D で作ろうとして断られ、画面は出ない。この先は virglrenderer をつなぐ E3
 - [gpu-3d-e0-utm.md](gpu-3d-e0-utm.md) — E0 結果: UTM 5.0.9 で viogpu-wddm v0.6 が Windows 11 arm64 の D3D11 を GPU（virtio 0x1af4、FL 11_1）で描いた。testsigning は不要。11-30 追記: 自動実行の 40 回はすべて ok で、3D の経路は壊れない。健全な起動の天井は present 約 2,100〜2,600、tris 約 1,700、fill 約 77 fps（Secant の WARP の fill の約 120 倍）。劣化は起動ごとに VM 全体（WARP も）が遅くなる UTM 側の現象で、8 起動中 2 回。原因は未特定
 - [gpu-3d-feasibility.md](gpu-3d-feasibility.md) — 3D GPU の下調べ: 上流の viogpu3d（PR #943）は未マージだが、その上の utmapp/viogpu-wddm（BSD-2、v0.6、ARM64、D3D12/D3D11/Venus）が本命。ホストは UTM の virglrenderer の neptune ブランチ → DXMT（arm64、D3D11）／D3DMetal（x86_64）→ Metal。既存の部品を組み合わせる道を勧め、VMM には context_init・blob・共有メモリ・ring_idx の fence が要る。最初は UTM で天井を測る（E0）
