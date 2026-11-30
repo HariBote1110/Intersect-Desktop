@@ -1205,6 +1205,24 @@ struct VirtioGPU3DBlobTests {
         #expect(harness.gpu.hasScanoutContent == false)
     }
 
+    @Test("The trace logs the first 32 bytes of a blob scanout's mapping once, with the pointer")
+    func blobScanoutHeadIsLoggedOnce() {
+        let harness = GPU3DHarness()
+        let lines = LineBox()
+        harness.gpu.commandTrace = GPUCommandTrace(sink: { lines.add($0) })
+        let buffer = harness.allocate(16)
+        harness.ram.write([0x40, 0x20, 0x10, 0xFF, 0x01, 0x02], at: buffer)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 1, stride: 4))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+        let heads = lines.all.filter { $0.hasPrefix("gpu3d: BLOB_SCANOUT head ") }
+        #expect(heads.count == 1)
+        #expect(heads.first?.hasSuffix("bytes=40 20 10 ff 01 02") == true)
+        #expect(heads.first?.contains("res=11 ptr=") == true)
+    }
+
     @Test("The trace logs one BLOB_SCANOUT line per source and one per failure, not one per flush")
     func blobScanoutTraceLines() {
         let harness = GPU3DHarness()
@@ -1217,7 +1235,7 @@ struct VirtioGPU3DBlobTests {
         _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
         _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 2)))
         #expect(blobScanoutLines(lines) == [
-            "gpu3d: BLOB_SCANOUT res=11 source=host-map size=65536 1x2 stride=4 offset=0 format=1",
+            "gpu3d: BLOB_SCANOUT res=11 source=host-map size=65536 1x2 stride=4 offset=0 needed=8 format=1",
         ])
 
         _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 2, stride: 0x2_0000))
