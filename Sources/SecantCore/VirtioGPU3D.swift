@@ -572,12 +572,19 @@ extension VirtioGPU {
         }
         // A host-only mapping made for a scanout becomes the guest's: one live mapping per blob.
         let mapping: GPUBlobMapping
-        if let host = blobHostMappings.removeValue(forKey: id) {
+        if let host = blobHostMappings[id] {
             mapping = host
         } else {
             guard let made = backend.mapBlob(resourceID: id) else { return (Response.errorUnspecified, []) }
             mapping = made
         }
+        // A mapping with no cache mode has no map info to answer with. It stays the host mapping
+        // for the scanout, and the guest is refused as before.
+        guard mapping.mapInfo & Self.mapCacheMask != 0 else {
+            blobHostMappings[id] = mapping
+            return (Response.errorUnspecified, [])
+        }
+        blobHostMappings[id] = nil
         blobMappings[id] = BlobMapping(offset: offset, length: blob.size, mapping: mapping)
         blobMappedPending = (offset: offset, mapping: mapping)
         return (Response.okMapInfo, littleEndianWords(mapping.mapInfo, 0))
@@ -736,6 +743,9 @@ extension VirtioGPU {
     private func wire64(_ bytes: [UInt8], at offset: Int) -> UInt64 {
         (0..<8).reduce(UInt64(0)) { $0 | UInt64(bytes[offset + $1]) << (8 * UInt64($1)) }
     }
+
+    /// VIRTIO_GPU_MAP_CACHE_MASK: the cache mode in a blob's `map_info`, 0 when there is none.
+    private static let mapCacheMask: UInt32 = 0x0F
 
     /// The `map_info` word followed by the padding word of `RESP_OK_MAP_INFO`.
     private func littleEndianWords(_ first: UInt32, _ second: UInt32) -> [UInt8] {

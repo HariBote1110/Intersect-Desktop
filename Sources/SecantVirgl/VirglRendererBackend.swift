@@ -325,8 +325,14 @@ public final class VirglRendererBackend: GPU3DBackend {
             _ = vshim_resource_unmap(shim, resourceID)
             return nil
         }
+        // A blob with no cache mode has no map info (virglrenderer answers EINVAL), but its
+        // pointer is valid for host reads, so the mapping is returned with map info 0 and the
+        // device decides. Returning nil here would leave the resource mapped in virglrenderer,
+        // and every later map of it would then fail.
         var mapInfo: UInt32 = 0
-        guard vshim_resource_get_map_info(shim, resourceID, &mapInfo) == 0 else { return nil }
+        if vshim_resource_get_map_info(shim, resourceID, &mapInfo) != 0 {
+            mapInfo = 0
+        }
         return GPUBlobMapping(pointer: pointer, size: size, mapInfo: mapInfo)
     }
 
