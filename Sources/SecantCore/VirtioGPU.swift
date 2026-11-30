@@ -228,6 +228,15 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     var tracer: GPUCommandTrace?
     /// `events_read`: bits raised by the device and cleared by the driver.
     var eventsRead: UInt32 = 0
+    /// The 3D control request being served, kept for reuse so that each request needs no new
+    /// array. Only the GPU thread touches it.
+    var requestScratch: [UInt8] = []
+
+    /// The capacity of the request scratch, in bytes; it stays the same once the largest request
+    /// has been served.
+    var requestScratchCapacity: Int {
+        requestScratch.capacity
+    }
 
     // MARK: 3D with a backend (see VirtioGPU3D.swift)
 
@@ -1327,37 +1336,43 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         )
     }
 
-    /// Builds a reply: the control header (with the fence echoed when the request
-    /// carried one) followed by the payload.
-    func reply(type: UInt32, payload: [UInt8], to request: ControlHeader?) -> [UInt8] {
-        var bytes = littleEndianBytes(type)
-        if let request, request.flags & Self.flagFence != 0 {
-            bytes += littleEndianBytes(Self.flagFence | (request.flags & Self.flagInfoRingIndex))
-            bytes += littleEndianBytes(request.fence)
-            bytes += littleEndianBytes(request.context)
-            bytes += [request.ringIndex, 0, 0, 0]
-        } else {
-            bytes += littleEndianBytes(UInt32(0))
-            bytes += littleEndianBytes(UInt64(0))
-            bytes += littleEndianBytes(request?.context ?? 0)
-            bytes += [0, 0, 0, 0]
-        }
-        return bytes + payload
+    /// Builds a reply: the control header (with the fence echoed when the request carried one)
+    /// and the payload, kept apart so that the header is never concatenated with it.
+    func reply(type: UInt32, payload: [UInt8], to request: ControlHeader?) -> ControlReply {
+        ControlReply(header: ReplyHeader(type: type, request: request), payload: payload)
     }
 
-    /// Writes `bytes` into the device-writable buffers in order. Returns the number of
-    /// bytes written, which is what the used ring reports.
-    func copyOut(_ bytes: [UInt8], to buffers: [VirtQueueBuffer]) -> UInt32 {
+    /// Writes the reply into the device-writable buffers in order: the header, then the payload.
+    /// Returns the number of bytes written, which is what the used ring reports.
+    func copyOut(_ reply: ControlReply, to buffers: [VirtQueueBuffer]) -> UInt32 {
+        let headerSize = ReplyHeader.size
+        let total = headerSize + reply.payload.count
         var written = 0
-        for buffer in buffers where written < bytes.count {
-            let count = min(Int(buffer.length), bytes.count - written)
-            guard count > 0, let destination = memory.pointer(at: buffer.address, length: count) else {
-                continue
+        reply.header.withUnsafeBytes { header in
+            reply.payload.withUnsafeBytes { body in
+                for buffer in buffers where written < total {
+                    let count = min(Int(buffer.length), total - written)
+                    guard count > 0, let destination = memory.pointer(at: buffer.address, length: count) else {
+                        continue
+                    }
+                    var copied = 0
+                    while copied < count {
+                        let index = written + copied
+                        if index < headerSize {
+                            let chunk = min(count - copied, headerSize - index)
+                            destination.advanced(by: copied).copyMemory(from: header.baseAddress! + index,
+                                                                        byteCount: chunk)
+                            copied += chunk
+                        } else {
+                            let chunk = count - copied
+                            destination.advanced(by: copied).copyMemory(from: body.baseAddress! + (index - headerSize),
+                                                                        byteCount: chunk)
+                            copied += chunk
+                        }
+                    }
+                    written += count
+                }
             }
-            bytes.withUnsafeBytes { source in
-                destination.copyMemory(from: source.baseAddress! + written, byteCount: count)
-            }
-            written += count
         }
         return UInt32(written)
     }
@@ -1365,17 +1380,24 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Concatenates the device-readable buffers of a request. Returns `nil` when a
     /// buffer does not resolve or the request is larger than the device accepts.
     func readBytes(_ buffers: [VirtQueueBuffer]) -> [UInt8]? {
-        let total = buffers.reduce(0) { $0 + Int($1.length) }
-        guard total <= Self.maximumRequestBytes else { return nil }
         var bytes: [UInt8] = []
+        return readBytes(buffers, into: &bytes) ? bytes : nil
+    }
+
+    /// As `readBytes(_:)`, into `bytes`. The storage of `bytes` is kept, so a caller that reuses
+    /// it needs no new array per request. Returns false when the request cannot be read.
+    func readBytes(_ buffers: [VirtQueueBuffer], into bytes: inout [UInt8]) -> Bool {
+        let total = buffers.reduce(0) { $0 + Int($1.length) }
+        guard total <= Self.maximumRequestBytes else { return false }
+        bytes.removeAll(keepingCapacity: true)
         bytes.reserveCapacity(total)
         for buffer in buffers where buffer.length > 0 {
             guard let pointer = memory.pointer(at: buffer.address, length: Int(buffer.length)) else {
-                return nil
+                return false
             }
             bytes.append(contentsOf: UnsafeRawBufferPointer(start: UnsafeRawPointer(pointer), count: Int(buffer.length)))
         }
-        return bytes
+        return true
     }
 
     /// Byte index of red, green and blue within one pixel of an accepted format. The
@@ -1436,4 +1458,53 @@ private func littleEndianBytes(_ value: UInt32) -> [UInt8] {
 
 private func littleEndianBytes(_ value: UInt64) -> [UInt8] {
     (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) }
+}
+
+/// The control reply header (`virtio_gpu_ctrl_hdr`, 24 bytes) as a value: the type and flags,
+/// the fence id, then the context, the ring index and zero padding. Built without allocation.
+struct ReplyHeader {
+    static let size = 24
+
+    private let type: UInt32
+    private let flags: UInt32
+    private let fence: UInt64
+    private let context: UInt32
+    private let ringIndex: UInt8
+
+    /// Like the old byte builder: a request with the fence flag gets the fence echoed back (with
+    /// its ring-index flag); any other reply carries zeros in the fence fields.
+    init(type: UInt32, request: VirtioGPU.ControlHeader?) {
+        self.type = type
+        if let request, request.flags & VirtioGPU.flagFence != 0 {
+            flags = VirtioGPU.flagFence | (request.flags & VirtioGPU.flagInfoRingIndex)
+            fence = request.fence
+            ringIndex = request.ringIndex
+        } else {
+            flags = 0
+            fence = 0
+            ringIndex = 0
+        }
+        context = request?.context ?? 0
+    }
+
+    /// The 24 bytes, little endian, handed to `body` without a copy.
+    func withUnsafeBytes<Result>(_ body: (UnsafeRawBufferPointer) -> Result) -> Result {
+        var words: (UInt64, UInt64, UInt64) = (
+            (UInt64(flags) << 32 | UInt64(type)).littleEndian,
+            fence.littleEndian,
+            (UInt64(ringIndex) << 32 | UInt64(context)).littleEndian
+        )
+        return Swift.withUnsafeBytes(of: &words) { body($0) }
+    }
+
+    /// The 24 bytes as an array, for tests and the golden comparison.
+    var bytes: [UInt8] {
+        withUnsafeBytes { Array($0) }
+    }
+}
+
+/// A control reply: the header value, then the payload that follows it.
+struct ControlReply {
+    var header: ReplyHeader
+    var payload: [UInt8]
 }

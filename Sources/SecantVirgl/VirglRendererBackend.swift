@@ -71,6 +71,8 @@ public final class VirglRendererBackend: GPU3DBackend {
     public private(set) var sharesScanoutTextures = false
     /// The Metal command queue for readbacks, made on first use from the renderer's MTLDevice.
     private var commandQueue: MTLCommandQueue?
+    /// The command bytes of the last `submit3D`, kept for reuse. Only the GPU thread uses it.
+    private var submitScratch: [UInt8] = []
     /// Whether the last `readPixels` went through the resource's Metal texture.
     public private(set) var lastReadUsedMetal = false
     /// With SECANT_GPU3D_TRACE set, the read path last reported for each resource (reported on change).
@@ -285,11 +287,14 @@ public final class VirglRendererBackend: GPU3DBackend {
         }
     }
 
-    public func submit3D(context: UInt32, commands: [UInt8]) -> Int32 {
+    public func submit3D(context: UInt32, commands: UnsafeRawBufferPointer) -> Int32 {
         guard let shim else { return -ENODEV }
         guard commands.count % 4 == 0 else { return -EINVAL }
-        var buffer = commands
-        return buffer.withUnsafeMutableBytes { raw in
+        // virgl_renderer_submit_cmd takes a non-const buffer, so the command bytes are copied once
+        // into a scratch that is kept between calls (the copy is not a new allocation per call).
+        submitScratch.removeAll(keepingCapacity: true)
+        submitScratch.append(contentsOf: commands)
+        return submitScratch.withUnsafeMutableBytes { raw in
             vshim_submit_cmd(shim, raw.baseAddress, Int32(bitPattern: context), Int32(commands.count / 4))
         }
     }

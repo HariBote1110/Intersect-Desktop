@@ -126,8 +126,8 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
         record(.transferFromHost3D(arguments), method: "transferFromHost3D")
     }
 
-    func submit3D(context: UInt32, commands: [UInt8]) -> Int32 {
-        record(.submit3D(context: context, commands: commands), method: "submit3D")
+    func submit3D(context: UInt32, commands: UnsafeRawBufferPointer) -> Int32 {
+        record(.submit3D(context: context, commands: Array(commands)), method: "submit3D")
     }
 
     func createBlob(_ arguments: GPUBlobCreate, iovecs: [GPUHostIOVec]) -> Int32 {

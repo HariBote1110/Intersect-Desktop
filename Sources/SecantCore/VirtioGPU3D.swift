@@ -14,8 +14,8 @@ struct PendingFence {
     var fenceID: UInt64
     var chain: DescriptorChain
     var queue: VirtQueue
-    /// The reply, header included, written when the fence retires.
-    var reply: [UInt8]
+    /// The reply, written when the fence retires.
+    var reply: ControlReply
     /// When the fence was created, on the monotonic clock (`DispatchTime.uptimeNanoseconds`).
     var createdNanoseconds: UInt64
 }
@@ -624,23 +624,23 @@ extension VirtioGPU {
 
     /// Executes one control chain. Returns the reply when it is ready now, or nil when the
     /// chain was queued behind a fence.
-    private func serveControl(_ chain: DescriptorChain, queue: VirtQueue) -> [UInt8]? {
+    private func serveControl(_ chain: DescriptorChain, queue: VirtQueue) -> ControlReply? {
         guard let backend else { return nil }
         let readable = chain.buffers.filter { !$0.deviceWritable }
-        guard let request = readBytes(readable), request.count >= Self.headerSize,
-              let header = parseHeader(request) else {
+        guard readBytes(readable, into: &requestScratch), requestScratch.count >= Self.headerSize,
+              let header = parseHeader(requestScratch) else {
             return reply(type: Response.errorUnspecified, payload: [], to: nil)
         }
 
-        let (type, payload) = execute(request, header: header)
-        commandTrace?.command(request, header: header, reply: type)
+        let (type, payload) = execute(requestScratch, header: header)
+        commandTrace?.command(requestScratch, header: header, reply: type)
         notifyScanoutFlushIfPending()
         notifyCursorChangeIfPending()
         notifyBlobMappedIfPending()
-        let bytes = reply(type: type, payload: payload, to: header)
+        let answer = reply(type: type, payload: payload, to: header)
 
         guard header.flags & Self.flagFence != 0, Self.isSuccess(type) else {
-            return bytes
+            return answer
         }
         let ringTimeline = header.flags & Self.flagInfoRingIndex != 0
         let timeline = ringTimeline ? header.context : nil
@@ -659,7 +659,7 @@ extension VirtioGPU {
             fenceID: header.fence,
             chain: chain,
             queue: queue,
-            reply: bytes,
+            reply: answer,
             createdNanoseconds: DispatchTime.now().uptimeNanoseconds
         ))
         return nil
@@ -708,7 +708,7 @@ extension VirtioGPU {
 
     /// Writes a reply into the chain's device-writable buffers and places the chain in
     /// the used ring. The caller signals the transport.
-    private func complete(chain: DescriptorChain, queue: VirtQueue, reply: [UInt8]) {
+    private func complete(chain: DescriptorChain, queue: VirtQueue, reply: ControlReply) {
         let writable = chain.buffers.filter { $0.deviceWritable }
         let written = copyOut(reply, to: writable)
         try? queue.pushUsed(head: chain.head, writtenLength: written)
@@ -891,8 +891,12 @@ extension VirtioGPU {
         let size = Int(wire32(request, at: 24))
         guard size <= request.count - 32 else { return Response.errorInvalidParameter }
         guard size % 4 == 0 else { return Response.errorUnspecified }
-        let commands = Array(request[32..<(32 + size)])
-        guard backend.submit3D(context: header.context, commands: commands) == 0 else {
+        // The command bytes are handed over in place, from the request; the backend copies what it keeps.
+        let status = request.withUnsafeBytes { raw in
+            backend.submit3D(context: header.context,
+                             commands: UnsafeRawBufferPointer(rebasing: raw[32..<(32 + size)]))
+        }
+        guard status == 0 else {
             return Response.errorUnspecified
         }
         return Response.okNoData

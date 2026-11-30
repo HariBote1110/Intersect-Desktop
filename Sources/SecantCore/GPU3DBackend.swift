@@ -148,8 +148,9 @@ public protocol GPU3DBackend: AnyObject {
     func detachBacking(resourceID: UInt32)
     func transferToHost3D(_ arguments: GPUTransfer3D) -> Int32
     func transferFromHost3D(_ arguments: GPUTransfer3D) -> Int32
-    /// `SUBMIT_3D`; `commands` is the guest's command buffer (a multiple of 4 bytes).
-    func submit3D(context: UInt32, commands: [UInt8]) -> Int32
+    /// `SUBMIT_3D`; `commands` is the guest's command buffer (a multiple of 4 bytes), valid only
+    /// for the duration of the call: a backend that keeps the bytes must copy them.
+    func submit3D(context: UInt32, commands: UnsafeRawBufferPointer) -> Int32
 
     func createBlob(_ arguments: GPUBlobCreate, iovecs: [GPUHostIOVec]) -> Int32
     func mapBlob(resourceID: UInt32) -> GPUBlobMapping?
