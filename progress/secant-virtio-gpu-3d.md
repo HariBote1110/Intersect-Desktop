@@ -127,3 +127,27 @@
 ### 次の一手
 - res 14 と 15 について、SET_SCANOUT_BLOB の後の TRANSFER と READ_PIXELS の trace を調べ、guest がそこへ描いているかを確かめる。
 - 中央の一塊の中身は、画像検査の sub-agent に頼む（この段階では未確認）。
+
+## U4: blob の走査出力を画面へ（run28、2026-11-30）
+
+### 決め
+- SET_SCANOUT_BLOB のときと RESOURCE_FLUSH のたびに、blob の host pointer から plane 0 の stride と offset に従って width × height 行を複写する（`readBlobScanout`）。フレームはスキャンアウトの形式のまま持ち、表示で色順を変える。2D の経路と同じ扱い。
+- ポインタは、ゲストが MAP していればその mapping、なければ `mapBlob` を一度だけ呼んで host 専用の mapping として `blobHostMappings` に保持する。ゲストの MAP はその mapping を引き継ぎ、`mapBlob` を二度呼ばない。host 専用の mapping は、blob の unref と device のリセットで `unmapBlob`。
+- virglrenderer の `virgl_renderer_resource_map` は、資源が既に mapped なら EINVAL を返す（virglrenderer.c の 1284 行）。だから同じ資源を二度 map しない設計にした。
+- 範囲外の複写は拒否し、直前のフレームを残す。同じ資源・大きさ・形式の再設定ではフレームを引き継ぐ。
+- trace: `SECANT_GPU3D_TRACE` で `BLOB_SCANOUT` の行を、取得元（guest-map / host-map）・大きさ・stride・offset・形式が変わったとき、と拒否されたときに出す。
+
+### run28 の結果（修正 c0d3db2 より前の secant）
+- 走査出力の blob（res 13・14・15）の host mapping は一度も張れず、`BLOB_SCANOUT failed ... reason=map` が 287 件。複写できた blob は 0 件。
+- 画面は run27 と同じ MD5（b9b2a808...）、黒 98.38%、色 256、平均輝度 2.48。
+- 停止は power の後 60 秒で終わらず SIGTERM が必要だった（run27 は自然終了）。残ったプロセスは無し。
+
+### 事実と推測
+- 事実: res 13 は HOST3D（mem 2、flags 0x2 = SHAREABLE）で、ctx 7 の Neptune が「shared: exported」したもの。ゲストは res 13 を MAP していない。
+- 推測（ソースからの読み。実機では未確認）: Neptune の pending blob は map_info 0 を付ける。`virgl_renderer_resource_get_map_info` は cache が NONE（0）だと EINVAL を返す。旧 `VirglRendererBackend.mapBlob` は、`vshim_resource_map` で mapping を張った後にこれで失敗して nil を返し、資源が mapped のまま残った。以後の map は `res->mapped` のため EINVAL。trace の「毎回 reason=map」と合う。
+- 修正（c0d3db2）: `mapBlob` は get_map_info が失敗しても mapping を返す（map_info 0）。キャッシュ種別 0 の mapping はゲストの MAP を従来どおり拒み（ERR_UNSPEC）、走査出力のための host mapping として残す。
+- 単体テストは通る（SecantCore と SecantVirgl の対象 198 件、全体 2442 件）。ただし実機での確認は run28 の前の binary でしか無い。修正後の起動はまだ行っていない。
+
+### 次の一手
+- 修正後の起動（run29）で、BLOB_SCANOUT が `source=host-map` の成功行になり、画面が変わるかを見る。起動の回数は依頼で 1 回と決まっていたため、未実施。
+- 中身の確認は画像検査の sub-agent に頼む。
