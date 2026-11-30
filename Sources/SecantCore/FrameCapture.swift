@@ -94,9 +94,10 @@ public enum FrameCapture {
 }
 
 /// The frame on screen, BGRX, kept in two IOSurfaces: the front one is what the display
-/// layer shows, the back one is written by the next capture. A capture that changes
-/// nothing writes nothing to the front and does not swap, so the layer keeps its surface.
-/// It is not thread safe; one queue owns it.
+/// layer shows, the back one is the spare. Each capture brings the back surface up to date
+/// by copying only the rows that differ from it. The front surface is never written, so a
+/// capture that changes nothing neither touches it nor swaps, and the layer keeps its surface.
+/// A changed frame swaps the two. It is not thread safe; one queue owns it.
 public final class BGRXFrame {
     /// Width of the frame in pixels, `0` before the first capture.
     public private(set) var width = 0
@@ -104,8 +105,8 @@ public final class BGRXFrame {
     public private(set) var height = 0
 
     /// The surface holding the latest frame, BGRA, `width` × `height`. Nil before the first capture.
-    /// The display layer takes it as its contents. The surface is only written by the next
-    /// capture when that capture changes the frame, and then into the other surface.
+    /// The display layer takes it as its contents. It is never written: the captures write the
+    /// spare surface and swap it in when the frame changed.
     public var surface: IOSurfaceRef? {
         frontSurface
     }
