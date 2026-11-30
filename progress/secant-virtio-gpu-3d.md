@@ -151,3 +151,11 @@
 ### 次の一手
 - 修正後の起動（run29）で、BLOB_SCANOUT が `source=host-map` の成功行になり、画面が変わるかを見る。起動の回数は依頼で 1 回と決まっていたため、未実施。
 - 中身の確認は画像検査の sub-agent に頼む。
+
+### 段階 E3i（run29 の停止の調査、run30）
+- run29 のログ: RESOURCE_FLUSH は 09:13:38 頃で途絶えた。SUBMIT_3D と FENCE はサンプル表示（先頭 200 件と 1000 件ごと）なので、そこで止まった証拠にはならない。終了時の集計では fence は作成と完了が釣り合う。
+- 原因候補（コードから）: VirtioPCI の apply（線の上げ下げ）がロック外で実行されていた。GPU スレッドの used ring 通知と vCPU の ISR 読み出しが競合すると、下げが後から届いて線が低いまま残り、以後の割り込みが届かない。修正（0cb8a40、テスト 1b126cc）は apply をロック内に移した。
+- BLOB_SCANOUT のフレームは FNV-1a（64 行ごと）で変化を記録する（3ebc244）。
+- run30（修正後）: 6 分まで flush が毎分続いた（1723 件）。2〜4 分はフレームのサンプル行がほぼ変わらない（changed 6）。run29 の停止が修正で直ったかは、2〜4 分の静止の原因が分かるまで未確定。
+- Neptune の共有 blob は、テクスチャ自身の割り当てを export している（npt_shared.c:83-168、118）。UTM も SET_SCANOUT_BLOB 時に一度だけ MTLTexture を作り、flush ごとの同期呼び出しは無い（virglrenderer.c:1534-1613）。Secant の flush ごとの複写で、追加の sync は要らないと見る。
+- 詳細は win-e0/README.txt の段階 E3i。
