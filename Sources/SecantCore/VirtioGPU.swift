@@ -222,6 +222,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Fences the device created and the ones it completed, since creation.
     var fencesCreated = 0
     var fencesRetired = 0
+    /// Create-to-retire times of the fences retired since creation. Guarded by `lock`.
+    var fenceLatency = FenceLatency()
     /// See `commandTrace`. Guarded by `lock`.
     var tracer: GPUCommandTrace?
     /// `events_read`: bits raised by the device and cleared by the driver.
@@ -707,9 +709,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             ?? blobScanout.map { "\($0.frame.width)x\($0.frame.height)" }
         let size = current
             ?? lastScanoutSize.map { "none (last \($0))" } ?? "none"
+        let latency = fenceLatency.summaryText.map { ", \($0)" } ?? ""
         return "virtio-gpu: commands [\(commands.isEmpty ? "none" : commands)],"
             + " scanout \(size), \(totalFlushes) frame(s) flushed, \(resetCount) reset(s),"
-            + " fences \(fencesCreated) created, \(fencesRetired) retired"
+            + " fences \(fencesCreated) created, \(fencesRetired) retired\(latency)"
     }
 
     // MARK: - Control queue

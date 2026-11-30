@@ -16,6 +16,77 @@ struct PendingFence {
     var queue: VirtQueue
     /// The reply, header included, written when the fence retires.
     var reply: [UInt8]
+    /// When the fence was created, on the monotonic clock (`DispatchTime.uptimeNanoseconds`).
+    var createdNanoseconds: UInt64
+}
+
+/// How the GPU thread waits between two polls of the backend while fences are pending, from
+/// `SECANT_GPU3D_POLL_US`: whole microseconds, default 1000. 0 means no pause: the thread only
+/// yields the processor before it polls again.
+struct GPU3DPollPolicy: Equatable {
+    static let environmentName = "SECANT_GPU3D_POLL_US"
+    static let defaultMicroseconds = 1000
+
+    let intervalMicroseconds: Int
+
+    /// Reads the interval from `environment`. Unset, empty, negative or not a whole number
+    /// means the default.
+    init(environment: [String: String]) {
+        let text = environment[Self.environmentName]?.trimmingCharacters(in: .whitespaces) ?? ""
+        if let value = Int(text), value >= 0 {
+            intervalMicroseconds = value
+        } else {
+            intervalMicroseconds = Self.defaultMicroseconds
+        }
+    }
+
+    /// The pause as a time interval, in seconds.
+    var interval: TimeInterval {
+        TimeInterval(intervalMicroseconds) / 1_000_000
+    }
+}
+
+/// The create-to-retire times of the fences, for the console summary. Kept in nanoseconds
+/// from the monotonic clock; the statistics are nearest-rank percentiles in whole microseconds.
+/// Guarded by the device lock (`VirtioGPU.lock`).
+struct FenceLatency {
+    private var nanoseconds: [UInt64] = []
+
+    var count: Int {
+        nanoseconds.count
+    }
+
+    mutating func record(nanoseconds value: UInt64) {
+        nanoseconds.append(value)
+    }
+
+    /// The nearest-rank percentile, `percent` from 1 to 100, in whole microseconds; nil with no fences.
+    func percentileMicroseconds(_ percent: Int) -> UInt64? {
+        guard !nanoseconds.isEmpty else { return nil }
+        let sorted = nanoseconds.sorted()
+        let rank = max(1, (percent * sorted.count + 99) / 100)
+        return sorted[rank - 1] / 1_000
+    }
+
+    var medianMicroseconds: UInt64? {
+        percentileMicroseconds(50)
+    }
+
+    var p90Microseconds: UInt64? {
+        percentileMicroseconds(90)
+    }
+
+    var maxMicroseconds: UInt64? {
+        percentileMicroseconds(100)
+    }
+
+    /// One phrase for the console summary, or nil when no fence has retired.
+    var summaryText: String? {
+        guard let median = medianMicroseconds, let p90 = p90Microseconds, let max = maxMicroseconds else {
+            return nil
+        }
+        return "fence latency n=\(count) median \(median) us, p90 \(p90) us, max \(max) us"
+    }
 }
 
 /// A fence retirement the backend reported, waiting for the GPU thread to apply it.
@@ -64,8 +135,8 @@ enum BlobPointerSource: String {
 /// posted job or drain, and once per millisecond while `serve` reports pending fences.
 /// Jobs run on the thread before `serve`, in the order posted.
 final class GPU3DWorker: @unchecked Sendable {
-    /// Pause between two polls while fences are pending.
-    static let pollInterval: TimeInterval = 0.001
+    /// How the thread waits between two polls while fences are pending. Read once, at init.
+    let pollPolicy: GPU3DPollPolicy
 
     private let condition = NSCondition()
     private let serve: () -> Bool
@@ -79,9 +150,11 @@ final class GPU3DWorker: @unchecked Sendable {
     private var polling = false
     private var thread: Thread?
 
-    /// `serve` runs on the thread and returns whether fences are still pending.
-    init(serve: @escaping () -> Bool) {
+    /// `serve` runs on the thread and returns whether fences are still pending. `environment`
+    /// supplies `SECANT_GPU3D_POLL_US`; tests pass their own.
+    init(environment: [String: String] = ProcessInfo.processInfo.environment, serve: @escaping () -> Bool) {
         self.serve = serve
+        self.pollPolicy = GPU3DPollPolicy(environment: environment)
     }
 
     /// Starts the thread. Call once.
@@ -167,8 +240,15 @@ final class GPU3DWorker: @unchecked Sendable {
                 continue
             }
             if served == requested {
-                // Only fences are pending: wait one poll interval, unless woken earlier.
-                _ = condition.wait(until: Date(timeIntervalSinceNow: Self.pollInterval))
+                // Only fences are pending: wait one poll interval, unless woken earlier. An
+                // interval of 0 yields the processor instead, then polls again.
+                if pollPolicy.intervalMicroseconds > 0 {
+                    _ = condition.wait(until: Date(timeIntervalSinceNow: pollPolicy.interval))
+                } else {
+                    condition.unlock()
+                    sched_yield()
+                    condition.lock()
+                }
             }
             let target = requested
             let pending = jobs
@@ -276,7 +356,8 @@ extension VirtioGPU {
             fenceID: header.fence,
             chain: chain,
             queue: queue,
-            reply: bytes
+            reply: bytes,
+            createdNanoseconds: DispatchTime.now().uptimeNanoseconds
         ))
         return nil
     }
@@ -299,8 +380,10 @@ extension VirtioGPU {
                     kept.append(fence)
                     continue
                 }
+                let retiredNanoseconds = DispatchTime.now().uptimeNanoseconds
                 lock.lock()
                 fencesRetired += 1
+                fenceLatency.record(nanoseconds: retiredNanoseconds &- fence.createdNanoseconds)
                 let tracer = self.tracer
                 lock.unlock()
                 tracer?.fence(created: false, context: fence.context, ringIndex: fence.ringIndex,
