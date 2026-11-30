@@ -159,3 +159,17 @@
 - run30（修正後）: 6 分まで flush が毎分続いた（1723 件）。2〜4 分はフレームのサンプル行がほぼ変わらない（changed 6）。run29 の停止が修正で直ったかは、2〜4 分の静止の原因が分かるまで未確定。
 - Neptune の共有 blob は、テクスチャ自身の割り当てを export している（npt_shared.c:83-168、118）。UTM も SET_SCANOUT_BLOB 時に一度だけ MTLTexture を作り、flush ごとの同期呼び出しは無い（virglrenderer.c:1534-1613）。Secant の flush ごとの複写で、追加の sync は要らないと見る。
 - 詳細は win-e0/README.txt の段階 E3i。
+
+## E3 フェンスの受信（描画器の記述子で GPU スレッドを起こす、2026-11-30）
+
+### 決め
+- 起こし方は、Neptune（render server）の文脈の fence pipe（`virgl_renderer_context_get_poll_fd`）を GPU スレッドが poll で待つ方式。ASYNC_FENCE_CB は採らない: vrend の threaded sync は macOS の eventfd が無いため効かず、proxy に sync thread を文脈ごとに増やすことになる。
+- THREAD_SYNC を init フラグに足した（0x9202）。vrend には効かない（`has_eventfd()` の判定）。
+- `GPU3DBackend.fenceDescriptor(context:)` を追加。記述子が無いフェンス（vrend、全体）は 1 ms の投票、記述子ありの安全網は 50 ms。`SECANT_GPU3D_POLL_US` を明示したときは従来の投票。
+
+### 結果
+- 既定の起動の present 2,563、tris 1,687、fill 74.5、フェンス中央値 256 µs（投票 1000 µs は 765、737、74.5、1,019 µs）。アイドルの CPU は投票の場合と同程度。
+- 詳細と CPU は vmm_research/notes/gpu-3d-e3-fence-wake.md。
+
+### 未解決
+- 取り逃し（安全網での完了）が 1 回ログに出た。回数と原因は未確認。
