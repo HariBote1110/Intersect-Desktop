@@ -152,7 +152,8 @@ struct BGRXFrameSurfaceTests {
         let image = try #require(frame.makeImage())
         let data = try #require(image.dataProvider?.data as Data?)
 
-        #expect(Array(data) == try surfaceBytes(#require(frame.surface), width: 6, height: 8))
+        let surfaceContent = try surfaceBytes(#require(frame.surface), width: 6, height: 8)
+        #expect(Array(data) == surfaceContent)
         #expect(Array(data) == source.visibleBytes)
     }
 
