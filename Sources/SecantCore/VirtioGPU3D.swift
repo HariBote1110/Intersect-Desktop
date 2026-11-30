@@ -103,6 +103,87 @@ struct FenceRetirement {
     var fenceID: UInt64
 }
 
+/// The safety-timeout polls, and the fences they retired (the missed wakes): the wait ended by
+/// the timeout, not by a descriptor, and `poll()` then retired a fence on it. Every miss is
+/// counted, by category; only the first `detailLimit` get a detail line. Only the GPU thread
+/// touches it. Its `summaryText` goes to the console summary.
+struct MissedWakeLog {
+    static let detailLimit = 50
+
+    /// One fence a timed-out wait did not wake for.
+    struct Event {
+        /// The timeline: nil for a global fence.
+        var context: UInt32?
+        /// The context's capset, when the device saw its creation.
+        var capset: UInt32?
+        var ringIndex: UInt8
+        var fenceID: UInt64
+        /// Create-to-retire time of the fence, at the poll that found it.
+        var ageMicroseconds: UInt64
+        /// How long the timed-out wait lasted: the fence was not seen for at least this long.
+        var waitMicroseconds: UInt64
+        /// Whether the fence's context had a descriptor in the list the wait watched.
+        var descriptorWatched: Bool
+        /// Whether that descriptor was readable just before the poll: a byte arrived after the
+        /// wait returned, so the wake was late rather than lost.
+        var readableBeforePoll: Bool
+        var watchedDescriptorCount: Int
+    }
+
+    private(set) var total = 0
+    private(set) var timeouts = 0
+    /// Timeouts that ended with a request still unserved: a request whose wake byte was not seen.
+    private(set) var timeoutsWithPendingRequest = 0
+    private(set) var categoryCounts: [String: Int] = [:]
+
+    /// Counts one safety timeout that ended a wait with fences pending.
+    mutating func recordTimeout(requestPending: Bool) {
+        timeouts += 1
+        if requestPending {
+            timeoutsWithPendingRequest += 1
+        }
+    }
+
+    /// Counts a missed wake. Returns its detail line while under `detailLimit`, nil after.
+    mutating func record(_ event: Event) -> String? {
+        total += 1
+        let category = Self.category(for: event)
+        categoryCounts[category, default: 0] += 1
+        guard total <= Self.detailLimit else { return nil }
+        let capset = event.capset.map { "\($0)" } ?? "-"
+        let context = event.context.map { "\($0)" } ?? "global"
+        return "gpu3d: missed wake #\(total): context \(context), capset \(capset), ring \(event.ringIndex),"
+            + " fence \(event.fenceID), age \(event.ageMicroseconds) us, wait \(event.waitMicroseconds) us,"
+            + " descriptor \(event.descriptorWatched ? "watched" : "not watched"),"
+            + " readable before poll \(event.readableBeforePoll ? "yes" : "no"),"
+            + " \(event.watchedDescriptorCount) descriptor(s) in the wait"
+    }
+
+    /// The grouping key: context, capset, ring, whether the context's descriptor was watched,
+    /// and whether it was readable just before the poll.
+    static func category(for event: Event) -> String {
+        let context = event.context.map { "\($0)" } ?? "global"
+        let capset = event.capset.map { "\($0)" } ?? "-"
+        return "context \(context) capset \(capset) ring \(event.ringIndex)"
+            + " descriptor \(event.descriptorWatched ? "watched" : "not watched")"
+            + " \(event.readableBeforePoll ? "readable-before-poll" : "silent")"
+    }
+
+    /// One line for the console, or nil when no safety timeout has happened.
+    var summaryText: String? {
+        guard timeouts > 0 || total > 0 else { return nil }
+        let categories = categoryCounts.sorted { $0.key < $1.key }
+            .map { "\($0.key): \($0.value)" }
+            .joined(separator: "; ")
+        var text = "safety timeouts \(timeouts) (\(timeoutsWithPendingRequest) with a request pending),"
+            + " missed wakes \(total)"
+        if !categories.isEmpty {
+            text += " [\(categories)]"
+        }
+        return text
+    }
+}
+
 /// A blob resource made by `RESOURCE_CREATE_BLOB`.
 struct BlobResource {
     var size: UInt64
@@ -156,6 +237,12 @@ final class GPU3DWorker: @unchecked Sendable {
     /// Whether the wait before the current `serve` ended by the safety timeout rather than a
     /// wake. Written and read on the GPU thread only.
     private(set) var lastWakeTimedOut = false
+    /// The descriptors the last wait watched (-1 among them when a context has none), and how
+    /// long that wait lasted, in nanoseconds. Written and read on the GPU thread only.
+    private(set) var lastWatched: [Int32] = []
+    private(set) var lastWaitNanoseconds: UInt64 = 0
+    /// Whether a request was still unserved when the last wait ended. Written and read on the GPU thread only.
+    private(set) var lastRequestPending = false
 
     private let condition = NSCondition()
     private let serve: () -> Bool
@@ -308,12 +395,25 @@ final class GPU3DWorker: @unchecked Sendable {
             watched.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0))
         }
         drainWake()
+        let started = DispatchTime.now().uptimeNanoseconds
         let ready = watched.withUnsafeMutableBufferPointer { poll($0.baseAddress, nfds_t($0.count), timeout) }
+        lastWaitNanoseconds = DispatchTime.now().uptimeNanoseconds &- started
         if ready < 0 && errno != EINTR {
             // A bad descriptor would otherwise end the wait at once, every time: sleep instead.
             usleep(useconds_t(timeout) * 1000)
         }
         lastWakeTimedOut = ready == 0 && !hasFallback
+    }
+
+    /// The watched descriptors that are readable now, checked without waiting and without
+    /// reading them. Runs on the GPU thread after a wait.
+    func readableWatchedDescriptors() -> [Int32] {
+        let fds = lastWatched.filter { $0 >= 0 }
+        guard !fds.isEmpty else { return [] }
+        var watched = fds.map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
+        let ready = watched.withUnsafeMutableBufferPointer { poll($0.baseAddress, nfds_t($0.count), 0) }
+        guard ready > 0 else { return [] }
+        return zip(fds, watched).filter { $0.1.revents != 0 }.map { $0.0 }
     }
 
     private func run() {
@@ -337,9 +437,11 @@ final class GPU3DWorker: @unchecked Sendable {
                     }
                 } else {
                     let list = descriptors()
+                    lastWatched = list
                     condition.unlock()
                     waitForDescriptors(list)
                     condition.lock()
+                    lastRequestPending = requested != served
                 }
             }
             let target = requested
@@ -380,28 +482,61 @@ extension VirtioGPU {
         }
         completeRetirements()
         if !pendingFences.isEmpty {
+            // Read the watched descriptors before the poll drains them: a byte that arrived
+            // after the wait returned is then visible here, so the wake was late, not lost.
+            let timedOut = worker?.lastWakeTimedOut == true
+            let readable = timedOut ? (worker?.readableWatchedDescriptors() ?? []) : []
             backend.poll()
             let completed = completeRetirements()
             // A fence that retires at the safety timeout was not reported by its descriptor.
-            // The timeout keeps the guest from stalling, but the wake was missed: say so once.
-            if completed > 0, worker?.lastWakeTimedOut == true, !missedWakeLogged {
-                missedWakeLogged = true
-                FileHandle.standardError.write(Data(
-                    "gpu3d: a fence retired at the safety poll, its descriptor did not wake the GPU thread (logged once)\n".utf8))
+            // The timeout keeps the guest from stalling; the miss is counted, not logged per event.
+            if timedOut {
+                recordSafetyPoll(completed: completed, readable: readable)
             }
         }
         return !pendingFences.isEmpty
     }
 
+    /// Counts a safety timeout, and each fence the poll after it retired (see `MissedWakeLog`).
+    /// Prints the detail line of the first `MissedWakeLog.detailLimit` misses. Runs on the GPU thread.
+    private func recordSafetyPoll(completed: [PendingFence], readable: [Int32]) {
+        guard let worker else { return }
+        lock.lock()
+        missedWakes.recordTimeout(requestPending: worker.lastRequestPending)
+        lock.unlock()
+        let now = DispatchTime.now().uptimeNanoseconds
+        for fence in completed {
+            let descriptor = watchedDescriptors.first { $0.context == fence.context }?.descriptor
+            let event = MissedWakeLog.Event(
+                context: fence.context,
+                capset: fence.context.flatMap { contextCapsets[$0] },
+                ringIndex: fence.ringIndex,
+                fenceID: fence.fenceID,
+                ageMicroseconds: (now &- fence.createdNanoseconds) / 1_000,
+                waitMicroseconds: worker.lastWaitNanoseconds / 1_000,
+                descriptorWatched: (descriptor ?? -1) >= 0,
+                readableBeforePoll: descriptor.map { readable.contains($0) } ?? false,
+                watchedDescriptorCount: watchedDescriptors.count)
+            lock.lock()
+            let line = missedWakes.record(event)
+            lock.unlock()
+            if let line {
+                FileHandle.standardError.write(Data((line + "\n").utf8))
+            }
+        }
+    }
+
     /// The descriptors the pending fences wait on: one per context in the queue, -1 for a
-    /// context the renderer has no channel for. Runs on the GPU thread.
+    /// context the renderer has no channel for. Also keeps the pairs for `recordSafetyPoll`.
+    /// Runs on the GPU thread.
     func pendingFenceDescriptors() -> [Int32] {
         guard let backend else { return [] }
         var contexts: [UInt32?] = []
         for fence in pendingFences where !contexts.contains(where: { $0 == fence.context }) {
             contexts.append(fence.context)
         }
-        return contexts.map { backend.fenceDescriptor(context: $0) }
+        watchedDescriptors = contexts.map { (context: $0, descriptor: backend.fenceDescriptor(context: $0)) }
+        return watchedDescriptors.map(\.descriptor)
     }
 
     /// Serves every available chain of the control queue. Replies that are ready go to the
@@ -475,17 +610,17 @@ extension VirtioGPU {
     /// Applies the fence retirements the backend reported, in arrival order. A retirement
     /// completes every pending reply on its timeline whose fence id is at or below it, in
     /// submission order.
-    /// Returns how many fences it completed.
+    /// Returns the fences it completed, in the order they completed.
     @discardableResult
-    private func completeRetirements() -> Int {
+    private func completeRetirements() -> [PendingFence] {
         retirementLock.lock()
         let incoming = retirements
         retirements.removeAll()
         retirementLock.unlock()
-        guard !incoming.isEmpty, !pendingFences.isEmpty else { return 0 }
+        guard !incoming.isEmpty, !pendingFences.isEmpty else { return [] }
 
         var used = false
-        var completed = 0
+        var completed: [PendingFence] = []
         for retirement in incoming {
             var kept: [PendingFence] = []
             for fence in pendingFences {
@@ -503,7 +638,7 @@ extension VirtioGPU {
                               fenceID: fence.fenceID)
                 complete(chain: fence.chain, queue: fence.queue, reply: fence.reply)
                 used = true
-                completed += 1
+                completed.append(fence)
             }
             pendingFences = kept
         }
@@ -611,6 +746,7 @@ extension VirtioGPU {
             return Response.errorUnspecified
         }
         contextIDs.insert(header.context)
+        contextCapsets[header.context] = capsetID
         return Response.okNoData
     }
 

@@ -239,9 +239,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     var capsetList: [GPUCapset]
     /// The GPU thread; nil without a backend.
     var worker: GPU3DWorker?
-    /// Set once the first fence retired at the safety poll rather than at its descriptor's wake
-    /// (a missed wake, see `serveGPUThread`). Only the GPU thread touches it.
-    var missedWakeLogged = false
+    /// The safety-timeout polls and the fences they retired (see `MissedWakeLog`). Written on the
+    /// GPU thread under `lock`, read by `summary()`.
+    var missedWakes = MissedWakeLog()
+    /// The capset of each context, from `CTX_CREATE`, for the missed-wake log. GPU thread only.
+    var contextCapsets: [UInt32: UInt32] = [:]
+    /// The context and descriptor of each entry the last `pendingFenceDescriptors` returned, in
+    /// the same order. GPU thread only.
+    var watchedDescriptors: [(context: UInt32?, descriptor: Int32)] = []
     /// Guards `controlQueue` and `usedRingSignal`, which the vCPU and the GPU thread share.
     let threadLock = NSLock()
     /// The control queue as the transport last handed it over. Guarded by `threadLock`.
@@ -720,9 +725,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         let size = current
             ?? lastScanoutSize.map { "none (last \($0))" } ?? "none"
         let latency = fenceLatency.summaryText.map { ", \($0)" } ?? ""
+        let missed = missedWakes.summaryText.map { ", \($0)" } ?? ""
         return "virtio-gpu: commands [\(commands.isEmpty ? "none" : commands)],"
             + " scanout \(size), \(totalFlushes) frame(s) flushed, \(resetCount) reset(s),"
-            + " fences \(fencesCreated) created, \(fencesRetired) retired\(latency)"
+            + " fences \(fencesCreated) created, \(fencesRetired) retired\(latency)\(missed)"
     }
 
     // MARK: - Control queue
