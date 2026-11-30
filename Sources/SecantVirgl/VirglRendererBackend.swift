@@ -71,6 +71,9 @@ public final class VirglRendererBackend: GPU3DBackend {
     public private(set) var sharesScanoutTextures = false
     /// The Metal command queue for readbacks, made on first use from the renderer's MTLDevice.
     private var commandQueue: MTLCommandQueue?
+    /// The shared buffer that the Metal readback copies into. It is kept between reads and replaced
+    /// only by a larger one, when a read needs more bytes. Only the GPU thread uses it.
+    private(set) var readBuffer: MTLBuffer?
     /// The command bytes of the last `submit3D`, kept for reuse. Only the GPU thread uses it.
     private var submitScratch: [UInt8] = []
     /// Whether the last `readPixels` went through the resource's Metal texture.
@@ -406,6 +409,15 @@ public final class VirglRendererBackend: GPU3DBackend {
         FileHandle.standardError.write(Data("gpu3d: READ path=\(metal ? "metal" : "gl") res=\(resourceID)\n".utf8))
     }
 
+    /// The readback buffer, of at least `length` bytes: the kept one when it is large enough.
+    private func sharedReadBuffer(device: MTLDevice, length: Int) -> MTLBuffer? {
+        if let readBuffer, readBuffer.length >= length {
+            return readBuffer
+        }
+        readBuffer = device.makeBuffer(length: length, options: .storageModeShared)
+        return readBuffer
+    }
+
     /// Copies the texture into a shared buffer with a blit, then copies the rows out. GL work on
     /// the texture is finished first (glFinish on the current context), since ANGLE's own queue
     /// writes it.
@@ -417,7 +429,7 @@ public final class VirglRendererBackend: GPU3DBackend {
             commandQueue = device.makeCommandQueue()
         }
         guard let queue = commandQueue,
-              let buffer = device.makeBuffer(length: length, options: .storageModeShared),
+              let buffer = sharedReadBuffer(device: device, length: length),
               let commands = queue.makeCommandBuffer(),
               let blit = commands.makeBlitCommandEncoder() else {
             return false
