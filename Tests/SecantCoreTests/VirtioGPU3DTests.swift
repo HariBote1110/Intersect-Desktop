@@ -277,6 +277,23 @@ private final class GPU3DHarness {
         gpu.drainGPUThread()
         return response(at: responseAt, count: responseLength)
     }
+
+    /// Sends one controlq request whose device-readable part is split over several descriptors,
+    /// waits for the GPU thread and returns the reply bytes.
+    func sendControlChain(_ parts: [[UInt8]], responseLength: Int = 24) -> [UInt8] {
+        let responseAt = allocate(responseLength)
+        var buffers: [VirtQueueBuffer] = parts.map { part in
+            let at = allocate(part.count)
+            ram.write(part, at: at)
+            return VirtQueueBuffer(address: ram.address(at), length: UInt32(part.count), deviceWritable: false)
+        }
+        buffers.append(VirtQueueBuffer(address: ram.address(responseAt), length: UInt32(responseLength),
+                                       deviceWritable: true))
+        control.submit(buffers)
+        _ = gpu.processQueue(index: 0, queue: control.queue)
+        gpu.drainGPUThread()
+        return response(at: responseAt, count: responseLength)
+    }
 }
 
 // MARK: - Request builders (little endian, virtio 1.2 section 5.7.6)
@@ -463,6 +480,38 @@ struct VirtioGPU3DContextTests {
         let commands: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
         #expect(replyType(harness.sendControl(submit3D(context: 5, size: 8, commands: commands))) == 0x1100)
         #expect(harness.backend?.calls == [.submit3D(context: 5, commands: commands)])
+    }
+
+    @Test("SUBMIT_3D passes the exact command bytes when the request is split over several descriptors")
+    func submitSplitChain() {
+        let harness = GPU3DHarness()
+        let commands: [UInt8] = (0..<24).map { UInt8($0 + 1) }
+        let request = submit3D(context: 5, size: 24, commands: commands)
+        let parts = [Array(request[0..<10]), Array(request[10..<40]), Array(request[40...])]
+        #expect(replyType(harness.sendControlChain(parts)) == 0x1100)
+        #expect(harness.backend?.calls == [.submit3D(context: 5, commands: commands)])
+    }
+
+    @Test("SUBMIT_3D passes only the declared size when the request carries bytes past it")
+    func submitIgnoresTrailingBytes() {
+        let harness = GPU3DHarness()
+        let commands: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        let request = submit3D(context: 5, size: 8, commands: commands) + [99, 98, 97, 96]
+        #expect(replyType(harness.sendControl(request)) == 0x1100)
+        #expect(harness.backend?.calls == [.submit3D(context: 5, commands: commands)])
+    }
+
+    @Test("the request scratch keeps its storage from one control request to the next")
+    func requestScratchReusesStorage() {
+        let harness = GPU3DHarness()
+        let commands: [UInt8] = [UInt8](repeating: 7, count: 256)
+        _ = harness.sendControl(submit3D(context: 5, size: 256, commands: commands))
+        let capacity = harness.gpu.requestScratchCapacity
+        #expect(capacity >= 256 + 32)
+        for _ in 0..<200 {
+            _ = harness.sendControl(submit3D(context: 5, size: 256, commands: commands))
+        }
+        #expect(harness.gpu.requestScratchCapacity == capacity)
     }
 
     @Test("SUBMIT_3D with a size past the request is an invalid parameter")
