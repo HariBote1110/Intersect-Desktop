@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import SecantVirgl
 import SecantCore
+import Metal
 
 /// The prefix that `scripts/build-gpu-deps.sh` fills (gitignored). Located from this file, so it
 /// works from any checkout that has the libraries built.
@@ -426,5 +427,56 @@ struct VirglRendererIntegrationTests {
         #expect(backend.lastReadUsedMetal, "a scanout with a Metal texture is read through Metal")
         backend.detachBacking(resourceID: resource)
         backend.unrefResource(resource)
+    }
+
+    @Test("the Metal readback buffer is kept across reads and grows only when a read needs more bytes")
+    func readBufferReusedAcrossReads() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        func scanout(_ id: UInt32, width: UInt32, height: UInt32) -> Int {
+            let stride = Int(width) * 4
+            let byteCount = stride * Int(height)
+            let source = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+            source.initializeMemory(as: UInt8.self, repeating: 0x5A, count: byteCount)
+            #expect(backend.createResource2D(resourceID: id, format: 1, width: width, height: height) == 0)
+            #expect(backend.attachBacking(resourceID: id,
+                                          iovecs: [GPUHostIOVec(base: source, length: byteCount)]) == 0)
+            let box = GPUBox(x: 0, y: 0, z: 0, width: width, height: height, depth: 1)
+            #expect(backend.transferToHost3D(GPUTransfer3D(context: 0, resourceID: id, box: box,
+                                                           offset: 0, level: 0, stride: UInt32(stride),
+                                                           layerStride: 0)) == 0)
+            return byteCount
+        }
+        func read(_ id: UInt32, width: UInt32, height: UInt32) {
+            let stride = Int(width) * 4
+            let readback = UnsafeMutableRawPointer.allocate(byteCount: stride * Int(height), alignment: 16)
+            defer { readback.deallocate() }
+            #expect(backend.readPixels(resourceID: id, width: width, height: height,
+                                       stride: stride, destination: readback))
+        }
+
+        _ = scanout(31, width: 256, height: 128)
+        read(31, width: 256, height: 128)
+        let first = try #require(backend.readBuffer)
+        read(31, width: 256, height: 128)
+        #expect(backend.readBuffer === first, "the same size reuses the buffer")
+
+        _ = scanout(32, width: 64, height: 64)
+        read(32, width: 64, height: 64)
+        #expect(backend.readBuffer === first, "a smaller read reuses the buffer")
+
+        _ = scanout(33, width: 512, height: 256)
+        read(33, width: 512, height: 256)
+        let grown = try #require(backend.readBuffer)
+        #expect(grown !== first, "a larger read allocates a buffer that fits it")
+        #expect(grown.length >= 512 * 256 * 4)
+        read(33, width: 512, height: 256)
+        #expect(backend.readBuffer === grown)
+
+        for id: UInt32 in [31, 32, 33] {
+            backend.detachBacking(resourceID: id)
+            backend.unrefResource(id)
+        }
     }
 }
