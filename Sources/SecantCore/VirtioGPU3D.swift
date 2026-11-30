@@ -54,25 +54,75 @@ struct GPU3DPollPolicy: Equatable {
 }
 
 /// The create-to-retire times of the fences, for the console summary. Kept in nanoseconds
-/// from the monotonic clock; the statistics are nearest-rank percentiles in whole microseconds.
-/// Guarded by the device lock (`VirtioGPU.lock`).
+/// from the monotonic clock.
+///
+/// The samples go into a fixed histogram, so the memory is the same whatever the count. Bins are
+/// 1 µs wide below 128 µs; from 128 µs each power-of-two octave up to 2^21 µs (about 2.1 s) holds
+/// eight bins of one eighth of the octave. A percentile is the lower edge of the bin that holds
+/// the nearest-rank sample: it is exact for whole microseconds below 128 µs, and otherwise within
+/// one bin (at most 12.5% of the value) below the true value. Longer samples share the last bin.
+/// The sum, the count and the maximum are exact. Guarded by the device lock (`VirtioGPU.lock`).
 struct FenceLatency {
-    private var nanoseconds: [UInt64] = []
+    static let linearLimitMicroseconds: UInt64 = 128
+    static let firstOctave = 7
+    static let lastOctave = 20
+    static let subBinsPerOctave = 8
+    static let bucketCount = 128 + (lastOctave - firstOctave + 1) * subBinsPerOctave
 
-    var count: Int {
-        nanoseconds.count
+    private var bins = [UInt64](repeating: 0, count: FenceLatency.bucketCount)
+    private(set) var count = 0
+    private(set) var sumNanoseconds: UInt64 = 0
+    private(set) var maxNanoseconds: UInt64 = 0
+
+    /// The number of histogram bins. Fixed, so the statistics keep the same memory.
+    var binCount: Int {
+        bins.count
+    }
+
+    /// The bin that holds a whole number of microseconds.
+    static func bin(forMicroseconds microseconds: UInt64) -> Int {
+        if microseconds < linearLimitMicroseconds {
+            return Int(microseconds)
+        }
+        let octave = 63 - microseconds.leadingZeroBitCount
+        guard octave <= lastOctave else { return bucketCount - 1 }
+        let sub = Int((microseconds >> UInt64(octave - 3)) & 7)
+        return 128 + (octave - firstOctave) * subBinsPerOctave + sub
+    }
+
+    /// The lower edge of a bin, in whole microseconds.
+    static func lowerEdge(ofBin index: Int) -> UInt64 {
+        if index < 128 {
+            return UInt64(index)
+        }
+        let octave = (index - 128) / subBinsPerOctave + firstOctave
+        let sub = UInt64((index - 128) % subBinsPerOctave)
+        return (UInt64(1) << UInt64(octave)) + (sub << UInt64(octave - 3))
     }
 
     mutating func record(nanoseconds value: UInt64) {
-        nanoseconds.append(value)
+        bins[Self.bin(forMicroseconds: value / 1_000)] += 1
+        count += 1
+        sumNanoseconds &+= value
+        maxNanoseconds = max(maxNanoseconds, value)
     }
 
     /// The nearest-rank percentile, `percent` from 1 to 100, in whole microseconds; nil with no fences.
+    /// The 100th percentile is the exact maximum.
     func percentileMicroseconds(_ percent: Int) -> UInt64? {
-        guard !nanoseconds.isEmpty else { return nil }
-        let sorted = nanoseconds.sorted()
-        let rank = max(1, (percent * sorted.count + 99) / 100)
-        return sorted[rank - 1] / 1_000
+        guard count > 0 else { return nil }
+        if percent >= 100 {
+            return maxNanoseconds / 1_000
+        }
+        let rank = max(1, (percent * count + 99) / 100)
+        var cumulative = 0
+        for index in bins.indices {
+            cumulative += Int(bins[index])
+            if cumulative >= rank {
+                return Self.lowerEdge(ofBin: index)
+            }
+        }
+        return maxNanoseconds / 1_000
     }
 
     var medianMicroseconds: UInt64? {
