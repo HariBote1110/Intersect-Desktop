@@ -66,7 +66,7 @@ struct BGRXFrameSurfaceTests {
     /// The FourCC 'BGRA', the pixel format the display layer takes as contents.
     private let bgraPixelFormat: UInt32 = 0x4247_5241
 
-    @Test("the surface has the frame's size, 4 bytes per pixel, BGRA, with a row stride that fits a row")
+    @Test("the surface has the frame's size, 4 bytes per pixel, BGRA, rows packed tightly")
     func surfaceGeometry() throws {
         let source = GuestRows(width: 6, height: 8, stride: 36)
         let frame = BGRXFrame()
@@ -78,7 +78,7 @@ struct BGRXFrameSurfaceTests {
         #expect(IOSurfaceGetHeight(surface) == 8)
         #expect(IOSurfaceGetBytesPerElement(surface) == 4)
         #expect(IOSurfaceGetPixelFormat(surface) == bgraPixelFormat)
-        #expect(IOSurfaceGetBytesPerRow(surface) >= 6 * 4)
+        #expect(IOSurfaceGetBytesPerRow(surface) == 6 * 4)
     }
 
     @Test("the surface holds the latest pixels after each capture")
@@ -101,7 +101,7 @@ struct BGRXFrameSurfaceTests {
         _ = frame.update(from: source.pointer, width: 6, height: 8, stride: 36)
         let first = try #require(frame.surface)
 
-        source.setByte(row: 0, offset: 0, to: 0x01)
+        source.setByte(row: 0, offset: 0, to: 0x02)
         _ = frame.update(from: source.pointer, width: 6, height: 8, stride: 36)
 
         let second = try #require(frame.surface)
