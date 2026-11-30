@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [gpu-3d-e3-phase1.md](gpu-3d-e3-phase1.md) — E3 フェーズ 1 結果: 待機遅延を固定長の対数ヒストグラムに（件数に依らずメモリ一定、128 µs まで 1 µs 刻み）、SUBMIT_3D をポインタ渡し、応答ヘッダを 24 バイトの値、Metal 読み出しバッファの再利用、走査出力の矩形コピー。win-e0 の hw 5 回は present 2,418（基準 2,491、−2.9 %）、tris 1,656（+1.0 %）、fill 78.4（+1.4 %）、CPU 0.47 ms/フレーム（0.50）。取り逃し 0 件
 - [gpu-3d-e3-fence-wake.md](gpu-3d-e3-fence-wake.md) — E3 結果: GPU スレッドを投票から描画器のフェンス記述子（Neptune の render server の pipe、THREAD_SYNC）による起床へ。既定の設定で present 2,563 fps（投票 1000 µs は 765）、tris 1,687（737）、fill 74.5（74.5）、フェンス中央値 256 µs（1,019）。目標を 1 回で満たした。アイドルの CPU は 1〜2 %で差は無い。ベンチ 1 フレームあたり CPU は 0.50 ms（0.71）。取り逃し（安全網での完了）が 1 回あり、原因は未確認
 - [gpu-3d-e3-poll-interval.md](gpu-3d-e3-poll-interval.md) — E3 研究: GPU スレッドの 1 ms 投票間隔は present と tris の天井の一つ。100 µs で present 約 2.9 倍（742→2,129 fps）、tris 約 2.2 倍、0 µs でも tris は 100 µs と同程度。fill は変わらず。フェンスの中央値は 1,018 µs（1000 µs の間隔に一致）から 357 µs（100）、254 µs（0）へ。既定は 1000 µs のまま。次はフェンス完了で起こす仕組み
 - [gpu-3d-e3-secant-bench.md](gpu-3d-e3-secant-bench.md) — E3 結果: Secant の virtio-gpu 3D 経路（viogpu3d）で d3d11bench を 5 回（hw）と 3 回（WARP）。hw は Red Hat VirtIO GPU 3D controller で安定（fill 75.9 fps は UTM の GPU とほぼ同じ、present は UTM の約 1/3、tris は約 0.45 倍）。WARP の present は約 9,300 fps で E0 当時より速い。2 台目のディスクは付けられず、結果は NTFS から読み取り専用で回収
