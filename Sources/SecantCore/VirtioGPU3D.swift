@@ -20,23 +20,30 @@ struct PendingFence {
     var createdNanoseconds: UInt64
 }
 
-/// How the GPU thread waits between two polls of the backend while fences are pending, from
-/// `SECANT_GPU3D_POLL_US`: whole microseconds, default 1000. 0 means no pause: the thread only
-/// yields the processor before it polls again.
+/// How the GPU thread waits while fences are pending. By default it blocks until a fence
+/// descriptor of the backend becomes readable (see `GPU3DWorker`), and polls the backend at
+/// `intervalMicroseconds` only for fences that have no descriptor. `SECANT_GPU3D_POLL_US`
+/// set to a whole number of microseconds makes the interval explicit: the thread then polls
+/// on that timer for every pending fence, as before the descriptors existed. 0 yields the
+/// processor instead of waiting, for experiments only.
 struct GPU3DPollPolicy: Equatable {
     static let environmentName = "SECANT_GPU3D_POLL_US"
     static let defaultMicroseconds = 1000
 
     let intervalMicroseconds: Int
+    /// True when `SECANT_GPU3D_POLL_US` holds a valid value.
+    let isExplicit: Bool
 
     /// Reads the interval from `environment`. Unset, empty, negative or not a whole number
-    /// means the default.
+    /// means the default, and the default is not explicit.
     init(environment: [String: String]) {
         let text = environment[Self.environmentName]?.trimmingCharacters(in: .whitespaces) ?? ""
         if let value = Int(text), value >= 0 {
             intervalMicroseconds = value
+            isExplicit = true
         } else {
             intervalMicroseconds = Self.defaultMicroseconds
+            isExplicit = false
         }
     }
 
@@ -132,14 +139,27 @@ enum BlobPointerSource: String {
 }
 
 /// The thread a 3D device runs its control queue on. It calls `serve` after each request,
-/// posted job or drain, and once per millisecond while `serve` reports pending fences.
+/// posted job or drain, and while `serve` reports pending fences it waits for the backend:
+/// on the fence descriptors that `descriptors` returns (a readable descriptor means the
+/// renderer may have retired fences of that context), and on the safety timeout in case a
+/// wake is missed. A descriptor of -1, or none at all, means the renderer has no channel;
+/// then the thread waits `pollPolicy.intervalMicroseconds` (1 ms by default) and calls `serve`.
 /// Jobs run on the thread before `serve`, in the order posted.
+///
+/// Requests, posted jobs and `stop` write a byte to a wake pipe, which the wait also watches,
+/// so none of them waits for the timeout.
 final class GPU3DWorker: @unchecked Sendable {
     /// How the thread waits between two polls while fences are pending. Read once, at init.
     let pollPolicy: GPU3DPollPolicy
+    /// The longest wait on the descriptors with no wake: the guard against a missed wake.
+    let safetyPollMilliseconds: Int32
+    /// Whether the wait before the current `serve` ended by the safety timeout rather than a
+    /// wake. Written and read on the GPU thread only.
+    private(set) var lastWakeTimedOut = false
 
     private let condition = NSCondition()
     private let serve: () -> Bool
+    private let descriptors: () -> [Int32]
     private var jobs: [() -> Void] = []
     /// Requests made so far, and requests served so far. Both guarded by `condition`.
     private var requested: UInt64 = 0
@@ -149,12 +169,35 @@ final class GPU3DWorker: @unchecked Sendable {
     /// Whether `serve` last reported pending fences. Guarded by `condition`.
     private var polling = false
     private var thread: Thread?
+    /// The wake pipe: the read end is watched by the GPU thread's wait, the write end is
+    /// written by whoever wakes the thread. Both are non-blocking.
+    private let wakeRead: Int32
+    private let wakeWrite: Int32
 
-    /// `serve` runs on the thread and returns whether fences are still pending. `environment`
-    /// supplies `SECANT_GPU3D_POLL_US`; tests pass their own.
-    init(environment: [String: String] = ProcessInfo.processInfo.environment, serve: @escaping () -> Bool) {
+    /// `serve` runs on the thread and returns whether fences are still pending. `descriptors`
+    /// returns the fence descriptors to wait on while fences are pending, on the thread.
+    /// `environment` supplies `SECANT_GPU3D_POLL_US`; tests pass their own.
+    init(environment: [String: String] = ProcessInfo.processInfo.environment,
+         safetyPollMilliseconds: Int32 = 50,
+         descriptors: @escaping () -> [Int32] = { [] },
+         serve: @escaping () -> Bool) {
         self.serve = serve
+        self.descriptors = descriptors
         self.pollPolicy = GPU3DPollPolicy(environment: environment)
+        self.safetyPollMilliseconds = safetyPollMilliseconds
+        var fds: [Int32] = [-1, -1]
+        precondition(pipe(&fds) == 0, "the GPU thread's wake pipe could not be made")
+        wakeRead = fds[0]
+        wakeWrite = fds[1]
+        for fd in fds {
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        }
+    }
+
+    deinit {
+        close(wakeRead)
+        close(wakeWrite)
     }
 
     /// Starts the thread. Call once.
@@ -173,6 +216,7 @@ final class GPU3DWorker: @unchecked Sendable {
         requested += 1
         condition.broadcast()
         condition.unlock()
+        wake()
     }
 
     /// Runs `job` on the thread before the next round of `serve`.
@@ -182,6 +226,7 @@ final class GPU3DWorker: @unchecked Sendable {
         requested += 1
         condition.broadcast()
         condition.unlock()
+        wake()
     }
 
     /// Runs `body` on the thread and blocks until it returns; a throw from `body` is thrown here.
@@ -213,6 +258,9 @@ final class GPU3DWorker: @unchecked Sendable {
         requested += 1
         let target = requested
         condition.broadcast()
+        condition.unlock()
+        wake()
+        condition.lock()
         while served < target && !finished {
             condition.wait()
         }
@@ -224,12 +272,48 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.lock()
         stopping = true
         condition.broadcast()
+        condition.unlock()
+        wake()
+        condition.lock()
         if Thread.current !== thread {
             while !finished {
                 condition.wait()
             }
         }
         condition.unlock()
+    }
+
+    /// Writes one byte to the wake pipe. A full pipe already wakes the thread, so a failed write is ignored.
+    private func wake() {
+        var byte: UInt8 = 1
+        _ = write(wakeWrite, &byte, 1)
+    }
+
+    /// Empties the wake pipe. Called on the GPU thread before it waits, so a wake sent after
+    /// the emptying is still seen by the wait.
+    private func drainWake() {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        while read(wakeRead, &buffer, buffer.count) > 0 {}
+    }
+
+    /// Waits on the wake pipe and the descriptors, for at most the time the list calls for.
+    /// Runs on the GPU thread without `condition` held.
+    private func waitForDescriptors(_ list: [Int32]) {
+        let hasFallback = list.isEmpty || list.contains { $0 < 0 }
+        let timeout: Int32 = hasFallback
+            ? Int32(max(1, (pollPolicy.intervalMicroseconds + 999) / 1000))
+            : safetyPollMilliseconds
+        var watched = [pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0)]
+        for fd in list where fd >= 0 {
+            watched.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0))
+        }
+        drainWake()
+        let ready = watched.withUnsafeMutableBufferPointer { poll($0.baseAddress, nfds_t($0.count), timeout) }
+        if ready < 0 && errno != EINTR {
+            // A bad descriptor would otherwise end the wait at once, every time: sleep instead.
+            usleep(useconds_t(timeout) * 1000)
+        }
+        lastWakeTimedOut = ready == 0 && !hasFallback
     }
 
     private func run() {
@@ -240,13 +324,21 @@ final class GPU3DWorker: @unchecked Sendable {
                 continue
             }
             if served == requested {
-                // Only fences are pending: wait one poll interval, unless woken earlier. An
-                // interval of 0 yields the processor instead, then polls again.
-                if pollPolicy.intervalMicroseconds > 0 {
-                    _ = condition.wait(until: Date(timeIntervalSinceNow: pollPolicy.interval))
+                // Only fences are pending. An explicit interval keeps the timed poll; otherwise
+                // wait for the renderer's descriptors, with the wake pipe and the safety timeout.
+                if pollPolicy.isExplicit {
+                    lastWakeTimedOut = false
+                    if pollPolicy.intervalMicroseconds > 0 {
+                        _ = condition.wait(until: Date(timeIntervalSinceNow: pollPolicy.interval))
+                    } else {
+                        condition.unlock()
+                        sched_yield()
+                        condition.lock()
+                    }
                 } else {
+                    let list = descriptors()
                     condition.unlock()
-                    sched_yield()
+                    waitForDescriptors(list)
                     condition.lock()
                 }
             }
@@ -289,9 +381,27 @@ extension VirtioGPU {
         completeRetirements()
         if !pendingFences.isEmpty {
             backend.poll()
-            completeRetirements()
+            let completed = completeRetirements()
+            // A fence that retires at the safety timeout was not reported by its descriptor.
+            // The timeout keeps the guest from stalling, but the wake was missed: say so once.
+            if completed > 0, worker?.lastWakeTimedOut == true, !missedWakeLogged {
+                missedWakeLogged = true
+                FileHandle.standardError.write(Data(
+                    "gpu3d: a fence retired at the safety poll, its descriptor did not wake the GPU thread (logged once)\n".utf8))
+            }
         }
         return !pendingFences.isEmpty
+    }
+
+    /// The descriptors the pending fences wait on: one per context in the queue, -1 for a
+    /// context the renderer has no channel for. Runs on the GPU thread.
+    func pendingFenceDescriptors() -> [Int32] {
+        guard let backend else { return [] }
+        var contexts: [UInt32?] = []
+        for fence in pendingFences where !contexts.contains(where: { $0 == fence.context }) {
+            contexts.append(fence.context)
+        }
+        return contexts.map { backend.fenceDescriptor(context: $0) }
     }
 
     /// Serves every available chain of the control queue. Replies that are ready go to the
@@ -365,14 +475,17 @@ extension VirtioGPU {
     /// Applies the fence retirements the backend reported, in arrival order. A retirement
     /// completes every pending reply on its timeline whose fence id is at or below it, in
     /// submission order.
-    private func completeRetirements() {
+    /// Returns how many fences it completed.
+    @discardableResult
+    private func completeRetirements() -> Int {
         retirementLock.lock()
         let incoming = retirements
         retirements.removeAll()
         retirementLock.unlock()
-        guard !incoming.isEmpty, !pendingFences.isEmpty else { return }
+        guard !incoming.isEmpty, !pendingFences.isEmpty else { return 0 }
 
         var used = false
+        var completed = 0
         for retirement in incoming {
             var kept: [PendingFence] = []
             for fence in pendingFences {
@@ -390,12 +503,14 @@ extension VirtioGPU {
                               fenceID: fence.fenceID)
                 complete(chain: fence.chain, queue: fence.queue, reply: fence.reply)
                 used = true
+                completed += 1
             }
             pendingFences = kept
         }
         if used {
             signalUsedRing()
         }
+        return completed
     }
 
     /// Writes a reply into the chain's device-writable buffers and places the chain in

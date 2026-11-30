@@ -114,6 +114,8 @@ struct GPUFenceWakeTests {
     @Test("an idle worker runs serve once per request and does not poll while no fence is pending")
     func idleWorkerDoesNotPoll() {
         let probe = Probe()
+        // Nothing is pending: serve reports no fences from the first call on.
+        probe.retire()
         let worker = GPU3DWorker(environment: [:], serve: { probe.serve(sawTimeout: false) })
         worker.start()
         worker.request()

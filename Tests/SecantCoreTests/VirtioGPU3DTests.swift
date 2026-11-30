@@ -164,6 +164,16 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
         record(.createFence(context: context, ringIndex: ringIndex, fenceID: fenceID), method: "createFence")
     }
 
+    /// The descriptor `fenceDescriptor` returns per context; a context not listed has none (-1).
+    var descriptors: [UInt32: Int32] = [:]
+
+    func fenceDescriptor(context: UInt32?) -> Int32 {
+        guard let context else { return -1 }
+        lock.lock()
+        defer { lock.unlock() }
+        return descriptors[context] ?? -1
+    }
+
     func poll() {
         lock.lock()
         polls += 1

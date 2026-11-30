@@ -27,6 +27,10 @@ public final class VirglRendererBackend: GPU3DBackend {
     private static let neptuneFlag: UInt32 = 1 << 15
     /// VIRGL_RENDERER_NATIVE_SHARE_TEXTURE (1 << 12), set only when ANGLE exposes the Metal device.
     private static let nativeShareTextureFlag: UInt32 = 1 << 12
+    /// VIRGL_RENDERER_THREAD_SYNC: gives a render-server context its fence channel (a pipe on macOS,
+    /// which the render server writes when a timeline advances). vrend's own threaded sync needs an
+    /// eventfd and stays off here, since macOS has none.
+    private static let threadSyncFlag: UInt32 = 1 << 1
 
     /// Libraries that must exist under the prefix, in the order they are reported when missing.
     private static let requiredLibraries = [
@@ -43,7 +47,7 @@ public final class VirglRendererBackend: GPU3DBackend {
     /// The renderer's init flags for Secant: RENDER_SERVER | NEPTUNE, venus off, plus
     /// NATIVE_SHARE_TEXTURE when ANGLE exposes the Metal device.
     static func initFlags(nativeShareTexture: Bool) -> UInt32 {
-        renderServerFlag | neptuneFlag | (nativeShareTexture ? nativeShareTextureFlag : 0)
+        renderServerFlag | neptuneFlag | threadSyncFlag | (nativeShareTexture ? nativeShareTextureFlag : 0)
     }
 
     /// Guest iovecs attached to a resource, copied to memory the renderer may keep a pointer to.
@@ -349,6 +353,11 @@ public final class VirglRendererBackend: GPU3DBackend {
             return vshim_context_create_fence(shim, context, UInt32(ringIndex), fenceID)
         }
         return vshim_create_fence(shim, fenceID)
+    }
+
+    public func fenceDescriptor(context: UInt32?) -> Int32 {
+        guard let shim, let context else { return -1 }
+        return vshim_context_poll_fd(shim, context)
     }
 
     public func poll() {

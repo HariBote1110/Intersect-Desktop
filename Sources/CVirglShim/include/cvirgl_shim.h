@@ -85,5 +85,7 @@ int vshim_resource_get_map_info(vshim_t *v, uint32_t resource, uint32_t *map_inf
 int vshim_create_fence(vshim_t *v, uint64_t fence_id);
 int vshim_context_create_fence(vshim_t *v, uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id);
 void vshim_poll(vshim_t *v);
+/* The fence channel (a pipe read end on macOS) of a context, or -1 when the renderer has none. */
+int vshim_context_poll_fd(vshim_t *v, uint32_t ctx_id);
 
 #endif

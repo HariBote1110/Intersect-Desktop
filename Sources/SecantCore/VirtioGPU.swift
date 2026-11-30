@@ -239,6 +239,9 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     var capsetList: [GPUCapset]
     /// The GPU thread; nil without a backend.
     var worker: GPU3DWorker?
+    /// Set once the first fence retired at the safety poll rather than at its descriptor's wake
+    /// (a missed wake, see `serveGPUThread`). Only the GPU thread touches it.
+    var missedWakeLogged = false
     /// Guards `controlQueue` and `usedRingSignal`, which the vCPU and the GPU thread share.
     let threadLock = NSLock()
     /// The control queue as the transport last handed it over. Guarded by `threadLock`.
@@ -284,12 +287,12 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         self.backend = threeD?.backend
         self.capsetList = threeD?.backend?.capsets ?? threeD?.capsets ?? []
         if let backend {
-            let worker = GPU3DWorker { [weak self] in self?.serveGPUThread() ?? false }
+            let worker = makeWorker()
             self.worker = worker
             connectRetirements(to: backend)
             worker.start()
         } else if let makeBackend = threeD?.makeBackend {
-            let worker = GPU3DWorker { [weak self] in self?.serveGPUThread() ?? false }
+            let worker = makeWorker()
             self.worker = worker
             worker.start()
             do {
@@ -309,6 +312,13 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         backend = made
         capsetList = made.capsets
         connectRetirements(to: made)
+    }
+
+    /// The GPU thread's worker: it serves the control queue and waits on the pending fences'
+    /// descriptors (see `GPU3DWorker`).
+    private func makeWorker() -> GPU3DWorker {
+        GPU3DWorker(descriptors: { [weak self] in self?.pendingFenceDescriptors() ?? [] },
+                    serve: { [weak self] in self?.serveGPUThread() ?? false })
     }
 
     /// Routes the backend's fence retirements to the GPU thread's queue.

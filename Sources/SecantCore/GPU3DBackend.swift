@@ -123,7 +123,9 @@ public struct GPUBlobMapping: @unchecked Sendable {
 /// through the SecantVirgl module.
 ///
 /// Threading: every method, and the `fenceRetired` handler, runs on the one GPU
-/// thread the device owns. The backend never calls back on another thread.
+/// thread the device owns. The backend never calls back on another thread. The
+/// renderer's own threads may retire fences; they reach the device only through the
+/// descriptors of `fenceDescriptor`, which the GPU thread watches.
 ///
 /// Return codes follow virglrenderer: 0 on success, a negative errno otherwise.
 public protocol GPU3DBackend: AnyObject {
@@ -156,7 +158,13 @@ public protocol GPU3DBackend: AnyObject {
     /// Creates a fence. `context` nil makes a global fence (no INFO_RING_IDX); otherwise
     /// a fence on `ringIndex` of that context.
     func createFence(context: UInt32?, ringIndex: UInt8, fenceID: UInt64) -> Int32
-    /// Lets the renderer retire fences; the device calls it about once a millisecond.
+    /// A file descriptor that becomes readable when the renderer may have retired fences of
+    /// `context` (nil: the global timeline), or -1 when the renderer has no such channel. The
+    /// device waits on it while fences are pending and calls `poll()` after it wakes. Called
+    /// on the GPU thread; the descriptor stays valid until the context is destroyed.
+    func fenceDescriptor(context: UInt32?) -> Int32
+    /// Lets the renderer retire fences. The device calls it while fences are pending: after
+    /// a fence descriptor wakes it, or at the fallback interval for fences without one.
     func poll()
     /// Called from `poll()` (or any backend call) when a fence retires.
     var fenceRetired: ((_ context: UInt32?, _ ringIndex: UInt8, _ fenceID: UInt64) -> Void)? { get set }

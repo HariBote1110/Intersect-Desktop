@@ -73,6 +73,7 @@ typedef int (*fn_vr_resource_get_map_info)(uint32_t, uint32_t *);
 typedef int (*fn_vr_create_fence)(int, uint32_t);
 typedef int (*fn_vr_context_create_fence)(uint32_t, uint32_t, uint32_t, uint64_t);
 typedef void (*fn_vr_poll)(void);
+typedef int (*fn_vr_context_get_poll_fd)(uint32_t);
 typedef int (*fn_vr_resource_get_info_ext)(int, struct virgl_renderer_resource_info_ext *);
 
 /* GL entry points, resolved from libGLESv2 for the SECANT_GPU3D_TRACE probe only. */
@@ -124,6 +125,7 @@ struct vshim {
     fn_vr_create_fence vr_create_fence;
     fn_vr_context_create_fence vr_context_create_fence;
     fn_vr_poll vr_poll;
+    fn_vr_context_get_poll_fd vr_context_get_poll_fd;
     fn_vr_resource_get_info_ext vr_resource_get_info_ext;
     fn_gl_finish gl_finish;
 
@@ -274,6 +276,7 @@ static int resolve_symbols(struct vshim *v, char *error, size_t error_len)
     RESOLVE(v->virgl, vr_create_fence, "virgl_renderer_create_fence");
     RESOLVE(v->virgl, vr_context_create_fence, "virgl_renderer_context_create_fence");
     RESOLVE(v->virgl, vr_poll, "virgl_renderer_poll");
+    RESOLVE(v->virgl, vr_context_get_poll_fd, "virgl_renderer_context_get_poll_fd");
     RESOLVE(v->virgl, vr_resource_get_info_ext, "virgl_renderer_resource_get_info_ext");
     return 0;
 }
@@ -817,6 +820,15 @@ int vshim_create_fence(vshim_t *v, uint64_t fence_id)
 int vshim_context_create_fence(vshim_t *v, uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
 {
     return v->vr_context_create_fence(ctx_id, 0, ring_idx, fence_id);
+}
+
+/* The fence channel of a context: readable when its fences may have retired; -1 when it has none. */
+int vshim_context_poll_fd(vshim_t *v, uint32_t ctx_id)
+{
+    if (v->vr_context_get_poll_fd == NULL) {
+        return -1;
+    }
+    return v->vr_context_get_poll_fd(ctx_id);
 }
 
 void vshim_poll(vshim_t *v)
