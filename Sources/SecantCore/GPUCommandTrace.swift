@@ -90,6 +90,48 @@ public final class GPUCommandTrace: @unchecked Sendable {
         sink("gpu3d: BLOB_SCANOUT \(detail)")
     }
 
+    // MARK: - Scanout frames
+
+    /// The last frame hash and the flushes since it changed, per blob scanout resource.
+    private var frames: [UInt32: (hash: UInt64, unchanged: Int)] = [:]
+
+    /// FNV-1a (64 bit) over every 64th row of a frame of `height` rows of `rowBytes` bytes. The
+    /// sample keeps the cost of a flush small; a change in one row is seen only when that row is sampled.
+    public static func frameHash(_ pixels: [UInt8], rowBytes: Int, height: Int) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        guard rowBytes > 0 else { return hash }
+        for row in stride(from: 0, to: height, by: 64) {
+            let start = row * rowBytes
+            guard start + rowBytes <= pixels.count else { break }
+            for index in start..<(start + rowBytes) {
+                hash ^= UInt64(pixels[index])
+                hash = hash &* 0x0000_0100_0000_01B3
+            }
+        }
+        return hash
+    }
+
+    /// Logs a blob scanout flush's frame hash: the first hash of a resource, then each change. Unchanged
+    /// flushes are counted and logged at 1, 2, 4, 8, ... so that a frozen frame shows as a stalled count.
+    func scanoutFrame(resourceID: UInt32, hash: UInt64) {
+        let text = "0x" + String(hash, radix: 16).leftPadded(to: 16)
+        guard let state = frames[resourceID] else {
+            frames[resourceID] = (hash, 0)
+            sink("gpu3d: BLOB_SCANOUT frame res=\(resourceID) hash=\(text) first")
+            return
+        }
+        guard state.hash == hash else {
+            sink("gpu3d: BLOB_SCANOUT frame res=\(resourceID) hash=\(text) changed after unchanged=\(state.unchanged)")
+            frames[resourceID] = (hash, 0)
+            return
+        }
+        let unchanged = state.unchanged + 1
+        frames[resourceID] = (hash, unchanged)
+        if unchanged & (unchanged - 1) == 0 {
+            sink("gpu3d: BLOB_SCANOUT frame res=\(resourceID) hash=\(text) unchanged=\(unchanged)")
+        }
+    }
+
     // MARK: - Arguments
 
     /// The key arguments of a command, from its request bytes (virtio 1.2, 5.7.6).
@@ -185,5 +227,12 @@ public final class GPUCommandTrace: @unchecked Sendable {
 
     private static func hex(_ value: UInt32) -> String {
         "0x" + String(value, radix: 16)
+    }
+}
+
+private extension String {
+    /// The string with zeros on the left up to `length` characters.
+    func leftPadded(to length: Int) -> String {
+        String(repeating: "0", count: max(0, length - count)) + self
     }
 }

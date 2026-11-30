@@ -708,6 +708,10 @@ extension VirtioGPU {
             + " \(frame.width)x\(frame.height) stride=\(blob.stride) offset=\(blob.offset)"
             + " needed=\(needed) format=\(frame.format)")
         traceBlobHead(blob.resourceID, mapping, offset: blob.offset)
+        if let tracer {
+            tracer.scanoutFrame(resourceID: blob.resourceID, hash: GPUCommandTrace.frameHash(
+                frame.pixels, rowBytes: rowBytes, height: frame.height))
+        }
         return true
     }
 
