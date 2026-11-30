@@ -1236,3 +1236,66 @@ struct VirtioPCISharedMemoryTests {
         }
     }
 }
+
+/// Holds the first lowering of the interrupt line inside the handler, so that a raise
+/// made by another thread can reach the handler before the lowering finishes.
+private final class LoweringGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = true
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+
+    func hold(_ level: Bool) {
+        guard !level else { return }
+        lock.lock()
+        let first = armed
+        armed = false
+        lock.unlock()
+        guard first else { return }
+        entered.signal()
+        _ = release.wait(timeout: .now() + 5)
+    }
+}
+
+@Suite("VirtioPCI interrupt delivery order")
+struct VirtioPCIInterruptOrderTests {
+    @Test("A raise that follows a concurrent ISR read reaches the line last, so the line ends high")
+    func raiseAfterAcknowledgementIsDeliveredLast() {
+        let harness = Harness()
+        let gate = LoweringGate()
+        let levels = LineRecorder()
+        harness.device.connectInterrupt { level in
+            gate.hold(level)
+            levels.record(level)
+        }
+        harness.acceptFeatures()
+        harness.writeStatus(0x0F)
+        harness.prepareAvailableDescriptor(suppressInterrupt: false)
+        harness.configureQueue()
+        harness.device.barWrite(bar: 0, offset: Harness.Register.notify, size: 4, value: 0)
+        #expect(levels.states == [true])
+
+        // Thread A acknowledges the interrupt: the state goes low and the lowering is held.
+        let acknowledged = DispatchSemaphore(value: 0)
+        let device = harness.device
+        Thread {
+            _ = device.barRead(bar: 0, offset: Harness.Register.isr, size: 1)
+            acknowledged.signal()
+        }.start()
+        #expect(gate.entered.wait(timeout: .now() + 2) == .success)
+
+        // Thread B completes a used buffer: the state goes high again.
+        let raised = DispatchSemaphore(value: 0)
+        Thread {
+            device.usedRingUpdated(index: 0)
+            raised.signal()
+        }.start()
+        Thread.sleep(forTimeInterval: 0.1)
+        gate.release.signal()
+
+        #expect(acknowledged.wait(timeout: .now() + 2) == .success)
+        #expect(raised.wait(timeout: .now() + 2) == .success)
+        // The state is high, so the line must end high: the lowering may not overtake the raise.
+        #expect(levels.states.last == true)
+    }
+}
