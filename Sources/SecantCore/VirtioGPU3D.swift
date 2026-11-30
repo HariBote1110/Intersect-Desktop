@@ -247,6 +247,8 @@ final class GPU3DWorker: @unchecked Sendable {
     private let condition = NSCondition()
     private let serve: () -> Bool
     private let descriptors: () -> [Int32]
+    /// Test seam: runs on the thread in the gap between deciding to wait and waiting.
+    private let beforeWait: (() -> Void)?
     private var jobs: [() -> Void] = []
     /// Requests made so far, and requests served so far. Both guarded by `condition`.
     private var requested: UInt64 = 0
@@ -267,9 +269,11 @@ final class GPU3DWorker: @unchecked Sendable {
     init(environment: [String: String] = ProcessInfo.processInfo.environment,
          safetyPollMilliseconds: Int32 = 50,
          descriptors: @escaping () -> [Int32] = { [] },
-         serve: @escaping () -> Bool) {
+         serve: @escaping () -> Bool,
+         beforeWait: (() -> Void)? = nil) {
         self.serve = serve
         self.descriptors = descriptors
+        self.beforeWait = beforeWait
         self.pollPolicy = GPU3DPollPolicy(environment: environment)
         self.safetyPollMilliseconds = safetyPollMilliseconds
         var fds: [Int32] = [-1, -1]
@@ -439,6 +443,7 @@ final class GPU3DWorker: @unchecked Sendable {
                     let list = descriptors()
                     lastWatched = list
                     condition.unlock()
+                    beforeWait?()
                     waitForDescriptors(list)
                     condition.lock()
                     lastRequestPending = requested != served
