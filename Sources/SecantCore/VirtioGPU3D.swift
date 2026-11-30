@@ -398,7 +398,6 @@ final class GPU3DWorker: @unchecked Sendable {
         for fd in list where fd >= 0 {
             watched.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0))
         }
-        drainWake()
         let started = DispatchTime.now().uptimeNanoseconds
         let ready = watched.withUnsafeMutableBufferPointer { poll($0.baseAddress, nfds_t($0.count), timeout) }
         lastWaitNanoseconds = DispatchTime.now().uptimeNanoseconds &- started
@@ -442,6 +441,10 @@ final class GPU3DWorker: @unchecked Sendable {
                 } else {
                     let list = descriptors()
                     lastWatched = list
+                    // Drained under `condition`: a request counted after this point writes its
+                    // byte after the drain, so the wait sees it. Drained outside the lock, a
+                    // request counted in the gap could have its byte drained, and sleep to the timeout.
+                    drainWake()
                     condition.unlock()
                     beforeWait?()
                     waitForDescriptors(list)
