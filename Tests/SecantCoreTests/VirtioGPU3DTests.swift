@@ -1044,7 +1044,7 @@ struct VirtioGPU3DBlobTests {
 
     /// The `BLOB_SCANOUT` trace lines of a run (the commands themselves are logged as `SET_SCANOUT_BLOB`).
     private func blobScanoutLines(_ lines: LineBox) -> [String] {
-        lines.all.filter { $0.hasPrefix("gpu3d: BLOB_SCANOUT") }
+        lines.all.filter { $0.hasPrefix("gpu3d: BLOB_SCANOUT") && !$0.hasPrefix("gpu3d: BLOB_SCANOUT head ") }
     }
 
     private func isReadPixels(_ call: FakeGPU3DBackend.Call) -> Bool {
@@ -1219,7 +1219,7 @@ struct VirtioGPU3DBlobTests {
         _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
         let heads = lines.all.filter { $0.hasPrefix("gpu3d: BLOB_SCANOUT head ") }
         #expect(heads.count == 1)
-        #expect(heads.first?.hasSuffix("bytes=40 20 10 ff 01 02") == true)
+        #expect(heads.first?.contains("bytes=40 20 10 ff 01 02 00 ") == true)
         #expect(heads.first?.contains("res=11 ptr=") == true)
     }
 

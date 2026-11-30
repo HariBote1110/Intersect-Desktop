@@ -705,7 +705,9 @@ extension VirtioGPU {
             }
         }
         traceBlobScanout("res=\(blob.resourceID) source=\(found.source.rawValue) size=\(mapping.size)"
-            + " \(frame.width)x\(frame.height) stride=\(blob.stride) offset=\(blob.offset) format=\(frame.format)")
+            + " \(frame.width)x\(frame.height) stride=\(blob.stride) offset=\(blob.offset)"
+            + " needed=\(needed) format=\(frame.format)")
+        traceBlobHead(blob.resourceID, mapping, offset: blob.offset)
         return true
     }
 
@@ -722,6 +724,20 @@ extension VirtioGPU {
         guard let backend, let mapping = backend.mapBlob(resourceID: id) else { return nil }
         blobHostMappings[id] = mapping
         return (mapping, .host)
+    }
+
+    /// Writes the first 32 bytes at `offset` of a blob's mapping, once per resource, with the
+    /// mapping's pointer. The detail is built only while the trace is on.
+    private func traceBlobHead(_ id: UInt32, _ mapping: GPUBlobMapping, offset: Int) {
+        guard let tracer, !blobHeadLogged.contains(id) else { return }
+        blobHeadLogged.insert(id)
+        let count = max(0, min(32, Int(mapping.size) - offset))
+        let bytes = (0..<count).map { index -> String in
+            let value = mapping.pointer.load(fromByteOffset: offset + index, as: UInt8.self)
+            return value < 16 ? "0\(String(value, radix: 16))" : String(value, radix: 16)
+        }
+        let pointer = String(UInt(bitPattern: mapping.pointer), radix: 16)
+        tracer.blobScanout("head res=\(id) ptr=0x\(pointer) offset=\(offset) bytes=\(bytes.joined(separator: " "))")
     }
 
     /// Writes a `BLOB_SCANOUT` trace line when the detail differs from the last one written.

@@ -262,6 +262,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// The last `BLOB_SCANOUT` trace line, so that a line is written when the source changes.
     /// Guarded by `lock`.
     var blobScanoutTraceKey: String?
+    /// Blobs whose first mapping bytes were traced. Guarded by `lock`.
+    var blobHeadLogged: Set<UInt32> = []
     /// See `blobMapped`. Guarded by `lock`.
     var blobMappedHandler: ((_ offset: UInt64, _ mapping: GPUBlobMapping?) -> Void)?
     /// Set by a map or unmap; taken once the lock is released. Guarded by `lock`.
@@ -452,6 +454,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         contextIDs.removeAll()
         blobScanout = nil
         blobScanoutTraceKey = nil
+        blobHeadLogged.removeAll()
         scanout = nil
         scanoutHasContent = false
         flushes = 0
