@@ -1044,7 +1044,10 @@ struct VirtioGPU3DBlobTests {
 
     /// The `BLOB_SCANOUT` trace lines of a run (the commands themselves are logged as `SET_SCANOUT_BLOB`).
     private func blobScanoutLines(_ lines: LineBox) -> [String] {
-        lines.all.filter { $0.hasPrefix("gpu3d: BLOB_SCANOUT") && !$0.hasPrefix("gpu3d: BLOB_SCANOUT head ") }
+        lines.all.filter {
+            $0.hasPrefix("gpu3d: BLOB_SCANOUT") && !$0.hasPrefix("gpu3d: BLOB_SCANOUT head ")
+                && !$0.hasPrefix("gpu3d: BLOB_SCANOUT frame ")
+        }
     }
 
     private func isReadPixels(_ call: FakeGPU3DBackend.Call) -> Bool {
@@ -1221,6 +1224,30 @@ struct VirtioGPU3DBlobTests {
         #expect(heads.count == 1)
         #expect(heads.first?.contains("bytes=40 20 10 ff 01 02 00 ") == true)
         #expect(heads.first?.contains("res=11 ptr=") == true)
+    }
+
+    @Test("Each blob scanout flush hashes the copied frame: changes are logged, unchanged flushes counted")
+    func blobScanoutFrameHashes() {
+        let harness = GPU3DHarness()
+        let lines = LineBox()
+        harness.gpu.commandTrace = GPUCommandTrace(sink: { lines.add($0) })
+        let buffer = harness.allocate(16)
+        harness.backend?.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.sendControl(blobCreate(resource: 11, memory: 2, size: 0x1_0000))
+        harness.ram.write([1, 2, 3, 4], at: buffer)
+        _ = harness.sendControl(setScanoutBlob(resource: 11, width: 1, height: 1, stride: 4))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+        harness.ram.write([5, 6, 7, 8], at: buffer)
+        _ = harness.sendControl(flush(11, rectangle(0, 0, 1, 1)))
+
+        let frames = lines.all.filter { $0.hasPrefix("gpu3d: BLOB_SCANOUT frame res=11") }
+        #expect(frames.count == 4)
+        #expect(frames.first?.contains("first") == true)
+        #expect(frames.dropFirst().first?.contains("unchanged=1") == true)
+        #expect(frames.dropFirst(2).first?.contains("unchanged=2") == true)
+        #expect(frames.last?.contains("changed") == true)
     }
 
     @Test("The trace logs one BLOB_SCANOUT line per source and one per failure, not one per flush")
