@@ -64,8 +64,8 @@ struct VirglRendererUnitTests {
 
     @Test("init flags are RENDER_SERVER | NEPTUNE, plus NATIVE_SHARE_TEXTURE when the Metal device exists")
     func initFlags() {
-        #expect(VirglRendererBackend.initFlags(nativeShareTexture: false) == 0x8200)
-        #expect(VirglRendererBackend.initFlags(nativeShareTexture: true) == 0x9200)
+        #expect(VirglRendererBackend.initFlags(nativeShareTexture: false) == 0x8202)
+        #expect(VirglRendererBackend.initFlags(nativeShareTexture: true) == 0x9202)
     }
 }
 
@@ -143,6 +143,31 @@ struct VirglRendererIntegrationTests {
             Thread.sleep(forTimeInterval: 0.001)
         }
         #expect(log.retired.contains(where: { $0.fence == 7 && $0.context == nil }))
+    }
+
+    @Test("a Neptune context's fence descriptor becomes readable when a fence with no work retires, within 100 ms")
+    func neptuneFenceDescriptorWakes() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        let context: UInt32 = 4
+        #expect(backend.createContext(id: context, capsetID: 7, name: "secant-test-fence-wake") == 0)
+        defer { backend.destroyContext(id: context) }
+
+        // THREAD_SYNC in the init flags gives the render server's fence channel to the context.
+        let descriptor = backend.fenceDescriptor(context: context)
+        #expect(descriptor >= 0)
+
+        let log = FenceLog()
+        backend.fenceRetired = { contextID, ring, fence in
+            log.retired.append((contextID, ring, fence))
+        }
+        #expect(backend.createFence(context: context, ringIndex: 0, fenceID: 1) == 0)
+        var pending = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        #expect(poll(&pending, 1, 100) == 1)
+
+        backend.poll()
+        #expect(log.retired.contains { $0.fence == 1 && $0.context == context })
     }
 
     @Test("a 3D scanout target with no backing reads back through readPixels")

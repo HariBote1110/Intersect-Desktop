@@ -47,6 +47,14 @@ struct GPUPollIntervalTests {
         #expect(GPU3DPollPolicy(environment: ["SECANT_GPU3D_POLL_US": " 0 "]).intervalMicroseconds == 0)
     }
 
+    @Test("the interval is explicit only when SECANT_GPU3D_POLL_US is set to a valid value")
+    func pollIntervalExplicitness() {
+        #expect(GPU3DPollPolicy(environment: [:]).isExplicit == false)
+        #expect(GPU3DPollPolicy(environment: ["SECANT_GPU3D_POLL_US": "abc"]).isExplicit == false)
+        #expect(GPU3DPollPolicy(environment: ["SECANT_GPU3D_POLL_US": "0"]).isExplicit == true)
+        #expect(GPU3DPollPolicy(environment: ["SECANT_GPU3D_POLL_US": "100"]).isExplicit == true)
+    }
+
     @Test("the worker keeps the poll policy it read from the environment it was given")
     func workerKeepsPolicy() {
         let worker = GPU3DWorker(environment: ["SECANT_GPU3D_POLL_US": "100"], serve: { false })
