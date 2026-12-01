@@ -406,8 +406,7 @@ struct VirtioGPUScanoutTextureTests {
         let frame = BGRXFrame()
         _ = harness.gpu.captureScanout(into: frame)
         #expect(harness.backend.readPixelsCount() == 1, "the refused copy was tried")
-        #expect(harness.gpu.snapshotRGBA()?.pixels.prefix(4) != [0x30, 0x20, 0x10, 255],
-                "the refused copy left the frame as it was")
+        #expect(harness.gpu.needsLazyScanoutCopy(), "the refused copy leaves the frame stale")
 
         // The frame is still stale: the next capture tries again, and this time it succeeds.
         _ = harness.gpu.captureScanout(into: frame)
