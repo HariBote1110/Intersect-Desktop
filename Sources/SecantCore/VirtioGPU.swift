@@ -288,6 +288,19 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Set by a map or unmap; taken once the lock is released. Guarded by `lock`.
     var blobMappedPending: (offset: UInt64, mapping: GPUBlobMapping?)?
 
+    /// The texture of the shown resource, published for the display to read from any thread.
+    let scanoutSlot = GPUScanoutTextureSlot()
+    /// The resource the slot shows, and the layout it was made for: a different resource or
+    /// layout needs a new texture. Guarded by `lock`.
+    var scanoutTextureResource: UInt32?
+    var scanoutTextureLayout: GPUScanoutLayout?
+    /// Whether a texture of the shown resource is published: the host copy of the frame is then
+    /// made on demand, when someone asks for it. Guarded by `lock`.
+    var scanoutTexturePublished = false
+    /// Whether the host copy of the shown frame is stale: a flush changed the frame that the
+    /// texture holds, so a capture has to copy it again. Guarded by `lock`.
+    var scanoutFrameStale = false
+
     /// Creates the device. `width` and `height` are the preferred size reported by
     /// `GET_DISPLAY_INFO` for scanout 0. A non-nil `threeD` makes it a 3D device with
     /// those capsets; nil keeps the 2D device. With `threeD.makeBackend` (and no `backend`)
@@ -483,6 +496,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         blobHeadLogged.removeAll()
         scanout = nil
         scanoutHasContent = false
+        // The shown texture is dropped at once: the slot publishes nil before the GPU thread
+        // runs, so no reader sees the texture of a resource the reset has already dropped.
+        let previousScanoutResource = scanoutTextureResource
+        scanoutTextureResource = nil
+        scanoutTextureLayout = nil
+        scanoutTexturePublished = false
+        scanoutFrameStale = false
+        scanoutSlot.publish(texture: nil, width: 0, height: 0)
         flushes = 0
         resetCount += 1
         cursor = nil
@@ -497,8 +518,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             controlQueue = nil
             threadLock.unlock()
             worker.post { [weak self] in
+                // The backend is only used on the GPU thread, so the release waits for it.
+                if let previousScanoutResource {
+                    self?.backend?.releaseScanoutTexture(resourceID: previousScanoutResource)
+                }
                 self?.releaseBackend(resourceIDs: resourceIDs, mappedIDs: mappedIDs, contexts: contexts)
             }
+        } else if let previousScanoutResource {
+            backend?.releaseScanoutTexture(resourceID: previousScanoutResource)
         }
         for (offset, mapping) in removedMappings {
             handler?(offset, mapping)
@@ -543,6 +570,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     // MARK: - Frame access
+
+    /// The texture the display shows, published for any thread to read. Without a backend
+    /// the slot stays empty, and the display falls back to the CPU copy.
+    public var scanoutTextureSlot: GPUScanoutTextureSlot { scanoutSlot }
 
     /// Whether scanout 0 is set to a resource. `captureScanout(into:)` answers `nil`
     /// both when this is false and when no row changed, so a caller that must tell
@@ -596,7 +627,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// BGR byte order, which is what the guest drivers create. A resource in RGB byte
     /// order is swapped pixel by pixel under the lock; the swap is not on the common
     /// path. Returns `nil` while no scanout is set or when no row changed.
+    ///
+    /// When a texture is published for the shown resource, the host copy is made on
+    /// demand instead: the flushes only marked it stale. The copy then runs on the GPU
+    /// thread, because it reads through the backend.
     public func captureScanout(into frame: BGRXFrame) -> ClosedRange<Int>? {
+        if needsLazyScanoutCopy() {
+            copyScanoutOnGPUThread()
+        }
         lock.lock()
         defer { lock.unlock() }
         guard let source = displaySource(), let order = Self.displayOrder(of: source.resource) else {
@@ -1113,6 +1151,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             scanout = nil
             blobScanout = nil
             scanoutHasContent = false
+            releaseScanoutTexture()
             return Response.okNoData
         }
         guard let resource = resources[id] else { return Response.errorInvalidResource }
@@ -1128,6 +1167,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             height: Int(area.height)
         )
         scanoutHasContent = false
+        publishScanoutTexture(resourceID: id, layout: nil, width: Int(area.width), height: Int(area.height))
         return Response.okNoData
     }
 
@@ -1146,7 +1186,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             totalFlushes += 1
             scanoutFlushPending = true
             LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
-            if readBlobScanout(blob, area: blob.needsFullCopy ? nil : area) {
+            // The slot's serial counts the frames of the shown resource, so the display knows
+            // when the texture holds new content.
+            scanoutSlot.bumpSerial()
+            if scanoutTexturePublished {
+                // The texture holds the frame: the host copy is made when someone asks for it.
+                scanoutHasContent = true
+                scanoutFrameStale = true
+            } else if readBlobScanout(blob, area: blob.needsFullCopy ? nil : area) {
                 scanoutHasContent = true
                 blobScanout?.needsFullCopy = false
             }
@@ -1160,7 +1207,12 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             totalFlushes += 1
             scanoutFlushPending = true
             LatencyTrace.shared?.record(.gpuFlush, Int(area.width) * Int(area.height))
-            if let backend, readScanoutPixels(backend, resourceID: id, into: resource) {
+            scanoutSlot.bumpSerial()
+            if scanoutTexturePublished {
+                // The texture holds the frame: the host copy is made when someone asks for it.
+                scanoutHasContent = true
+                scanoutFrameStale = true
+            } else if let backend, readScanoutPixels(backend, resourceID: id, into: resource) {
                 scanoutHasContent = true
             }
         }

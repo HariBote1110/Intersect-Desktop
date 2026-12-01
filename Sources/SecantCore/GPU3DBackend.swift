@@ -117,6 +117,31 @@ public struct GPUBlobMapping: @unchecked Sendable {
     }
 }
 
+/// The layout of a resource the display shows: its size, its pixel format, and the
+/// stride and offset of plane 0 inside the blob (from `SET_SCANOUT_BLOB`).
+///
+/// A 3D resource shown with `SET_SCANOUT` has no plane of its own: the layout is nil.
+public struct GPUScanoutLayout: Sendable, Equatable {
+    /// The width of the shown area, in pixels.
+    public var width: UInt32
+    /// The height of the shown area, in pixels.
+    public var height: UInt32
+    /// The virtio pixel format (see `VirtioGPU.Format`).
+    public var format: UInt32
+    /// The stride of one row of plane 0, in bytes.
+    public var stride: UInt32
+    /// The byte offset of the first pixel of plane 0.
+    public var offset: UInt32
+
+    public init(width: UInt32, height: UInt32, format: UInt32, stride: UInt32, offset: UInt32) {
+        self.width = width
+        self.height = height
+        self.format = format
+        self.stride = stride
+        self.offset = offset
+    }
+}
+
 /// The 3D renderer behind a virtio GPU device in 3D mode (stage E3; see
 /// progress/secant-virtio-gpu-3d.md). `VirtioGPU` translates guest commands and
 /// guest addresses, and the backend does the rendering — in Secant, virglrenderer
@@ -174,4 +199,19 @@ public protocol GPU3DBackend: AnyObject {
     /// `stride` bytes into `destination`. Returns false when the resource cannot be read.
     func readPixels(resourceID: UInt32, width: UInt32, height: UInt32,
                     stride: Int, destination: UnsafeMutableRawPointer) -> Bool
+
+    /// The renderer's `id<MTLTexture>` for the resource the display shows, or nil when the
+    /// backend cannot share it.
+    ///
+    /// `layout` nil means a 3D resource shown with `SET_SCANOUT`; a layout means a blob
+    /// shown with `SET_SCANOUT_BLOB`, whose plane 0 the layout describes. The returned
+    /// object is the renderer's texture: the caller keeps its own reference, and the
+    /// texture stays valid until `releaseScanoutTexture(resourceID:)` is called for it.
+    ///
+    /// Runs on the GPU thread, like every other backend call.
+    func scanoutTexture(resourceID: UInt32, layout: GPUScanoutLayout?) -> AnyObject?
+
+    /// Releases the texture the backend handed out for the resource, when the device stops
+    /// showing it. Runs on the GPU thread.
+    func releaseScanoutTexture(resourceID: UInt32)
 }

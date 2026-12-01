@@ -89,6 +89,10 @@ public final class VirglRendererBackend: GPU3DBackend {
     /// The alignment a blob's host pointer must have: the VM's IPA granule (see `BlobMapGranule`).
     private let blobMapGranule: UInt64
 
+    /// The scanout handles made for blobs, per resource: the pointer the shim made. The shim
+    /// keeps the type virglrenderer gave it. Only the GPU thread uses it.
+    private var blobScanoutHandles: [UInt32: UnsafeMutableRawPointer] = [:]
+
     private init(shim: OpaquePointer, blobMapGranule: UInt64) {
         self.shim = shim
         self.blobMapGranule = blobMapGranule
@@ -142,6 +146,10 @@ public final class VirglRendererBackend: GPU3DBackend {
     /// Releases the renderer, EGL and the libraries. Safe to call more than once.
     public func close() {
         guard let shim else { return }
+        // The scanout handles go before the renderer is closed.
+        for resourceID in blobScanoutHandles.keys {
+            releaseScanoutTexture(resourceID: resourceID)
+        }
         self.shim = nil
         vshim_close(shim)
         for backing in backings.values {
@@ -224,6 +232,8 @@ public final class VirglRendererBackend: GPU3DBackend {
 
     public func unrefResource(_ resourceID: UInt32) {
         guard let shim else { return }
+        // A scanout handle of the resource goes with it.
+        releaseScanoutTexture(resourceID: resourceID)
         vshim_resource_unref(shim, resourceID)
         attachedContexts.removeValue(forKey: resourceID)
         // The renderer no longer uses the resource, so its copy of the iovecs can go.
@@ -400,6 +410,37 @@ public final class VirglRendererBackend: GPU3DBackend {
             vshim_transfer_read_iov(shim, resourceID, context, 0, UInt32(stride), 0, &box, 0, iovPointer, 1)
         }
         return rc == 0
+    }
+
+    /// The Metal texture of the scanout, or nil when the renderer cannot share it.
+    ///
+    /// A 3D resource (layout nil): the Metal texture of the resource itself, which belongs to
+    /// the resource and is not released here.
+    ///
+    /// A blob (layout given): a handle made for the scanout. It is remembered per resource and
+    /// released by `releaseScanoutTexture`.
+    public func scanoutTexture(resourceID: UInt32, layout: GPUScanoutLayout?) -> AnyObject? {
+        guard let shim else { return nil }
+        if let layout {
+            // A handle per resource: the old one is released, so the renderer holds one at a time.
+            if let previous = blobScanoutHandles.removeValue(forKey: resourceID) {
+                vshim_release_scanout_texture(shim, previous)
+            }
+            let pointer = vshim_scanout_texture(shim, resourceID, 1, layout.width, layout.height,
+                                                layout.format, layout.stride, layout.offset)
+            guard let pointer else { return nil }
+            blobScanoutHandles[resourceID] = pointer
+            return Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        }
+        let pointer = vshim_scanout_texture(shim, resourceID, 0, 0, 0, 0, 0, 0)
+        guard let pointer else { return nil }
+        return Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+    }
+
+    /// Releases the scanout handle the backend made for the resource, if it made one.
+    public func releaseScanoutTexture(resourceID: UInt32) {
+        guard let shim, let handle = blobScanoutHandles.removeValue(forKey: resourceID) else { return }
+        vshim_release_scanout_texture(shim, handle)
     }
 
     private func noteReadPath(resourceID: UInt32, metal: Bool) {

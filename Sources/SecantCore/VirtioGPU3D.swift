@@ -374,17 +374,29 @@ final class GPU3DWorker: @unchecked Sendable {
     }
 
     /// Runs `body` on the thread and blocks until it returns; a throw from `body` is thrown here.
+    /// A stopped thread runs no job: the call returns without running `body`.
     func runAndWait(_ body: @escaping () throws -> Void) throws {
         let done = DispatchSemaphore(value: 0)
         let failure = FailureBox()
-        post {
-            do {
-                try body()
-            } catch {
-                failure.error = error
+        condition.lock()
+        let stopping = self.stopping
+        if !stopping {
+            jobs.append {
+                do {
+                    try body()
+                } catch {
+                    failure.error = error
+                }
+                done.signal()
             }
-            done.signal()
+            requested += 1
+            condition.broadcast()
         }
+        condition.unlock()
+        if stopping {
+            return
+        }
+        wake()
         done.wait()
         if let error = failure.error {
             throw error
@@ -394,6 +406,12 @@ final class GPU3DWorker: @unchecked Sendable {
     /// The error a job on the GPU thread threw. Written there, read after its signal.
     private final class FailureBox: @unchecked Sendable {
         var error: Error?
+    }
+
+    /// Whether the caller runs on the thread itself. A job that waits for the thread from
+    /// the thread would deadlock, so such a job runs its body here instead.
+    func isCurrentThread() -> Bool {
+        Thread.current === thread
     }
 
     /// Blocks until the thread has run one full round that began after this call.
@@ -1031,6 +1049,7 @@ extension VirtioGPU {
             blobScanout = nil
             scanoutHasContent = false
             blobScanoutTraceKey = nil
+            releaseScanoutTexture()
             return Response.okNoData
         }
         guard resources[id] != nil || blobs[id] != nil else { return Response.errorInvalidResource }
@@ -1064,10 +1083,110 @@ extension VirtioGPU {
             frame: frame
         )
         blobScanout = blob
+        // The blob is shown as a texture when the renderer can share it: the frame is then
+        // not copied on every flush.
+        let layout = GPUScanoutLayout(width: UInt32(width), height: UInt32(height), format: format,
+                                      stride: UInt32(stride), offset: UInt32(offset))
+        publishScanoutTexture(resourceID: id, layout: layout, width: width, height: height)
         if readBlobScanout(blob) {
             scanoutHasContent = true
         }
         return Response.okNoData
+    }
+
+    // MARK: - Scanout textures
+
+    /// Publishes the texture of the shown resource, or nil when the renderer cannot share it.
+    /// The previous texture is released when the resource or the layout changed. Runs on the
+    /// GPU thread, like every other backend call.
+    func publishScanoutTexture(resourceID: UInt32, layout: GPUScanoutLayout?, width: Int, height: Int) {
+        guard let backend else {
+            // Without a backend the frame is copied on every flush, as before.
+            scanoutTextureResource = nil
+            scanoutTextureLayout = nil
+            scanoutTexturePublished = false
+            scanoutFrameStale = false
+            scanoutSlot.publish(texture: nil, width: 0, height: 0)
+            return
+        }
+        if scanoutTextureResource != resourceID || scanoutTextureLayout != layout {
+            if let previous = scanoutTextureResource {
+                backend.releaseScanoutTexture(resourceID: previous)
+            }
+            scanoutTextureResource = resourceID
+            scanoutTextureLayout = layout
+        }
+        guard let texture = backend.scanoutTexture(resourceID: resourceID, layout: layout) else {
+            scanoutTexturePublished = false
+            scanoutFrameStale = false
+            scanoutSlot.publish(texture: nil, width: 0, height: 0)
+            return
+        }
+        scanoutTexturePublished = true
+        scanoutFrameStale = false
+        scanoutSlot.publish(texture: texture, width: width, height: height)
+    }
+
+    /// Releases the texture of the shown resource and publishes nil. Runs on the GPU thread.
+    func releaseScanoutTexture() {
+        if let previous = scanoutTextureResource {
+            backend?.releaseScanoutTexture(resourceID: previous)
+        }
+        scanoutTextureResource = nil
+        scanoutTextureLayout = nil
+        scanoutTexturePublished = false
+        scanoutFrameStale = false
+        scanoutSlot.publish(texture: nil, width: 0, height: 0)
+    }
+
+    /// Whether the host copy of the shown frame has to be made on demand: a texture is
+    /// published for the shown resource and a flush has made the copy stale.
+    func needsLazyScanoutCopy() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return scanoutTexturePublished && scanoutFrameStale
+    }
+
+    /// Makes the host copy of the shown frame, on the GPU thread: the copy reads through
+    /// the backend, and every backend call runs on that thread. The copy is made once per
+    /// flush: the next flush marks it stale again.
+    func copyScanoutOnGPUThread() {
+        guard let worker else {
+            // Without a GPU thread there is no backend call to make: the copy stays stale.
+            return
+        }
+        if worker.isCurrentThread() {
+            // The caller is on the GPU thread: waiting for it would deadlock, so the copy is
+            // made here.
+            copyScanoutNow()
+            return
+        }
+        try? worker.runAndWait { [weak self] in
+            self?.copyScanoutNow()
+        }
+    }
+
+    /// Makes the host copy of the shown frame now. Runs on the GPU thread.
+    private func copyScanoutNow() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard scanoutTexturePublished, scanoutFrameStale else { return }
+        // The frame stays stale until the copy succeeds: a refused copy is tried again by the
+        // next capture.
+        if let blob = blobScanout {
+            // The whole frame is copied: a flush names only the rectangle it changed.
+            if readBlobScanout(blob) {
+                scanoutHasContent = true
+                scanoutFrameStale = false
+                blobScanout?.needsFullCopy = false
+            }
+            return
+        }
+        guard let scanout, let resource = resources[scanout.resourceID], let backend else { return }
+        if readScanoutPixels(backend, resourceID: scanout.resourceID, into: resource) {
+            scanoutHasContent = true
+            scanoutFrameStale = false
+        }
     }
 
     // MARK: - Blob scanout frames (caller holds the lock)

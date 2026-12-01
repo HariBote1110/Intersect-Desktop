@@ -42,6 +42,15 @@ void *vshim_metal_device(const vshim_t *v);
  * virglrenderer call that could release the resource. */
 void *vshim_resource_metal_texture(vshim_t *v, uint32_t resource);
 
+/* The MTLTexture of the scanout, or NULL. is_blob 0: the texture of a 3D resource (owned by the
+ * resource, not released here). is_blob 1: a handle made for a blob, which vshim_release_scanout_texture
+ * releases. */
+void *vshim_scanout_texture(vshim_t *v, uint32_t res_id, int is_blob, uint32_t width, uint32_t height,
+                            uint32_t format, uint32_t stride, uint32_t offset);
+
+/* Releases a handle made by vshim_scanout_texture for a blob. NULL is ignored. */
+void vshim_release_scanout_texture(vshim_t *v, void *texture);
+
 /* glFinish on the GL context that is current on this thread. */
 void vshim_gl_finish(vshim_t *v);
 

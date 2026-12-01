@@ -15,6 +15,10 @@
 #include <string.h>
 #include <unistd.h>
 
+/* The scanout handles (virgl_renderer_create_handle_for_scanout) are behind the unstable
+ * API guard in the vendored header. */
+#define VIRGL_RENDERER_UNSTABLE_APIS 1
+
 #include <virgl/virglrenderer.h>
 
 /* EGL 1.5 and ANGLE constants (EGL_EXT_device_query, EGL_ANGLE_device_metal). */
@@ -75,6 +79,10 @@ typedef int (*fn_vr_context_create_fence)(uint32_t, uint32_t, uint32_t, uint64_t
 typedef void (*fn_vr_poll)(void);
 typedef int (*fn_vr_context_get_poll_fd)(uint32_t);
 typedef int (*fn_vr_resource_get_info_ext)(int, struct virgl_renderer_resource_info_ext *);
+typedef enum virgl_renderer_native_handle_type (*fn_vr_create_handle_for_scanout)(
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, virgl_renderer_native_handle *);
+typedef void (*fn_vr_release_handle_for_scanout)(enum virgl_renderer_native_handle_type,
+                                                 virgl_renderer_native_handle);
 
 /* GL entry points, resolved from libGLESv2 for the SECANT_GPU3D_TRACE probe only. */
 typedef uint32_t (*fn_gl_get_error)(void);
@@ -83,6 +91,13 @@ typedef void (*fn_gl_enable)(uint32_t);
 typedef void (*fn_gl_debug_message_callback)(void *, const void *);
 typedef void (*fn_gl_finish)(void);
 typedef const char *(*fn_egl_query_device_string)(void *, int32_t);
+
+/* One scanout handle (virgl_renderer_create_handle_for_scanout), with the type
+ * virglrenderer gave it: the release needs the type. */
+struct scanout_handle {
+    virgl_renderer_native_handle handle;
+    enum virgl_renderer_native_handle_type type;
+};
 
 struct vshim {
     void *gles;
@@ -127,6 +142,8 @@ struct vshim {
     fn_vr_poll vr_poll;
     fn_vr_context_get_poll_fd vr_context_get_poll_fd;
     fn_vr_resource_get_info_ext vr_resource_get_info_ext;
+    fn_vr_create_handle_for_scanout vr_create_handle_for_scanout;
+    fn_vr_release_handle_for_scanout vr_release_handle_for_scanout;
     fn_gl_finish gl_finish;
 
     /* SECANT_GPU3D_TRACE: GL state probe run at each readback (see probe_gl_state). */
@@ -149,6 +166,11 @@ struct vshim {
 
     vshim_fence_cb fence_cb;
     void *fence_user;
+
+    /* The scanout handles made for blobs, with the type virglrenderer gave them: the release
+     * needs the type, and the handle pointer is the key. Only the GPU thread uses it. */
+    struct scanout_handle scanout_handles[16];
+    int scanout_handle_count;
 };
 
 static void set_error(char *error, size_t error_len, const char *format, ...)
@@ -278,6 +300,8 @@ static int resolve_symbols(struct vshim *v, char *error, size_t error_len)
     RESOLVE(v->virgl, vr_poll, "virgl_renderer_poll");
     RESOLVE(v->virgl, vr_context_get_poll_fd, "virgl_renderer_context_get_poll_fd");
     RESOLVE(v->virgl, vr_resource_get_info_ext, "virgl_renderer_resource_get_info_ext");
+    RESOLVE(v->virgl, vr_create_handle_for_scanout, "virgl_renderer_create_handle_for_scanout");
+    RESOLVE(v->virgl, vr_release_handle_for_scanout, "virgl_renderer_release_handle_for_scanout");
     return 0;
 }
 
@@ -594,6 +618,12 @@ void vshim_close(vshim_t *v)
     if (v == NULL) {
         return;
     }
+    /* The scanout handles are released before the renderer is cleaned up. */
+    for (int index = 0; index < v->scanout_handle_count; index++) {
+        v->vr_release_handle_for_scanout(v->scanout_handles[index].type,
+                                         v->scanout_handles[index].handle);
+    }
+    v->scanout_handle_count = 0;
     if (v->initialized) {
         v->vr_cleanup(v);
     }
@@ -641,6 +671,69 @@ void *vshim_resource_metal_texture(vshim_t *v, uint32_t resource)
         return NULL;
     }
     return info.native_handle;
+}
+
+/*
+ * The MTLTexture of the scanout, or NULL.
+ *
+ * A 3D resource (is_blob 0): the Metal texture of the resource itself. It belongs to the
+ * resource and is not released here.
+ *
+ * A blob (is_blob 1): a handle made for the scanout, which the caller releases with
+ * vshim_release_scanout_texture. A handle of another type is released at once, and NULL is
+ * returned.
+ */
+void *vshim_scanout_texture(vshim_t *v, uint32_t res_id, int is_blob, uint32_t width, uint32_t height,
+                            uint32_t format, uint32_t stride, uint32_t offset)
+{
+    if (is_blob == 0) {
+        struct virgl_renderer_resource_info_ext info;
+        memset(&info, 0, sizeof(info));
+        if (v->vr_resource_get_info_ext((int)res_id, &info) != 0) {
+            return NULL;
+        }
+        if (info.native_type != VIRGL_NATIVE_HANDLE_METAL_TEXTURE) {
+            return NULL;
+        }
+        return info.native_handle;
+    }
+
+    virgl_renderer_native_handle handle = NULL;
+    enum virgl_renderer_native_handle_type type = v->vr_create_handle_for_scanout(
+        res_id, width, height, format, 0, stride, offset, &handle);
+    if (type != VIRGL_NATIVE_HANDLE_METAL_TEXTURE || handle == NULL) {
+        if (type != VIRGL_NATIVE_HANDLE_NONE && handle != NULL) {
+            v->vr_release_handle_for_scanout(type, handle);
+        }
+        return NULL;
+    }
+    if (v->scanout_handle_count >= (int)(sizeof(v->scanout_handles) / sizeof(v->scanout_handles[0]))) {
+        /* The table is full: the handle cannot be released later, so it goes now. */
+        v->vr_release_handle_for_scanout(type, handle);
+        return NULL;
+    }
+    v->scanout_handles[v->scanout_handle_count].handle = handle;
+    v->scanout_handles[v->scanout_handle_count].type = type;
+    v->scanout_handle_count++;
+    return handle;
+}
+
+/* Releases a handle made by vshim_scanout_texture for a blob. */
+void vshim_release_scanout_texture(vshim_t *v, void *texture)
+{
+    if (texture == NULL) {
+        return;
+    }
+    for (int index = 0; index < v->scanout_handle_count; index++) {
+        if (v->scanout_handles[index].handle == (virgl_renderer_native_handle)texture) {
+            v->vr_release_handle_for_scanout(v->scanout_handles[index].type,
+                                             v->scanout_handles[index].handle);
+            /* The last entry takes the place of the released one. */
+            v->scanout_handle_count--;
+            v->scanout_handles[index] = v->scanout_handles[v->scanout_handle_count];
+            return;
+        }
+    }
 }
 
 /* Waits until the GL commands of the current context are done, before a Metal read of their output. */
