@@ -1,0 +1,157 @@
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -278,10 +278,106 @@
+ 
+ /* Relax passes below this many yield; from it on they sleep. */
+ #define NPT_RING_RELAX_SLEEP_ITER 16u
++
++/* Secant: relax backoff cap and wake statistic.
++ * While a ring submitted within NPT_RING_HOT_WINDOW_NS, its relax sleep is capped at
++ * SECANT_NPT_RING_MAX_US microseconds (default 20; 0 turns the cap off). Outside that window
++ * the original growth applies, so an idle ring still backs off. SECANT_DXMT_STATS=1 turns on
++ * the wake statistic: the backoff wait before each submit that followed one, printed to
++ * stderr every 5 s with median and p90. */
++#define NPT_RING_HOT_WINDOW_NS (5ull * 1000 * 1000)
++#define NPT_RING_HOT_MAX_US_DEFAULT 20u
++#define NPT_RING_WAKE_SAMPLES 4096u
++
++static uint32_t
++npt_ring_hot_max_us(void)
++{
++   static _Atomic uint32_t cached; /* 0 until read */
++   uint32_t v = atomic_load_explicit(&cached, memory_order_relaxed);
++   if (v == 0) {
++      v = NPT_RING_HOT_MAX_US_DEFAULT;
++      const char *env = getenv("SECANT_NPT_RING_MAX_US");
++      if (env && *env) {
++         char *end = NULL;
++         const unsigned long parsed = strtoul(env, &end, 10);
++         if (end && *end == '\0')
++            v = parsed == 0 ? UINT32_MAX
++                            : (parsed > UINT32_MAX ? UINT32_MAX : (uint32_t)parsed);
++      }
++      atomic_store_explicit(&cached, v, memory_order_relaxed);
++   }
++   return v;
++}
+ 
++static bool
++npt_ring_wake_stats_enabled(void)
++{
++   static _Atomic int cached; /* 0 unknown, 1 off, 2 on */
++   int v = atomic_load_explicit(&cached, memory_order_relaxed);
++   if (v == 0) {
++      const char *env = getenv("SECANT_DXMT_STATS");
++      v = (env && env[0] == '1') ? 2 : 1;
++      atomic_store_explicit(&cached, v, memory_order_relaxed);
++   }
++   return v == 2;
++}
++
++static pthread_mutex_t npt_ring_wake_mutex = PTHREAD_MUTEX_INITIALIZER;
++static uint32_t npt_ring_wake_us[NPT_RING_WAKE_SAMPLES];
++static uint32_t npt_ring_wake_sorted[NPT_RING_WAKE_SAMPLES];
++static uint64_t npt_ring_wake_count;
++static uint64_t npt_ring_wake_printed_ns;
++
++static int
++npt_ring_cmp_u32(const void *a, const void *b)
++{
++   const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
++   return (x > y) - (x < y);
++}
++
+ static void
+-npt_ring_relax(uint32_t *iter)
++npt_ring_wake_record(uint64_t wait_ns, uint64_t now)
+ {
++   pthread_mutex_lock(&npt_ring_wake_mutex);
++   npt_ring_wake_us[npt_ring_wake_count % NPT_RING_WAKE_SAMPLES] =
++      (uint32_t)MIN2(wait_ns / 1000, UINT32_MAX);
++   npt_ring_wake_count++;
++   if (now - npt_ring_wake_printed_ns >= 5ull * 1000 * 1000 * 1000) {
++      npt_ring_wake_printed_ns = now;
++      const uint64_t n = MIN2(npt_ring_wake_count, (uint64_t)NPT_RING_WAKE_SAMPLES);
++      memcpy(npt_ring_wake_sorted, npt_ring_wake_us, n * sizeof(uint32_t));
++      qsort(npt_ring_wake_sorted, n, sizeof(uint32_t), npt_ring_cmp_u32);
++      fprintf(stderr,
++              "npt-stats pid=%d ring_wake_us n=%llu median=%u p90=%u relax_max_us=%u\n",
++              (int)getpid(), (unsigned long long)npt_ring_wake_count,
++              npt_ring_wake_sorted[n / 2], npt_ring_wake_sorted[(n * 9) / 10],
++              npt_ring_hot_max_us() == UINT32_MAX ? 0u : npt_ring_hot_max_us());
++      fflush(stderr);
++   }
++   pthread_mutex_unlock(&npt_ring_wake_mutex);
++}
++
++static bool
++npt_ring_is_hot(const struct npt_ring *ring)
++{
++   const uint64_t now = npt_ring_now();
++   return ring->last_submit_ns != 0 && now - ring->last_submit_ns < NPT_RING_HOT_WINDOW_NS;
++}
++
++/* Called after each submit: records the backoff wait that preceded it, if any. */
++static void
++npt_ring_note_submit(struct npt_ring *ring)
++{
++   const uint64_t now = npt_ring_now();
++   if (ring->relax_wait_ns && npt_ring_wake_stats_enabled())
++      npt_ring_wake_record(ring->relax_wait_ns, now);
++   ring->relax_wait_ns = 0;
++   ring->last_submit_ns = now;
++}
++
++static void
++npt_ring_relax(struct npt_ring *ring, uint32_t *iter)
++{
+    const uint32_t base_sleep_us = 10;
+ 
+    (*iter)++;
+@@ -292,7 +388,12 @@
+ 
+    const uint32_t shift =
+       util_last_bit(*iter) - util_last_bit(NPT_RING_RELAX_SLEEP_ITER);
+-   const uint32_t us = base_sleep_us << shift;
++   uint32_t us = base_sleep_us << shift;
++   if (npt_ring_is_hot(ring)) {
++      const uint32_t cap = npt_ring_hot_max_us();
++      if (us > cap)
++         us = cap;
++   }
+    const struct timespec ts = {
+       .tv_sec = us / 1000000,
+       .tv_nsec = (us % 1000000) * 1000,
+@@ -540,6 +641,7 @@
+             ret = -EINVAL;
+             break;
+          }
++         npt_ring_note_submit(ring);
+ 
+          relax_iter = 0;
+          idle_timed = false;
+@@ -587,7 +689,10 @@
+ 
+          const uint64_t relax_t0 =
+             npt_profile_enabled() ? npt_profile_now_ns() : 0;
+-         npt_ring_relax(&relax_iter);
++         const uint64_t wake_t0 = npt_ring_wake_stats_enabled() ? npt_ring_now() : 0;
++         npt_ring_relax(ring, &relax_iter);
++         if (wake_t0)
++            ring->relax_wait_ns += npt_ring_now() - wake_t0;
+          if (npt_profile_enabled())
+             npt_profile_record_relax(&ring->profile,
+                                      npt_profile_now_ns() - relax_t0);
+--- a/src/neptune/npt_ring.h
++++ b/src/neptune/npt_ring.h
+@@ -74,6 +74,10 @@
+     * NPT_RING_PARK_MAX_NS while the ring stays empty, back to the minimum
+     * on work or a doorbell.  Ring-thread private. */
+    uint64_t park_ns;
++   /* Secant: time of the last submit, and the backoff wait since then (ring-thread private).
++    * The hot-path relax cap uses the first; the wake statistic uses the second. */
++   uint64_t last_submit_ns;
++   uint64_t relax_wait_ns;
+    /* Per-ring countdown for npt_feedback_poll (dispatch-thread private). */
+    uint32_t feedback_poll_skip;
+    void *cmd;
