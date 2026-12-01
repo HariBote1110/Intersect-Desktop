@@ -16,6 +16,10 @@ private let gpuDepsPrefix: URL = URL(fileURLWithPath: #filePath)
 private let integrationLibrariesPresent: Bool = FileManager.default.fileExists(
     atPath: gpuDepsPrefix.appendingPathComponent("lib/libvirglrenderer.dylib").path)
 
+/// The Venus tests run only when the prefix was built with Venus (KosmicKrisp ICD present).
+private let venusLibrariesPresent: Bool = integrationLibrariesPresent
+    && VirglRendererBackend.isVenusCapable(prefix: gpuDepsPrefix)
+
 // MARK: - Unit tests (no libraries needed)
 
 @Suite("VirglRendererBackend without libraries")
@@ -537,5 +541,29 @@ struct VirglRendererIntegrationTests {
             backend.detachBacking(resourceID: id)
             backend.unrefResource(id)
         }
+    }
+
+    // These two need a prefix built with Venus (its KosmicKrisp ICD manifest is present).
+
+    @Test("with Venus built, capset 4 is offered with a non-zero max version and size",
+          .enabled(if: venusLibrariesPresent))
+    func venusCapsetOffered() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        let venus = try #require(backend.capsets.first { $0.id == 4 })
+        #expect(venus.maxVersion > 0)
+        #expect(venus.data.count > 0)
+    }
+
+    @Test("with Venus built, a Venus context (capset 4) can be created and destroyed",
+          .enabled(if: venusLibrariesPresent))
+    func venusContextCreateDestroy() throws {
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        let contextID: UInt32 = 40
+        #expect(backend.createContext(id: contextID, capsetID: 4, name: "venus-test") == 0)
+        backend.destroyContext(id: contextID)
     }
 }
