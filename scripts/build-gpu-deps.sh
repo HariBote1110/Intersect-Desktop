@@ -47,8 +47,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GPU="$ROOT/vmm_research/external/gpu-deps"
 SRC="$GPU/src"
 BUILD="$GPU/build"
-PREFIX="$GPU/prefix"
-STAMPS="$GPU/stamps"
+PREFIX="${GPU_PREFIX:-$GPU/prefix}"   # override to build a second prefix beside the first
+STAMPS="${GPU_STAMPS:-$GPU/stamps}"   # and keep its step stamps apart (they say what is built)
 LOGS="$GPU/logs"
 DOWNLOADS="$GPU/downloads"
 MIN_FREE_KIB=$((12 * 1024 * 1024))   # never let the free space drop below 12 GiB
@@ -212,10 +212,67 @@ meson_build() {
 
 # ---- steps -----------------------------------------------------------------
 
+# libepoxy opens its Apple EGL and GLES libraries by the relative names
+# "EGL.framework/Versions/Current/EGL" and "GLESv2.framework/...", which are
+# resolved against the current directory, like ANGLE's (see patch_angle_loader).
+# The patch adds a helper that resolves such a name against the directory of the
+# image holding libepoxy and calls it before dlopen. Names without a slash (the
+# Linux sonames) and absolute names are passed through unchanged. Idempotent.
+patch_epoxy_loader() {
+  local file="$1/src/dispatch_common.c" helper="$BUILD/epoxy-resolve.c.inc"
+  [ -f "$file" ] || die "libepoxy dispatch_common.c missing: $file"
+  if grep -q -F 'epoxy_resolve_lib(lib_name' "$file"; then
+    return 0
+  fi
+  mkdir -p "$BUILD"
+  cat > "$helper" <<'HELPER'
+#ifndef _WIN32
+/* Apple framework names are relative. Resolve them against the directory of the image that
+ * holds libepoxy, so that the process's current directory does not have to be the prefix. */
+static const char *
+epoxy_resolve_lib(const char *lib_name, char *buf, size_t size)
+{
+    Dl_info info;
+    const char *slash;
+    if (lib_name[0] == '/' || strchr(lib_name, '/') == NULL
+        || !dladdr((void *)&epoxy_resolve_lib, &info)) {
+        return lib_name;
+    }
+    slash = strrchr(info.dli_fname, '/');
+    if (slash == NULL || (size_t)(slash - info.dli_fname) + 1 + strlen(lib_name) + 1 > size) {
+        return lib_name;
+    }
+    snprintf(buf, size, "%.*s/%s", (int)(slash - info.dli_fname), info.dli_fname, lib_name);
+    return buf;
+}
+#endif
+
+HELPER
+  HELPER_FILE="$helper" perl -0pi -e 'BEGIN { local $/; open my $h, "<", $ENV{HELPER_FILE} or die; our $H = <$h>; close $h; } s/\nstatic bool\nget_dlopen_handle\(/\n$main::H\nstatic bool\nget_dlopen_handle(/' "$file"
+  perl -0pi -e 's/        \*handle = dlopen\(lib_name, flags\);/        char resolved[4096];\n        *handle = dlopen(epoxy_resolve_lib(lib_name, resolved, sizeof(resolved)), flags);/' "$file"
+  grep -q -F 'epoxy_resolve_lib(lib_name, resolved' "$file" \
+    || die "libepoxy loader patch did not apply to $file"
+}
+
 build_epoxy() {
   fetch_git libepoxy "$EPOXY_REPO" "$EPOXY_COMMIT"
   dir_kib "$SRC/libepoxy/.git" > "$LOGS/libepoxy.dl"
+  patch_epoxy_loader "$SRC/libepoxy"
   meson_build libepoxy "$MACOS_MIN" -Dtests=false -Dglx=no -Degl=yes
+}
+
+# ANGLE's macOS build opens its GLES dispatch library as the relative name
+# "GLESv2.framework/Versions/Current/GLESv2" (SearchType::SystemDir), which is
+# resolved against the process's current directory. The shim used to chdir into
+# prefix/lib for that. The patch makes the macOS branch use SearchType::ModuleDir
+# instead, so libEGL loads GLESv2 from its own directory and no chdir is needed.
+# Applied to the sparse checkout before each ANGLE build; a no-op once applied.
+patch_angle_loader() {
+  local file="$1/src/common/system_utils.cpp"
+  [ -f "$file" ] || die "ANGLE system_utils.cpp missing: $file"
+  perl -0pi -e 's/(defined\(ANGLE_PLATFORM_MACOS\)\n\s*std::string frameworkPath = [^\n]*\n\s*return OpenSystemLibraryWithExtensionAndGetError\(frameworkPath\.c_str\(\), )SearchType::SystemDir/$1SearchType::ModuleDir/' "$file"
+  grep -q -F 'frameworkPath.c_str(), SearchType::ModuleDir' "$file" \
+    || die "ANGLE loader patch did not apply to $file"
 }
 
 build_angle() {
@@ -224,6 +281,7 @@ build_angle() {
   local angle_src="$SRC/WebKit/Source/ThirdParty/ANGLE"
   local archive="$BUILD/angle/ANGLE" derived="$BUILD/angle/derived"
   [ -d "$angle_src" ] || die "ANGLE sources missing from the sparse checkout"
+  patch_angle_loader "$angle_src"
   rm -rf "${BUILD:?}/angle"
   mkdir -p "$BUILD/angle"
   # Same flags as UTM's build_angle (build_dependencies.sh:712-730), with the
