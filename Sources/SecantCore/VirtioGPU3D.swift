@@ -885,10 +885,6 @@ extension VirtioGPU {
             return (contextResource(request, header: header, backend: backend), [])
         case Command.resourceCreate3D:
             return (createResource3D(request, backend: backend), [])
-        case Command.transferToHost3D, Command.transferFromHost3D:
-            return (transfer3D(request, header: header, backend: backend), [])
-        case Command.submit3D:
-            return (submit3D(request, header: header, backend: backend), [])
         case Command.resourceCreateBlob:
             return (createBlob(request, context: header.context, backend: backend), [])
         case Command.resourceMapBlob:
@@ -962,8 +958,31 @@ extension VirtioGPU {
         return Response.okNoData
     }
 
+    /// Runs `SUBMIT_3D` and `TRANSFER_TO_HOST_3D` / `TRANSFER_FROM_HOST_3D` with the device lock
+    /// released, as `execute` routes them. Only the GPU thread calls the backend, so these calls
+    /// stay serialised without a lock of their own. Touches no device state except, after a
+    /// successful `TRANSFER_TO_HOST_3D` of the scanout resource, `scanoutHasContent`, which is
+    /// set under the lock again.
+    func executeBackendCommand(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> (UInt32, [UInt8]) {
+        if header.type == Command.submit3D {
+            return (submit3D(request, header: header, backend: backend), [])
+        }
+        let response = transfer3D(request, header: header, backend: backend)
+        // A successful transfer has a request of at least 72 bytes, so the resource id is in range.
+        if response == Response.okNoData, header.type == Command.transferToHost3D {
+            let resourceID = wire32(request, at: 56)
+            lock.lock()
+            if scanout?.resourceID == resourceID {
+                scanoutHasContent = true
+            }
+            lock.unlock()
+        }
+        return (response, [])
+    }
+
     /// `TRANSFER_TO_HOST_3D` and `TRANSFER_FROM_HOST_3D` (72 bytes): `box` at 24 (six words),
-    /// `offset` 48, `resource_id` 56, `level` 60, `stride` 64, `layer_stride` 68.
+    /// `offset` 48, `resource_id` 56, `level` 60, `stride` 64, `layer_stride` 68. Called without
+    /// the device lock, from `executeBackendCommand`.
     private func transfer3D(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> UInt32 {
         guard request.count >= 72 else { return Response.errorInvalidParameter }
         let box = GPUBox(
@@ -985,9 +1004,6 @@ extension VirtioGPU {
         )
         if header.type == Command.transferToHost3D {
             guard backend.transferToHost3D(arguments) == 0 else { return Response.errorUnspecified }
-            if scanout?.resourceID == arguments.resourceID {
-                scanoutHasContent = true
-            }
         } else {
             guard backend.transferFromHost3D(arguments) == 0 else { return Response.errorUnspecified }
         }
@@ -995,7 +1011,8 @@ extension VirtioGPU {
     }
 
     /// `SUBMIT_3D`: `size` at 24, then the command buffer from 32. A buffer that is not a
-    /// multiple of four bytes is refused, as virglrenderer refuses it (EFAULT).
+    /// multiple of four bytes is refused, as virglrenderer refuses it (EFAULT). Called without
+    /// the device lock, from `executeBackendCommand`.
     private func submit3D(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> UInt32 {
         guard request.count >= 32 else { return Response.errorInvalidParameter }
         let size = Int(wire32(request, at: 24))

@@ -983,13 +983,28 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         )
     }
 
-    /// Executes one command under the lock, counting it first. Returns the response
-    /// type and the payload that follows the reply header.
+    /// Executes one command, counting it first. Returns the response type and the payload
+    /// that follows the reply header.
+    ///
+    /// Every command runs under `lock`, except `SUBMIT_3D` and `TRANSFER_TO_HOST_3D` /
+    /// `TRANSFER_FROM_HOST_3D` in 3D mode with a backend: those call the renderer with the
+    /// lock released (see `executeBackendCommand`), so a cursor command on a vCPU does not
+    /// wait for a long renderer call on the GPU thread.
     func execute(_ request: [UInt8], header: ControlHeader) -> (UInt32, [UInt8]) {
         lock.lock()
-        defer { lock.unlock() }
         commandCounts[header.type, default: 0] += 1
         totalCommandCounts[header.type, default: 0] += 1
+
+        switch header.type {
+        case Command.submit3D, Command.transferToHost3D, Command.transferFromHost3D:
+            if let backend {
+                lock.unlock()
+                return executeBackendCommand(request, header: header, backend: backend)
+            }
+        default:
+            break
+        }
+        defer { lock.unlock() }
 
         switch header.type {
         case Command.getDisplayInfo:
