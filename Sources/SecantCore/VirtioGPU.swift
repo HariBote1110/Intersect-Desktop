@@ -600,7 +600,13 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// The area scanout 0 shows, as RGBA8 with the top row first. Alpha is always 255.
     ///
     /// Returns `nil` while no scanout is set.
+    ///
+    /// Like ``captureScanout(into:)``, it makes the host copy first when a texture is published and
+    /// the copy is stale: the screenshot path reads the frame with no capture before it.
     public func snapshotRGBA() -> (width: Int, height: Int, pixels: [UInt8])? {
+        if needsLazyScanoutCopy() {
+            copyScanoutOnGPUThread()
+        }
         lock.lock()
         defer { lock.unlock() }
         guard let source = displaySource(), let order = Self.displayOrder(of: source.resource) else {
