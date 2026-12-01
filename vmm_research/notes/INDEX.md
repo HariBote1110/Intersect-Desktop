@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [gpu-3d-e3-phase3-verify.md](gpu-3d-e3-phase3-verify.md) — E3 フェーズ 3 の検証: hw 5 回の中央値は present 2,581 / tris 1,691 / fill 80.8（e3p2-1 比で −5 % / −3 % / −0.5 %、ばらつきの範囲内）。resize 1280x800 と 1600x900 は VMM が受理したが、画面は boot framebuffer 取得で 1920x1080 のままのため、ゲストの切り替えは未確認
 - [gpu-3d-e3-phase3-profile.md](gpu-3d-e3-phase3-profile.md) — E3 フェーズ 3（計測のみ）: 1 フレームの内訳。fill は GPU 律速（描画 GPU 占有 74 %）で VMM 側では 93 fps に届かない見込み。present は Metal 送信（描画の CPU 約 19 %）とイベント fd の作り直しが主で、3,060 は候補 1〜3 次第。tris は GPU の仕事（0.43 ms/フレーム）が天井に近い。
 - [gpu-3d-e3-phase2.md](gpu-3d-e3-phase2.md) — E3 フェーズ 2（1-B）: 走査出力の Metal テクスチャを CAMetalLayer へ blit して表示し、flush ごとの CPU コピーをやめた（写しは要求時だけ）。win-e0 で bgra8Unorm のまま表示され、ユーザーの目視で問題なし。3-B（kqueue 待機・起床の合体）は e3p2-1 で present 2,709（+12 %）、tris 1,739、fill 81.2、CPU 0.46 ms/フレーム。3-A は SUBMIT_3D・TRANSFER_*_3D の描画器呼び出しをロックの外へ（カーソルで vCPU が止まらない）
 - [gpu-3d-e3-phase1.md](gpu-3d-e3-phase1.md) — E3 フェーズ 1 結果: 待機遅延を固定長の対数ヒストグラムに（件数に依らずメモリ一定、128 µs まで 1 µs 刻み）、SUBMIT_3D をポインタ渡し、応答ヘッダを 24 バイトの値、Metal 読み出しバッファの再利用、走査出力の矩形コピー。win-e0 の hw 5 回は present 2,418（基準 2,491、−2.9 %）、tris 1,656（+1.0 %）、fill 78.4（+1.4 %）、CPU 0.47 ms/フレーム（0.50）。取り逃し 0 件
