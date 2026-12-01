@@ -57,6 +57,101 @@ private func makePump(_ probe: PumpProbe, skipsTimerTick: Bool = false) -> Frame
 
 private let millisecond: UInt64 = 1_000_000
 
+/// Gives the frame a surface of the given size. The pixels are the same every call,
+/// so the frame reports no changed row after the first call.
+private func fillFrame(_ frame: BGRXFrame, width: Int = 4, height: Int = 2) {
+    let bytes = [UInt8](repeating: 0x40, count: width * height * 4)
+    bytes.withUnsafeBytes { buffer in
+        _ = frame.update(from: buffer.baseAddress!, width: width, height: height, stride: width * 4)
+    }
+}
+
+/// The texture a pump asks for, and the calls the presenter records.
+private final class TextureProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshotValue: GPUScanoutTextureSlot.Snapshot?
+    private var presentCount = 0
+    private var presentResult = true
+    private var delivered: FrameImage?
+    private var deliveredFrames: [FrameImage] = []
+
+    /// The snapshot the pump's texture source hands out.
+    func set(_ snapshot: GPUScanoutTextureSlot.Snapshot?) {
+        lock.lock()
+        snapshotValue = snapshot
+        lock.unlock()
+    }
+
+    /// What the presenter answers: true when the texture can be shown.
+    var result: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return presentResult
+        }
+        set {
+            lock.lock()
+            presentResult = newValue
+            lock.unlock()
+        }
+    }
+
+    /// The source the pump asks.
+    func snapshot() -> GPUScanoutTextureSlot.Snapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshotValue
+    }
+
+    /// The presenter's answer, recorded.
+    func present(_ texture: AnyObject, _ width: Int, _ height: Int) -> Bool {
+        lock.lock()
+        presentCount += 1
+        let answer = presentResult
+        lock.unlock()
+        return answer
+    }
+
+    /// The frame the pump delivered, if any.
+    var deliveredFrame: FrameImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        return delivered
+    }
+
+    func deliver(_ frame: FrameImage) {
+        lock.lock()
+        delivered = frame
+        deliveredFrames.append(frame)
+        lock.unlock()
+    }
+
+    /// How many surface packets were delivered.
+    var surfaceCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return deliveredFrames.filter { if case .surface = $0 { return true } else { return false } }.count
+    }
+
+    var presents: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return presentCount
+    }
+}
+
+/// A pump that shows a Metal texture instead of copying the frame.
+private func makeTexturePump(_ probe: PumpProbe, _ textures: TextureProbe) -> FramePump {
+    FramePump(
+        captureSource: { _ in
+            probe.captured()
+            return nil
+        },
+        deliver: { textures.deliver($0) },
+        textureSource: { textures.snapshot() },
+        presentTexture: { texture, width, height in textures.present(texture, width, height) })
+}
+
 @Suite("Frame pump: flush-driven capture")
 struct FramePumpTests {
     @Test("Several requestCapture calls before the queue runs coalesce into at most two ticks")
@@ -131,5 +226,155 @@ struct FramePumpTests {
         let median = (samples[24] + samples[25]) / 2
         print("flush-to-capture median: \(median) ns")
         #expect(median < 2 * millisecond)
+    }
+
+    @Test("A new texture is presented once and the frame is not copied")
+    func presentsNewTexture() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        let texture = NSObject()
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 1))
+
+        pump.simulateTimerTick()
+
+        #expect(textures.presents == 1)
+        #expect(probe.captureCount == 0, "the texture is shown: the frame is not copied")
+        #expect(textures.deliveredFrame != nil)
+    }
+
+    @Test("The same texture and serial are presented once and nothing else")
+    func presentsSameTextureOnlyOnce() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        let texture = NSObject()
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 1))
+
+        pump.simulateTimerTick()
+        pump.simulateTimerTick()
+        pump.simulateTimerTick()
+
+        #expect(textures.presents == 1)
+        #expect(probe.captureCount == 0, "an unchanged texture needs no copy")
+    }
+
+    @Test("Another texture with the same serial is presented again")
+    func presentsAnotherTexture() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: NSObject(), width: 64, height: 32, serial: 1))
+        pump.simulateTimerTick()
+
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: NSObject(), width: 64, height: 32, serial: 1))
+        pump.simulateTimerTick()
+
+        #expect(textures.presents == 2, "a new texture is presented even with the same serial")
+        #expect(probe.captureCount == 0)
+    }
+
+    @Test("The same texture with a new serial is presented again")
+    func presentsSameTextureWithNewSerial() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        let texture = NSObject()
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 1))
+        pump.simulateTimerTick()
+
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 2))
+        pump.simulateTimerTick()
+
+        #expect(textures.presents == 2, "a new frame of the same texture is presented again")
+        #expect(probe.captureCount == 0)
+    }
+
+    @Test("A texture the presenter refuses falls back to the copy")
+    func fallsBackWhenPresentFails() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        textures.result = false
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: NSObject(), width: 64, height: 32, serial: 1))
+
+        pump.simulateTimerTick()
+
+        #expect(textures.presents == 1)
+        #expect(probe.captureCount == 1, "the refused texture falls back to the copy")
+    }
+
+    @Test("No texture at all falls back to the copy")
+    func fallsBackWithoutTexture() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        textures.set(nil)
+
+        pump.simulateTimerTick()
+
+        #expect(textures.presents == 0)
+        #expect(probe.captureCount == 1)
+    }
+
+    @Test("A texture falling back with no changed rows still shows the surface once")
+    func fallbackAfterTextureShowsTheSurfaceOnce() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = FramePump(
+            captureSource: { frame in
+                probe.captured()
+                fillFrame(frame)
+                return nil
+            },
+            deliver: { textures.deliver($0) },
+            textureSource: { textures.snapshot() },
+            presentTexture: { texture, width, height in textures.present(texture, width, height) })
+        let texture = NSObject()
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 1))
+
+        pump.simulateTimerTick()
+        #expect(textures.surfaceCount == 0, "the texture is shown: no surface yet")
+
+        // The texture is gone and the capture reports no changed row: the surface
+        // must still be shown once, or the Metal layer keeps the stale texture.
+        textures.set(nil)
+        pump.simulateTimerTick()
+        #expect(textures.surfaceCount == 1, "the stale texture is replaced by the surface")
+
+        pump.simulateTimerTick()
+        #expect(textures.surfaceCount == 1, "the surface is not shown again")
+    }
+
+    @Test("The same texture and serial with another width is presented again")
+    func presentsSameTextureWithAnotherWidth() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        let texture = NSObject()
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 1))
+        pump.simulateTimerTick()
+
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 48, height: 32, serial: 1))
+        pump.simulateTimerTick()
+
+        #expect(textures.presents == 2, "a new size is presented again")
+        #expect(probe.captureCount == 0)
+    }
+
+    @Test("The same texture and serial with another height is presented again")
+    func presentsSameTextureWithAnotherHeight() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        let texture = NSObject()
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 1))
+        pump.simulateTimerTick()
+
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 16, serial: 1))
+        pump.simulateTimerTick()
+
+        #expect(textures.presents == 2, "a new size is presented again")
+        #expect(probe.captureCount == 0)
     }
 }

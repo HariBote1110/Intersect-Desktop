@@ -22,4 +22,23 @@ struct DisplayFrameGateTests {
         #expect(gate.capture(into: frame) == nil)
         #expect(gate.capture(into: frame) == nil)
     }
+
+    @Test("The scanout texture is nil once the gate is closed")
+    func scanoutTextureAfterCloseIsNil() {
+        let gate = DisplayFrameGate(ramFB: nil, isPaused: { false })
+        gate.close()
+        #expect(gate.scanoutTexture() == nil)
+    }
+
+    @Test("The scanout texture is nil while the machine is paused")
+    func scanoutTextureWhilePausedIsNil() {
+        let gate = DisplayFrameGate(ramFB: nil, isPaused: { true })
+        #expect(gate.scanoutTexture() == nil)
+    }
+
+    @Test("The scanout texture is nil when the frame comes from somewhere else")
+    func scanoutTextureWithoutScanoutIsNil() {
+        let gate = DisplayFrameGate(ramFB: nil, isPaused: { false })
+        #expect(gate.scanoutTexture() == nil)
+    }
 }
