@@ -11,7 +11,15 @@
 #   2. ANGLE          EGL / GLES on Metal (QEMU's ES display path)     BSD-3-Clause
 #   3. LLVM 15.0.7    DXMT needs exactly LLVM major 15; no targets      Apache-2.0 with LLVM exceptions
 #   4. DXMT           libdxmt-native.dylib, dlopen'd at run time        LGPL-2.1
-#   5. virglrenderer  Neptune on, Venus off, render server as a process MIT
+#   5. virglrenderer  Neptune on, Venus on (VENUS=1), render server as a process MIT
+#
+# With VENUS=1 (the default) three more components are built before virglrenderer,
+# matching UTM's macOS build (build_dependencies.sh:791-800, 868-895):
+#   5a. Vulkan-Loader  libvulkan.1.dylib (osy fork, UTM's pin)            Apache-2.0
+#   5b. Mesa           KosmicKrisp (Vulkan on Metal), UTM's osy fork pin  MIT
+#   5c. virglrenderer  with -Dvenus=true
+# Mesa's host tools (mesa-clc, precomp) are built with Homebrew LLVM, as UTM does.
+# VENUS=0 gives the earlier prefix (Neptune only). Its stamps are kept apart by name.
 #
 # DXMT is LGPL-2.1. It is built as a separate dylib and must stay one:
 # virglrenderer loads it with dlopen, and nothing here links it statically
@@ -19,11 +27,13 @@
 #
 # Pins are commit SHAs from utmapp/UTM main (scripts/build_dependencies.sh and
 # patches/sources). The LLVM patch is pinned to UTM commit 5f13bb3. D3DMetal
-# (d3dmetal-native) is excluded by decision. Vulkan (venus, MoltenVK,
-# KosmicKrisp, Vulkan-Loader) is out of scope for this stage.
+# (d3dmetal-native) is excluded by decision. MoltenVK is not built: Venus uses
+# KosmicKrisp, which is built here (VENUS=1).
 #
 # Deviations from UTM (each is also listed in the stage report):
-#   - virglrenderer: -Dvenus=false (UTM passes true).
+#   - virglrenderer: VENUS=1 passes -Dvenus=true, as UTM does. VENUS=0 passes false.
+#   - Mesa's mesa-clc host build uses the Homebrew LLVM (UTM does the same); no
+#     LLVM is built for it here.
 #   - LLVM: Ninja generator, and -DLLVM_INCLUDE_{TESTS,EXAMPLES,BENCHMARKS,DOCS}=Off
 #     to cut build time and disk use. The library set is unchanged.
 #   - Out-of-tree build directories under build/<name>. Sources are fetched
@@ -36,6 +46,8 @@
 #
 # Usage:   scripts/build-gpu-deps.sh            (re-runnable; finished steps are skipped)
 #          FORCE=1 scripts/build-gpu-deps.sh    (rebuild every step)
+#          GPU_VENUS=0 GPU_PREFIX=... GPU_STAMPS=... scripts/build-gpu-deps.sh
+#              (Neptune only, without the Vulkan steps; use this for a prefix built before Venus)
 #
 # Output:  vmm_research/external/gpu-deps/{src,build,prefix,logs,stamps,downloads}
 #          (vmm_research/external/ is gitignored).
@@ -79,6 +91,16 @@ DXMT_COMMIT=1fe2e752c98207518a99c9322482f63ebb9f0232
 
 VIRGLRENDERER_REPO=https://github.com/utmapp/virglrenderer.git
 VIRGLRENDERER_COMMIT=dd0652b13e589c4c124ea79123a3adcd85173f4f
+
+# UTM's patches/sources (fetched from github.com/utmapp/UTM main; the same file as
+# UTM's virglrenderer pin above). Vulkan-Loader and Mesa are UTM's forks.
+VULKAN_LOADER_REPO=https://github.com/osy/Vulkan-Loader.git
+VULKAN_LOADER_COMMIT=6df86907be582927507637f3f6003ea58bc34517
+MESA_REPO=https://gitlab.freedesktop.org/osy/mesa.git
+MESA_COMMIT=eed3e1d9bff9eb38890e0f241e87846cdd729fdf
+
+# 1 builds Venus (Vulkan-Loader, KosmicKrisp, virglrenderer with venus); 0 leaves it out.
+VENUS="${GPU_VENUS:-1}"
 
 # ---- helpers ---------------------------------------------------------------
 
@@ -352,11 +374,75 @@ build_dxmt() {
 }
 
 build_virglrenderer() {
+  local venus=false
+  if [ "$VENUS" = 1 ]; then venus=true; fi
   fetch_git virglrenderer "$VIRGLRENDERER_REPO" "$VIRGLRENDERER_COMMIT"
   dir_kib "$SRC/virglrenderer/.git" > "$LOGS/virglrenderer.dl"
   meson_build virglrenderer "$MACOS_MIN" \
-    -Dtests=false -Dcheck-gl-errors=false -Dvenus=false -Dneptune=true \
+    -Dtests=false -Dcheck-gl-errors=false -Dvenus="$venus" -Dneptune=true \
     -Dvulkan-dload=false -Drender-server-mode=process
+}
+
+# Vulkan-Loader (UTM: build_dependencies.sh:791-794). UPDATE_DEPS fetches Vulkan-Headers.
+# UTM strips the minor version from libvulkan.1.dylib; the same is done here, so the
+# dylib that virglrenderer links is a real file in the prefix.
+build_vulkan_loader() {
+  fetch_git vulkan-loader "$VULKAN_LOADER_REPO" "$VULKAN_LOADER_COMMIT"
+  dir_kib "$SRC/vulkan-loader/.git" > "$LOGS/vulkan-loader.dl"
+  local tree="$SRC/vulkan-loader" build="$BUILD/vulkan-loader" dylib link
+  rm -rf "${build:?}"
+  cmake -S "$tree" -B "$build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_C_COMPILER="$CC_BIN" \
+    -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+    -DCMAKE_OSX_SYSROOT="$SDKROOT" \
+    -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN" \
+    -DUPDATE_DEPS=On \
+    -DBUILD_TESTS=Off
+  cmake --build "$build" --parallel "$JOBS"
+  cmake --install "$build"
+  dylib="$PREFIX/lib/libvulkan.1.dylib"
+  if [ -L "$dylib" ]; then
+    link="$(readlink "$dylib")"
+    mv "$PREFIX/lib/$link" "$dylib"
+  fi
+  [ -f "$dylib" ] || die "Vulkan-Loader did not install $dylib"
+  rm -rf "${build:?}" "${tree:?}"
+}
+
+# Mesa's KosmicKrisp (UTM: build_dependencies.sh:868-895). mesa-clc and the precompiler
+# are built first for the host with Homebrew LLVM and installed under $PREFIX/host, then
+# the macOS driver is built against them. The ICD manifest's library_path is rewritten
+# relative to the manifest, so the prefix can move.
+build_mesa_kosmickrisp() {
+  fetch_git mesa "$MESA_REPO" "$MESA_COMMIT"
+  dir_kib "$SRC/mesa/.git" > "$LOGS/mesa.dl"
+  local llvm_prefix host="$BUILD/mesa-host" icd_dir="$PREFIX/share/vulkan/icd.d" icd
+  llvm_prefix="$(brew --prefix llvm 2>/dev/null || true)"
+  [ -n "$llvm_prefix" ] && [ -x "$llvm_prefix/bin/llvm-config" ] \
+    || die "Homebrew llvm is required for Mesa's host tools (brew install llvm)"
+  rm -rf "${host:?}"
+  env -i PATH="$llvm_prefix/bin:$PATH" HOME="$HOME" meson setup "$host" "$SRC/mesa" \
+    --prefix "$PREFIX/host" --buildtype=release \
+    -Dllvm=enabled -Dstrip=true -Dopengl=false -Dgallium-drivers= \
+    -Dvulkan-drivers=kosmickrisp -Dplatforms=macos \
+    -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
+    -Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true
+  env -i PATH="$llvm_prefix/bin:$PATH" HOME="$HOME" meson compile -C "$host" -j "$JOBS"
+  env -i PATH="$llvm_prefix/bin:$PATH" HOME="$HOME" meson install -C "$host"
+  rm -rf "${host:?}"
+  # The target build finds the host tools on PATH (-Dmesa-clc=system, -Dprecomp-compiler=system).
+  ( export PATH="$PREFIX/host/bin:$PATH"
+    meson_build mesa "$MACOS_MIN" -Dmesa-clc=system -Dprecomp-compiler=system \
+      -Dllvm=disabled -Dgallium-drivers= -Dvulkan-drivers=kosmickrisp -Dplatforms=macos )
+  mkdir -p "$icd_dir"
+  icd="$(ls "$icd_dir"/kosmickrisp_mesa_icd.*.json 2>/dev/null | head -n 1 || true)"
+  [ -n "$icd" ] || die "Mesa did not install a KosmicKrisp ICD manifest under $icd_dir"
+  sed -E -i '' 's|("library_path"[[:space:]]*:[[:space:]]*")[^"]*/(libvulkan_kosmickrisp\.dylib)(")|\1../../../lib/\2\3|' "$icd"
+  mv "$icd" "$icd_dir/kosmickrisp_mesa_icd.json"
+  rm -rf "$PREFIX/host/share" "$PREFIX/host/include"
 }
 
 # ---- orchestration ---------------------------------------------------------
@@ -433,6 +519,20 @@ fixup_install_names() {
       ln -sfn ../../../lib$fw.dylib "$PREFIX/lib/$fw.framework/Versions/Current/$fw"
     fi
   done
+  if [ "$VENUS" = 1 ]; then
+    # virglrenderer and its render server find libvulkan through @rpath. The rpath is
+    # relative, so the prefix can move. Idempotent.
+    local rp
+    for rp in "lib:@loader_path" "libexec:@loader_path/../lib"; do
+      f="$PREFIX/${rp%%:*}/$( [ "${rp%%:*}" = lib ] && echo libvirglrenderer.dylib || echo virgl_render_server )"
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      if ! otool -l "$f" | grep -q -F "path ${rp#*:} "; then
+        install_name_tool -add_rpath "${rp#*:}" "$f"
+        codesign --force --sign - "$f" >/dev/null 2>&1
+        log "rpath added: $(basename "$f") ${rp#*:}"
+      fi
+    done
+  fi
   for f in "$PREFIX"/lib/*.dylib "$PREFIX"/libexec/*; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     changed=0
@@ -457,6 +557,10 @@ print_pins() {
   log "  LLVM           $LLVM15_TAG (src tarball; patch from UTM 5f13bb3)"
   log "  DXMT           $DXMT_REPO @ $DXMT_COMMIT"
   log "  virglrenderer  $VIRGLRENDERER_REPO @ $VIRGLRENDERER_COMMIT"
+  if [ "$VENUS" = 1 ]; then
+    log "  Vulkan-Loader  $VULKAN_LOADER_REPO @ $VULKAN_LOADER_COMMIT"
+    log "  Mesa (KosmicKrisp) $MESA_REPO @ $MESA_COMMIT"
+  fi
 }
 
 main() {
@@ -485,7 +589,13 @@ main() {
   run_step libepoxy build_epoxy "$EPOXY_COMMIT"
   run_step llvm15 build_llvm15 "$LLVM15_TAG"
   run_step dxmt build_dxmt "$DXMT_COMMIT"
-  run_step virglrenderer build_virglrenderer "$VIRGLRENDERER_COMMIT"
+  if [ "$VENUS" = 1 ]; then
+    run_step vulkan-loader build_vulkan_loader "$VULKAN_LOADER_COMMIT"
+    run_step mesa-kosmickrisp build_mesa_kosmickrisp "$MESA_COMMIT"
+    run_step virglrenderer-venus build_virglrenderer "$VIRGLRENDERER_COMMIT venus"
+  else
+    run_step virglrenderer build_virglrenderer "$VIRGLRENDERER_COMMIT"
+  fi
 
   fixup_install_names
   log "all steps done; free space $(free_kib) KiB (minimum seen: $(sort -k2 -n "$LOGS/disk.log" | head -1 | awk '{print $2}') KiB)"
