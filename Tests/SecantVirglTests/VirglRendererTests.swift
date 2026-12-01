@@ -224,6 +224,89 @@ struct VirglRendererIntegrationTests {
         #expect(log.retired.contains { $0.fence == 1 && $0.context == context })
     }
 
+    @Test("500 Neptune arm, fire and retire cycles create a bounded number of DXMT events, and every fence retires without a timeout")
+    func armedFencesReuseDXMTEvents() throws {
+        // The DXMT event counter is live only when SECANT_DXMT_STATS=1 is set before the library's
+        // first event, so this test sets it for the process.
+        setenv("SECANT_DXMT_STATS", "1", 1)
+
+        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        // Test hooks exported by the patched prefix: a signal for a registered token, and the
+        // count of DXMT events created. Both are absent from an unpatched prefix, which fails here.
+        let renderer = try #require(dlopen(gpuDepsPrefix.appendingPathComponent("lib/libvirglrenderer.dylib").path,
+                                           RTLD_NOLOAD | RTLD_NOW))
+        let signalSymbol = try #require(dlsym(renderer, "secant_npt_test_signal_token"))
+        let signalToken = unsafeBitCast(signalSymbol, to: (@convention(c) (UInt64) -> Bool).self)
+        let dxmt = try #require(dlopen(gpuDepsPrefix.appendingPathComponent("lib/libdxmt-native.dylib").path,
+                                       RTLD_NOLOAD | RTLD_NOW))
+        let countSymbol = try #require(dlsym(dxmt, "dxmt_stats_events_created"))
+        let eventsCreated = unsafeBitCast(countSymbol, to: (@convention(c) () -> UInt64).self)
+
+        let context: UInt32 = 6
+        #expect(backend.createContext(id: context, capsetID: 7, name: "secant-test-event-pool") == 0)
+        defer { backend.destroyContext(id: context) }
+
+        let log = FenceLog()
+        backend.fenceRetired = { contextID, ring, fence in
+            log.retired.append((contextID, ring, fence))
+        }
+
+        // NPT_TRANSPORT_CMD_TYPE(subgroup EVENT = 5, method): REGISTER 0, ARM_FENCE 1, RELEASE 2.
+        // Header (24 bytes) then the token, and for ARM the ring index and a pad word.
+        func command(method: UInt32, token: UInt64, ringIndex: UInt32? = nil) -> [UInt8] {
+            var bytes: [UInt8] = []
+            func append<T: FixedWidthInteger>(_ value: T) {
+                withUnsafeBytes(of: value.littleEndian) { bytes.append(contentsOf: $0) }
+            }
+            append((5 << 16) | method)
+            append(UInt32(0))
+            append(UInt64(0))
+            append(UInt32(ringIndex == nil ? 32 : 40))
+            append(UInt32(0))
+            append(token)
+            if let ringIndex {
+                append(ringIndex)
+                append(UInt32(0))
+            }
+            return bytes
+        }
+        func submit(_ bytes: [UInt8]) -> Int32 {
+            bytes.withUnsafeBytes { backend.submit3D(context: context, commands: $0) }
+        }
+
+        let ringIndex: UInt8 = 32 // NPT_EVENT_RING_BASE: the event timelines
+        let cycles = 500
+        let createdBefore = eventsCreated()
+        for index in 0..<cycles {
+            let token = 0x5EC0_0000 + UInt64(index) + 1
+            let fenceID = UInt64(index + 1)
+            #expect(submit(command(method: 0, token: token)) == 0)
+            #expect(submit(command(method: 1, token: token, ringIndex: UInt32(ringIndex))) == 0)
+            #expect(backend.createFence(context: context, ringIndex: ringIndex, fenceID: fenceID) == 0)
+            #expect(signalToken(token))
+
+            // A fire must retire the fence well inside the 3 s poll timeout.
+            let deadline = Date().addingTimeInterval(1)
+            while !log.retired.contains(where: { $0.fence == fenceID && $0.context == context }), Date() < deadline {
+                backend.poll()
+                Thread.sleep(forTimeInterval: 0.0005)
+            }
+            guard log.retired.contains(where: { $0.fence == fenceID && $0.context == context }) else {
+                Issue.record("fence \(index) did not retire within 1 s of its fire")
+                break
+            }
+            #expect(submit(command(method: 2, token: token)) == 0)
+        }
+
+        #expect(log.retired.filter { $0.context == context }.count == cycles)
+        let created = eventsCreated() - createdBefore
+        // Counting is live (at least the first arm creates one event) and handles are reused.
+        #expect(created >= 1)
+        #expect(created <= 4)
+    }
+
     @Test("a 3D scanout target with no backing reads back through readPixels")
     func readPixelsOf3DScanoutTarget() throws {
         let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
