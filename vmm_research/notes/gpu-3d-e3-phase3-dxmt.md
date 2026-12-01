@@ -48,7 +48,7 @@ present の 5 回の範囲は基準が 2,428〜2,644、本計測が 2,366〜2,67
 - `Tests/SecantVirglTests/VirglRendererTests.swift` に `armedFencesReuseDXMTEvents`（500 回の arm・発火・retire）を追加し、コミット `d3f324b` を Red で入れた（未パッチの prefix で、フックのシンボルがないため失敗）。
 - Green にできなかった。原因は、Neptune の renderer が virgl_render_server（別プロセス、`server/render_state.c` で `npt_renderer_init`）で動くことだ。テストプロセス内からは renderer が初期化されておらず、fence の発火フックも DXMT の計数も届かない。試作のフックは server 側で届かないため削除した。
 - 既存の VirglRenderer 系 25 件は、未パッチの prefix と prefix-p4 の両方で緑。
-- テストの扱いは未決。案: (a) server に制御コマンドを足して発火と計数を通す、(b) テストを外して VM 計測に任せる。
+- テストの扱い: 削除した（コミット 41cf9e8）。理由は Neptune が virgl_render_server で動き、テストプロセスからは届かないため。プールの検証は VM での SECANT_DXMT_STATS の計数（win-e0 の 1 回の計測で約 12,000 command buffer に対しイベント作成は 3 件）で行う。
 
 ## ビルド
 
