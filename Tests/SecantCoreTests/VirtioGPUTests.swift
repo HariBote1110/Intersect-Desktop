@@ -1026,10 +1026,10 @@ struct VirtioGPUDisplaySizeTests {
     @Test("Width is rounded down to a multiple of 8 and height to a multiple of 2")
     func rounds() {
         let harness = GPUHarness()
-        harness.gpu.requestDisplaySize(width: 1001, height: 333)
+        harness.gpu.requestDisplaySize(width: 1001, height: 555)
         let size = reportedSize(harness)
         #expect(size.width == 1000)
-        #expect(size.height == 332)
+        #expect(size.height == 554)
     }
 
     @Test("events_clear clears the display event and the reported size stays")
