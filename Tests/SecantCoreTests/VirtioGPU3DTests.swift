@@ -25,6 +25,8 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
         case unmapBlob(UInt32)
         case createFence(context: UInt32?, ringIndex: UInt8, fenceID: UInt64)
         case readPixels(resourceID: UInt32, width: UInt32, height: UInt32, stride: Int)
+        case scanoutTexture(resourceID: UInt32, layout: GPUScanoutLayout?)
+        case releaseScanoutTexture(UInt32)
     }
 
     /// The pixel `readPixels` writes: blue, green, red, alpha.
@@ -215,6 +217,19 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
             }
         }
         return true
+    }
+
+    /// The texture the fake hands out for a scanout resource, or nil when it cannot share one.
+    /// nil (the default) keeps the device's behaviour as it was before the scanout textures.
+    var scanoutTextureObject: AnyObject?
+
+    func scanoutTexture(resourceID: UInt32, layout: GPUScanoutLayout?) -> AnyObject? {
+        _ = record(.scanoutTexture(resourceID: resourceID, layout: layout), method: "scanoutTexture")
+        return scanoutTextureObject
+    }
+
+    func releaseScanoutTexture(resourceID: UInt32) {
+        _ = record(.releaseScanoutTexture(resourceID), method: "releaseScanoutTexture")
     }
 }
 

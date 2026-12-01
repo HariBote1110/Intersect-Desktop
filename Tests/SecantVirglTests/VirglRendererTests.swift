@@ -392,9 +392,29 @@ struct VirglRendererIntegrationTests {
         backend.unrefResource(plain)
     }
 
-    @Test("a scanout with a Metal texture reads back the pattern written through transferToHost3D")
-    func readPixelsOfScanoutThroughMetal() throws {
+    @Test("a 2D scanout resource hands out its Metal texture for the scanout, with the size of the resource")
+    func scanoutTextureOf2DResource() throws {
         let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
+        defer { backend.close() }
+
+        let width: UInt32 = 64, height: UInt32 = 32
+        let resource: UInt32 = 41
+        #expect(backend.createResource2D(resourceID: resource, format: 1, width: width, height: height) == 0)
+
+        // The device asks for the texture of the shown resource with no layout (SET_SCANOUT).
+        let object = try #require(backend.scanoutTexture(resourceID: resource, layout: nil))
+        let texture = object as? MTLTexture
+        #expect(texture != nil, "the scanout texture is a Metal texture")
+        #expect(texture?.width == Int(width))
+        #expect(texture?.height == Int(height))
+
+        // The texture belongs to the resource: releasing it frees nothing but the slot.
+        backend.releaseScanoutTexture(resourceID: resource)
+        backend.unrefResource(resource)
+    }
+
+    @Test("a scanout with a Metal texture reads back the pattern written through transferToHost3D")
+    func readPixelsOfScanoutThroughMetal() throws {        let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
         defer { backend.close() }
 
         let width: UInt32 = 256, height: UInt32 = 128
