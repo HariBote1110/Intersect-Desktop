@@ -44,10 +44,27 @@ public final class VirglRendererBackend: GPU3DBackend {
     private static let texture2D: UInt32 = 2
     private static let bind2D: UInt32 = (1 << 1) | (1 << 3) | (1 << 18)
 
-    /// The renderer's init flags for Secant: RENDER_SERVER | NEPTUNE, venus off, plus
-    /// NATIVE_SHARE_TEXTURE when ANGLE exposes the Metal device.
-    static func initFlags(nativeShareTexture: Bool) -> UInt32 {
-        renderServerFlag | neptuneFlag | threadSyncFlag | (nativeShareTexture ? nativeShareTextureFlag : 0)
+    /// VIRGL_RENDERER_VENUS (1 << 6): serves the Venus capset (4) through the render server.
+    private static let venusFlag: UInt32 = 1 << 6
+
+    /// The capsets asked of the renderer, in the order they are offered to the guest. Venus (4)
+    /// reports size 0 unless the renderer was started with Venus, and `selectCapsets` then drops it.
+    static let capsetQueryIDs: [UInt32] = [1, 2, 4, 7]
+
+    /// The Vulkan ICD manifest that `scripts/build-gpu-deps.sh` writes when it builds Venus.
+    static let venusManifestPath = "share/vulkan/icd.d/kosmickrisp_mesa_icd.json"
+
+    /// Whether `prefix` was built with Venus, judged by its KosmicKrisp ICD manifest.
+    static func isVenusCapable(prefix: URL) -> Bool {
+        FileManager.default.fileExists(atPath: prefix.appendingPathComponent(venusManifestPath).path)
+    }
+
+    /// The renderer's init flags for Secant: RENDER_SERVER | NEPTUNE, plus NATIVE_SHARE_TEXTURE when
+    /// ANGLE exposes the Metal device, plus VENUS when it is requested.
+    static func initFlags(nativeShareTexture: Bool, venus: Bool = false) -> UInt32 {
+        renderServerFlag | neptuneFlag | threadSyncFlag
+            | (nativeShareTexture ? nativeShareTextureFlag : 0)
+            | (venus ? venusFlag : 0)
     }
 
     /// Guest iovecs attached to a resource, copied to memory the renderer may keep a pointer to.
@@ -113,6 +130,20 @@ public final class VirglRendererBackend: GPU3DBackend {
             }
         }
 
+        guard isVenusCapable(prefix: prefix) else {
+            return try start(prefix: prefix, blobMapGranule: blobMapGranule, venus: false)
+        }
+        do {
+            return try start(prefix: prefix, blobMapGranule: blobMapGranule, venus: true)
+        } catch VirglBackendError.initFailure(let rc) {
+            // virglrenderer cleans up after a failed init, so the second start is a clean one.
+            FileHandle.standardError.write(Data("gpu3d: Venus init failed (rc \(rc)); continuing with capsets 1, 2 and 7\n".utf8))
+            return try start(prefix: prefix, blobMapGranule: blobMapGranule, venus: false)
+        }
+    }
+
+    /// Loads the libraries from `prefix` and starts the renderer with or without Venus.
+    private static func start(prefix: URL, blobMapGranule: UInt64, venus: Bool) throws -> VirglRendererBackend {
         var handle: OpaquePointer?
         var message = [CChar](repeating: 0, count: 512)
         let rc = vshim_open(prefix.path, &handle, &message, message.count)
@@ -126,7 +157,7 @@ public final class VirglRendererBackend: GPU3DBackend {
 
         let backend = VirglRendererBackend(shim: handle, blobMapGranule: blobMapGranule)
         let nativeShare = vshim_has_native_device(handle) != 0
-        let flags = initFlags(nativeShareTexture: nativeShare)
+        let flags = initFlags(nativeShareTexture: nativeShare, venus: venus)
         let userPointer = Unmanaged.passUnretained(backend).toOpaque()
         let initRC = vshim_init(handle, flags, { user, contextID, ringIndex, fenceID, isContextFence in
             guard let user else { return }
@@ -162,11 +193,11 @@ public final class VirglRendererBackend: GPU3DBackend {
 
     private func queryCapsets() -> [GPUCapset] {
         guard let shim else { return [] }
-        let queries = [1, 2, 7].map { id -> CapsetQuery in
+        let queries = Self.capsetQueryIDs.map { id -> CapsetQuery in
             var maxVersion: UInt32 = 0
             var size: UInt32 = 0
-            vshim_get_cap_set(shim, UInt32(id), &maxVersion, &size)
-            return CapsetQuery(id: UInt32(id), maxVersion: maxVersion, size: size)
+            vshim_get_cap_set(shim, id, &maxVersion, &size)
+            return CapsetQuery(id: id, maxVersion: maxVersion, size: size)
         }
         return selectCapsets(queries).map { query in
             GPUCapset(id: query.id, maxVersion: query.maxVersion,

@@ -512,6 +512,14 @@ static int open_libraries(struct vshim *v, const char *prefix, char *error, size
     if (access(path, X_OK) == 0) {
         set_env_if_unset("RENDER_SERVER_EXEC_PATH", path);
     }
+    /* Venus (capset 4) loads the KosmicKrisp ICD through the Vulkan loader. The prefix's own
+     * manifest is named by absolute path, so no other driver on the machine is picked up. The
+     * render server is a child process and inherits these. */
+    snprintf(path, sizeof(path), "%s/share/vulkan/icd.d/kosmickrisp_mesa_icd.json", prefix);
+    if (access(path, R_OK) == 0) {
+        setenv("VK_DRIVER_FILES", path, 1);
+        setenv("VK_ICD_FILENAMES", path, 1);
+    }
     snprintf(path, sizeof(path), "%s/lib/libdxmt-native.dylib", prefix);
     if (access(path, R_OK) == 0) {
         set_env_if_unset("NPT_D3D11_LIBRARY_PATH", path);
