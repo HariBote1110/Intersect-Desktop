@@ -1194,7 +1194,12 @@ extension VirtioGPU {
         let layout = GPUScanoutLayout(width: UInt32(width), height: UInt32(height), format: format,
                                       stride: UInt32(stride), offset: UInt32(offset))
         publishScanoutTexture(resourceID: id, layout: layout, width: width, height: height)
-        if readBlobScanout(blob) {
+        if scanoutTexturePublished {
+            // As after a flush: the texture holds the frame, so the host copy is made when
+            // someone asks for it instead of here.
+            scanoutHasContent = true
+            scanoutFrameStale = true
+        } else if readBlobScanout(blob) {
             scanoutHasContent = true
         }
         return Response.okNoData
