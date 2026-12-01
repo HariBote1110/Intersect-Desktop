@@ -69,6 +69,29 @@ struct VirglRendererUnitTests {
         #expect(VirglRendererBackend.initFlags(nativeShareTexture: false) == 0x8202)
         #expect(VirglRendererBackend.initFlags(nativeShareTexture: true) == 0x9202)
     }
+
+    @Test("with Venus requested, VENUS (1 << 6) is added and nothing else changes")
+    func initFlagsWithVenus() {
+        #expect(VirglRendererBackend.initFlags(nativeShareTexture: false, venus: true) == 0x8242)
+        #expect(VirglRendererBackend.initFlags(nativeShareTexture: true, venus: true) == 0x9242)
+        #expect(VirglRendererBackend.initFlags(nativeShareTexture: true, venus: false) == 0x9202)
+    }
+
+    @Test("capsets are queried in the order 1, 2, 4 (Venus), 7")
+    func capsetQueryOrder() {
+        #expect(VirglRendererBackend.capsetQueryIDs == [1, 2, 4, 7])
+    }
+
+    @Test("a Venus capset with a size is kept between VIRGL2 and NEPTUNE")
+    func venusCapsetKept() {
+        let selected = selectCapsets([
+            CapsetQuery(id: 1, maxVersion: 1, size: 308),
+            CapsetQuery(id: 2, maxVersion: 2, size: 1408),
+            CapsetQuery(id: 4, maxVersion: 0, size: 24),
+            CapsetQuery(id: 7, maxVersion: 0, size: 60),
+        ])
+        #expect(selected.map(\.id) == [1, 2, 4, 7])
+    }
 }
 
 // MARK: - Integration (runs only when the gpu-deps prefix is built)
