@@ -505,6 +505,7 @@ extension SecantMachine {
                     skipsTimerTick: { displayFrames.isScanoutSource },
                     flushRelay: displayFrames.flushRelay,
                     cursorOverlay: displayFrames.cursorOverlay,
+                    scanoutTexture: { displayFrames.scanoutTexture() },
                     onStop: { self.stop() })
             }
         }

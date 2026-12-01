@@ -5,11 +5,14 @@ import SecantCore
 
 /// A frame ready for the window: the image, which holds its own copy of the bytes,
 /// and its size. Built on the capture queue, shown on the main thread.
-struct FrameImage: @unchecked Sendable {
+///
+/// A texture frame carries no pixels: the guest's scanout texture is already in the
+/// Metal layer, so only its size travels to the main thread.
+enum FrameImage: @unchecked Sendable {
     /// The frame's front surface. The layer takes it directly, with no copy of the pixels.
-    let surface: IOSurfaceRef
-    let width: Int
-    let height: Int
+    case surface(surface: IOSurfaceRef, width: Int, height: Int)
+    /// The guest's scanout texture is shown in the Metal layer; only the size is here.
+    case texture(width: Int, height: Int)
 }
 
 /// Carries "the guest flushed the scanout" from the virtio-gpu device to a window's capture
@@ -53,10 +56,19 @@ final class FramePump: @unchecked Sendable {
     private let skipsTimerTick: @Sendable () -> Bool
     private let clock: @Sendable () -> UInt64
     private let flushRelay: CaptureRequestRelay?
+    /// The guest's scanout texture, when the source has one. Nil: no texture to show.
+    private let textureSource: (@Sendable () -> GPUScanoutTextureSlot.Snapshot?)?
+    /// Shows a texture in the Metal layer. Nil: the texture cannot be shown.
+    private let presentTexture: (@Sendable (AnyObject, Int, Int) -> Bool)?
     /// Touched only on `queue`.
     private let frame = BGRXFrame()
     /// Touched only on `queue`: the clock reading of the last safety capture.
     private var lastSafetyTick: UInt64 = 0
+    /// The texture shown last, and its serial and size. Touched only on `queue`.
+    private var presentedTexture: PresentedTexture?
+    /// True when the last packet delivered was a texture: the Metal layer shows the
+    /// guest's texture, and a fallback must replace it.
+    private var deliveredTexture = false
     /// Guards `requestPending`.
     private let requestLock = NSLock()
     /// True while a requested tick is queued and has not started yet.
@@ -66,16 +78,22 @@ final class FramePump: @unchecked Sendable {
 
     /// `skipsTimerTick` is true while the source is the scanout. `clock` is read in nanoseconds.
     /// `flushRelay` is bound to `requestCapture()` while the pump runs.
+    /// `textureSource` hands out the guest's scanout texture, and `presentTexture` shows it:
+    /// while both are given, the texture is shown and the frame is not copied.
     init(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
          deliver: @escaping @Sendable (FrameImage) -> Void,
          skipsTimerTick: @escaping @Sendable () -> Bool = { false },
          clock: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
-         flushRelay: CaptureRequestRelay? = nil) {
+         flushRelay: CaptureRequestRelay? = nil,
+         textureSource: (@Sendable () -> GPUScanoutTextureSlot.Snapshot?)? = nil,
+         presentTexture: (@Sendable (AnyObject, Int, Int) -> Bool)? = nil) {
         self.captureSource = captureSource
         self.deliver = deliver
         self.skipsTimerTick = skipsTimerTick
         self.clock = clock
         self.flushRelay = flushRelay
+        self.textureSource = textureSource
+        self.presentTexture = presentTexture
     }
 
     func start() {
@@ -132,11 +150,80 @@ final class FramePump: @unchecked Sendable {
     }
 
     private func tick() {
-        // nil: no row changed, or no frame is available; the window keeps its image.
-        guard let changedRows = captureSource(frame) else { return }
-        LatencyTrace.shared?.record(.captureChanged, changedRows.count)
-        guard let surface = frame.surface else { return }
-        deliver(FrameImage(surface: surface, width: frame.width, height: frame.height))
+        // The guest's texture is shown in the Metal layer: no copy of the pixels is made.
+        switch presentTextureIfChanged() {
+        case .presented, .unchanged:
+            return
+        case .fallback:
+            break
+        }
+        if let changedRows = captureSource(frame) {
+            LatencyTrace.shared?.record(.captureChanged, changedRows.count)
+            guard let surface = frame.surface else { return }
+            deliveredTexture = false
+            deliver(FrameImage.surface(surface: surface, width: frame.width, height: frame.height))
+            return
+        }
+        // No row changed, or no frame is available. The Metal layer may still show the
+        // last texture, so the surface replaces it once; the window keeps its image later.
+        guard deliveredTexture, let surface = frame.surface,
+              frame.width > 0, frame.height > 0 else { return }
+        deliveredTexture = false
+        deliver(FrameImage.surface(surface: surface, width: frame.width, height: frame.height))
+    }
+
+    /// The texture shown last, with the serial and the size it was shown at.
+    private struct PresentedTexture {
+        /// The texture itself: it is compared with `===`, so it is kept alive here.
+        let texture: AnyObject
+        /// How many times the shown frame changed.
+        let serial: UInt64
+        /// The width of the scanout when the texture was shown.
+        let width: Int
+        /// The height of the scanout when the texture was shown.
+        let height: Int
+
+        /// True when the texture is the same object and the serial and the size are the same.
+        func isSame(texture: AnyObject, serial: UInt64, width: Int, height: Int) -> Bool {
+            self.texture === texture && self.serial == serial
+                && self.width == width && self.height == height
+        }
+    }
+
+    /// What the texture step of a tick decided.
+    private enum TextureStep {
+        /// The texture is shown; the frame is not copied.
+        case presented
+        /// The texture holds the same frame as last time; nothing is shown or copied.
+        case unchanged
+        /// There is no texture, or it cannot be shown: the frame is copied.
+        case fallback
+    }
+
+    /// Shows the guest's texture when it changed since the last showing.
+    private func presentTextureIfChanged() -> TextureStep {
+        guard let textureSource, let presentTexture else { return .fallback }
+        guard let snapshot = textureSource(), let texture = snapshot.texture else {
+            // No texture: the copy is used, and the next texture is shown again.
+            presentedTexture = nil
+            return .fallback
+        }
+        if let shown = presentedTexture,
+           shown.isSame(texture: texture, serial: snapshot.serial,
+                        width: snapshot.width, height: snapshot.height) {
+            // The texture holds the same frame: nothing to show.
+            return .unchanged
+        }
+        guard presentTexture(texture, snapshot.width, snapshot.height) else {
+            // The texture cannot be shown: the copy is used, and the next texture is tried again.
+            presentedTexture = nil
+            return .fallback
+        }
+        presentedTexture = PresentedTexture(texture: texture, serial: snapshot.serial,
+                                            width: snapshot.width, height: snapshot.height)
+        deliveredTexture = true
+        deliver(FrameImage.texture(width: snapshot.width, height: snapshot.height))
+        return .presented
     }
 }
 
@@ -174,6 +261,8 @@ final class DisplayView: NSView {
     /// stays on screen. Called on the capture queue, and once on the main thread
     /// when the window opens.
     var captureSource: @Sendable (BGRXFrame) -> ClosedRange<Int>? = { _ in nil }
+    /// The guest's scanout texture, when the source has one. Nil: no texture to show.
+    var scanoutTexture: (@Sendable () -> GPUScanoutTextureSlot.Snapshot?)?
     /// True while timer ticks should not capture (the source is the scanout). Nil: never skip.
     var skipsTimerTick: (@Sendable () -> Bool)?
     /// Scanout flushes request a capture through this relay. Nil: timer only.
@@ -223,6 +312,8 @@ final class DisplayView: NSView {
         imageLayer.contentsGravity = .resize
         imageLayer.magnificationFilter = .linear
         layer?.addSublayer(imageLayer)
+        // The guest's texture is shown in the Metal layer, below the image and the cursor.
+        layer?.addSublayer(presenter.layer)
         // Above the image: the guest's hardware cursor, hidden until the guest shows one.
         cursorLayer.isHidden = true
         cursorLayer.magnificationFilter = .nearest
@@ -232,6 +323,9 @@ final class DisplayView: NSView {
     /// Holds the guest image. Its frame is set by `layoutImageLayer()`. Its actions
     /// switch off implicit animation, so new frames do not crossfade into each other.
     private let imageLayer = DisplayImageLayer.make()
+
+    /// Shows the guest's scanout texture, with no copy of the pixels on the CPU.
+    private let presenter = MetalScanoutPresenter()
 
     /// Holds the guest's hardware cursor, drawn over `imageLayer`. Its actions are off too, so
     /// a moved cursor jumps to its new place rather than sliding.
@@ -243,8 +337,11 @@ final class DisplayView: NSView {
     private func layoutImageLayer() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        imageLayer.frame = imageRectInView() ?? .zero
+        let rect = imageRectInView() ?? .zero
+        imageLayer.frame = rect
         imageLayer.contentsScale = window?.backingScaleFactor ?? imageLayer.contentsScale
+        presenter.layer.frame = rect
+        presenter.layer.contentsScale = window?.backingScaleFactor ?? presenter.layer.contentsScale
         CATransaction.commit()
         presentCursor()
     }
@@ -274,7 +371,10 @@ final class DisplayView: NSView {
                     box.view?.present(latest)
                 }
             }
-        }, skipsTimerTick: skipsTimerTick ?? { false }, flushRelay: flushRelay)
+        }, skipsTimerTick: skipsTimerTick ?? { false }, flushRelay: flushRelay,
+           textureSource: scanoutTexture,
+           presentTexture: { [presenter] texture, width, height in
+               presenter.present(texture: texture, width: width, height: height) })
         self.pump = pump
         pump.start()
         if let overlay = cursorOverlay {
@@ -350,20 +450,52 @@ final class DisplayView: NSView {
 
     /// Shows a new image. Runs on the main thread.
     fileprivate func present(_ packet: FrameImage) {
-        let sizeChanged = frameSize.map { $0.width != packet.width || $0.height != packet.height } ?? true
-        frameSize = (width: packet.width, height: packet.height)
+        switch packet {
+        case .surface(let surface, let width, let height):
+            presentSurface(surface, width: width, height: height)
+        case .texture(let width, let height):
+            presentTexture(width: width, height: height)
+        }
+    }
+
+    /// Shows the guest's copy of the frame in the image layer, and hides the Metal layer.
+    private func presentSurface(_ surface: IOSurfaceRef, width: Int, height: Int) {
+        let sizeChanged = frameSize.map { $0.width != width || $0.height != height } ?? true
+        frameSize = (width: width, height: height)
         // No implicit animation for the new image, even if the layer's actions change.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        imageLayer.contents = packet.surface
+        imageLayer.contents = surface
+        imageLayer.isHidden = false
+        presenter.layer.isHidden = true
         LatencyTrace.shared?.record(.present)
         CATransaction.commit()
         if sizeChanged {
             layoutImageLayer()
-            window?.title = frameWindowTitle(width: packet.width, height: packet.height)
+            window?.title = frameWindowTitle(width: width, height: height)
             window?.invalidateCursorRects(for: self)
         } else {
             // Also after a frame, so the overlay follows the source once it changes to or from the scanout.
+            presentCursor()
+        }
+    }
+
+    /// Shows the guest's texture in the Metal layer, and hides the image layer.
+    private func presentTexture(width: Int, height: Int) {
+        let sizeChanged = frameSize.map { $0.width != width || $0.height != height } ?? true
+        frameSize = (width: width, height: height)
+        // No implicit animation for the new frame, even if the layer's actions change.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        presenter.layer.isHidden = false
+        imageLayer.isHidden = true
+        LatencyTrace.shared?.record(.present)
+        CATransaction.commit()
+        if sizeChanged {
+            layoutImageLayer()
+            window?.title = frameWindowTitle(width: width, height: height)
+            window?.invalidateCursorRects(for: self)
+        } else {
             presentCursor()
         }
     }
@@ -644,6 +776,7 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
                             skipsTimerTick: (@Sendable () -> Bool)? = nil,
                             flushRelay: CaptureRequestRelay? = nil,
                             cursorOverlay: CursorOverlaySource? = nil,
+                            scanoutTexture: (@Sendable () -> GPUScanoutTextureSlot.Snapshot?)? = nil,
                             onStop: @escaping () -> Void) -> DisplayWindowController {
         let probe = BGRXFrame()
         _ = captureSource(probe)
@@ -673,6 +806,7 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
         view.skipsTimerTick = skipsTimerTick
         view.flushRelay = flushRelay
         view.cursorOverlay = cursorOverlay
+        view.scanoutTexture = scanoutTexture
         view.titlePrefix = title
         window.title = view.frameWindowTitle(width: width, height: height)
 
@@ -834,6 +968,22 @@ public final class DisplayFrameGate: @unchecked Sendable {
         case .none:
             return nil
         }
+    }
+
+    /// The guest's scanout texture, when the scanout is the source and it has one.
+    ///
+    /// The snapshot is cheap, so the display asks for it on every tick. Nil when the gate
+    /// is closed, while the machine is paused, when the frame comes from somewhere else,
+    /// or when the scanout has no texture to share.
+    public func scanoutTexture() -> GPUScanoutTextureSlot.Snapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed, !isPaused() else { return nil }
+        guard case .virtioScanout = currentSource() else { return nil }
+        guard let gpu else { return nil }
+        let snapshot = gpu.scanoutTextureSlot.snapshot()
+        guard snapshot.texture != nil else { return nil }
+        return snapshot
     }
 
     /// The source the frame is taken from: the scanout once it has content, then
