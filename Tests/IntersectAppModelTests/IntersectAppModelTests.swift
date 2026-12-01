@@ -1029,6 +1029,43 @@ struct SnapshotListModelTests {
 @MainActor
 struct LibraryModelConfigurationTests {
 
+    @Test("virtioGPU3D is saved when given, kept when not, and shown on the item")
+    func savesVirtioGPU3D() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = VMStore(rootDirectory: root)
+        _ = try store.create(makeDefinition(name: "win11", cpuCount: 4, memoryMiB: 4096, diskGiB: 16))
+        let model = LibraryModel(store: store, sessions: makeFactory(SessionRecorder()))
+        model.refresh()
+        #expect(model.items.first?.virtioGPU3D == false)
+
+        let saved = model.updateConfiguration(
+            "win11",
+            cpuCount: 4,
+            memoryMiB: 4096,
+            diskGiB: 16,
+            display: nil,
+            virtioGPU3D: true,
+            limits: defaultLimits
+        )
+        #expect(saved)
+        #expect(model.items.first?.virtioGPU3D == true)
+        #expect(try store.load(named: "win11").definition.virtioGPU3D == true)
+
+        let kept = model.updateConfiguration(
+            "win11",
+            cpuCount: 4,
+            memoryMiB: 4096,
+            diskGiB: 16,
+            display: nil,
+            limits: defaultLimits
+        )
+        #expect(kept)
+        #expect(try store.load(named: "win11").definition.virtioGPU3D == true)
+    }
+
+
     @Test("a stopped VM's configuration is saved and the list refreshes")
     func savesWhenStopped() throws {
         let root = try makeTemporaryRoot()

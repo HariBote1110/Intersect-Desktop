@@ -17,19 +17,20 @@ struct EditConfigurationSheet: View {
     let item: VMItem
     let limits: VMDraftLimits
     /// Saves the change; returns false when the model refuses it.
-    let onSave: (Int, Int, Int, (width: Int, height: Int)?) -> Bool
+    let onSave: (Int, Int, Int, (width: Int, height: Int)?, Bool?) -> Bool
     let onDismiss: () -> Void
 
     @State private var cpuCount: Int
     @State private var memoryMiB: Int
     @State private var diskGiB: Int
     @State private var resolution: DisplayDefinition
+    @State private var virtioGPU3D: Bool
     @State private var saveFailed = false
 
     init(
         item: VMItem,
         limits: VMDraftLimits,
-        onSave: @escaping (Int, Int, Int, (width: Int, height: Int)?) -> Bool,
+        onSave: @escaping (Int, Int, Int, (width: Int, height: Int)?, Bool?) -> Bool,
         onDismiss: @escaping () -> Void
     ) {
         self.item = item
@@ -40,6 +41,7 @@ struct EditConfigurationSheet: View {
         _memoryMiB = State(initialValue: item.memoryMiB)
         _diskGiB = State(initialValue: item.diskSizeGiB)
         _resolution = State(initialValue: item.display ?? DisplayDefinition.defaultFrame)
+        _virtioGPU3D = State(initialValue: item.virtioGPU3D)
     }
 
     /// The presets, plus the current size when it is not one of them, so the picker can show it.
@@ -90,6 +92,13 @@ struct EditConfigurationSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("3D Graphics", isOn: $virtioGPU3D)
+                    Text("Needs virtio-gpu graphics and the 3D renderer libraries in the app.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if saveFailed {
@@ -116,7 +125,8 @@ struct EditConfigurationSheet: View {
         let display: (width: Int, height: Int)? = item.backend == .intersect
             ? (width: resolution.width, height: resolution.height)
             : nil
-        if onSave(cpuCount, memoryMiB, diskGiB, display) {
+        let gpu3D: Bool? = item.backend == .intersect ? virtioGPU3D : nil
+        if onSave(cpuCount, memoryMiB, diskGiB, display, gpu3D) {
             onDismiss()
         } else {
             saveFailed = true
@@ -139,7 +149,7 @@ struct EditConfigurationSheet: View {
             display: DisplayDefinition(width: 2560, height: 1440)
         ),
         limits: VMDraftLimits(cpu: 1...8, memoryMiB: 1024...16384, diskGiB: 16...2048),
-        onSave: { _, _, _, _ in true },
+        onSave: { _, _, _, _, _ in true },
         onDismiss: {}
     )
 }

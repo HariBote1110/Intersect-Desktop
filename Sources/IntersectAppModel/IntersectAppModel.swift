@@ -19,9 +19,12 @@ public struct VMItem: Identifiable, Equatable, Sendable {
     public var canStart: Bool
     /// The stored display size, or nil when the backend default applies.
     public var display: DisplayDefinition?
+    /// Whether the stored Secant configuration runs the virtio-gpu device in 3D.
+    public var virtioGPU3D: Bool
 
     public init(name: String, guest: GuestOS, backend: VMBackend, cpuCount: Int, memoryMiB: Int,
-                diskSizeGiB: Int, state: VMSessionState, canStart: Bool, display: DisplayDefinition? = nil) {
+                diskSizeGiB: Int, state: VMSessionState, canStart: Bool, display: DisplayDefinition? = nil,
+                virtioGPU3D: Bool = false) {
         self.name = name
         self.guest = guest
         self.backend = backend
@@ -31,6 +34,7 @@ public struct VMItem: Identifiable, Equatable, Sendable {
         self.state = state
         self.canStart = canStart
         self.display = display
+        self.virtioGPU3D = virtioGPU3D
     }
 }
 
@@ -270,7 +274,7 @@ public final class LibraryModel {
     /// Saves a stopped VM's CPU count, memory, disk size and display size, then refreshes the list.
     ///
     /// CPU and memory must lie in `limits`. The disk may grow up to `limits.diskGiB`'s upper
-    /// bound and never shrink. `display` is written only when given. Returns false, with
+    /// bound and never shrink. `display` and `virtioGPU3D` are written only when given. Returns false, with
     /// `presentedError` set, when the change is refused; nothing is written then.
     @discardableResult
     public func updateConfiguration(
@@ -279,6 +283,7 @@ public final class LibraryModel {
         memoryMiB: Int,
         diskGiB: Int,
         display: (width: Int, height: Int)?,
+        virtioGPU3D: Bool? = nil,
         limits: VMDraftLimits = .host()
     ) -> Bool {
         guard let item = items.first(where: { $0.name == id }) else { return false }
@@ -316,6 +321,9 @@ public final class LibraryModel {
                 definition.disks[0].sizeGiB = diskGiB
                 if let display {
                     definition.display = DisplayDefinition(width: display.width, height: display.height)
+                }
+                if let virtioGPU3D {
+                    definition.virtioGPU3D = virtioGPU3D
                 }
             }
         } catch let refusal as ConfigurationRefusal {
@@ -516,7 +524,8 @@ public final class LibraryModel {
             diskSizeGiB: definition.disks.reduce(0) { $0 + $1.sizeGiB },
             state: state,
             canStart: Self.canStart(backend: definition.backend, state: state),
-            display: definition.display
+            display: definition.display,
+            virtioGPU3D: definition.virtioGPU3D ?? false
         )
     }
 
