@@ -157,6 +157,8 @@ public struct VMDefinition: Codable, Equatable, Sendable {
     public var serialConsole: Bool
     /// The display frame size. `nil` means the backend's default; absent from the JSON when `nil`.
     public var display: DisplayDefinition?
+    /// Secant only: whether the virtio-gpu device runs 3D. `nil` means off; absent from the JSON when `nil`.
+    public var virtioGPU3D: Bool?
 
     public init(
         schemaVersion: Int = 2,
@@ -169,7 +171,8 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         network: NetworkDefinition = NetworkDefinition(mode: .nat),
         sharedFolders: [SharedFolderDefinition] = [],
         serialConsole: Bool = false,
-        display: DisplayDefinition? = nil
+        display: DisplayDefinition? = nil,
+        virtioGPU3D: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.name = name
@@ -182,11 +185,12 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         self.sharedFolders = sharedFolders
         self.serialConsole = serialConsole
         self.display = display
+        self.virtioGPU3D = virtioGPU3D
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, name, guest, backend, cpuCount, memoryMiB
-        case disks, network, sharedFolders, serialConsole, display
+        case disks, network, sharedFolders, serialConsole, display, virtioGPU3D
     }
 
     public init(from decoder: any Decoder) throws {
@@ -212,6 +216,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         sharedFolders = try container.decodeIfPresent([SharedFolderDefinition].self, forKey: .sharedFolders) ?? []
         serialConsole = try container.decodeIfPresent(Bool.self, forKey: .serialConsole) ?? false
         display = try container.decodeIfPresent(DisplayDefinition.self, forKey: .display)
+        virtioGPU3D = try container.decodeIfPresent(Bool.self, forKey: .virtioGPU3D)
     }
 
     /// Writes every key, except that v1 documents never carry a backend.
@@ -230,6 +235,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         try container.encode(sharedFolders, forKey: .sharedFolders)
         try container.encode(serialConsole, forKey: .serialConsole)
         try container.encodeIfPresent(display, forKey: .display)
+        try container.encodeIfPresent(virtioGPU3D, forKey: .virtioGPU3D)
     }
 
     /// Decodes a document and validates it in one step.
