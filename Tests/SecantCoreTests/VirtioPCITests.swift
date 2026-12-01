@@ -102,6 +102,15 @@ private final class FakeBackend: VirtioDeviceBackend, @unchecked Sendable {
         return _acceptedFeatures
     }
 
+    /// The configuration-change signal the transport connected, if any.
+    var configurationSignal: (() -> Void)?
+
+    func connectConfigurationSignal(_ signal: @escaping () -> Void) {
+        lock.lock()
+        configurationSignal = signal
+        lock.unlock()
+    }
+
     func sharedMemoryBaseChanged(id: UInt8, base: UInt64?) {
         lock.lock()
         _baseChanges.append((id: id, base: base))
@@ -1297,5 +1306,33 @@ struct VirtioPCIInterruptOrderTests {
         #expect(raised.wait(timeout: .now() + 2) == .success)
         // The state is high, so the line must end high: the lowering may not overtake the raise.
         #expect(levels.states.last == true)
+    }
+}
+
+/// The configuration-change signal a backend connects: INTx sets ISR bit 1, MSI-X sends the
+/// configuration vector's message.
+struct VirtioPCIConfigurationSignalTests {
+    @Test("A backend's configuration signal sets ISR bit 1 and raises the line under INTx")
+    func intxSetsConfigBit() {
+        let harness = Harness()
+        #expect(harness.backend.configurationSignal != nil)
+        harness.backend.configurationSignal?()
+
+        #expect(harness.recorder.states == [true])
+        #expect(harness.device.barRead(bar: 0, offset: Harness.Register.isr, size: 1) == 2)
+        #expect(harness.device.barRead(bar: 0, offset: Harness.Register.isr, size: 1) == 0)
+    }
+
+    @Test("A backend's configuration signal sends the configuration vector's message under MSI-X")
+    func msixConfigurationSignal() {
+        let harness = Harness()
+        harness.enableMSIX()
+        harness.setMSIXEntry(vector: 0, address: 0x0802_0040, data: 90, masked: false)
+        harness.device.barWrite(bar: 0, offset: Harness.Common.configMSIXVector, size: 2, value: 0)
+
+        harness.backend.configurationSignal?()
+
+        #expect(harness.messages.messages == [MSIMessage(address: 0x0802_0040, data: 90)])
+        #expect(harness.recorder.states.isEmpty)
     }
 }

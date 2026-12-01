@@ -953,3 +953,125 @@ struct VirtioGPUHostVisibleTests {
         #expect(harness.gpu.hostVisibleBaseAddress == nil)
     }
 }
+
+/// Counts the configuration-change interrupts the device raises.
+private final class ConfigInterruptCounter {
+    var count = 0
+}
+
+/// Host-side window size requests: the reported size, the event and the interrupt.
+struct VirtioGPUDisplaySizeTests {
+    /// Reads the size GET_DISPLAY_INFO reports for scanout 0.
+    private func reportedSize(_ harness: GPUHarness) -> (width: UInt32, height: UInt32) {
+        let response = harness.sendControl(ctrlHeader(0x0100), responseLength: 408)
+        return (u32(response, 32), u32(response, 36))
+    }
+
+    @Test("requestDisplaySize changes the size GET_DISPLAY_INFO reports for scanout 0")
+    func requestChangesDisplayInfo() {
+        let harness = GPUHarness(width: 1920, height: 1080)
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        let response = harness.sendControl(ctrlHeader(0x0100), responseLength: 408)
+        #expect(u32(response, 32) == 1280)
+        #expect(u32(response, 36) == 720)
+        #expect(u32(response, 40) == 1)
+    }
+
+    @Test("A size change sets VIRTIO_GPU_EVENT_DISPLAY in events_read")
+    func requestSetsDisplayEvent() {
+        let harness = GPUHarness()
+        #expect(harness.gpu.readConfig(offset: 0, size: 4) == 0)
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        #expect(harness.gpu.readConfig(offset: 0, size: 4) == 1)
+    }
+
+    @Test("A size change raises the configuration interrupt exactly once")
+    func requestRaisesInterruptOnce() {
+        let harness = GPUHarness()
+        let counter = ConfigInterruptCounter()
+        harness.gpu.connectConfigurationSignal { counter.count += 1 }
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        #expect(counter.count == 1)
+    }
+
+    @Test("A request for the size already reported is a no-op, and so is a repeat of a change")
+    func sameSizeIsNoOp() {
+        let harness = GPUHarness(width: 1920, height: 1080)
+        let counter = ConfigInterruptCounter()
+        harness.gpu.connectConfigurationSignal { counter.count += 1 }
+
+        harness.gpu.requestDisplaySize(width: 1920, height: 1080)
+        #expect(counter.count == 0)
+        #expect(harness.gpu.readConfig(offset: 0, size: 4) == 0)
+
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        #expect(counter.count == 1)
+    }
+
+    @Test("Sizes are clamped to 640 by 480 at least and 8192 by 8192 at most")
+    func clamps() {
+        let harness = GPUHarness()
+        harness.gpu.requestDisplaySize(width: 100, height: 100)
+        let small = reportedSize(harness)
+        #expect(small.width == 640)
+        #expect(small.height == 480)
+
+        harness.gpu.requestDisplaySize(width: 20000, height: 20000)
+        let large = reportedSize(harness)
+        #expect(large.width == 8192)
+        #expect(large.height == 8192)
+    }
+
+    @Test("Width is rounded down to a multiple of 8 and height to a multiple of 2")
+    func rounds() {
+        let harness = GPUHarness()
+        harness.gpu.requestDisplaySize(width: 1001, height: 333)
+        let size = reportedSize(harness)
+        #expect(size.width == 1000)
+        #expect(size.height == 332)
+    }
+
+    @Test("events_clear clears the display event and the reported size stays")
+    func clearAfterRequest() {
+        let harness = GPUHarness()
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        harness.gpu.writeConfig(offset: 4, size: 4, value: 1)
+        #expect(harness.gpu.readConfig(offset: 0, size: 4) == 0)
+        let size = reportedSize(harness)
+        #expect(size.width == 1280)
+        #expect(size.height == 720)
+    }
+
+    @Test("A size change works on a 3D device too")
+    func threeDimensional() {
+        let harness = GPUHarness(width: 1920, height: 1080, threeD: GPU3DConfiguration.neptuneOnly)
+        let counter = ConfigInterruptCounter()
+        harness.gpu.connectConfigurationSignal { counter.count += 1 }
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        let size = reportedSize(harness)
+        #expect(size.width == 1280)
+        #expect(size.height == 720)
+        #expect(harness.gpu.readConfig(offset: 0, size: 4) == 1)
+        #expect(counter.count == 1)
+    }
+
+    @Test("A size change leaves the guest's scanout as it was")
+    func scanoutUntouched() {
+        let harness = GPUHarness()
+        _ = harness.sendControl(createResource(1, format: formatB8G8R8X8, width: 4, height: 2))
+        _ = harness.sendControl(setScanout(0, rect(0, 0, 4, 2), resource: 1))
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        #expect(harness.gpu.hasScanout == true)
+    }
+
+    @Test("reset() keeps the size the window asked for")
+    func resetKeepsRequestedSize() {
+        let harness = GPUHarness()
+        harness.gpu.requestDisplaySize(width: 1280, height: 720)
+        harness.gpu.reset()
+        let size = reportedSize(harness)
+        #expect(size.width == 1280)
+        #expect(size.height == 720)
+    }
+}
