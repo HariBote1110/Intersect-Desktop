@@ -77,6 +77,21 @@ struct VirglRendererUnitTests {
         #expect(VirglRendererBackend.initFlags(nativeShareTexture: true, venus: false) == 0x9202)
     }
 
+    @Test("a prefix is Venus-capable when it holds the KosmicKrisp ICD manifest")
+    func venusCapablePrefix() throws {
+        let prefix = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secant-virgl-venus-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: prefix) }
+        let icdDirectory = prefix.appendingPathComponent("share/vulkan/icd.d", isDirectory: true)
+        try FileManager.default.createDirectory(at: icdDirectory, withIntermediateDirectories: true)
+
+        #expect(VirglRendererBackend.isVenusCapable(prefix: prefix) == false)
+
+        let manifest = icdDirectory.appendingPathComponent("kosmickrisp_mesa_icd.json")
+        try Data("{}".utf8).write(to: manifest)
+        #expect(VirglRendererBackend.isVenusCapable(prefix: prefix) == true)
+    }
+
     @Test("capsets are queried in the order 1, 2, 4 (Venus), 7")
     func capsetQueryOrder() {
         #expect(VirglRendererBackend.capsetQueryIDs == [1, 2, 4, 7])
