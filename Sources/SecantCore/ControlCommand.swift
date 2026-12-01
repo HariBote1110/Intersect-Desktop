@@ -46,6 +46,9 @@ public enum ControlCommand: Equatable, Sendable {
     case doubleClick(at: PointerPosition?)
     /// Press the virtual power button: the guest gets an ACPI power-down event.
     case powerButton
+    /// Ask the guest to switch its display to `width` × `height` pixels, through
+    /// the virtio-gpu device. Without one, the command does nothing.
+    case resize(width: Int, height: Int)
 
     /// The longest `hold` the parser accepts.
     public static let maximumHoldMilliseconds = 10_000
@@ -91,6 +94,11 @@ public enum ControlCommand: Equatable, Sendable {
             return .doubleClick(at: position)
         case "power":
             return tokens.isEmpty ? .powerButton : nil
+        case "resize":
+            guard let position = parsePosition(tokens), position.x > 0, position.y > 0 else {
+                return nil
+            }
+            return .resize(width: position.x, height: position.y)
         default:
             return nil
         }

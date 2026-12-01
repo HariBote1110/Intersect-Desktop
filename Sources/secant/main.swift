@@ -149,7 +149,8 @@ private func printUsage() {
                            when missing, one per line: key <combo> (e.g. alt+tab,
                            ctrl+alt+delete), type <text>, move <x> <y>, click [left|right]
                            [<x> <y>], dblclick [<x> <y>], hold <ms>, power (the power button,
-                           ACPI only); the input verbs need --usb-input
+                           ACPI only), resize <width> <height> (the guest display, with
+                           --virtio-gpu); the input verbs need --usb-input
       --trace-latency <path>
                            write the latency trace (host input to guest reaction, one
                            tab-separated event per line) to this file; off by default
@@ -496,6 +497,14 @@ extension SecantMachine {
                                     } catch {
                                         print("[ctl] power button failed: \(error)")
                                     }
+                                },
+                                resize: { width, height in
+                                    guard let gpu = machine.virtioGPUBackend else {
+                                        print("[ctl] resize ignored: no virtio-gpu device")
+                                        return
+                                    }
+                                    gpu.requestDisplaySize(width: width, height: height)
+                                    print("[ctl] resize \(width)x\(height)")
                                 })
             }
             print("[ctl] control FIFO \(path)")
@@ -705,7 +714,8 @@ private func openControlFIFO(path: String) throws -> Int32 {
 /// Like the stdin thread, it calls the keyboard and the tablet directly: both
 /// take their own locks, so no lock is held here across a command.
 private func readControlFIFO(descriptor: Int32, keyboard: USBKeyboard,
-                             tablet: USBTablet, ramFB: RamFB?, powerButton: () -> Void) {
+                             tablet: USBTablet, ramFB: RamFB?, powerButton: () -> Void,
+                             resize: (Int, Int) -> Void) {
     defer { close(descriptor) }
     var buffer = [UInt8](repeating: 0, count: 256)
     var pending: [UInt8] = []
@@ -729,7 +739,7 @@ private func readControlFIFO(descriptor: Int32, keyboard: USBKeyboard,
             pending.removeFirst(newline + 1)
             if line.hasSuffix("\r") { line.removeLast() }
             runControlLine(line, pointer: &pointer, keyboard: keyboard,
-                           tablet: tablet, ramFB: ramFB, power: powerButton)
+                           tablet: tablet, ramFB: ramFB, power: powerButton, resize: resize)
             if control.shouldExit || signalReceived != 0 { break readLoop }
         }
     }
@@ -739,7 +749,7 @@ private func readControlFIFO(descriptor: Int32, keyboard: USBKeyboard,
 /// malformed line prints `[ctl] ignored` and never stops the VMM.
 private func runControlLine(_ line: String, pointer: inout (x: UInt16, y: UInt16),
                             keyboard: USBKeyboard, tablet: USBTablet, ramFB: RamFB?,
-                            power: () -> Void) {
+                            power: () -> Void, resize: (Int, Int) -> Void) {
     let trimmed = line.trimmingCharacters(in: .whitespaces)
     if trimmed.isEmpty || trimmed.hasPrefix("#") { return }
     guard let command = ControlCommand.parse(line) else {
@@ -763,6 +773,9 @@ private func runControlLine(_ line: String, pointer: inout (x: UInt16, y: UInt16
 
     case .powerButton:
         power()
+
+    case let .resize(width, height):
+        resize(width, height)
 
     case let .type(text):
         // Every byte must have a key, or nothing is typed at all.
