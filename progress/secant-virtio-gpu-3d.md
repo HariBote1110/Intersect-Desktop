@@ -176,3 +176,34 @@
 
 ### 未解決
 - 取り逃し（安全網での完了）が 1 回ログに出た。回数と原因は未確認。
+
+## P3 段階 1: Venus（ホストの Vulkan、2026-12-02）
+
+### 決め
+- Vulkan の実装は KosmicKrisp（Mesa、Vulkan on Metal）。revision は UTM の `patches/sources` の pin に合わせた（gitlab の osy/mesa `eed3e1d9`）。Vulkan-Loader も UTM の pin（github の osy/Vulkan-Loader `6df86907`）。MoltenVK は作らない（KosmicKrisp が作れる前提）。
+- virglrenderer は dd0652b1（既存の pin と同じ）を `-Dvenus=true` で作る。render server は process のまま。
+- `scripts/build-gpu-deps.sh` に `GPU_VENUS`（既定 1）を足した。Vulkan-Loader、Mesa（host の mesa-clc は Homebrew の LLVM）、virglrenderer の venus の段を、既存の段の後ろに置く。`GPU_VENUS=0` は従来の Neptune だけの prefix。Venus の段は `vulkan-loader`・`mesa-kosmickrisp`・`virglrenderer-venus` の別の stamp を使うので、既存の stamp と混ざらない。
+- 実行時: prefix に `share/vulkan/icd.d/kosmickrisp_mesa_icd.json` があるときだけ Venus の flag（VENUS = 1 << 6）を init に足す。ICD の絶対パスを `VK_DRIVER_FILES` と `VK_ICD_FILENAMES` に入れる（render server は子プロセスなので同じ環境を受け取る）。
+- capset は `[1, 2, 4, 7]` を問い合わせる。4 は renderer が Venus を持たないとサイズ 0 になり、既存の `selectCapsets` が落とす。
+- 失敗時: Venus 付きの init が失敗したら 1 行（stderr）を出して、Venus 無しで開き直す。virglrenderer は init の失敗のあとに cleanup を行う（virglrenderer.c の fail:）ので、開き直しは同じプロセスでできる。
+- D3D（Neptune・DXMT）の経路は変えていない。VREND_USE_GBM_LAYOUT は GBM の無い macOS では効かない（vrend_renderer.c:7698-7714）。
+
+### 変更（コミット）
+- テスト（先に書いた）: 50b2314（initFlags に VENUS を足す形、capset の順 1, 2, 4, 7、selectCapsets で 4 を残す）、ca47f54（KosmicKrisp の ICD で Venus 対応の prefix を判定する）。
+- 実装: 9ce03c0（`initFlags(nativeShareTexture:venus:)`、`capsetQueryIDs`、`isVenusCapable(prefix:)`、開き直し、vshim の VK 環境変数）。
+- 統合テスト: b57e0da（Venus の prefix でだけ動く。capset 4 の最大版と大きさ、Venus 文脈の作成と破棄）。
+- スクリプト: 7eb9465（`GPU_VENUS` と Venus の段。構文チェックだけ済み、実行はしていない）。
+
+### 結果と未確認（重要）
+- **KosmicKrisp は未ビルド。** 理由は 2 つ。
+  1. ディスク: 作業の開始時 14.3 GiB、30 分後 13.5 GiB（`/System/Volumes/Data`）。下限の 12 GiB まで 1.5 GiB しかなく、Mesa の source（shallow）と host・target の build 木は数 GiB になる。別の作業（benchmark の VM）が書き込み中だったので、止めた。
+  2. Python の `mako`（Mesa の必須）が入っていない（Framework の Python と Homebrew の Python の両方）。入れるには pip の取得が要る（今回の許可の外）。
+- そのため、Venus の実行時の確認（capset 4 の大きさ、Venus 文脈の作成）はまだできていない。統合テストの 2 件は prefix-p3 に ICD が無いので skip になる（テストは落ちない）。
+- prefix-p3 は変更なし（166 MiB、170,300 KiB）。`prefix` とその stamp には触れていない。ビルド時間は測っていない（ビルドをしていない）。
+- 未確認の点: UTM の pin の Mesa（osy の fork）を shallow fetch で取れるか。ICD manifest のファイル名（`kosmickrisp_mesa_icd.*.json`）と `library_path`。`render_server` の rpath（`@loader_path/../lib`）で libvulkan が解決するか。Venus の init が失敗したときの開き直しが実際に動くか。Mesa の rust（KosmicKrisp）に bindgen が要るかどうか。
+
+### 次の一手
+- ディスクを 12 GiB より十分に上へ戻す（benchmark の終了後、または不要な画像・ログの削除）。
+- mako・pyyaml・ply を用意する（pip の取得を許可するか、既存の Python の site-packages にあるものを使う）。
+- `GPU_PREFIX=…/prefix-p3 GPU_STAMPS=…/stamps-p3 scripts/build-gpu-deps.sh` で Venus の段を作る。作ったら `swift test --filter VirglRendererIntegrationTests` で Venus の 2 件が skip から通るかを確かめる。
+- 旧 prefix（`prefix`）は `GPU_VENUS=0` 付きでしか再実行しない。既定のままだと Venus の段が走る。
