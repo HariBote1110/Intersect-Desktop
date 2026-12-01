@@ -88,6 +88,9 @@ private struct Options {
     var latencyTracePath: String?
     /// `--window`: show the guest display in a window on the main thread.
     var window = false
+    /// `--no-auto-resize`: with `--window` and `--virtio-gpu`, keep the guest at its preferred
+    /// size instead of asking it to follow the window's size.
+    var noAutoResize = false
 }
 
 private func printUsage() {
@@ -156,6 +159,9 @@ private func printUsage() {
       --window             show the guest display in a window (firmware mode); the
                            keyboard and mouse go to the guest when --usb-input is
                            given; closing the window, or Cmd+Q, stops the VMM
+      --no-auto-resize     with --window and --virtio-gpu: the guest keeps its preferred
+                           size; by default a settled window size is sent to the guest,
+                           which switches its display to it
       --virtio-gpu [<WxH>] attach a virtio-gpu 2D device on PCI slot 4 with this preferred
                            display size (default 1920x1080, each side 1...16384); the
                            screenshots then show its scanout instead of ramfb
@@ -318,6 +324,8 @@ private func parseOptions() -> Options {
             options.machine.usbNet = true
         case "--window":
             options.window = true
+        case "--no-auto-resize":
+            options.noAutoResize = true
         case "--virtio-gpu":
             var size: (width: UInt32, height: UInt32) = (1920, 1080)
             if let next = arguments.first, !next.hasPrefix("--") {
@@ -497,6 +505,11 @@ extension SecantMachine {
     }
 
     if let displayFrames {
+        // With --virtio-gpu, a settled window size is sent to the guest, which switches its
+        // display to it (see DisplayView.onDisplaySizeRequest). ramfb has no such request.
+        let sizeRequest: ((Int, Int) -> Void)? = options.noAutoResize ? nil : virtioGPUBackend.map { gpu in
+            { width, height in gpu.requestDisplaySize(width: width, height: height) }
+        }
         DispatchQueue.main.sync {
             MainActor.assumeIsolated {
                 DisplayWindowController.open(
@@ -506,6 +519,7 @@ extension SecantMachine {
                     flushRelay: displayFrames.flushRelay,
                     cursorOverlay: displayFrames.cursorOverlay,
                     scanoutTexture: { displayFrames.scanoutTexture() },
+                    onDisplaySizeRequest: sizeRequest,
                     onStop: { self.stop() })
             }
         }
