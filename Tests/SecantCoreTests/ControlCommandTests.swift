@@ -143,4 +143,27 @@ struct ControlCommandTests {
     @Test func powerTakesNoArguments() {
         #expect(ControlCommand.parse("power now") == nil)
     }
+
+    // MARK: - resize
+
+    @Test func resizeTakesWidthAndHeight() {
+        #expect(ControlCommand.parse("resize 1280 800") == .resize(width: 1280, height: 800))
+    }
+
+    @Test func resizeVerbIsCaseInsensitive() {
+        #expect(ControlCommand.parse("RESIZE 1600 900") == .resize(width: 1600, height: 900))
+    }
+
+    @Test func resizeWithOneNumberIsMalformed() {
+        #expect(ControlCommand.parse("resize 1280") == nil)
+    }
+
+    @Test func resizeWithNonNumbersIsMalformed() {
+        #expect(ControlCommand.parse("resize wide tall") == nil)
+    }
+
+    @Test func resizeWithZeroOrNegativeSizeIsMalformed() {
+        #expect(ControlCommand.parse("resize 0 800") == nil)
+        #expect(ControlCommand.parse("resize 1280 -800") == nil)
+    }
 }
