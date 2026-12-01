@@ -452,4 +452,44 @@ struct VirtioGPUScanoutTextureTests {
         #expect(snapshot?.height == 2)
         #expect(snapshot?.pixels.prefix(4) == [0x10, 0x20, 0x40, 255])
     }
+
+    @Test("SET_SCANOUT_BLOB with a published texture copies no frame: the copy waits for a capture")
+    func blobSetCopiesLazilyWithTexture() {
+        let harness = Harness()
+        _ = harness.send(blobCreate(resource: 11, memory: 2, size: 4096))
+        let buffer = harness.allocate(32)
+        harness.ram.write(pixelRow(8), at: buffer)
+        harness.backend.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        #expect(harness.send(setScanoutBlob(resource: 11, width: 4, height: 2, stride: 16)) == 0x1100)
+
+        #expect(harness.gpu.needsLazyScanoutCopy(), "the texture holds the frame: the set copies nothing")
+        // Change the blob after the set: a copy made at the set would show the old pixels.
+        harness.ram.write(Array(repeating: [0x00, 0x00, 0xFF, 0xFF], count: 8).flatMap { $0 }, at: buffer)
+
+        let frame = BGRXFrame()
+        _ = harness.gpu.captureScanout(into: frame)
+        let snapshot = harness.gpu.snapshotRGBA()
+        #expect(snapshot?.pixels.prefix(4) == [0xFF, 0x00, 0x00, 255], "the capture copies the blob as it is then")
+        #expect(!harness.gpu.needsLazyScanoutCopy(), "the frame is current after the capture")
+    }
+
+    @Test("SET_SCANOUT_BLOB without a texture copies the frame at once, as before")
+    func blobSetCopiesAtOnceWithoutTexture() {
+        let backend = ScanoutFakeBackend()
+        backend.sharesTextures = false
+        let harness = Harness(backend: backend)
+        _ = harness.send(blobCreate(resource: 11, memory: 2, size: 4096))
+        let buffer = harness.allocate(32)
+        harness.ram.write(pixelRow(8), at: buffer)
+        harness.backend.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        #expect(harness.send(setScanoutBlob(resource: 11, width: 4, height: 2, stride: 16)) == 0x1100)
+
+        #expect(!harness.gpu.needsLazyScanoutCopy())
+        harness.ram.write(Array(repeating: [0x00, 0x00, 0xFF, 0xFF], count: 8).flatMap { $0 }, at: buffer)
+
+        let frame = BGRXFrame()
+        _ = harness.gpu.captureScanout(into: frame)
+        let snapshot = harness.gpu.snapshotRGBA()
+        #expect(snapshot?.pixels.prefix(4) == [0x10, 0x20, 0x40, 255], "the frame was copied at the set")
+    }
 }
