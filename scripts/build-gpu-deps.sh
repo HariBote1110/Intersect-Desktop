@@ -461,34 +461,45 @@ build_mesa_kosmickrisp() {
   dir_kib "$SRC/mesa/.git" > "$LOGS/mesa.dl"
   ensure_mesa_venv
   local host="$BUILD/mesa-host" icd_dir="$PREFIX/share/vulkan/icd.d" icd
+  local llvm_prefix spirv_prefix
+  # Homebrew LLVM and SPIRV-LLVM Translator are BUILD-TIME tools only (user-approved): Mesa's
+  # CLC path needs them to build mesa_clc and kk_clc. Nothing from them is shipped; the host
+  # tools are removed from the prefix after the target build (checked with otool afterwards).
+  llvm_prefix="$(brew --prefix llvm 2>/dev/null || true)"
+  spirv_prefix="$(brew --prefix spirv-llvm-translator 2>/dev/null || true)"
+  [ -n "$llvm_prefix" ] && [ -x "$llvm_prefix/bin/llvm-config" ] \
+    || die "Homebrew llvm (build-time) is missing"
+  [ -n "$spirv_prefix" ] && [ -f "$spirv_prefix/lib/pkgconfig/LLVMSPIRVLib.pc" ] \
+    || die "Homebrew spirv-llvm-translator (build-time) is missing"
   # Mesa's meson probes python3.16 ... python3.10 on PATH and takes the first with mako. A broken
-  # pyenv shim is skipped by using a fixed PATH: the venv first, then the Homebrew and system bins.
-  local mesa_path="$MESA_VENV_BIN:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-  # KosmicKrisp needs only its own precompiler (kk_clc, built natively) and no LLVM, so
-  # mesa-clc stays off (auto with no clc consumer) and LLVM is disabled in both builds.
-  # The host tool is built first and installed under $PREFIX/host for the target build.
+  # pyenv shim is skipped by using a fixed PATH: the venv first, then LLVM, then Homebrew and system bins.
+  local mesa_path="$MESA_VENV_BIN:$llvm_prefix/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  local host_pkg="$spirv_prefix/lib/pkgconfig"
   rm -rf "${host:?}"
-  env -i PATH="$mesa_path" HOME="$HOME" meson setup "$host" "$SRC/mesa" \
+  # Host tools (mesa_clc, kk_clc) as UTM's build_mesa_host does.
+  env -i PATH="$mesa_path" HOME="$HOME" PKG_CONFIG_PATH="$host_pkg" meson setup "$host" "$SRC/mesa" \
     --prefix "$PREFIX/host" --buildtype=release \
-    -Dllvm=disabled -Dstrip=true -Dopengl=false -Dgallium-drivers= \
+    -Dllvm=enabled -Dstrip=true -Dopengl=false -Dgallium-drivers= \
     -Dvulkan-drivers=kosmickrisp -Dplatforms=macos \
-    -Dmesa-clc=auto -Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true
-  env -i PATH="$mesa_path" HOME="$HOME" meson compile -C "$host" -j "$JOBS"
-  env -i PATH="$mesa_path" HOME="$HOME" meson install -C "$host"
+    -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
+    -Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true
+  env -i PATH="$mesa_path" HOME="$HOME" PKG_CONFIG_PATH="$host_pkg" meson compile -C "$host" -j "$JOBS"
+  env -i PATH="$mesa_path" HOME="$HOME" PKG_CONFIG_PATH="$host_pkg" meson install -C "$host"
   rm -rf "${host:?}"
-  # The target build is the KosmicKrisp Vulkan driver only: no gallium, no GL, no EGL, no tests.
-  # It finds kk_clc on PATH (-Dprecomp-compiler=system).
+  # Target: the KosmicKrisp Vulkan driver only (no gallium, GL, EGL or tests). It finds the host
+  # tools on PATH: mesa_clc and kk_clc (-Dmesa-clc=system, -Dprecomp-compiler=system).
   ( export PATH="$PREFIX/host/bin:$mesa_path"
-    meson_build mesa "$MACOS_MIN" -Dmesa-clc=auto -Dprecomp-compiler=system \
+    meson_build mesa "$MACOS_MIN" -Dmesa-clc=system -Dprecomp-compiler=system \
       -Dllvm=disabled -Dgallium-drivers= -Dvulkan-drivers=kosmickrisp -Dplatforms=macos \
       -Dopengl=false -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dglx=disabled \
       -Dbuild-tests=false -Dvideo-codecs= )
+  # The host tools link Homebrew LLVM; they are build-time only and do not go into the prefix.
+  rm -rf "$PREFIX/host"
   mkdir -p "$icd_dir"
   icd="$(ls "$icd_dir"/kosmickrisp_mesa_icd.*.json 2>/dev/null | head -n 1 || true)"
   [ -n "$icd" ] || die "Mesa did not install a KosmicKrisp ICD manifest under $icd_dir"
   sed -E -i '' 's|("library_path"[[:space:]]*:[[:space:]]*")[^"]*/(libvulkan_kosmickrisp\.dylib)(")|\1../../../lib/\2\3|' "$icd"
   mv "$icd" "$icd_dir/kosmickrisp_mesa_icd.json"
-  rm -rf "$PREFIX/host/share" "$PREFIX/host/include"
 }
 
 # ---- orchestration ---------------------------------------------------------
@@ -570,7 +581,8 @@ fixup_install_names() {
     # relative, so the prefix can move. Idempotent.
     local rp
     for rp in "lib:@loader_path" "libexec:@loader_path/../lib"; do
-      f="$PREFIX/${rp%%:*}/$( [ "${rp%%:*}" = lib ] && echo libvirglrenderer.dylib || echo virgl_render_server )"
+      # libvirglrenderer.dylib is a symlink; the rpath goes on the real file (SONAME 1).
+      f="$PREFIX/${rp%%:*}/$( [ "${rp%%:*}" = lib ] && echo libvirglrenderer.1.dylib || echo virgl_render_server )"
       [ -f "$f" ] && [ ! -L "$f" ] || continue
       if ! otool -l "$f" | grep -q -F "path ${rp#*:} "; then
         install_name_tool -add_rpath "${rp#*:}" "$f"

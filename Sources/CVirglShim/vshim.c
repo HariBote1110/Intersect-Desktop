@@ -509,8 +509,10 @@ static int open_libraries(struct vshim *v, const char *prefix, char *error, size
 
     /* Environment for the render server and the DXMT / D3DMetal loader, as probe.c sets it. */
     snprintf(path, sizeof(path), "%s/libexec/virgl_render_server", prefix);
+    /* Overwrite, not set-if-unset: virglrenderer embeds the build-time path, which breaks once the
+     * prefix is moved. proxy_server.c reads this variable at run time. */
     if (access(path, X_OK) == 0) {
-        set_env_if_unset("RENDER_SERVER_EXEC_PATH", path);
+        setenv("RENDER_SERVER_EXEC_PATH", path, 1);
     }
     /* Venus (capset 4) loads the KosmicKrisp ICD through the Vulkan loader. The prefix's own
      * manifest is named by absolute path, so no other driver on the machine is picked up. The

@@ -555,15 +555,16 @@ struct VirglRendererIntegrationTests {
 
     // These two need a prefix built with Venus (its KosmicKrisp ICD manifest is present).
 
-    @Test("with Venus built, capset 4 is offered with a non-zero max version and size",
+    @Test("with Venus built, capset 4 is offered with a non-zero size; its max version is 0 and the data starts with wire version 1",
           .enabled(if: venusLibrariesPresent))
     func venusCapsetOffered() throws {
         let backend = try VirglRendererBackend.open(prefix: gpuDepsPrefix)
         defer { backend.close() }
 
         let venus = try #require(backend.capsets.first { $0.id == 4 })
-        #expect(venus.maxVersion > 0)
+        #expect(venus.maxVersion == 0)
         #expect(venus.data.count > 0)
+        #expect(Array(venus.data.prefix(4)) == [1, 0, 0, 0])
     }
 
     @Test("with Venus built, a Venus context (capset 4) can be created and destroyed",
