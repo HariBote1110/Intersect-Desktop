@@ -492,4 +492,61 @@ struct VirtioGPUScanoutTextureTests {
         let snapshot = harness.gpu.snapshotRGBA()
         #expect(snapshot?.pixels.prefix(4) == [0x10, 0x20, 0x40, 255], "the frame was copied at the set")
     }
+
+    // The screenshot path reads the frame with `snapshotRGBA()` and no capture before it.
+    // With a published texture the host copy is lazy, so the snapshot must make it itself.
+
+    @Test("snapshotRGBA copies a blob frame that a flush left stale, without a capture first")
+    func snapshotCopiesBlobFrameLazily() {
+        let harness = Harness()
+        _ = harness.send(blobCreate(resource: 11, memory: 2, size: 4096))
+        let buffer = harness.allocate(32)
+        harness.ram.write(pixelRow(8), at: buffer)
+        harness.backend.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.send(setScanoutBlob(resource: 11, width: 4, height: 2, stride: 16))
+        #expect(harness.send(flush(11, rectangle(0, 0, 4, 2))) == 0x1100)
+
+        let snapshot = harness.gpu.snapshotRGBA()
+        #expect(snapshot?.width == 4)
+        #expect(snapshot?.height == 2)
+        #expect(snapshot?.pixels.prefix(4) == [0x10, 0x20, 0x40, 255])
+    }
+
+    @Test("snapshotRGBA copies a 3D scanout resource that a flush left stale, without a capture first")
+    func snapshotCopiesResourceFrameLazily() {
+        let harness = Harness()
+        _ = harness.send(createResource2D(3, format: 2, width: 4, height: 2))
+        _ = harness.send(setScanout(0, rectangle(0, 0, 4, 2), resource: 3))
+        #expect(harness.send(flush(3, rectangle(0, 0, 4, 2))) == 0x1100)
+
+        let snapshot = harness.gpu.snapshotRGBA()
+        #expect(snapshot?.width == 4)
+        #expect(snapshot?.height == 2)
+        #expect(snapshot?.pixels.prefix(4) == [0x30, 0x20, 0x10, 255])
+    }
+
+    @Test("after a blob of another size is set, the snapshot has the new size and pixels")
+    func snapshotFollowsBlobSizeChange() {
+        let harness = Harness()
+        _ = harness.send(blobCreate(resource: 11, memory: 2, size: 4096))
+        let buffer = harness.allocate(32)
+        harness.ram.write(pixelRow(8), at: buffer)
+        harness.backend.setBlobPointer(harness.ram.pointer.advanced(by: buffer))
+        _ = harness.send(setScanoutBlob(resource: 11, width: 4, height: 2, stride: 16))
+        #expect(harness.send(flush(11, rectangle(0, 0, 4, 2))) == 0x1100)
+        _ = harness.gpu.captureScanout(into: BGRXFrame())
+
+        // The guest switches to 6 x 3: a new blob of the new size, with its own pixels.
+        let larger = harness.allocate(128)
+        harness.ram.write(pixelRow(18), at: larger)
+        harness.backend.setBlobPointer(harness.ram.pointer.advanced(by: larger))
+        _ = harness.send(setScanoutBlob(resource: 11, width: 6, height: 3, stride: 24))
+        #expect(harness.send(flush(11, rectangle(0, 0, 6, 3))) == 0x1100)
+
+        let snapshot = harness.gpu.snapshotRGBA()
+        #expect(snapshot?.width == 6)
+        #expect(snapshot?.height == 3)
+        #expect(snapshot?.pixels.count == 6 * 3 * 4)
+        #expect(snapshot?.pixels.prefix(4) == [0x10, 0x20, 0x40, 255])
+    }
 }
