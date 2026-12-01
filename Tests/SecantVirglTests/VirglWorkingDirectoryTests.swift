@@ -3,12 +3,8 @@ import Testing
 @testable import SecantVirgl
 import SecantCore
 
-/// The prefix that `scripts/build-gpu-deps.sh` fills (gitignored), located from this file.
-private let cwdTestPrefix: URL = URL(fileURLWithPath: #filePath)
-    .deletingLastPathComponent()   // SecantVirglTests
-    .deletingLastPathComponent()   // Tests
-    .deletingLastPathComponent()   // package root
-    .appendingPathComponent("vmm_research/external/gpu-deps/prefix", isDirectory: true)
+/// The prefix that `scripts/build-gpu-deps.sh` fills (gitignored); see `secantTestGPUDepsPrefix`.
+private let cwdTestPrefix: URL = secantTestGPUDepsPrefix()
 
 /// The process's current directory, read with getcwd(3).
 private func processCurrentDirectory() -> String? {

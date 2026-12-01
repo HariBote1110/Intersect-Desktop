@@ -419,14 +419,14 @@ build_vulkan_loader() {
 # Mesa's build needs Python modules (mako, pyyaml, ply) that the system Python does not have.
 # They go into a build-only venv under gpu-deps/venv, created on first use from PyPI. Mesa's
 # steps run with this venv first on PATH; nothing is installed into the system Python.
-MESA_PYTHON_PACKAGES="mako pyyaml ply"
+MESA_PYTHON_PACKAGES="mako pyyaml ply packaging"
 ensure_mesa_venv() {
   local venv="$GPU/venv"
   if [ ! -x "$venv/bin/python3" ]; then
     log "creating build-only venv at $venv"
     python3 -m venv "$venv"
   fi
-  if ! "$venv/bin/python3" -c 'import mako, yaml, ply' >/dev/null 2>&1; then
+  if ! "$venv/bin/python3" -c 'import mako, yaml, ply, packaging' >/dev/null 2>&1; then
     log "installing Mesa build modules into $venv: $MESA_PYTHON_PACKAGES"
     retry "$venv/bin/pip" install --quiet $MESA_PYTHON_PACKAGES
   fi
@@ -437,26 +437,26 @@ build_mesa_kosmickrisp() {
   fetch_git mesa "$MESA_REPO" "$MESA_COMMIT"
   dir_kib "$SRC/mesa/.git" > "$LOGS/mesa.dl"
   ensure_mesa_venv
-  local llvm_prefix host="$BUILD/mesa-host" icd_dir="$PREFIX/share/vulkan/icd.d" icd
-  local mesa_path="$MESA_VENV_BIN:$PATH"
-  llvm_prefix="$(brew --prefix llvm 2>/dev/null || true)"
-  [ -n "$llvm_prefix" ] && [ -x "$llvm_prefix/bin/llvm-config" ] \
-    || die "Homebrew llvm is required for Mesa's host tools (brew install llvm)"
+  local host="$BUILD/mesa-host" icd_dir="$PREFIX/share/vulkan/icd.d" icd
+  # Mesa's meson probes python3.16 ... python3.10 on PATH and takes the first with mako. A broken
+  # pyenv shim is skipped by using a fixed PATH: the venv first, then the Homebrew and system bins.
+  local mesa_path="$MESA_VENV_BIN:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  # KosmicKrisp needs only its own precompiler (kk_clc, built natively) and no LLVM, so
+  # mesa-clc stays off (auto with no clc consumer) and LLVM is disabled in both builds.
+  # The host tool is built first and installed under $PREFIX/host for the target build.
   rm -rf "${host:?}"
-  # Host tools only (mesa-clc and the precompiler). Same -D set as UTM's build_mesa_host.
-  env -i PATH="$llvm_prefix/bin:$mesa_path" HOME="$HOME" meson setup "$host" "$SRC/mesa" \
+  env -i PATH="$mesa_path" HOME="$HOME" meson setup "$host" "$SRC/mesa" \
     --prefix "$PREFIX/host" --buildtype=release \
-    -Dllvm=enabled -Dstrip=true -Dopengl=false -Dgallium-drivers= \
+    -Dllvm=disabled -Dstrip=true -Dopengl=false -Dgallium-drivers= \
     -Dvulkan-drivers=kosmickrisp -Dplatforms=macos \
-    -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
-    -Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true
-  env -i PATH="$llvm_prefix/bin:$mesa_path" HOME="$HOME" meson compile -C "$host" -j "$JOBS"
-  env -i PATH="$llvm_prefix/bin:$mesa_path" HOME="$HOME" meson install -C "$host"
+    -Dmesa-clc=auto -Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true
+  env -i PATH="$mesa_path" HOME="$HOME" meson compile -C "$host" -j "$JOBS"
+  env -i PATH="$mesa_path" HOME="$HOME" meson install -C "$host"
   rm -rf "${host:?}"
   # The target build is the KosmicKrisp Vulkan driver only: no gallium, no GL, no EGL, no tests.
-  # It finds the host tools on PATH (-Dmesa-clc=system, -Dprecomp-compiler=system).
+  # It finds kk_clc on PATH (-Dprecomp-compiler=system).
   ( export PATH="$PREFIX/host/bin:$mesa_path"
-    meson_build mesa "$MACOS_MIN" -Dmesa-clc=system -Dprecomp-compiler=system \
+    meson_build mesa "$MACOS_MIN" -Dmesa-clc=auto -Dprecomp-compiler=system \
       -Dllvm=disabled -Dgallium-drivers= -Dvulkan-drivers=kosmickrisp -Dplatforms=macos \
       -Dopengl=false -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dglx=disabled \
       -Dbuild-tests=false -Dvideo-codecs= )
