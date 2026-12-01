@@ -80,3 +80,4 @@
 - [v1-interfaces.md](v1-interfaces.md) — V1 部品間インターフェース（固定）
 - [v0-hvf-minimal-vcpu.md](v0-hvf-minimal-vcpu.md) — V0 成功: HVF で vCPU 実行・MMIO/HVC の exit を確認、GICv3 は HVF 提供
 - [plan.md](plan.md) — 自作 VMM 研究計画（段階 V0〜V4 と判断基準）
+- [gpu-3d-e3-phase3-dxmt.md](gpu-3d-e3-phase3-dxmt.md) — E3 フェーズ 3（DXMT 側）: DXMT の統計計測・QoS・virglrenderer のイベントプールのパッチ。win-e0 の 1 回計測では tris +8.6 %、present は基準と同じ（目標未達）。統合テストは server 別プロセスのため緑にできず Red のまま
