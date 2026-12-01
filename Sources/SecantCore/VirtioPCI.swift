@@ -38,6 +38,11 @@ public protocol VirtioDeviceBackend: AnyObject {
     /// calls it once, from its initialiser. The transport then raises the queue's
     /// interrupt when the driver wants one, under its own lock.
     func connectUsedRingSignal(_ signal: @escaping (_ queue: Int) -> Void)
+    /// Hands the backend a way to tell the transport that the device configuration changed,
+    /// as a device does when it raises a bit in `events_read`. The transport calls it once,
+    /// from its initialiser. The transport then raises the configuration interrupt: the
+    /// configuration vector under MSI-X, otherwise INTx with ISR bit 1.
+    func connectConfigurationSignal(_ signal: @escaping () -> Void)
 }
 
 extension VirtioDeviceBackend {
@@ -58,6 +63,9 @@ extension VirtioDeviceBackend {
     public func driverFeaturesAccepted(_ features: UInt64) {}
 
     public func connectUsedRingSignal(_ signal: @escaping (_ queue: Int) -> Void) {}
+
+    /// Most devices never change their configuration on their own.
+    public func connectConfigurationSignal(_ signal: @escaping () -> Void) {}
 }
 
 /// A shared memory region of a virtio device (`struct virtio_pci_cap64` with
@@ -234,8 +242,10 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     private var queueSelect: UInt16 = 0
     private var queues: [QueueState]
 
-    /// Interrupt status byte. Only bit 0 (queue interrupt) is modelled.
+    /// Interrupt status byte: bit 0 is a queue interrupt, bit 1 a configuration change.
     private var interruptStatus: UInt8 = 0
+    /// ISR bit 1: the device configuration changed (virtio 1.2, 4.1.4.5).
+    private static let isrConfigurationChange: UInt8 = 2
 
     /// Message Control bits the driver can set: Function Mask (bit 14) and
     /// Enable (bit 15). The table size is added when the word is reported.
@@ -281,6 +291,9 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         self.pendingVectors = Array(repeating: false, count: vectors)
         backend.connectUsedRingSignal { [weak self] index in
             self?.usedRingUpdated(index: index)
+        }
+        backend.connectConfigurationSignal { [weak self] in
+            self?.signalConfigurationChange()
         }
     }
 
@@ -364,13 +377,22 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Signals a configuration change. While MSI-X is enabled and a configuration
-    /// vector is assigned, this sends its message; otherwise nothing happens.
+    /// Signals a configuration change. While MSI-X is enabled, this sends the configuration
+    /// vector's message when a vector is assigned. Otherwise INTx is raised with ISR bit 1
+    /// (the configuration change bit, virtio 1.2, 4.1.4.5).
     public func signalConfigurationChange() {
         lock.lock()
         var effects = Effects()
-        if msixEnabled, configVector != Self.noVector {
-            effects = signalVectorLocked(Int(configVector))
+        if msixEnabled {
+            if configVector != Self.noVector {
+                effects = signalVectorLocked(Int(configVector))
+            }
+        } else {
+            interruptStatus |= Self.isrConfigurationChange
+            if !interruptLineActive {
+                interruptLineActive = true
+                effects = Effects(line: true)
+            }
         }
         apply(effects)
         lock.unlock()

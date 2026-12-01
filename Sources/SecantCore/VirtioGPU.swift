@@ -180,8 +180,10 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     let memory: GuestMemory
-    let preferredWidth: UInt32
-    let preferredHeight: UInt32
+    /// The size scanout 0 reports; changed by `requestDisplaySize`. Guarded by `lock`.
+    var preferredWidth: UInt32
+    /// See `preferredWidth`. Guarded by `lock`.
+    var preferredHeight: UInt32
     /// The capsets served in 3D mode; nil in 2D mode.
     let threeD: GPU3DConfiguration?
 
@@ -226,8 +228,11 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     var fenceLatency = FenceLatency()
     /// See `commandTrace`. Guarded by `lock`.
     var tracer: GPUCommandTrace?
-    /// `events_read`: bits raised by the device and cleared by the driver.
+    /// `events_read`: bits raised by the device and cleared by the driver. Guarded by `lock`.
     var eventsRead: UInt32 = 0
+    /// Raises the configuration interrupt; set by the transport. Called with `lock` released.
+    /// Guarded by `lock`.
+    var configurationSignal: (() -> Void)?
     /// The 3D control request being served, kept for reuse so that each request needs no new
     /// array. Only the GPU thread touches it.
     var requestScratch: [UInt8] = []
@@ -757,6 +762,43 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         lock.lock()
         eventsRead |= bits
         lock.unlock()
+    }
+
+    /// Lets the transport raise the configuration interrupt when the configuration changes.
+    /// The transport calls it once, when it is created.
+    public func connectConfigurationSignal(_ signal: @escaping () -> Void) {
+        lock.lock()
+        configurationSignal = signal
+        lock.unlock()
+    }
+
+    /// Sets the size scanout 0 reports, as the window asks for it. The width is clamped to
+    /// 640...8192 and rounded down to a multiple of 8, the height to 480...8192 and rounded
+    /// down to a multiple of 2. A size equal to the one reported is ignored. Otherwise the
+    /// device sets `VIRTIO_GPU_EVENT_DISPLAY` in `events_read` and raises the configuration
+    /// interrupt, and the guest switches to the new size. The scanout is left as it is: the
+    /// guest re-creates it. Safe to call from any thread, in 2D and 3D mode alike.
+    public func requestDisplaySize(width: Int, height: Int) {
+        let newWidth = Self.roundedDisplayDimension(width, range: 640...8192, multiple: 8)
+        let newHeight = Self.roundedDisplayDimension(height, range: 480...8192, multiple: 2)
+        lock.lock()
+        guard newWidth != preferredWidth || newHeight != preferredHeight else {
+            lock.unlock()
+            return
+        }
+        preferredWidth = newWidth
+        preferredHeight = newHeight
+        eventsRead |= Self.eventDisplay
+        let signal = configurationSignal
+        lock.unlock()
+        signal?()
+    }
+
+    /// Clamps `value` to `range`, then rounds it down to a multiple of `multiple`. The bounds
+    /// of `range` are multiples of `multiple`, so the result stays inside `range`.
+    static func roundedDisplayDimension(_ value: Int, range: ClosedRange<Int>, multiple: Int) -> UInt32 {
+        let clamped = min(max(value, range.lowerBound), range.upperBound)
+        return UInt32(clamped / multiple * multiple)
     }
 
     /// One line for the console: the command counts by type, the scanout size and
