@@ -11,7 +11,7 @@ private let gpuDepsPrefix: URL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()   // SecantVirglTests
     .deletingLastPathComponent()   // Tests
     .deletingLastPathComponent()   // package root
-    .appendingPathComponent("vmm_research/external/gpu-deps/prefix-p3", isDirectory: true)
+    .appendingPathComponent("vmm_research/external/gpu-deps/prefix", isDirectory: true)
 
 private let integrationLibrariesPresent: Bool = FileManager.default.fileExists(
     atPath: gpuDepsPrefix.appendingPathComponent("lib/libvirglrenderer.dylib").path)
