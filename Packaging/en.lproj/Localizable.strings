@@ -90,6 +90,8 @@
 "Enlarging the disk does not resize the Windows partition; extend it in Disk Management." = "Enlarging the disk does not resize the Windows partition; extend it in Disk Management.";
 "Resolution" = "Resolution";
 "Windows may keep its previous resolution until you change it in Display settings." = "Windows may keep its previous resolution until you change it in Display settings.";
+"3D Graphics" = "3D Graphics";
+"Needs virtio-gpu graphics and the 3D renderer libraries in the app." = "Needs virtio-gpu graphics and the 3D renderer libraries in the app.";
 "The configuration could not be saved." = "The configuration could not be saved.";
 "Save" = "Save";
 

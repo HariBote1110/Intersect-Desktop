@@ -368,7 +368,11 @@ public final class LibraryModel {
         // Hypervisor.framework allows one VM per process: the first Secant VM runs in this
         // process, and any other runs in a helper process (I4).
         let usesHelper = item.backend == .intersect && hasInProcessSecantSession(except: id)
-        let request = VMLaunchRequest(name: id, installMedia: installMedia, answerMedia: answerMedia)
+        var request = VMLaunchRequest(name: id, installMedia: installMedia, answerMedia: answerMedia)
+        // A Secant VM whose definition turns 3D on needs the virtio-gpu display; others keep the default.
+        if item.virtioGPU3D {
+            request.graphics = .virtioGPU
+        }
         let session: any VMSession
         do {
             if usesHelper {

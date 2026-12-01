@@ -89,6 +89,8 @@
 "Enlarging the disk does not resize the Windows partition; extend it in Disk Management." = "ディスクを拡張しても Windows のパーティションは自動では広がりません。「ディスクの管理」で拡張してください。";
 "Resolution" = "解像度";
 "Windows may keep its previous resolution until you change it in Display settings." = "Windows は、「ディスプレイ」の設定で変更するまで以前の解像度を使うことがあります。";
+"3D Graphics" = "3D グラフィックス";
+"Needs virtio-gpu graphics and the 3D renderer libraries in the app." = "3D グラフィックスには virtio-gpu の表示と、アプリ内の 3D レンダラーのライブラリが必要です。";
 "The configuration could not be saved." = "構成を保存できませんでした。";
 "Save" = "保存";
 
