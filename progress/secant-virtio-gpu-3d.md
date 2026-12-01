@@ -39,7 +39,10 @@
 - 決定: `GPU3DConfiguration.makeBackend` は GPU スレッドで一度だけ実行され、`VirtioGPU` の初期化がその完了を待つ（capset は起動前に決まっている必要がある）。投げられた error は初期化の失敗になり、機械の構成で「virtio-gpu 3D renderer failed to start」として出る。`backend`（テスト用）は従来どおり動く。
 - 公開の順序: 状態（`backend`、`capsetList`）は、待たれている側ではなく GPU スレッドのジョブの中で書く。ジョブの直後に GPU スレッドが `serve` を呼ぶので、呼び出し側で書くと競合する。
 - 指定の順序: `--gpu-deps <dir>`（`--virtio-gpu-3d` のときだけ有効）、無ければ環境変数 `SECANT_GPU_DEPS`、どちらも無ければ Neptune の capset のみ（3D のコマンドは拒否）。
-- chdir: prefix/lib への移動は `vshim_open` と `vshim_init` だけにした。統合テストは他のラッパーで移動無しに通る（テストの cwd はパッケージの根）。
+- chdir（解消済み）: shim から chdir / fchdir を全部外した。原因は 2 つあった。ANGLE の libEGL は GLESv2 を `GLESv2.framework/...` の相対名で開き、libepoxy も `EGL.framework/...` と `GLESv2.framework/...` を相対名で開く。どちらも process のカレントディレクトリを基準に解決されるので、以前は prefix/lib へ移る必要があった。dlopen の先回り（絶対パスで先に読む）は効かなかった（相対名は読み込み前にファイルを探すため）。そこで prefix の部品の作り方を直した。`scripts/build-gpu-deps.sh` が ANGLE の `system_utils.cpp`（macOS の枝）を `SearchType::ModuleDir` に、libepoxy の `dispatch_common.c` を「libepoxy の置かれたディレクトリ基準で解決する」版に、ビルド前に当てる（どちらも冪等）。shim はどのライブラリも prefix の絶対パスで開く。
+  - 新しい prefix は `vmm_research/external/gpu-deps/prefix-p3`。旧 prefix を APFS の複製（`cp -c`）し、ANGLE・libepoxy・virglrenderer・DXMT を `GPU_PREFIX=…/prefix-p3 GPU_STAMPS=…/stamps-p3 scripts/build-gpu-deps.sh` で作り直した（ANGLE 148 s、libepoxy 5 s、DXMT 30 s、virglrenderer 13 s）。旧 prefix は触っていない。
+  - 注意: 旧 prefix（`prefix`）の libEGL と libepoxy は相対名のままなので、この shim では開けない。`INTERSECT_GPU_DEPS` などで prefix を指す場合は、prefix-p3 相当に作り直すか、旧 prefix の該当 stamp（angle・libepoxy・virglrenderer・dxmt）を消して同じスクリプトで作り直す必要がある。
+  - テスト: `VirglWorkingDirectoryTests` の「描画器の初期化中もカレントディレクトリが変わらない」は、変更前は 13181 回のサンプルのうち 8391 回（約 64 %）で prefix/lib を見て失敗し、変更後は通る。「別のディレクトリからでも 2D の往復が通る」も通る。統合テストの prefix は prefix-p3 を指す。
 - 概要の件数: 3D のコマンドは GPU スレッドからも `execute()` で数えられている。名前の無いコマンドは 16 進で出ていたので、3D の名前（CTX_CREATE、SUBMIT_3D など）を付けた。E2a の実機で `[none]` だった原因は、数えた経路の欠落ではなく、コマンドが解析されなかったことの可能性があり、未確認。
 - 署名: `scripts/build-secant.sh` は ad-hoc 署名で hardened runtime を付けない（flags=0x2）。gpu-deps の dylib は `secant --probe-gpu <prefix>` で開け、capset 1・2・7 が出る。entitlements は変えていない。
 - ゲストを起動せずに試す方法: `--kernel` の読み込みは機械の作成より前なので、機械の作成まで進んで止まる設定は無い。そのため隠しフラグ `--probe-gpu <dir>` を置いた。
