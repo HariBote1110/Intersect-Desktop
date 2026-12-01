@@ -207,3 +207,29 @@
 - mako・pyyaml・ply を用意する（pip の取得を許可するか、既存の Python の site-packages にあるものを使う）。
 - `GPU_PREFIX=…/prefix-p3 GPU_STAMPS=…/stamps-p3 scripts/build-gpu-deps.sh` で Venus の段を作る。作ったら `swift test --filter VirglRendererIntegrationTests` で Venus の 2 件が skip から通るかを確かめる。
 - 旧 prefix（`prefix`）は `GPU_VENUS=0` 付きでしか再実行しない。既定のままだと Venus の段が走る。
+
+## P3 段階 4: npt_event_arm の記述子の作り直し（調査のみ、2026-12-02）
+
+### 決め
+- 作業の対象は、プロファイルの候補 2（`npt_event_arm` が腕ごとに fd を dup・pipe・close する分）。ビルドの新しい prefix（`prefix-p4`）と統合テストは、修正の案が安全だと分かってから作る。今回は案を検証するところまでで止めた。
+- 他の作業者が触っている `Sources/SecantCore`・`Sources/SecantDisplay`・`Sources/secant` と、`prefix` には触れていない。VM は起動していない。
+
+### 事実（読んだコードと計測）
+- Darwin の経路では `event_fd_dup_wait_fd` が `dxmt_event_dup_fd` を呼ぶ（`npt_event.c`）。`npt_event_arm` は腕ごとにこれを 1 回呼ぶ。
+- 直接の計測（`prefix/lib/libdxmt-native.dylib` を dlopen し、`dxmt_event_create` の後に `dxmt_event_dup_fd` を 3 回呼んだ）: 呼ぶたびに新しい FIFO（`S_IFIFO`、`O_NONBLOCK` 設定済み、読むと EAGAIN）が 1 本ずつ増えた（fd 6, 7, 8）。つまり dup の 1 回が pipe の 1 本の作成に当たる。
+- 腕の fd は `npt_queue_free_sync` で閉じられる（つまり開いたままの fd の数は増え続けない）。`fd 数が増えないこと` を確かめるだけのテストは、旧コードでも通ってしまう。作成の回数を数える仕組みが要る。
+- 1 フレームの proxy（`event_proxy_create_locked`）は、トークンごとに 1 つ作られて 1 回だけ使われる（単発）。したがって proxy ごとの fd のキャッシュでは、フレームごとの pipe の作成は減らない。
+
+### 棄却した案
+- 「リングごとに pipe を 1 本作って使い回す」案は、正しさが崩れるので採らない。proxy の経路は、フェンスごとに別々の完了の合図を待つ（値の検査が無い）。同じ pipe を共有すると、先のフェンスの合図を後のフェンスの待ちが消費（`npt_queue_drain_wakeups` は全部読む）し、後のフェンスが timeout の 3 s まで待たされる。
+- proxy の free-list（完了後に事象ハンドルを再利用する案）も採らない。DXMT の埋め込み API に `reset` が無く（`dxn_embedder.h` 相当の ABI に `event_create`・`event_close`・`event_dup_fd` だけ）、手動リセットの事象を再利用すると、新しい dup が最初から読める状態になり、フェンスが早すぎて完了するおそれがある。
+
+### 結果と未確認
+- 今回の変更（コミット）は無し。`scripts/build-gpu-deps.sh` にパッチの仕組みは足していない（当てるパッチが無いため）。`prefix-p4` は作っていない。
+- コマンドバッファの commit の計数（候補 1 の前提）: Neptune 側（`vmm_research/external/gpu-deps/src/virglrenderer/src/neptune`）には Metal の command buffer の commit は無い。送信は DXMT 側（`libdxmt-native.dylib` とその中の command queue）で行われるので、計数はそこで入れる必要がある。DXMT のソースは `src/dxmt` にあるが、`dxmt_event_dup_fd` の定義は見つからなかった（バイナリのみの可能性）。
+- 未確認: DXMT の `dxmt_event_dup_fd` が、同じ事象に対して登録した pipe 全部へ SetEvent で書くか。`dxmt_event_close` が pipe を閉じるか。
+
+### 次の一手
+- DXMT 側の変更（dup_fd のキャッシュ、または事象のリセット API を directx-native ABI に足す）を、DXMT の所有者と一緒に決める。wrapper 側だけでは、この降りかかる作成を安全に減らせない。
+- その前に、DXMT の `dxmt_event_dup_fd` と SetEvent の対応を逆アセンブルか DXMT のソースで確かめる（上の未確認の 2 点）。
+- 上の案が決まったら、Swift の統合テストは ARM_EVENT_FENCE の命令を直接組み立てて（`npt_cmd_arm_event_fence`）、dup の作成回数を計数する形にする。旧コードでは回数が N になり、Red になる。
