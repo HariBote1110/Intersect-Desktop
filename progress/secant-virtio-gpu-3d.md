@@ -233,3 +233,12 @@
 - DXMT 側の変更（dup_fd のキャッシュ、または事象のリセット API を directx-native ABI に足す）を、DXMT の所有者と一緒に決める。wrapper 側だけでは、この降りかかる作成を安全に減らせない。
 - その前に、DXMT の `dxmt_event_dup_fd` と SetEvent の対応を逆アセンブルか DXMT のソースで確かめる（上の未確認の 2 点）。
 - 上の案が決まったら、Swift の統合テストは ARM_EVENT_FENCE の命令を直接組み立てて（`npt_cmd_arm_event_fence`）、dup の作成回数を計数する形にする。旧コードでは回数が N になり、Red になる。
+
+### P3 追記: prefix-p4 での試行（2026-12-02）
+- 新しい prefix は `vmm_research/external/gpu-deps/prefix-p4`（prefix を APFS 複製し、stamps-p4 を作り直した。170 MiB）。
+- **Mesa（KosmicKrisp）は未完了。** この Mesa の revision（eed3e1d9）は host・target とも CLC（precomp-compiler の既定の経路）を使い、CLC は LLVM と SPIRV-LLVM Translator（`LLVMSPIRVLib`）を要る。Translator は Homebrew に式はあるが入っていない。入れるには bottle か源の取得が要り、今回の許可の外。そのため Venus の段（Vulkan-Loader は成功、Mesa と virglrenderer-venus は未実施）は止まっている。
+- venv: `vmm_research/external/gpu-deps/venv` に mako・pyyaml・ply・packaging（PyPI、build 専用）。system の Python は触っていない。
+- 発見（prefix をコピーすると壊れる）: コピーした prefix で統合テストが 14 件失敗した（`initFailure(rc: -1)`、EGL が `EGL_KHR_surfaceless_context` を見つけられない）。原因は、コピー元の `libepoxy`・`libdxmt-native`・`libvirglrenderer` が古い prefix の絶対パスを install name に持ち、プロセスに 2 つ目の `libGLESv2` が入ったこと（DYLD_PRINT_LIBRARIES と objc の警告で確認）。libepoxy・DXMT・virglrenderer を prefix-p4 で作り直すと、絶対パスの参照は 0 件になり、35 件すべて通った。
+- 結果: `SECANT_TEST_GPU_DEPS=…/prefix-p4 swift test --filter 'SecantVirgl|GPUFenceWake'` は 35 件通過（Venus の 2 件は ICD が無いので skip）。既定の prefix でも 35 件通過。
+- capset（`secant --probe-gpu`、VM は起動しない）: 1（308 B）、2（1408 B）、7（60 B）。capset 4 は出ない（virglrenderer が Venus 無しで作られているため。サイズ 0 は `selectCapsets` で落とされる）。
+- 次の一手: Translator を入れる許可（bottle か源）が出れば、Mesa の段を再実行する。その後 `GPU_PREFIX=…/prefix-p4 GPU_STAMPS=…/stamps-p4 scripts/build-gpu-deps.sh` を Venus 有効で走らせ、ICD と capset 4 を確かめる。
