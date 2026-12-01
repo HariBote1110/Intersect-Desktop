@@ -272,6 +272,10 @@ enum BlobPointerSource: String {
     case host = "host-map"
 }
 
+/// The `kevent` system call. The bare name also finds the structure of the same name, so the
+/// call goes through this function value, whose type picks the system call.
+private let submitKevent: @convention(c) (Int32, UnsafePointer<kevent>?, Int32, UnsafeMutablePointer<kevent>?, Int32, UnsafePointer<timespec>?) -> Int32 = kevent
+
 /// The thread a 3D device runs its control queue on. It calls `serve` after each request,
 /// posted job or drain, and while `serve` reports pending fences it waits for the backend:
 /// on the fence descriptors that `descriptors` returns (a readable descriptor means the
@@ -280,8 +284,9 @@ enum BlobPointerSource: String {
 /// then the thread waits `pollPolicy.intervalMicroseconds` (1 ms by default) and calls `serve`.
 /// Jobs run on the thread before `serve`, in the order posted.
 ///
-/// Requests, posted jobs and `stop` write a byte to a wake pipe, which the wait also watches,
-/// so none of them waits for the timeout.
+/// Requests, posted jobs and `stop` trigger a user event on a kqueue, which the wait also watches,
+/// so none of them waits for the timeout. A trigger is sent only while the thread is in that
+/// wait and none is pending, so a busy thread takes no trigger per request.
 final class GPU3DWorker: @unchecked Sendable {
     /// How the thread waits between two polls while fences are pending. Read once, at init.
     let pollPolicy: GPU3DPollPolicy
@@ -310,11 +315,22 @@ final class GPU3DWorker: @unchecked Sendable {
     private var finished = false
     /// Whether `serve` last reported pending fences. Guarded by `condition`.
     private var polling = false
+    /// Whether the GPU thread is inside its kqueue wait, and whether a wake trigger has been
+    /// sent since that wait began. Guarded by `condition`.
+    private var waiting = false
+    private var wakeSent = false
+    /// How many wake triggers were sent. Guarded by `condition`.
+    private(set) var wakeSignalsSent: UInt64 = 0
     private var thread: Thread?
-    /// The wake pipe: the read end is watched by the GPU thread's wait, the write end is
-    /// written by whoever wakes the thread. Both are non-blocking.
-    private let wakeRead: Int32
-    private let wakeWrite: Int32
+    /// The kqueue the GPU thread waits on. It holds a user event that wakes the wait, and a
+    /// read filter for each fence descriptor. Made in `init`, closed in `deinit`.
+    private let kqueue: Int32
+    /// The read filters the last wait registered, so the next wait can delete the ones it drops.
+    /// Written and read on the GPU thread only.
+    private var registered: [Int32] = []
+    /// Reusable change and event buffers for the wait. Written and read on the GPU thread only.
+    private var changes: [KernelEvent] = []
+    private var events: [KernelEvent] = []
 
     /// `serve` runs on the thread and returns whether fences are still pending. `descriptors`
     /// returns the fence descriptors to wait on while fences are pending, on the thread.
@@ -329,20 +345,24 @@ final class GPU3DWorker: @unchecked Sendable {
         self.beforeWait = beforeWait
         self.pollPolicy = GPU3DPollPolicy(environment: environment)
         self.safetyPollMilliseconds = safetyPollMilliseconds
-        var fds: [Int32] = [-1, -1]
-        precondition(pipe(&fds) == 0, "the GPU thread's wake pipe could not be made")
-        wakeRead = fds[0]
-        wakeWrite = fds[1]
-        for fd in fds {
-            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
-            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        }
+        kqueue = Darwin.kqueue()
+        precondition(kqueue >= 0, "the GPU thread's kqueue could not be made")
+        _ = fcntl(kqueue, F_SETFD, FD_CLOEXEC)
+        // The wake: a user event that stays triggered until the wait takes it, then clears.
+        var wake = KernelEvent(ident: Self.wakeIdent, filter: Int16(EVFILT_USER),
+                          flags: UInt16(EV_ADD | EV_CLEAR), fflags: 0, data: 0, udata: nil)
+        precondition(submitKevent(kqueue, &wake, 1, nil, 0, nil) == 0,
+                     "the GPU thread's wake event could not be registered")
     }
 
     deinit {
-        close(wakeRead)
-        close(wakeWrite)
+        close(kqueue)
     }
+
+    /// The identifier of the user event that wakes the GPU thread.
+    private static let wakeIdent: UInt = 1
+    /// The `kevent` structure. The bare name also finds the C function, so this alias names the type.
+    private typealias KernelEvent = kevent
 
     /// Starts the thread. Call once.
     func start() {
@@ -359,8 +379,9 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.lock()
         requested += 1
         condition.broadcast()
+        let trigger = wakeNeededLocked()
         condition.unlock()
-        wake()
+        if trigger { triggerWake() }
     }
 
     /// Runs `job` on the thread before the next round of `serve`.
@@ -369,8 +390,9 @@ final class GPU3DWorker: @unchecked Sendable {
         jobs.append(job)
         requested += 1
         condition.broadcast()
+        let trigger = wakeNeededLocked()
         condition.unlock()
-        wake()
+        if trigger { triggerWake() }
     }
 
     /// Runs `body` on the thread and blocks until it returns; a throw from `body` is thrown here.
@@ -380,6 +402,7 @@ final class GPU3DWorker: @unchecked Sendable {
         let failure = FailureBox()
         condition.lock()
         let stopping = self.stopping
+        var trigger = false
         if !stopping {
             jobs.append {
                 do {
@@ -391,12 +414,13 @@ final class GPU3DWorker: @unchecked Sendable {
             }
             requested += 1
             condition.broadcast()
+            trigger = wakeNeededLocked()
         }
         condition.unlock()
         if stopping {
             return
         }
-        wake()
+        if trigger { triggerWake() }
         done.wait()
         if let error = failure.error {
             throw error
@@ -420,8 +444,9 @@ final class GPU3DWorker: @unchecked Sendable {
         requested += 1
         let target = requested
         condition.broadcast()
+        let trigger = wakeNeededLocked()
         condition.unlock()
-        wake()
+        if trigger { triggerWake() }
         condition.lock()
         while served < target && !finished {
             condition.wait()
@@ -434,8 +459,10 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.lock()
         stopping = true
         condition.broadcast()
+        wakeSignalsSent += 1
+        wakeSent = true
         condition.unlock()
-        wake()
+        triggerWake()
         condition.lock()
         if Thread.current !== thread {
             while !finished {
@@ -445,38 +472,96 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.unlock()
     }
 
-    /// Writes one byte to the wake pipe. A full pipe already wakes the thread, so a failed write is ignored.
-    private func wake() {
-        var byte: UInt8 = 1
-        _ = write(wakeWrite, &byte, 1)
+    /// Under `condition`, which the caller holds: whether a trigger must be sent, and counts it
+    /// when so. Only a thread in its wait needs one, and only the first request of that wait
+    /// sends it; the caller sends the trigger after unlocking.
+    private func wakeNeededLocked() -> Bool {
+        guard waiting && !wakeSent else { return false }
+        wakeSent = true
+        wakeSignalsSent += 1
+        return true
     }
 
-    /// Empties the wake pipe. Called on the GPU thread before it waits, so a wake sent after
-    /// the emptying is still seen by the wait.
-    private func drainWake() {
-        var buffer = [UInt8](repeating: 0, count: 64)
-        while read(wakeRead, &buffer, buffer.count) > 0 {}
+    /// How many wake triggers were sent so far. Takes `condition` itself, so any thread may call it.
+    func wakeSignalCount() -> UInt64 {
+        condition.lock()
+        defer { condition.unlock() }
+        return wakeSignalsSent
     }
 
-    /// Waits on the wake pipe and the descriptors, for at most the time the list calls for.
-    /// Runs on the GPU thread without `condition` held.
+    /// Triggers the wake event. A trigger that arrives when no wait is in progress is kept by
+    /// the kqueue, so the next wait returns at once. Called without `condition` held.
+    private func triggerWake() {
+        var trigger = KernelEvent(ident: Self.wakeIdent, filter: Int16(EVFILT_USER),
+                             flags: 0, fflags: UInt32(NOTE_TRIGGER), data: 0, udata: nil)
+        _ = submitKevent(kqueue, &trigger, 1, nil, 0, nil)
+    }
+
+    /// Waits on the wake event and the descriptors, for at most the time the list calls for, in
+    /// one `kevent` call. Runs on the GPU thread without `condition` held.
     private func waitForDescriptors(_ list: [Int32]) {
         let hasFallback = list.isEmpty || list.contains { $0 < 0 }
         let timeout: Int32 = hasFallback
             ? Int32(max(1, (pollPolicy.intervalMicroseconds + 999) / 1000))
             : safetyPollMilliseconds
-        var watched = [pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0)]
+
+        // Every listed descriptor is added on every wait, never skipped as already registered:
+        // a closed descriptor leaves the kqueue by itself, and its number may belong to a new context.
+        changes.removeAll(keepingCapacity: true)
         for fd in list where fd >= 0 {
-            watched.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0))
+            changes.append(KernelEvent(ident: UInt(fd), filter: Int16(EVFILT_READ),
+                                  flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil))
         }
+        for fd in registered where !list.contains(fd) {
+            changes.append(KernelEvent(ident: UInt(fd), filter: Int16(EVFILT_READ),
+                                  flags: UInt16(EV_DELETE), fflags: 0, data: 0, udata: nil))
+        }
+        // Room for every change to report an error, and for every event, the wake included.
+        if events.count < changes.count + 1 {
+            events = [KernelEvent](repeating: KernelEvent(ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nil),
+                              count: changes.count + 1)
+        }
+        var spec = timespec(tv_sec: Int(timeout) / 1000, tv_nsec: Int(timeout % 1000) * 1_000_000)
+
         let started = DispatchTime.now().uptimeNanoseconds
-        let ready = watched.withUnsafeMutableBufferPointer { poll($0.baseAddress, nfds_t($0.count), timeout) }
-        lastWaitNanoseconds = DispatchTime.now().uptimeNanoseconds &- started
-        if ready < 0 && errno != EINTR {
-            // A bad descriptor would otherwise end the wait at once, every time: sleep instead.
-            usleep(useconds_t(timeout) * 1000)
+        let count = changes.withUnsafeMutableBufferPointer { changeBuffer in
+            events.withUnsafeMutableBufferPointer { eventBuffer in
+                submitKevent(kqueue, changeBuffer.baseAddress, Int32(changeBuffer.count),
+                              eventBuffer.baseAddress, Int32(eventBuffer.count), &spec)
+            }
         }
-        lastWakeTimedOut = ready == 0 && !hasFallback
+        let failure = count < 0 ? errno : 0
+        lastWaitNanoseconds = DispatchTime.now().uptimeNanoseconds &- started
+        if count >= 0 {
+            registered = list.filter { $0 >= 0 }
+        } else {
+            // A failed call may have applied some changes: keep every descriptor that may still be
+            // registered, so the next wait deletes the dropped ones (a delete it no longer needs
+            // comes back as ENOENT, which is ignored).
+            registered = Array(Set(registered + list.filter { $0 >= 0 }))
+        }
+
+        // Without EV_RECEIPT, a change that fails comes back as an event flagged EV_ERROR. A
+        // delete of a descriptor the kqueue already dropped (ENOENT) is expected and ignored.
+        // Any other error means a bad descriptor, which would end every wait at once: sleep then,
+        // but only for the fallback interval, so a request that comes meanwhile waits no longer.
+        var badDescriptor = false
+        var realEvent = false
+        if count > 0 {
+            for event in events[0..<Int(count)] {
+                if event.flags & UInt16(EV_ERROR) != 0 {
+                    if Int32(truncatingIfNeeded: event.data) != ENOENT {
+                        badDescriptor = true
+                    }
+                } else {
+                    realEvent = true
+                }
+            }
+        }
+        if (count < 0 && failure != EINTR) || (count > 0 && badDescriptor && !realEvent) {
+            usleep(useconds_t(max(1, (pollPolicy.intervalMicroseconds + 999) / 1000)) * 1000)
+        }
+        lastWakeTimedOut = count == 0 && !hasFallback
     }
 
     /// The watched descriptors that are readable now, checked without waiting and without
@@ -499,7 +584,7 @@ final class GPU3DWorker: @unchecked Sendable {
             }
             if served == requested {
                 // Only fences are pending. An explicit interval keeps the timed poll; otherwise
-                // wait for the renderer's descriptors, with the wake pipe and the safety timeout.
+                // wait for the renderer's descriptors, with the wake event and the safety timeout.
                 if pollPolicy.isExplicit {
                     lastWakeTimedOut = false
                     if pollPolicy.intervalMicroseconds > 0 {
@@ -512,14 +597,15 @@ final class GPU3DWorker: @unchecked Sendable {
                 } else {
                     let list = descriptors()
                     lastWatched = list
-                    // Drained under `condition`: a request counted after this point writes its
-                    // byte after the drain, so the wait sees it. Drained outside the lock, a
-                    // request counted in the gap could have its byte drained, and sleep to the timeout.
-                    drainWake()
+                    // Set under `condition`: a request counted after this point sees `waiting`
+                    // and sends the trigger, and one counted before it was seen by the check above.
+                    waiting = true
+                    wakeSent = false
                     condition.unlock()
                     beforeWait?()
                     waitForDescriptors(list)
                     condition.lock()
+                    waiting = false
                     lastRequestPending = requested != served
                 }
             }
@@ -701,10 +787,13 @@ extension VirtioGPU {
         var used = false
         var completed: [PendingFence] = []
         for retirement in incoming {
-            var kept: [PendingFence] = []
-            for fence in pendingFences {
+            // Compacts in place: the fences that stay keep their order, and so do the completions.
+            var kept = 0
+            for index in 0..<pendingFences.count {
+                let fence = pendingFences[index]
                 guard Self.timelineMatches(fence, retirement), fence.fenceID <= retirement.fenceID else {
-                    kept.append(fence)
+                    pendingFences[kept] = fence
+                    kept += 1
                     continue
                 }
                 let retiredNanoseconds = DispatchTime.now().uptimeNanoseconds
@@ -719,7 +808,7 @@ extension VirtioGPU {
                 used = true
                 completed.append(fence)
             }
-            pendingFences = kept
+            pendingFences.removeLast(pendingFences.count - kept)
         }
         if used {
             signalUsedRing()
