@@ -42,6 +42,10 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
 
     var capsetList: [GPUCapset] = []
     var capsetPayloads: [UInt32: [UInt8]] = [:]
+    /// Runs on the GPU thread before `submit3D` / `transferToHost3D` record their call; a test
+    /// blocks here to hold the renderer inside one call.
+    var beforeSubmit: (() -> Void)?
+    var beforeTransferToHost: (() -> Void)?
 
     var calls: [Call] {
         lock.lock()
@@ -121,7 +125,8 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
     }
 
     func transferToHost3D(_ arguments: GPUTransfer3D) -> Int32 {
-        record(.transferToHost3D(arguments), method: "transferToHost3D")
+        beforeTransferToHost?()
+        return record(.transferToHost3D(arguments), method: "transferToHost3D")
     }
 
     func transferFromHost3D(_ arguments: GPUTransfer3D) -> Int32 {
@@ -129,7 +134,8 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
     }
 
     func submit3D(context: UInt32, commands: UnsafeRawBufferPointer) -> Int32 {
-        record(.submit3D(context: context, commands: Array(commands)), method: "submit3D")
+        beforeSubmit?()
+        return record(.submit3D(context: context, commands: Array(commands)), method: "submit3D")
     }
 
     func createBlob(_ arguments: GPUBlobCreate, iovecs: [GPUHostIOVec]) -> Int32 {
@@ -1439,5 +1445,108 @@ private final class LineBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return lines
+    }
+}
+
+/// Holds the fake renderer inside one call until the test releases it.
+private final class RendererHold: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    private let released = DispatchSemaphore(value: 0)
+
+    func hold() {
+        entered.signal()
+        released.wait()
+    }
+
+    func release() {
+        released.signal()
+    }
+}
+
+/// Carries a closure to another thread; the test that builds it waits for that thread.
+private struct UncheckedJob: @unchecked Sendable {
+    let run: () -> Void
+}
+
+@Suite("VirtioGPU3D renderer calls outside the device lock")
+struct VirtioGPU3DUnlockedBackendTests {
+    /// Runs one MOVE_CURSOR through the cursor queue on the calling thread, as a vCPU does.
+    private func moveCursor(_ harness: GPU3DHarness, x: UInt32, y: UInt32) {
+        let request = header(0x0301) + w32(0) + w32(x) + w32(y) + w32(0)
+        let requestAt = harness.allocate(request.count)
+        let replyAt = harness.allocate(24)
+        harness.ram.write(request, at: requestAt)
+        harness.cursor.submit([
+            VirtQueueBuffer(address: harness.ram.address(requestAt), length: UInt32(request.count), deviceWritable: false),
+            VirtQueueBuffer(address: harness.ram.address(replyAt), length: 24, deviceWritable: true),
+        ])
+        _ = harness.gpu.processQueue(index: 1, queue: harness.cursor.queue)
+    }
+
+    /// Runs `work` on another thread and reports whether it returned within one second.
+    private func returnsPromptly(_ work: @escaping () -> Void) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        let job = UncheckedJob(run: work)
+        Thread {
+            job.run()
+            done.signal()
+        }.start()
+        return done.wait(timeout: .now() + 1) == .success
+    }
+
+    @Test("A SUBMIT_3D held in the renderer does not block a cursor command or the display reads")
+    func submitLeavesDeviceLockFree() throws {
+        let harness = GPU3DHarness()
+        let backend = try #require(harness.backend)
+        _ = harness.sendControl(ctxCreate(context: 5, contextInit: 0, name: "x"))
+        moveCursor(harness, x: 10, y: 20)
+        #expect(harness.gpu.cursorSnapshot()?.x == 10)
+
+        let hold = RendererHold()
+        backend.beforeSubmit = { hold.hold() }
+        defer { hold.release() }
+        let commands: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        let replyAt = harness.post(submit3D(context: 5, size: 8, commands: commands))
+        #expect(hold.entered.wait(timeout: .now() + 5) == .success)
+
+        let gpu = harness.gpu
+        #expect(returnsPromptly {
+            moveCursor(harness, x: 100, y: 200)
+            _ = gpu.cursorSnapshot()
+            _ = gpu.hasScanout
+        })
+
+        hold.release()
+        harness.gpu.drainGPUThread()
+        #expect(replyType(harness.response(at: replyAt, count: 24)) == 0x1100)
+        #expect(harness.gpu.cursorSnapshot()?.x == 100)
+    }
+
+    @Test("A TRANSFER_TO_HOST_3D held in the renderer does not block the cursor; the scanout gets content once it returns")
+    func transferLeavesDeviceLockFree() throws {
+        let harness = GPU3DHarness()
+        let backend = try #require(harness.backend)
+        _ = harness.sendControl(createResource3D(7, format: 1, width: 4, height: 4))
+        _ = harness.sendControl(setScanout(0, rectangle(0, 0, 4, 4), resource: 7))
+        #expect(harness.gpu.hasScanoutContent == false)
+
+        let hold = RendererHold()
+        backend.beforeTransferToHost = { hold.hold() }
+        defer { hold.release() }
+        let replyAt = harness.post(transfer3D(0x0205, context: 5, box: [0, 0, 0, 4, 4, 1], offset: 0,
+                                              resource: 7, level: 0, stride: 16, layerStride: 0))
+        #expect(hold.entered.wait(timeout: .now() + 5) == .success)
+
+        let gpu = harness.gpu
+        #expect(returnsPromptly {
+            moveCursor(harness, x: 30, y: 40)
+            _ = gpu.cursorSnapshot()
+            _ = gpu.hasScanout
+        })
+
+        hold.release()
+        harness.gpu.drainGPUThread()
+        #expect(replyType(harness.response(at: replyAt, count: 24)) == 0x1100)
+        #expect(harness.gpu.hasScanoutContent == true)
     }
 }
