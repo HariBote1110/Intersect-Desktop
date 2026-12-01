@@ -242,3 +242,15 @@
 - 結果: `SECANT_TEST_GPU_DEPS=…/prefix-p4 swift test --filter 'SecantVirgl|GPUFenceWake'` は 35 件通過（Venus の 2 件は ICD が無いので skip）。既定の prefix でも 35 件通過。
 - capset（`secant --probe-gpu`、VM は起動しない）: 1（308 B）、2（1408 B）、7（60 B）。capset 4 は出ない（virglrenderer が Venus 無しで作られているため。サイズ 0 は `selectCapsets` で落とされる）。
 - 次の一手: Translator を入れる許可（bottle か源）が出れば、Mesa の段を再実行する。その後 `GPU_PREFIX=…/prefix-p4 GPU_STAMPS=…/stamps-p4 scripts/build-gpu-deps.sh` を Venus 有効で走らせ、ICD と capset 4 を確かめる。
+
+### P3 Venus の prefix-p5（2026-12-02）
+- prefix-p5（prefix の APFS 複製、stamps-p5）に Venus を入れた。Mesa（KosmicKrisp）を完走し、Vulkan-Loader・KosmicKrisp・venus 付きの virglrenderer が入った。
+- Mesa の build 時の道具は Homebrew の LLVM 23.1.6 と spirv-llvm-translator 23.1.4 だけ（ユーザー承認）。host の mesa_clc・kk_clc は target の後で prefix から消した。prefix に `/opt/homebrew` の参照は無い（otool・grep で確認）。
+- 旧 prefix の参照（libepoxy・libdxmt-native・libvirglrenderer）は、それぞれを prefix-p5 で作り直して解消した。`grep` で `gpu-deps/prefix/` の参照は 0 件。
+- 相対化: shim は `RENDER_SERVER_EXEC_PATH` を prefix の render server に上書きする（virglrenderer の proxy_server.c:117 が実行時にこれを読む）。ICD の絶対パスも実行時に入れる。
+- スクリプトの修正: libvirglrenderer の rpath は実体（`libvirglrenderer.1.dylib`）に付ける。symlink を対象にすると付かず、`libvulkan.1.dylib` が読めなかった。
+- 結果（secant --probe-gpu、VM は起動しない）: capset 1（max 1、308 B）、2（max 2、1408 B）、4（max 0、160 B、先頭 wire version 1）、7（max 0、60 B）。capset 4 が出た。
+- テスト: `SECANT_TEST_GPU_DEPS=…/prefix-p5 swift test --filter 'SecantVirgl|GPUFenceWake'` は 35 件通過（Venus の 2 件も実行されて通る）。既定の prefix では 35 件通過（Venus の 2 件は ICD が無いので skip）。
+- Venus の capset 4 の max version は 0 が正しい。テストの期待値を直した（大きさ > 0、先頭 wire version 1）。
+- 未確認: 移動した prefix（コピー先）での Venus の起動。render server の path の上書きは読んだ上で入れたが、コピー先の試験は、コピーの libepoxy が元の prefix を向くため別の理由で失敗するので書いていない。
+- 所要（prefix-p5）: Vulkan-Loader 15 s、Mesa（host + target）65 s、virglrenderer（venus）12 s、libepoxy 3 s、DXMT 24 s。prefix-p5 は 170 MiB 前後。
