@@ -8,7 +8,7 @@ private let cwdTestPrefix: URL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()   // SecantVirglTests
     .deletingLastPathComponent()   // Tests
     .deletingLastPathComponent()   // package root
-    .appendingPathComponent("vmm_research/external/gpu-deps/prefix", isDirectory: true)
+    .appendingPathComponent("vmm_research/external/gpu-deps/prefix-p3", isDirectory: true)
 
 /// The process's current directory, read with getcwd(3).
 private func processCurrentDirectory() -> String? {

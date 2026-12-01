@@ -5,12 +5,13 @@ import SecantCore
 import Metal
 
 /// The prefix that `scripts/build-gpu-deps.sh` fills (gitignored). Located from this file, so it
-/// works from any checkout that has the libraries built.
+/// works from any checkout that has the libraries built. This is the prefix whose libEGL loads
+/// GLESv2 next to itself (the patched ANGLE loader), which the chdir-free shim needs.
 private let gpuDepsPrefix: URL = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()   // SecantVirglTests
     .deletingLastPathComponent()   // Tests
     .deletingLastPathComponent()   // package root
-    .appendingPathComponent("vmm_research/external/gpu-deps/prefix", isDirectory: true)
+    .appendingPathComponent("vmm_research/external/gpu-deps/prefix-p3", isDirectory: true)
 
 private let integrationLibrariesPresent: Bool = FileManager.default.fileExists(
     atPath: gpuDepsPrefix.appendingPathComponent("lib/libvirglrenderer.dylib").path)

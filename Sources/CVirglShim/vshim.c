@@ -7,7 +7,6 @@
 #include "cvirgl_shim.h"
 
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -161,7 +160,6 @@ struct vshim {
     int native_device;
     void *metal_device;
     int initialized;
-    char lib_dir[PATH_MAX];
     struct virgl_renderer_callbacks callbacks;
 
     vshim_fence_cb fence_cb;
@@ -192,56 +190,10 @@ static void set_env_if_unset(const char *name, const char *value)
 }
 
 /*
- * ANGLE's libEGL loads libGLESv2 through the relative name "GLESv2.framework/...",
- * which is looked up in the current directory. So the shim runs its EGL and renderer
- * calls from the prefix's lib directory and then returns to the caller's directory.
+ * Every library is loaded by its absolute path under the prefix. ANGLE finds GLESv2 next to
+ * libEGL (scripts/build-gpu-deps.sh patches its loader), so the process's current directory is
+ * never changed: other threads see the same directory before, during and after the open.
  */
-static int enter_dir(const char *dir, int *saved_fd)
-{
-    *saved_fd = open(".", O_RDONLY | O_DIRECTORY);
-    if (*saved_fd < 0) {
-        return -1;
-    }
-    if (chdir(dir) != 0) {
-        close(*saved_fd);
-        *saved_fd = -1;
-        return -1;
-    }
-    return 0;
-}
-
-static void leave_dir(int saved_fd)
-{
-    if (saved_fd >= 0) {
-        /* A failed fchdir cannot be reported from a cleanup path; the descriptor is still closed. */
-        (void)fchdir(saved_fd);
-        close(saved_fd);
-    }
-}
-
-/* Scoped entry into the lib directory: restored when the enclosing function returns. */
-typedef struct dir_guard {
-    int saved_fd;
-} dir_guard_t;
-
-static void dir_guard_leave(dir_guard_t *guard)
-{
-    leave_dir(guard->saved_fd);
-    guard->saved_fd = -1;
-}
-
-static dir_guard_t dir_guard_enter(const char *dir)
-{
-    dir_guard_t guard = { -1 };
-    if (enter_dir(dir, &guard.saved_fd) != 0) {
-        guard.saved_fd = -1;
-    }
-    return guard;
-}
-
-#define IN_LIB_DIR(v) \
-    dir_guard_t dir_guard __attribute__((cleanup(dir_guard_leave))) = dir_guard_enter((v)->lib_dir)
-
 static int load_library(const char *path, void **handle, char *error, size_t error_len)
 {
     *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -533,7 +485,7 @@ static void *cb_get_egl_display(void *cookie)
 
 /* ---- open, init, close --------------------------------------------------- */
 
-static int open_in_lib_dir(struct vshim *v, const char *prefix, char *error, size_t error_len);
+static int open_libraries(struct vshim *v, const char *prefix, char *error, size_t error_len);
 
 int vshim_open(const char *prefix, vshim_t **out, char *error, size_t error_len)
 {
@@ -543,15 +495,7 @@ int vshim_open(const char *prefix, vshim_t **out, char *error, size_t error_len)
         set_error(error, error_len, "out of memory");
         return -1;
     }
-    snprintf(v->lib_dir, sizeof(v->lib_dir), "%s/lib", prefix);
-    int saved_fd = -1;
-    if (enter_dir(v->lib_dir, &saved_fd) != 0) {
-        set_error(error, error_len, "cannot enter %s", v->lib_dir);
-        free(v);
-        return -1;
-    }
-    int rc = open_in_lib_dir(v, prefix, error, error_len);
-    leave_dir(saved_fd);
+    int rc = open_libraries(v, prefix, error, error_len);
     if (rc != 0) {
         return rc;
     }
@@ -559,7 +503,7 @@ int vshim_open(const char *prefix, vshim_t **out, char *error, size_t error_len)
     return 0;
 }
 
-static int open_in_lib_dir(struct vshim *v, const char *prefix, char *error, size_t error_len)
+static int open_libraries(struct vshim *v, const char *prefix, char *error, size_t error_len)
 {
     char path[PATH_MAX];
 
@@ -746,7 +690,6 @@ void vshim_gl_finish(vshim_t *v)
 
 int vshim_init(vshim_t *v, uint32_t flags, vshim_fence_cb cb, void *user)
 {
-    IN_LIB_DIR(v);
     v->fence_cb = cb;
     v->fence_user = user;
     /* virglrenderer keeps the pointer, so the table lives in the shim, not on this stack frame. */
