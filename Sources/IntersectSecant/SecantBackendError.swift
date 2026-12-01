@@ -19,6 +19,10 @@ public enum SecantBackendError: Error, Equatable, Sendable, CustomStringConverti
     case tooManySharedFolders(Int)
     /// `SecantMachineConfiguration.validate()` refused the mapped configuration; the text is its description.
     case invalidConfiguration(String)
+    /// The definition asks for virtio-gpu 3D, but the launch uses ramfb graphics.
+    case virtioGPU3DNeedsVirtioGPU
+    /// No gpu-deps prefix holds the renderer library; the paths tried, in the order they were tried.
+    case gpuDepsNotFound(searched: [String])
 
     public var description: String {
         switch self {
@@ -40,6 +44,12 @@ public enum SecantBackendError: Error, Equatable, Sendable, CustomStringConverti
             return "Secant supports one shared folder, got \(count)"
         case .invalidConfiguration(let text):
             return "invalid Secant configuration: \(text)"
+        case .virtioGPU3DNeedsVirtioGPU:
+            return "3D graphics needs virtio-gpu; the display is ramfb"
+        case .gpuDepsNotFound(let searched):
+            let tried = searched.isEmpty ? "no location was available" : searched.joined(separator: ", ")
+            return "the 3D renderer libraries (lib/libvirglrenderer.dylib) were not found; "
+                + "tried: \(tried). Set INTERSECT_GPU_DEPS to a gpu-deps prefix"
         }
     }
 }

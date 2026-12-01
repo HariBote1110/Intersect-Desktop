@@ -55,10 +55,22 @@ public enum SecantLaunchPlanner {
 
     /// Builds the configuration without starting anything.
     ///
+    /// - Parameters:
+    ///   - environment: read for `INTERSECT_GPU_DEPS` when the definition asks for 3D.
+    ///   - resourcesURL: the app's resources folder, searched for `gpu-deps` when 3D is on.
+    ///   - fileExists: the existence check for the renderer library; injected by tests.
+    ///
     /// - Throws: the first of `VMDefinitionError` (from `validate()`), `.wrongBackend`,
     ///   `.unsupportedGuest`, `.notPrepared("secant/SECANT_EFI.fd")`, the disk, install-media
-    ///   and shared-folder count errors, or `.invalidConfiguration`.
-    public static func makePlan(bundle: VMBundle, options: SecantLaunchOptions) throws -> SecantLaunchPlan {
+    ///   and shared-folder count errors, `.virtioGPU3DNeedsVirtioGPU`, `.gpuDepsNotFound`,
+    ///   or `.invalidConfiguration`.
+    public static func makePlan(
+        bundle: VMBundle,
+        options: SecantLaunchOptions,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        resourcesURL: URL? = Bundle.main.resourceURL,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) throws -> SecantLaunchPlan {
         let definition = bundle.definition
 
         // 1. Schema validation.
@@ -127,10 +139,20 @@ public enum SecantLaunchPlanner {
 
         switch options.graphics {
         case .ramfb:
-            break
+            if definition.virtioGPU3D == true {
+                throw SecantBackendError.virtioGPU3DNeedsVirtioGPU
+            }
         case .virtioGPU:
             configuration.virtioGPUSize = frameSize
             configuration.gpuBootFramebuffer = true
+            if definition.virtioGPU3D == true {
+                configuration.virtioGPU3D = true
+                configuration.gpuDepsPrefix = try GPUDepsResolver.resolve(
+                    environment: environment,
+                    resourcesURL: resourcesURL,
+                    fileExists: fileExists
+                )
+            }
         }
         configuration.displaySize = frameSize
         configuration.clipboard = options.clipboard

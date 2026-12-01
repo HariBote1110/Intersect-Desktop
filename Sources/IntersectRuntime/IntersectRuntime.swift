@@ -247,7 +247,8 @@ public enum VMLauncher {
         case .wrongBackend, .unsupportedGuest:
             return .unavailable(error.description)
         case .notPrepared, .invalidBundleItem, .noDisk, .tooManyDisks,
-             .tooManyInstallMedia, .tooManySharedFolders, .invalidConfiguration:
+             .tooManyInstallMedia, .tooManySharedFolders, .invalidConfiguration,
+             .virtioGPU3DNeedsVirtioGPU, .gpuDepsNotFound:
             return .failed(error.description)
         }
     }
