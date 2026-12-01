@@ -250,6 +250,25 @@ final class DisplayView: NSView {
     /// When set, the window title is this name followed by the frame size, not the default.
     var titlePrefix: String?
 
+    /// Asked for the size the view settles on after a change: the view's bounds in points,
+    /// once no further change has come for 300 ms (see `DisplaySizeDebouncer`). Nil keeps the
+    /// guest's size as it is.
+    var onDisplaySizeRequest: ((_ width: Int, _ height: Int) -> Void)?
+
+    /// Passes settled sizes to `onDisplaySizeRequest`. Only used once size requests are enabled.
+    private lazy var sizeDebouncer = DisplaySizeDebouncer { [weak self] width, height in
+        self?.onDisplaySizeRequest?(width, height)
+    }
+
+    /// Off until the window has opened, so that the size the window opens at is not a change.
+    private var sizeRequestsEnabled = false
+
+    /// Starts reporting size changes. The size the view has now is the baseline: it is not
+    /// reported, and only changes made after this call are.
+    func enableSizeRequests() {
+        sizeRequestsEnabled = true
+    }
+
     /// The window title for a frame of this size.
     func frameWindowTitle(width: Int, height: Int) -> String {
         guard let titlePrefix else { return DisplayWindowController.windowTitle(width: width, height: height) }
@@ -528,9 +547,13 @@ final class DisplayView: NSView {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
+        let previousSize = bounds.size
         super.setFrameSize(newSize)
         layoutImageLayer()
         window?.invalidateCursorRects(for: self)
+        if sizeRequestsEnabled, bounds.size != previousSize {
+            sizeDebouncer.sizeChanged(width: Int(bounds.width.rounded()), height: Int(bounds.height.rounded()))
+        }
     }
 
     // MARK: - Pointer
@@ -770,6 +793,8 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
     /// `skipsTimerTick` and `flushRelay` come from a `DisplayFrameGate`: they let a scanout
     /// source be captured on guest flushes instead of on every timer tick. `cursorOverlay`
     /// (also from the gate) draws the guest's hardware cursor over a scanout frame.
+    /// `onDisplaySizeRequest` is called with the window's size in points once the window has
+    /// settled on a new size (see `DisplayView.onDisplaySizeRequest`); nil leaves the size alone.
     public static func open(captureSource: @escaping @Sendable (BGRXFrame) -> ClosedRange<Int>?,
                             keyboard: USBKeyboard?, tablet: USBTablet?,
                             title: String? = nil, installsMenu: Bool = true,
@@ -777,6 +802,7 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
                             flushRelay: CaptureRequestRelay? = nil,
                             cursorOverlay: CursorOverlaySource? = nil,
                             scanoutTexture: (@Sendable () -> GPUScanoutTextureSlot.Snapshot?)? = nil,
+                            onDisplaySizeRequest: ((_ width: Int, _ height: Int) -> Void)? = nil,
                             onStop: @escaping () -> Void) -> DisplayWindowController {
         let probe = BGRXFrame()
         _ = captureSource(probe)
@@ -807,6 +833,7 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
         view.flushRelay = flushRelay
         view.cursorOverlay = cursorOverlay
         view.scanoutTexture = scanoutTexture
+        view.onDisplaySizeRequest = onDisplaySizeRequest
         view.titlePrefix = title
         window.title = view.frameWindowTitle(width: width, height: height)
 
@@ -824,6 +851,7 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
         window.setContentSize(contentSize)
         window.center()
         view.start()
+        view.enableSizeRequests()
         print("[ui] window frame after open \(window.frame)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             MainActor.assumeIsolated {
