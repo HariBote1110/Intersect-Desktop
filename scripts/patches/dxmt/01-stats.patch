@@ -1,0 +1,333 @@
+From a335aad423ed9239f41746acf9498798a684e575 Mon Sep 17 00:00:00 2001
+From: secant <secant@localhost>
+Date: Wed, 2 Dec 2026 08:02:43 +0900
+Subject: [PATCH 1/3] stats: SECANT_DXMT_STATS opt-in counters
+
+
+diff --git a/src/dxmt-native/dxmt_native.cpp b/src/dxmt-native/dxmt_native.cpp
+index bf75292..9d2e5ef 100644
+--- a/src/dxmt-native/dxmt_native.cpp
++++ b/src/dxmt-native/dxmt_native.cpp
+@@ -13,6 +13,7 @@
+ #include "log/log.hpp"
+ #include "dxmt_native.h"
+ #include "../d3d11/d3d11_resource.hpp"
++#include "util_stats.hpp"
+ 
+ #include <directx-native/dxn_log.h>
+ 
+@@ -42,9 +43,15 @@ dxn_log_forward(dxn_log_level level, const char *message, void *) {
+ /* The embedder API's events are directx-native's, under the dxmt_ prefix. */
+ extern "C" void *
+ dxmt_event_create(int manual_reset, int initial_state) {
++  dxmt::stats::count(dxmt::stats::kEventsCreated);
+   return dxn_event_create(manual_reset, initial_state);
+ }
+ 
++extern "C" uint64_t
++dxmt_stats_events_created(void) {
++  return dxmt::stats::read_count(dxmt::stats::kEventsCreated);
++}
++
+ extern "C" void
+ dxmt_event_close(void *handle) {
+   dxn_event_close(handle);
+diff --git a/src/dxmt-native/dxmt_native.exports b/src/dxmt-native/dxmt_native.exports
+index 904cf71..65fece5 100644
+--- a/src/dxmt-native/dxmt_native.exports
++++ b/src/dxmt-native/dxmt_native.exports
+@@ -27,6 +27,7 @@ _dxmt_event_create
+ _dxmt_event_close
+ _dxmt_event_dup_fd
+ _dxmt_event_wait
++_dxmt_stats_events_created
+ _dxmt_native_abi_version
+ _dxmt_d3d11_buffer_bind_external_fd
+ _dxmt_d3d11_buffer_external_cookie
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 89ffc37..07fe390 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -22,6 +22,7 @@
+ #include "dxmt_statistics.hpp"
+ #include "util_env.hpp"
+ #include "util_win32_compat.h"
++#include "util_stats.hpp"
+ #include <atomic>
+ 
+ #define ASYNC_ENCODING 1
+@@ -158,6 +159,9 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
+     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+   }
+   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
++  stats::count(stats::kCommandBuffers);
++  if (stats::enabled())
++    chunk.stats_submit_ns = stats::now_ns();
+   cmdbuf.commit();
+ 
+   ready_for_commit.fetch_add(1, std::memory_order_release);
+@@ -197,6 +201,11 @@ CommandQueue::WaitForFinishThread() {
+     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+       chunk.attached_cmdbuf.waitUntilCompleted();
+     }
++    if (stats::enabled() && chunk.stats_submit_ns != 0) {
++      stats::submit_to_complete().add((stats::now_ns() - chunk.stats_submit_ns) / 1000);
++      chunk.stats_submit_ns = 0;
++      stats::maybe_report();
++    }
+     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+     }
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index e109af7..920239f 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -132,6 +132,7 @@ public:
+ private:
+   CommandQueue *queue;
+   WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
++  uint64_t stats_submit_ns = 0; // SECANT_DXMT_STATS: commit time, 0 when not measured
+   
+   CommandList<ArgumentEncodingContext> list_enc;
+   AllocationRefTracking ref_tracker;
+@@ -148,6 +149,7 @@ public:
+     list_enc.reset();
+     ref_tracker.clear();
+     attached_cmdbuf = nullptr;
++    stats_submit_ns = 0;
+   }
+ };
+ 
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 265a157..9134fc2 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -24,6 +24,7 @@
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "wsi_platform.hpp"
++#include "util_stats.hpp"
+ #include <cstdint>
+ #include <cfloat>
+ 
+@@ -972,6 +973,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
+       }
+       auto gpu_buffer_ = data->allocated_argbuf;
++      stats::count(stats::kRenderEncoders);
+       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+       data->fence_wait.forEach(
+           data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
+@@ -1142,6 +1144,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+           info.colors[0].store_action = WMTStoreActionStore;
+         }
+         info.render_target_array_length = data->array_length;
++        stats::count(stats::kRenderEncoders);
+         auto encoder = cmdbuf.renderCommandEncoder(info);
+         encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+@@ -1161,6 +1164,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+         info.colors[0].resolve_texture = data->dst.texture();
+ 
++        stats::count(stats::kRenderEncoders);
+         auto encoder = cmdbuf.renderCommandEncoder(info);
+         encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index 86c9d72..4413e24 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -4,6 +4,7 @@
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "util_likely.hpp"
++#include "util_stats.hpp"
+ 
+ 
+ namespace dxmt {
+@@ -156,6 +157,7 @@ Presenter::encodeCommands(
+     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
++  stats::count(stats::kNextDrawable);
+   auto drawable = layer_.nextDrawable();
+ 
+   WMTRenderPassInfo info;
+@@ -163,6 +165,7 @@ Presenter::encodeCommands(
+   info.colors[0].load_action = WMTLoadActionDontCare;
+   info.colors[0].store_action = WMTStoreActionStore;
+   info.colors[0].texture = drawable.texture();
++  stats::count(stats::kRenderEncoders);
+   auto encoder = cmdbuf.renderCommandEncoder(info);
+   wait_fences(encoder);
+   encoder.setFragmentTexture(backbuffer, 0);
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index 22c256b..d573d92 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -21,6 +21,7 @@
+ #include "dxmt_bc_emulation.hpp"
+ #include "dxmt_format.hpp"
+ #include "util_math.hpp"
++#include "util_stats.hpp"
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
+@@ -492,6 +493,7 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
+ 
+   auto clear_pass = clear_render_pass_head.next;
+   while (clear_pass) {
++    stats::count(stats::kRenderEncoders);
+     auto r = cmdbuf.renderCommandEncoder(clear_pass->info);
+     r.endEncoding();
+     clear_pass = clear_pass->next;
+diff --git a/src/util/util_stats.hpp b/src/util/util_stats.hpp
+new file mode 100644
+index 0000000..37eeb2f
+--- /dev/null
++++ b/src/util/util_stats.hpp
+@@ -0,0 +1,140 @@
++/*
++ * Opt-in timing counters for the present and fence path (Secant).
++ *
++ * Enabled only when the environment variable SECANT_DXMT_STATS is "1", read once per
++ * process. Otherwise every entry point is a single predictable branch on a cached flag.
++ * The counts are per process and are printed to stderr every 5 seconds and at exit.
++ */
++#pragma once
++
++#include <atomic>
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <unistd.h>
++#include <vector>
++
++namespace dxmt::stats {
++
++enum Counter : unsigned {
++  kCommandBuffers = 0,
++  kRenderEncoders,
++  kNextDrawable,
++  kEventsCreated,
++  kCounterCount,
++};
++
++inline uint64_t
++now_ns() {
++  return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++inline std::atomic<uint64_t> *
++counters() {
++  static std::atomic<uint64_t> values[kCounterCount];
++  return values;
++}
++
++// Fixed-size reservoir: the most recent kCapacity samples, in microseconds.
++class Reservoir {
++public:
++  static constexpr size_t kCapacity = 4096;
++
++  void
++  add(uint64_t value_us) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    samples_[next_ % kCapacity] = value_us;
++    next_++;
++  }
++
++  // Count, median and 90th percentile over the retained samples.
++  void
++  summary(uint64_t &count, uint64_t &median, uint64_t &p90) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    count = std::min<uint64_t>(next_, kCapacity);
++    median = 0;
++    p90 = 0;
++    if (count == 0)
++      return;
++    std::vector<uint64_t> copy(samples_, samples_ + count);
++    std::sort(copy.begin(), copy.end());
++    median = copy[count / 2];
++    p90 = copy[std::min<uint64_t>(count - 1, (count * 9) / 10)];
++  }
++
++private:
++  std::mutex mutex_;
++  uint64_t samples_[kCapacity] = {};
++  uint64_t next_ = 0;
++};
++
++inline Reservoir &
++submit_to_complete() {
++  static Reservoir reservoir;
++  return reservoir;
++}
++
++inline void report();
++
++inline bool
++enabled() {
++  static const bool on = [] {
++    const char *value = std::getenv("SECANT_DXMT_STATS");
++    const bool result = value != nullptr && value[0] == '1';
++    if (result)
++      std::atexit([] { report(); });
++    return result;
++  }();
++  return on;
++}
++
++inline void
++report() {
++  if (!enabled())
++    return;
++  const auto *values = counters();
++  uint64_t n = 0, median = 0, p90 = 0;
++  submit_to_complete().summary(n, median, p90);
++  std::fprintf(stderr,
++               "dxmt-stats pid=%d command_buffers=%llu render_encoders=%llu next_drawable=%llu "
++               "events_created=%llu submit_to_complete_us n=%llu median=%llu p90=%llu\n",
++               (int)getpid(), (unsigned long long)values[kCommandBuffers].load(),
++               (unsigned long long)values[kRenderEncoders].load(),
++               (unsigned long long)values[kNextDrawable].load(),
++               (unsigned long long)values[kEventsCreated].load(), (unsigned long long)n,
++               (unsigned long long)median, (unsigned long long)p90);
++  std::fflush(stderr);
++}
++
++// Prints at most once per 5 seconds, from whichever thread gets there first.
++inline void
++maybe_report() {
++  static std::atomic<uint64_t> next_due_ns{0};
++  const uint64_t now = now_ns();
++  uint64_t due = next_due_ns.load(std::memory_order_relaxed);
++  if (now < due)
++    return;
++  if (!next_due_ns.compare_exchange_strong(due, now + 5000000000ull, std::memory_order_relaxed))
++    return;
++  report();
++}
++
++inline void
++count(Counter counter) {
++  if (enabled()) {
++    counters()[counter].fetch_add(1, std::memory_order_relaxed);
++    maybe_report();
++  }
++}
++
++inline uint64_t
++read_count(Counter counter) {
++  return counters()[counter].load(std::memory_order_relaxed);
++}
++
++} // namespace dxmt::stats
+-- 
+2.50.1 (Apple Git-155)
+

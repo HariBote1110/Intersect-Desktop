@@ -49,6 +49,11 @@
 #          GPU_VENUS=0 GPU_PREFIX=... GPU_STAMPS=... scripts/build-gpu-deps.sh
 #              (Neptune only, without the Vulkan steps; use this for a prefix built before Venus)
 #
+# Patches: scripts/patches/dxmt and scripts/patches/virglrenderer are applied to the pinned
+#          checkouts (after a reset to the pin) in name order; a patch that fails stops the build.
+#          They add SECANT_DXMT_STATS counters, a user-interactive QoS on DXMT's encode and finish
+#          threads, and a pooled event handle for fired fences in Neptune.
+#
 # Output:  vmm_research/external/gpu-deps/{src,build,prefix,logs,stamps,downloads}
 #          (vmm_research/external/ is gitignored).
 #          Step timings and sizes: vmm_research/external/gpu-deps/logs/steps.tsv
@@ -153,6 +158,22 @@ fetch_git() {
   git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
   [ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ] || die "$name: checked-out commit is not $sha"
   log "$name: fetched $sha ($(dir_kib "$dir/.git") KiB of git data)"
+}
+
+# Apply scripts/patches/<name>/*.patch to a fresh checkout of the pinned commit, in name order.
+# The tree is first reset to HEAD (the pin) and cleaned, so a re-run gives the same result. Any
+# patch that does not apply stops the build: a silent partial patch would change the library.
+apply_patches() {
+  local dir="$1" pdir="$2" p
+  [ -d "$pdir" ] || return 0
+  git -C "$dir" reset -q --hard HEAD || die "$dir: reset to the pin failed"
+  git -C "$dir" clean -fdq || die "$dir: clean failed"
+  for p in "$pdir"/*.patch; do
+    [ -f "$p" ] || continue
+    git -C "$dir" apply --check "$p" || die "patch $(basename "$p") does not apply to $dir"
+    git -C "$dir" apply "$p" || die "patch $(basename "$p") failed to apply to $dir"
+    log "patch $(basename "$p") applied to $(basename "$dir")"
+  done
 }
 
 # Download a single file. If a SHA-256 is given it must match; otherwise the
@@ -369,6 +390,7 @@ build_dxmt() {
   fetch_git dxmt "$DXMT_REPO" "$DXMT_COMMIT"
   retry git -C "$SRC/dxmt" submodule update --init --depth 1 --recursive
   dir_kib "$SRC/dxmt/.git" > "$LOGS/dxmt.dl"
+  apply_patches "$SRC/dxmt" "$ROOT/scripts/patches/dxmt"
   # UTM builds DXMT with its own macOS target floor (13.0) and -Dnative_llvm_path.
   meson_build dxmt "$DXMT_MACOS_MIN" -Dnative_llvm_path="$PREFIX"
 }
@@ -378,6 +400,7 @@ build_virglrenderer() {
   if [ "$VENUS" = 1 ]; then venus=true; fi
   fetch_git virglrenderer "$VIRGLRENDERER_REPO" "$VIRGLRENDERER_COMMIT"
   dir_kib "$SRC/virglrenderer/.git" > "$LOGS/virglrenderer.dl"
+  apply_patches "$SRC/virglrenderer" "$ROOT/scripts/patches/virglrenderer"
   meson_build virglrenderer "$MACOS_MIN" \
     -Dtests=false -Dcheck-gl-errors=false -Dvenus="$venus" -Dneptune=true \
     -Dvulkan-dload=false -Drender-server-mode=process

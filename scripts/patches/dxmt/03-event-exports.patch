@@ -1,0 +1,43 @@
+From a81119f3a297f1a8edfb5e1b1fe31263117c05dd Mon Sep 17 00:00:00 2001
+From: secant <secant@localhost>
+Date: Wed, 2 Dec 2026 08:02:53 +0900
+Subject: [PATCH 3/3] embedder: export dxmt_event_clear and dxmt_event_signal
+
+
+diff --git a/src/dxmt-native/dxmt_native.cpp b/src/dxmt-native/dxmt_native.cpp
+index 9d2e5ef..94a92e2 100644
+--- a/src/dxmt-native/dxmt_native.cpp
++++ b/src/dxmt-native/dxmt_native.cpp
+@@ -57,6 +57,16 @@ dxmt_event_close(void *handle) {
+   dxn_event_close(handle);
+ }
+ 
++extern "C" void
++dxmt_event_clear(void *handle) {
++  dxn_event_clear(handle);
++}
++
++extern "C" void
++dxmt_event_signal(void *handle) {
++  dxn_event_signal(handle);
++}
++
+ extern "C" int
+ dxmt_event_dup_fd(void *handle) {
+   return dxn_event_dup_fd(handle);
+diff --git a/src/dxmt-native/dxmt_native.exports b/src/dxmt-native/dxmt_native.exports
+index 65fece5..bc40403 100644
+--- a/src/dxmt-native/dxmt_native.exports
++++ b/src/dxmt-native/dxmt_native.exports
+@@ -26,6 +26,8 @@ _D3D10CoreRegisterLayers
+ _dxmt_event_create
+ _dxmt_event_close
+ _dxmt_event_dup_fd
++_dxmt_event_clear
++_dxmt_event_signal
+ _dxmt_event_wait
+ _dxmt_stats_events_created
+ _dxmt_native_abi_version
+-- 
+2.50.1 (Apple Git-155)
+
