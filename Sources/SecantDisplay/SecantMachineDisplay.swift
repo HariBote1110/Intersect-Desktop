@@ -46,6 +46,10 @@ public final class SecantMachineDisplay: @unchecked Sendable {
         }
         let gate = self.gate
         let devices = machine.devices!
+        // As the CLI's --window: a settled window size is sent to a virtio-gpu guest.
+        let sizeRequest: ((Int, Int) -> Void)? = machine.virtioGPUBackend.map { gpu in
+            { width, height in gpu.requestDisplaySize(width: width, height: height) }
+        }
         window = DisplayWindowController.open(
             captureSource: { gate.capture(into: $0) },
             keyboard: devices.usbKeyboard,
@@ -55,6 +59,8 @@ public final class SecantMachineDisplay: @unchecked Sendable {
             skipsTimerTick: { gate.isScanoutSource },
             flushRelay: gate.flushRelay,
             cursorOverlay: gate.cursorOverlay,
+            scanoutTexture: { gate.scanoutTexture() },
+            onDisplaySizeRequest: sizeRequest,
             // Closing the window does not stop the VM: forget the window so the next show opens a new one.
             onStop: { [weak self] in self?.window = nil }
         )
