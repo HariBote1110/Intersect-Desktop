@@ -6,6 +6,7 @@ import Testing
 
 /// A temporary Licenses folder with the given manifest text and licence files.
 /// `files` maps a path relative to the folder (for example "angle/LICENSE.txt") to its text.
+/// As in the shipped manifest, a component's `files` are relative to its own `<id>/` folder.
 private func makeLicenceFolder(manifest: String, files: [String: String] = [:]) throws -> URL {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("LicenceCatalogueTests-\(UUID().uuidString)", isDirectory: true)
@@ -40,7 +41,7 @@ private let threeComponentManifest = """
       "homepage": "https://chromium.googlesource.com/angle/angle",
       "usage": { "en": "3D renderer", "ja": "3D 描画" },
       "notice": { "en": "Required notice.", "ja": "必須の表示。" },
-      "files": ["angle/LICENSE.txt", "angle/xxhash-LICENSE.txt"]
+      "files": ["LICENSE.txt", "xxhash-LICENSE.txt"]
     },
     {
       "id": "zlib",
@@ -48,14 +49,14 @@ private let threeComponentManifest = """
       "version": "1.3",
       "licence": "Zlib",
       "usage": { "en": "Compression" },
-      "files": ["zlib/LICENSE.txt"]
+      "files": ["LICENSE.txt"]
     }
   ]
 }
 """
 
 private let threeComponentFiles: [String: String] = [
-    "LICENSE.txt": "GPL text",
+    "intersect/LICENSE.txt": "GPL text",
     "angle/LICENSE.txt": "ANGLE licence",
     "angle/xxhash-LICENSE.txt": "xxHash licence",
     "zlib/LICENSE.txt": "zlib licence"
@@ -72,7 +73,7 @@ private let threeComponentFiles: [String: String] = [
     #expect(angle.version == "WebKit ed78ab6e")
     #expect(angle.licence == "BSD-3-Clause")
     #expect(angle.homepage == URL(string: "https://chromium.googlesource.com/angle/angle"))
-    #expect(angle.files == ["angle/LICENSE.txt", "angle/xxhash-LICENSE.txt"])
+    #expect(angle.files == ["LICENSE.txt", "xxhash-LICENSE.txt"])
     #expect(angle.usage(in: .english) == "3D renderer")
     #expect(angle.notice(in: .english) == "Required notice.")
     #expect(angle.sourceOffer(in: .english) == nil)
@@ -107,7 +108,7 @@ private let threeComponentFiles: [String: String] = [
           "version": "1.3",
           "licence": "Zlib",
           "usage": { "en": "Compression" },
-          "files": ["zlib/LICENSE.txt"],
+          "files": ["LICENSE.txt"],
           "checksum": "abc123",
           "tags": [1, 2, 3]
         }
@@ -206,11 +207,11 @@ private let threeComponentFiles: [String: String] = [
 }
 
 @Test func missingLicenceFileIsATypedError() throws {
-    let root = try makeLicenceFolder(manifest: threeComponentManifest, files: ["LICENSE.txt": "GPL text"])
+    let root = try makeLicenceFolder(manifest: threeComponentManifest, files: ["intersect/LICENSE.txt": "GPL text"])
     let catalogue = try LicenceCatalogue.load(from: root)
     let angle = try #require(catalogue.components.first { $0.id == "angle" })
 
-    #expect(throws: LicenceCatalogueError.textMissing(componentID: "angle", file: "angle/LICENSE.txt")) {
+    #expect(throws: LicenceCatalogueError.textMissing(componentID: "angle", file: "LICENSE.txt")) {
         try catalogue.text(for: angle)
     }
 }
