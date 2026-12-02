@@ -50,7 +50,9 @@ copy_gpu_deps() {
     local item source
     mkdir -p "${destination}/lib"
     # What VirglRendererBackend and vshim.c load at run time: the renderer, ANGLE's EGL and GLES
-    # (with their framework folders), DXMT's native dylib, epoxy, and the render server in libexec.
+    # (with their framework folders), DXMT's native dylib, epoxy, the Venus pieces (the Vulkan
+    # loader that virglrenderer links as @rpath/libvulkan.1.dylib, the KosmicKrisp driver and its
+    # ICD manifest, whose library_path is relative to the manifest), and the render server in libexec.
     for item in \
         lib/libvirglrenderer.1.dylib \
         lib/libvirglrenderer.dylib \
@@ -61,19 +63,71 @@ copy_gpu_deps() {
         lib/libdxmt-native.dylib \
         lib/libepoxy.0.dylib \
         lib/libepoxy.dylib \
+        lib/libvulkan.1.dylib \
+        lib/libvulkan.dylib \
+        lib/libvulkan_kosmickrisp.dylib \
+        share/vulkan/icd.d/kosmickrisp_mesa_icd.json \
         libexec; do
         source="${prefix}/${item}"
         if [ ! -e "${source}" ] && [ ! -L "${source}" ]; then
             echo "gpu-deps prefix is missing ${item}: ${prefix}" >&2
             return 1
         fi
+        mkdir -p "$(dirname "${destination}/${item}")"
         if [ -L "${source}" ]; then
-            # ditto follows a symlink passed as a single file; cp -P keeps the link itself.
+            # ditto dereferences a symlink given as the whole source (checked: it copies the target),
+            # so a top-level link is copied with cp -P. Links inside a copied folder stay links.
             cp -P "${source}" "${destination}/${item}"
         else
             ditto "${source}" "${destination}/${item}"
         fi
     done
+    verify_gpu_deps_bundle "${destination}" || return 1
+}
+
+# Fails loudly if the bundled gpu-deps still refer to the build machine. Checks, for every Mach-O
+# file: install name, dependencies and LC_RPATH entries must not name /Users/ or /opt/homebrew.
+# Then: every @rpath dependency of a bundled library resolves inside lib/, and the ICD manifest's
+# library_path resolves to a file in the bundle. (Strings compiled into binaries, such as debug
+# source paths or the render server's build-time default, are not load references and are not
+# checked here; vshim.c overrides the render server path at run time.)
+verify_gpu_deps_bundle() {
+    local root="$1" f hits dep icd library_path bad=0
+    while IFS= read -r -d '' f; do
+        otool -h "$f" >/dev/null 2>&1 || continue
+        hits="$( { otool -D "$f" | tail -n +2; otool -L "$f" | tail -n +2; \
+                  otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}'; } \
+                | grep -E '/Users/|/opt/homebrew' || true )"
+        if [ -n "${hits}" ]; then
+            echo "gpu-deps bundle: ${f#${root}/} refers to the build machine:" >&2
+            echo "${hits}" >&2
+            bad=1
+        fi
+        while IFS= read -r dep; do
+            case "${dep}" in
+                @rpath/*)
+                    if [ ! -e "${root}/lib/${dep#@rpath/}" ]; then
+                        echo "gpu-deps bundle: ${f#${root}/} needs ${dep}, which is not in lib/" >&2
+                        bad=1
+                    fi ;;
+            esac
+        done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+    done < <(find "${root}" -type f -print0)
+    icd="${root}/share/vulkan/icd.d/kosmickrisp_mesa_icd.json"
+    if grep -q -E '/Users/|/opt/homebrew' "${icd}"; then
+        echo "gpu-deps bundle: ${icd#${root}/} refers to the build machine" >&2
+        bad=1
+    fi
+    library_path="$(sed -nE 's/.*"library_path"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' "${icd}")"
+    if [ ! -f "$(dirname "${icd}")/${library_path}" ]; then
+        echo "gpu-deps bundle: ICD library_path '${library_path}' does not resolve from ${icd#${root}/}" >&2
+        bad=1
+    fi
+    if [ "${bad}" != 0 ]; then
+        echo "gpu-deps bundle verification failed: ${root}" >&2
+        return 1
+    fi
+    echo "gpu-deps bundle verified: ${root}"
 }
 
 gpu_deps_default="${root_dir}/vmm_research/external/gpu-deps/prefix"
