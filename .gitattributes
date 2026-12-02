@@ -2,3 +2,4 @@
 * text=auto
 Packaging/GuestTools/** -text
 scripts/guest-tools/** -text
+Packaging/Licenses/** -text
