@@ -549,63 +549,82 @@ run_step() {
   printf '%s\twall=%ss\tdownload_kib=%s\tbuild_peak_kib=%s\tinstalled_kib=%s\tfree_before_kib=%s\tfree_after_kib=%s\tpin=%s\n' \
     "$name" "$((t1 - t0))" "$dl" "$peak" "$((post_prefix - pre_prefix))" "$free_before" "$free_after" "$pin" \
     >> "$LOGS/steps.tsv"
+  fixup_install_names
   echo "$pin" > "$stamp"
   log "$name: done in $((t1 - t0)) s, free $free_after KiB"
 }
 
-# ANGLE's dylibs carry @loader_path/../../../ install names from the Xcode
-# archive layout, which do not resolve inside this prefix. They are rewritten
-# to @rpath/<name> (shorter, so it fits the existing header padding; an
-# absolute path does not fit and install_name_tool refuses it). Consumers find
-# them through an LC_RPATH on the prefix's lib directory. Whatever was changed
-# is re-signed, since Apple silicon rejects modified unsigned images. Idempotent.
+# Install names, dependencies and rpaths of the prefix's Mach-O files, so that the prefix works
+# from any location (the app bundle copies it to Contents/Resources/gpu-deps, and another Mac
+# has no repo checkout). Rules, applied to lib/*.dylib, libexec/* and bin/*:
+#   - a dylib in lib/ gets the id @rpath/<its file name>;
+#   - a dependency on a file that lives in lib/ is rewritten to @rpath/<its file name> when it is
+#     named by an absolute path under the prefix, by /Users/ or /opt/homebrew, or by the
+#     @loader_path/../../../ layout of ANGLE's Xcode archive;
+#   - every file gets one LC_RPATH: @loader_path for lib/, @loader_path/../lib for libexec/ and bin/;
+#     absolute LC_RPATHs that point at the build machine are removed;
+#   - a changed file is signed again, ad hoc, since Apple silicon refuses modified unsigned images.
+# Idempotent. run_step calls it before each component's stamp is written, so a component rebuilt
+# alone is fixed too, and main calls it once more at the end.
 fixup_install_names() {
-  local lib f old changed
-  for lib in libEGL.dylib libGLESv2.dylib; do
-    [ -f "$PREFIX/lib/$lib" ] && [ ! -L "$PREFIX/lib/$lib" ] || continue
-    install_name_tool -id "@rpath/$lib" "$PREFIX/lib/$lib"
-    codesign --force --sign - "$PREFIX/lib/$lib" >/dev/null 2>&1
+  local f fw
+  for f in "$PREFIX"/lib/*.dylib "$PREFIX"/libexec/* "$PREFIX"/bin/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    otool -h "$f" >/dev/null 2>&1 || continue   # Mach-O only
+    fix_mach_o "$f"
   done
-  # libEGL looks up GLESv2 as "GLESv2.framework/Versions/Current/GLESv2", and
-  # virglrenderer's winsys looks up EGL the same way (Apple framework
-  # convention). Provide those paths as symlinks into lib/.
-  local fw
+  # Framework layout: libEGL looks up GLESv2 as "GLESv2.framework/Versions/Current/GLESv2", and
+  # virglrenderer's winsys looks up EGL the same way (Apple framework convention). Symlinks into lib/.
   for fw in GLESv2 EGL; do
     if [ -f "$PREFIX/lib/lib$fw.dylib" ]; then
       mkdir -p "$PREFIX/lib/$fw.framework/Versions/Current"
       ln -sfn ../../../lib$fw.dylib "$PREFIX/lib/$fw.framework/Versions/Current/$fw"
     fi
   done
-  if [ "$VENUS" = 1 ]; then
-    # virglrenderer and its render server find libvulkan through @rpath. The rpath is
-    # relative, so the prefix can move. Idempotent.
-    local rp
-    for rp in "lib:@loader_path" "libexec:@loader_path/../lib"; do
-      # libvirglrenderer.dylib is a symlink; the rpath goes on the real file (SONAME 1).
-      f="$PREFIX/${rp%%:*}/$( [ "${rp%%:*}" = lib ] && echo libvirglrenderer.1.dylib || echo virgl_render_server )"
-      [ -f "$f" ] && [ ! -L "$f" ] || continue
-      if ! otool -l "$f" | grep -q -F "path ${rp#*:} "; then
-        install_name_tool -add_rpath "${rp#*:}" "$f"
-        codesign --force --sign - "$f" >/dev/null 2>&1
-        log "rpath added: $(basename "$f") ${rp#*:}"
-      fi
-    done
-  fi
-  for f in "$PREFIX"/lib/*.dylib "$PREFIX"/libexec/*; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    changed=0
-    for lib in libEGL.dylib libGLESv2.dylib; do
-      old="@loader_path/../../../$lib"
-      if otool -L "$f" | grep -q -F "$old"; then
-        install_name_tool -change "$old" "@rpath/$lib" "$f"
-        changed=1
-      fi
-    done
-    if [ "$changed" = 1 ]; then
-      codesign --force --sign - "$f" >/dev/null 2>&1
-      log "install names fixed: $(basename "$f")"
+}
+
+# One Mach-O file. See fixup_install_names for the rules.
+fix_mach_o() {
+  local f="$1" base dep depbase own_id want_rpath rp changed=0
+  base="$(basename "$f")"
+  if [ "$(dirname "$f")" = "$PREFIX/lib" ]; then
+    want_rpath=@loader_path
+    own_id="@rpath/$base"
+    if [ "$(otool -D "$f" | tail -n +2)" != "$own_id" ]; then
+      install_name_tool -id "$own_id" "$f"
+      changed=1
     fi
+  else
+    want_rpath=@loader_path/../lib
+  fi
+  own_id="$(otool -D "$f" | tail -n +2)"   # empty for an executable
+  while IFS= read -r dep; do
+    [ -n "$dep" ] && [ "$dep" != "$own_id" ] || continue
+    case "$dep" in
+      "$PREFIX"/*|/Users/*|/opt/homebrew/*|@loader_path/*) ;;
+      *) continue ;;
+    esac
+    depbase="${dep##*/}"
+    if [ -e "$PREFIX/lib/$depbase" ] || [ -L "$PREFIX/lib/$depbase" ]; then
+      install_name_tool -change "$dep" "@rpath/$depbase" "$f"
+      changed=1
+    fi
+  done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+  for rp in $(otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}'); do
+    case "$rp" in
+      /Users/*|/opt/homebrew/*|"$PREFIX"*)
+        install_name_tool -delete_rpath "$rp" "$f"
+        changed=1 ;;
+    esac
   done
+  if ! otool -l "$f" | grep -q -F "path $want_rpath (offset"; then
+    install_name_tool -add_rpath "$want_rpath" "$f"
+    changed=1
+  fi
+  if [ "$changed" = 1 ]; then
+    codesign --force --sign - "$f" >/dev/null 2>&1 || die "codesign failed for $f"
+    log "install names fixed: ${f#$PREFIX/}"
+  fi
 }
 
 print_pins() {
