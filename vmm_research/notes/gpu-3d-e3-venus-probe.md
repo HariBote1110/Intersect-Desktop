@@ -213,3 +213,22 @@ vkCmdClearColorImage color=(0.25,0.5,0.75,1) layout=TRANSFER_DST   <- 中止は�
 
 - 再現ツール: `vmm_research/tools/vk-host-repro/vkhostptr.c`、`vktrace/vktrace.c`、`vktrace/VkLayer_vktrace.json.in`、`build.sh`（両方をビルド）。
 - VM のログ（コミットしない）: `vmm_research/external/e0-downloads/results/secant-p3/vk-trig/t1/`（`vktrace.log`、`vmm-logs/`、`guest-out/`）。
+
+## 修正 (kk-fix): ホストポインター取り込みメモリの OPTIMAL 画像
+
+### 原因と修正
+- 取り込みメモリは MTLBuffer だけで MTLHeap を持たない（`kk_device_memory.c:132-139`）。そこへ非線形の画像を結びつけると、ヒープ経路が NULL のヒープからテクスチャーを作り、Apple の AGX コンパイラが背景シェーダーのコンパイル中に assert で落ちていた。
+- 修正（Mesa, `scripts/patches/mesa/01-host-pointer-optimal-images.patch`）: ヒープを持たないメモリに結びつく非線形の画像は、MTLDevice から直接プライベート記憶域のテクスチャーを作り、常駐集合へ登録する（`kk_image.c` の `kk_image_plane_bind`、3D 画像の配列ビューも同様）。解放時は常駐集合から外してから Metal オブジェクトを解放する（`kk_image_plane_finish`）。OPTIMAL の内容は実装依存のため、ホストポインターとは共有しない。ヒープのある経路は変更しない。
+- `scripts/build-gpu-deps.sh` の `build_mesa_kosmickrisp` が、固定 commit の取得後に `apply_patches` でパッチを当てる。
+
+### 検証
+- 赤: `vmm_research/tools/vk-host-repro/test-hostptr.sh`（コミット 53f536d）を修正前の prefix に対して実行。image と both が終了コード 134 で失敗。
+- 緑: Mesa のみ再ビルド（`mesa-kosmickrisp.done` を削除して `build-gpu-deps.sh` を実行、87 秒、rc=0）。パッチは `01-host-pointer-optimal-images.patch` として適用された。テストは plain / image / both / imagelinear の全てが終了コード 0 で画素 64 128 191 255。
+- prefix の再配置性: `libvulkan_kosmickrisp.dylib` に `/Users/` や `/opt/homebrew` の参照は無し。DXMT と virglrenderer-venus のスタンプは変更前のまま（再ビルドなし）。Mesa のビルドディレクトリは残っていない。
+- win-e0（Venus, vk-probe ISO, `vktrace-boot.sh kkfix1`）: ゲストの probe は clear / copy / readback が成功。画素 4096 点すべてが 64,128,191,255 で一致（PIXEL_TEST PASS）。フェンスは完了（最初の待ちは 43 ms）。往復 1000 回は errors=0。secant はクリーンに停止し、EFI 変数の退避は削除済み。VM は起動していない。
+- 起動の後に、新しい `virgl_render_server` / `MTLCompilerService` の `.ips` は出ず、ワーカーの DIED 行も無し。
+- 未確認: この起動では trace layer の `vktrace.log` が書かれなかった（ワーカーの環境に層が載ったかは未確認）。合否はゲストの読み出し結果で判定した。
+
+### 残り
+- ワーカー死亡時にゲストの待ちが無期限になる点は前回と同じ。今回は扱わない。
+- 別のメモリ組み合わせ（buffer 単独の取り込み、LINEAR 以外のテクスチャー）は、この修正の範囲で再試験していない。
