@@ -1,0 +1,56 @@
+From 030721e7fa70060bdce4dbd417d67c7fc3091876 Mon Sep 17 00:00:00 2001
+From: secant <secant@localhost>
+Date: Wed, 2 Dec 2026 08:02:47 +0900
+Subject: [PATCH 2/3] qos: encode and finish threads at USER_INTERACTIVE
+
+
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 07fe390..163497f 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -24,11 +24,24 @@
+ #include "util_win32_compat.h"
+ #include "util_stats.hpp"
+ #include <atomic>
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <sys/qos.h>
++#endif
+ 
+ #define ASYNC_ENCODING 1
+ 
+ namespace dxmt {
+ 
++// Encode and finish threads carry the present path's commit work, so they run at the same
++// QoS as the Neptune ring and sync threads. SetThreadPriority is a stub in util_win32_compat.h.
++static void
++SetUserInteractiveQoS() {
++#if defined(__APPLE__)
++  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
++}
++
+ void *
+ CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
+   return queue->AllocateCommandData(size, alignment);
+@@ -172,7 +185,7 @@ uint32_t
+ CommandQueue::EncodingThread() {
+ #if ASYNC_ENCODING
+   env::setThreadName("dxmt-encode-thread");
+-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++  SetUserInteractiveQoS();
+   uint64_t internal_seq = 1;
+   while (!stopped.load()) {
+     ready_for_encode.wait(internal_seq, std::memory_order_acquire);
+@@ -191,7 +204,7 @@ CommandQueue::EncodingThread() {
+ uint32_t
+ CommandQueue::WaitForFinishThread() {
+   env::setThreadName("dxmt-finish-thread");
+-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++  SetUserInteractiveQoS();
+   uint64_t internal_seq = 1;
+   while (!stopped.load()) {
+     ready_for_commit.wait(internal_seq, std::memory_order_acquire);
+-- 
+2.50.1 (Apple Git-155)
+

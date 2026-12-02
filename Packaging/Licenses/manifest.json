@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 1,
+  "components": [
+    {
+      "id": "intersect",
+      "name": "Intersect Desktop",
+      "version": "0.1.0",
+      "licence": "GPL-3.0",
+      "usage": { "en": "The app itself", "ja": "Intersect Desktop 本体" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "angle",
+      "name": "ANGLE",
+      "version": "WebKit ed78ab6e",
+      "licence": "BSD-3-Clause AND BSD-2-Clause",
+      "homepage": "https://chromium.googlesource.com/angle/angle",
+      "usage": { "en": "3D renderer on the Mac (OpenGL ES on Metal). Includes xxHash.", "ja": "Mac 側の 3D 描画（Metal 上の OpenGL ES）。xxHash を含む。" },
+      "files": ["LICENSE.txt", "xxhash-LICENSE.txt"]
+    },
+    {
+      "id": "libepoxy",
+      "name": "libepoxy",
+      "version": "bf985874",
+      "licence": "MIT",
+      "homepage": "https://github.com/anholt/libepoxy",
+      "usage": { "en": "OpenGL function loader used by the 3D renderer", "ja": "3D 描画で使う OpenGL 関数のローダー" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "virglrenderer",
+      "name": "virglrenderer",
+      "version": "dd0652b1",
+      "licence": "MIT",
+      "homepage": "https://gitlab.freedesktop.org/virgl/virglrenderer",
+      "usage": { "en": "Renders the guest's 3D commands on the Mac (virtio-gpu)", "ja": "ゲストの 3D 命令を Mac 上で描画する（virtio-gpu）" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "dxmt",
+      "name": "DXMT",
+      "version": "1fe2e752",
+      "licence": "LGPL-2.1-or-later",
+      "homepage": "https://github.com/utmapp/dxmt",
+      "usage": { "en": "Direct3D 11 to Metal translation for Windows guests", "ja": "Windows ゲストの Direct3D 11 を Metal に変換する" },
+      "sourceOffer": {
+        "en": "DXMT is licensed under the GNU Lesser General Public License, version 2.1 or later. The corresponding source is the upstream repository https://github.com/utmapp/dxmt at commit 1fe2e752c98207518a99c9322482f63ebb9f0232. Intersect Desktop builds libdxmt-native.dylib from that commit with scripts/build-gpu-deps.sh in the Intersect Desktop source code, applies the patches in the dxmt/patches folder of this licence bundle (Packaging/Licenses/dxmt/patches), and links it only as a separate library that is loaded at run time. You may replace that library with your own build of DXMT.",
+        "ja": "DXMT は GNU Lesser General Public License version 2.1 以降で提供されています。対応するソースは、上流のリポジトリ https://github.com/utmapp/dxmt のコミット 1fe2e752c98207518a99c9322482f63ebb9f0232 です。Intersect Desktop は、このコミットから scripts/build-gpu-deps.sh で libdxmt-native.dylib をビルドします。その際、このライセンス一式の dxmt/patches フォルダー（Packaging/Licenses/dxmt/patches）にあるパッチを適用します。ライブラリは実行時に読み込まれる別ファイルとしてのみリンクしており、ご自身でビルドした DXMT に差し替えることができます。"
+      },
+      "files": ["LGPL-2.1.txt", "DXMT-LICENSE.txt"]
+    },
+    {
+      "id": "llvm",
+      "name": "LLVM 15.0.7",
+      "version": "15.0.7 (with UTM patch 5f13bb3)",
+      "licence": "Apache-2.0 WITH LLVM-exception AND (CC0-1.0 OR Apache-2.0)",
+      "homepage": "https://llvm.org",
+      "usage": { "en": "Compiler library inside DXMT (shader translation). Includes BLAKE3, Henry Spencer's regex and Unicode character data.", "ja": "DXMT に含まれるコンパイラ部品（シェーダー変換）。BLAKE3、Henry Spencer の正規表現、Unicode の文字データを含む。" },
+      "files": ["LICENSE.txt", "BLAKE3-LICENSE.txt", "regex-COPYRIGHT.txt", "Unicode-LICENSE.txt"]
+    },
+    {
+      "id": "vulkan-loader",
+      "name": "Vulkan-Loader",
+      "version": "6df86907",
+      "licence": "Apache-2.0",
+      "homepage": "https://github.com/osy/Vulkan-Loader",
+      "usage": { "en": "Vulkan loader used by Venus (Vulkan for virtio-gpu)", "ja": "Venus（virtio-gpu の Vulkan）で使う Vulkan ローダー" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "kosmickrisp",
+      "name": "KosmicKrisp (Mesa)",
+      "version": "eed3e1d9 (Mesa 26.3.0-devel)",
+      "licence": "MIT",
+      "homepage": "https://gitlab.freedesktop.org/osy/mesa",
+      "usage": { "en": "Vulkan driver on Metal (the back end of Venus)", "ja": "Metal 上の Vulkan ドライバー（Venus の裏側）" },
+      "files": ["mesa-LICENSE.txt"]
+    },
+    {
+      "id": "ms-tpm",
+      "name": "ms-tpm-20-ref (TCG TPM 2.0 reference)",
+      "version": "1.83r1 (ee21db0a)",
+      "licence": "BSD-2-Clause",
+      "usage": { "en": "TPM 2.0 reference code linked into the app (Secant TPM) and used in the firmware", "ja": "アプリに静的リンクされ（Secant TPM）、ファームウェアでも使われる TPM 2.0 参照実装" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "openssl",
+      "name": "OpenSSL",
+      "version": "3.5.7",
+      "licence": "Apache-2.0",
+      "homepage": "https://www.openssl.org",
+      "usage": { "en": "Cryptography library in the app and in the firmware (Secure Boot checks)", "ja": "アプリとファームウェアの暗号ライブラリ（Secure Boot の署名確認）" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "edk2",
+      "name": "TianoCore EDK II",
+      "version": "edk2-stable202608 (2970e569)",
+      "licence": "BSD-2-Clause-Patent",
+      "homepage": "https://github.com/tianocore/edk2",
+      "usage": { "en": "UEFI firmware (SECANT_EFI.fd) that starts virtual machines, including its TPM 2.0 support (TcgTpmPkg)", "ja": "仮想マシンを起動する UEFI ファームウェア（SECANT_EFI.fd）。TPM 2.0 対応（TcgTpmPkg）を含む" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "libfdt",
+      "name": "libfdt",
+      "version": "cfff805",
+      "licence": "BSD-2-Clause",
+      "usage": { "en": "Device tree library in the firmware (chosen under BSD-2-Clause)", "ja": "ファームウェア内のデバイスツリー処理（BSD-2-Clause を選択）" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "virtio-win",
+      "name": "virtio-win drivers",
+      "version": "0.1.302",
+      "licence": "BSD-3-Clause",
+      "usage": { "en": "Windows drivers and agents installed in the guest (virtio-win)", "ja": "ゲスト Windows に入れるドライバーとエージェント（virtio-win）" },
+      "files": ["LICENSE.txt"]
+    },
+    {
+      "id": "winfsp",
+      "name": "WinFsp",
+      "version": "2.2.26323",
+      "licence": "GPL-3.0",
+      "homepage": "https://github.com/winfsp/winfsp",
+      "usage": { "en": "Shared folders for Windows guests (WinFsp installer, distributed unmodified)", "ja": "Windows ゲストの共有フォルダー（WinFsp インストーラー。改変せずに同梱）" },
+      "notice": {
+        "en": "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos. The WinFsp installer is distributed unmodified under the WinFsp FLOSS exception to the GPLv3. Repository: https://github.com/winfsp/winfsp",
+        "ja": "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos。WinFsp インストーラーは、GPLv3 の WinFsp FLOSS 例外に基づき、改変せずに配布しています。リポジトリ: https://github.com/winfsp/winfsp"
+      },
+      "files": ["LICENSE.txt"]
+    }
+  ]
+}

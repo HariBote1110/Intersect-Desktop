@@ -1,0 +1,3 @@
+MISSING: the licence text for the Unicode character data in LLVM 15.0.7 (Support/Unicode*.cpp)
+is not on disk. Expected Unicode-3.0 or Unicode-DFS-2016. Replace this file with the text from
+the Unicode Consortium before distribution.

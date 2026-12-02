@@ -1,0 +1,222 @@
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+index 86b0f00..8ad565b 100644
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -86,6 +86,8 @@ struct npt_resource {
+    bool zombie;
+ };
+ 
++#define NPT_EVENT_POOL_MAX 8
++
+ struct npt_context {
+    uint32_t ctx_id;
+ 
+@@ -219,6 +221,11 @@ struct npt_context {
+     * Guarded by event_mutex. */
+    struct npt_event_fd gate_ring[64];
+ 
++   /* Darwin: handles of proxies whose fence genuinely fired, cleared and kept for reuse
++    * (npt_event.c). Guarded by event_mutex; emptied and closed at event_fini. */
++   struct npt_event_fd event_pool[NPT_EVENT_POOL_MAX];
++   unsigned event_pool_count;
++
+    /* Win32 event HANDLE emulation: each proxy owns an eventfd handed
+     * to the host D3D library as the HANDLE.  event_pending_arms
+     * carries (ring_idx, dup_fd) triples; the next matching
+diff --git a/src/neptune/npt_event.c b/src/neptune/npt_event.c
+index d10982d..3af43a9 100644
+--- a/src/neptune/npt_event.c
++++ b/src/neptune/npt_event.c
+@@ -162,6 +162,32 @@ event_fd_is_valid(const struct npt_event_fd *fd)
+ #endif
+ }
+ 
++/* Darwin event pool. A proxy whose fence genuinely fired hands its backend handle to the pool
++ * instead of closing it; the next proxy takes it back, cleared with dxmt_event_clear. That saves
++ * the kqueue, pipe and fcntl set-up per fence. Only fired handles are pooled: a timed-out or dead
++ * fence closes its handle, because a late signal could still reach it. Caller holds event_mutex. */
++static int
++event_fd_obtain_locked(struct npt_context *ctx, struct npt_event_fd *out)
++{
++   if (ctx->event_pool_count > 0) {
++      *out = ctx->event_pool[--ctx->event_pool_count];
++      return 0;
++   }
++   return event_fd_create(out);
++}
++
++static bool
++event_fd_pool_locked(struct npt_context *ctx, struct npt_event_fd *fd)
++{
++   struct npt_d3d_library *lib = npt_renderer_get_library();
++   if (!lib || !lib->pfn_event_clear || !event_fd_is_valid(fd) ||
++       ctx->event_pool_count >= NPT_EVENT_POOL_MAX)
++      return false;
++   lib->pfn_event_clear(fd->handle);
++   ctx->event_pool[ctx->event_pool_count++] = *fd;
++   return true;
++}
++
+ static uint32_t
+ tok_hash(const void *key)
+ {
+@@ -192,6 +218,7 @@ npt_event_init(struct npt_context *ctx)
+ 
+    list_inithead(&ctx->event_pending_arms);
+    list_inithead(&ctx->event_pending_fences);
++   ctx->event_pool_count = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(ctx->gate_ring); i++)
+       event_fd_init_invalid(&ctx->gate_ring[i]);
+    return true;
+@@ -249,6 +276,10 @@ npt_event_fini(struct npt_context *ctx)
+    _mesa_hash_table_destroy(ctx->event_proxies, NULL);
+    ctx->event_proxies = NULL;
+ 
++   for (unsigned i = 0; i < ctx->event_pool_count; i++)
++      event_fd_destroy(&ctx->event_pool[i]);
++   ctx->event_pool_count = 0;
++
+    for (unsigned i = 0; i < ARRAY_SIZE(ctx->gate_ring); i++) {
+       if (!event_fd_is_valid(&ctx->gate_ring[i]))
+          continue;
+@@ -293,7 +324,7 @@ event_proxy_create_locked(struct npt_context *ctx, uint64_t token,
+ {
+    struct npt_event_fd hfd;
+    event_fd_init_invalid(&hfd);
+-   if (event_fd_create(&hfd) < 0) {
++   if (event_fd_obtain_locked(ctx, &hfd) < 0) {
+       npt_log("event: fd create failed: %s", strerror(errno));
+       return NULL;
+    }
+@@ -440,7 +471,8 @@ npt_event_proxy_unref_locked(struct npt_context *ctx,
+    if (--pr->refcount > 0)
+       return;
+ 
+-   event_fd_destroy(&pr->proxy);
++   if (!pr->fired || !event_fd_pool_locked(ctx, &pr->proxy))
++      event_fd_destroy(&pr->proxy);
+ 
+    if (!e) {
+       e = _mesa_hash_table_search_pre_hashed(ctx->event_proxies,
+@@ -533,6 +565,18 @@ npt_event_release_proxy(struct npt_context *ctx, struct npt_event_proxy *pr)
+    mtx_unlock(&ctx->event_mutex);
+ }
+ 
++void
++npt_event_release_fired_proxy(struct npt_context *ctx, struct npt_event_proxy *pr)
++{
++   if (!pr)
++      return;
++
++   mtx_lock(&ctx->event_mutex);
++   pr->fired = true;
++   npt_event_proxy_unref_locked(ctx, pr, NULL);
++   mtx_unlock(&ctx->event_mutex);
++}
++
+ void
+ npt_event_release(struct npt_context *ctx, uint64_t token)
+ {
+diff --git a/src/neptune/npt_event.h b/src/neptune/npt_event.h
+index 8ab9fcd..ea93cac 100644
+--- a/src/neptune/npt_event.h
++++ b/src/neptune/npt_event.h
+@@ -38,6 +38,9 @@ struct npt_event_proxy {
+     * doesn't hit EBADF and the in-flight dup_fd can still observe
+     * the signal. */
+    uint32_t refcount;
++   /* Set when the fence that held the arm reference retired on a real fire (npt_queue.c).
++    * Only then may the handle go back to the pool; a timed-out or dead fence never sets it. */
++   bool fired;
+ };
+ 
+ struct npt_event_pending_arm {
+@@ -93,6 +96,9 @@ void npt_event_release(struct npt_context *ctx, uint64_t token);
+ 
+ /* Drop a proxy reference held by pointer (an arm's transferred
+  * reference in a sync-queue entry). */
++/* As npt_event_release_proxy, for an arm whose fence fired: the proxy's handle may be pooled. */
++void npt_event_release_fired_proxy(struct npt_context *ctx, struct npt_event_proxy *pr);
++
+ void npt_event_release_proxy(struct npt_context *ctx,
+                              struct npt_event_proxy *pr);
+ 
+diff --git a/src/neptune/npt_library.c b/src/neptune/npt_library.c
+index dd04782..1c09298 100644
+--- a/src/neptune/npt_library.c
++++ b/src/neptune/npt_library.c
+@@ -156,6 +156,10 @@ npt_library_load_embedder_api(struct npt_d3d_library *lib)
+          ((union { void *p; PFN_dxn_event_dup_fd f; }){
+             .p = npt_library_embedder_sym(mod, prefix,
+                                           DXN_SYM_EVENT_DUP_FD) }).f;
++      lib->pfn_event_clear =
++         ((union { void *p; void (*f)(void *); }){
++            .p = npt_library_embedder_sym_optional(mod, prefix,
++                                                   "event_clear") }).f;
+ 
+       /* The rest is optional: a backend without NT-style handles, D3D12
+        * heap import, external DYNAMIC buffers or per-application profiles
+diff --git a/src/neptune/npt_library.h b/src/neptune/npt_library.h
+index 42ee39d..5c83f10 100644
+--- a/src/neptune/npt_library.h
++++ b/src/neptune/npt_library.h
+@@ -83,6 +83,9 @@ struct npt_d3d_library {
+    PFN_dxn_event_create pfn_event_create;
+    PFN_dxn_event_close pfn_event_close;
+    PFN_dxn_event_dup_fd pfn_event_dup_fd;
++   /* Darwin, optional (dxmt_event_clear): re-arms a handle for the event pool (npt_event.c).
++    * NULL => the pool is off and every proxy closes its handle, as before. */
++   void (*pfn_event_clear)(void *handle);
+    /* Darwin: CloseHandle analog for the NT-style handles the backend's
+     * CreateSharedHandle family vends (each owns its own fd).  NULL on a
+     * backend without one (dxmt has no NT-style handles). */
+diff --git a/src/neptune/npt_queue.c b/src/neptune/npt_queue.c
+index 6ff6798..f982d19 100644
+--- a/src/neptune/npt_queue.c
++++ b/src/neptune/npt_queue.c
+@@ -74,6 +74,7 @@ npt_queue_alloc_sync(uint32_t ring_idx,
+    sync->ring_idx = ring_idx;
+    sync->fence_id = fence_id;
+    sync->release_proxy = paired->release_proxy;
++   sync->fired = false;
+    sync->check_fence = paired->check_fence;
+    sync->check_value = paired->check_value;
+    sync->fast_poll = false;
+@@ -99,7 +100,10 @@ npt_queue_sync_retire(struct npt_queue *queue, struct npt_queue_sync *sync)
+    /* The arm's proxy reference was transferred to this entry at
+     * pairing; the fence has retired (the proxy fired), so the D3D
+     * library is done writing the signal handle -- release it. */
+-   npt_event_release_proxy(queue->context, sync->release_proxy);
++   if (sync->fired)
++      npt_event_release_fired_proxy(queue->context, sync->release_proxy);
++   else
++      npt_event_release_proxy(queue->context, sync->release_proxy);
+    if (sync->check_fence)
+       npt_d3d12_gate_release(sync->check_fence);
+    npt_queue_free_sync(sync);
+@@ -262,8 +266,8 @@ npt_queue_thread(void *arg)
+        * pipe.  Each guest arm gets its own proxy, so a leftover token
+        * can no longer retire a later fence; draining keeps the proxy's
+        * descriptor quiet for whatever still polls it. */
+-      if (rc > 0)
+-         npt_queue_drain_wakeups(sync->sync_fd);
++      if (rc > 0 && npt_queue_drain_wakeups(sync->sync_fd))
++         sync->fired = true;
+ 
+       mtx_lock(&queue->sync_thread.mutex);
+ 
+diff --git a/src/neptune/npt_queue.h b/src/neptune/npt_queue.h
+index fb6d9fc..e1bd353 100644
+--- a/src/neptune/npt_queue.h
++++ b/src/neptune/npt_queue.h
+@@ -32,6 +32,10 @@ struct npt_queue_sync {
+     * pointer: the token may already map to a newer proxy. */
+    struct npt_event_proxy *release_proxy;
+ 
++   /* Set when the fence retired on a real fire (a readable wait fd that yielded a token),
++    * never on the device-lost timeout. Only a fired fence may pool its event handle. */
++   bool fired;
++
+    /* Value-gated retirement (GATE_WAIT): retire only once
+     * GetCompletedValue(check_fence) >= check_value.  check_fence carries
+     * an IUnknown reference released at retirement. */
