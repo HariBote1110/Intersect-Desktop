@@ -1,5 +1,6 @@
 # vmm_research ノート索引
 
+- [gpu-3d-e3-venus-probe.md](gpu-3d-e3-venus-probe.md) — E3 研究: win-e0 の Venus 経路で Vulkan を動かす試み。ゲストのローダーは Mesa の Venus（`Virtio-GPU Venus (Apple M4)`）を読み、インスタンスとデバイスまで作れた。ただし submit のフェンスは完了せず（5 秒で VK_TIMEOUT）、画素の検査と往復時間は未計測。capset 4 の Venus 文脈（ctx 73）は作られた。プロセスは 3 回とも 0xC0000409 で終わった
 - [gpu-3d-e3-phase3-verify.md](gpu-3d-e3-phase3-verify.md) — E3 フェーズ 3 の検証: hw 5 回の中央値は present 2,581 / tris 1,691 / fill 80.8（e3p2-1 比で −5 % / −3 % / −0.5 %、ばらつきの範囲内）。resize 1280x800 と 1600x900 でゲストは 1 秒未満で切り替わった（DWM の swapchain が新しい大きさで作られた）。窓なしの画面取得が boot framebuffer を読む不具合が見つかった
 - [gpu-3d-e3-phase3-profile.md](gpu-3d-e3-phase3-profile.md) — E3 フェーズ 3（計測のみ）: 1 フレームの内訳。fill は GPU 律速（描画 GPU 占有 74 %）で VMM 側では 93 fps に届かない見込み。present は Metal 送信（描画の CPU 約 19 %）とイベント fd の作り直しが主で、3,060 は候補 1〜3 次第。tris は GPU の仕事（0.43 ms/フレーム）が天井に近い。
 - [gpu-3d-e3-phase2.md](gpu-3d-e3-phase2.md) — E3 フェーズ 2（1-B）: 走査出力の Metal テクスチャを CAMetalLayer へ blit して表示し、flush ごとの CPU コピーをやめた（写しは要求時だけ）。win-e0 で bgra8Unorm のまま表示され、ユーザーの目視で問題なし。3-B（kqueue 待機・起床の合体）は e3p2-1 で present 2,709（+12 %）、tris 1,739、fill 81.2、CPU 0.46 ms/フレーム。3-A は SUBMIT_3D・TRANSFER_*_3D の描画器呼び出しをロックの外へ（カーソルで vCPU が止まらない）
