@@ -86,14 +86,18 @@ generate() {
     copy_llvm_member llvm/LICENSE.TXT "${out}/llvm/LICENSE.txt"
     copy_llvm_member llvm/lib/Support/BLAKE3/LICENSE "${out}/llvm/BLAKE3-LICENSE.txt"
     copy_llvm_member llvm/lib/Support/COPYRIGHT.regex "${out}/llvm/regex-COPYRIGHT.txt"
-    # The Unicode data licence is not in the tarball and was not downloaded. Placeholder, on purpose.
-    if [ ! -s "${out}/llvm/Unicode-LICENSE.txt" ] || grep -q '^MISSING:' "${out}/llvm/Unicode-LICENSE.txt"; then
+    # The Unicode notice is the comment block (lines 17-62) of the generated file below, read from
+    # the tarball and written with a source line. Falls back to the checked-in copy if absent.
+    local unicode_member="llvm/lib/Support/UnicodeNameToCodepointGenerated.cpp"
+    if [ -f "${llvm_tarball}" ]; then
         mkdir -p "${out}/llvm"
-        cat > "${out}/llvm/Unicode-LICENSE.txt" <<'TXT'
-MISSING: the licence text for the Unicode character data in LLVM 15.0.7 (Support/Unicode*.cpp)
-is not on disk. Expected Unicode-3.0 or Unicode-DFS-2016. Replace this file with the text from
-the Unicode Consortium before distribution.
-TXT
+        {
+            echo "Source: llvm-project-15.0.7.src/${unicode_member} (LLVM 15.0.7 tarball), lines 17-62: the Unicode, Inc. licence notice carried in that generated file's comment block. Identifier: Unicode-DFS-2016 (the SPDX licence whose text this is)."
+            echo
+            tar -xOf "${llvm_tarball}" "llvm-project-15.0.7.src/${unicode_member}" | sed -n '17,62p'
+        } > "${out}/llvm/Unicode-LICENSE.txt"
+    elif [ ! -s "${out}/llvm/Unicode-LICENSE.txt" ]; then
+        fail "no tarball and no copy for llvm/Unicode-LICENSE.txt"
     fi
 
     # Vulkan-Loader: no local source (deleted after the build). The checked-in LICENSE.txt is kept.
