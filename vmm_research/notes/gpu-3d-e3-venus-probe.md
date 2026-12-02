@@ -71,3 +71,22 @@ win-e0（Windows 11 arm64）のゲストで小さな Vulkan プログラムを�
 
 - ソース: `vmm_research/tools/vk-probe/vkprobe.c`、`build.sh`、`.gitignore`（`*.exe` を無視）。
 - 結果（コミットしない）: `vmm_research/external/e0-downloads/results/secant-p3/vk/`（`run1-guest-out`、`run2-guest-out`、`run3-guest-out`、`vmm-logs/`）。
+
+## 追加調査: Venus の仕事が完了しない原因（p3-vkdbg）
+
+結論: Secant ではなく、ホストの Vulkan ICD（KosmicKrisp）が Metal の背景シェーダー・コンパイルで SIGABRT を起こし、Venus の描画ワーカー（ctx 73 の worker）が死んでいた。フェンスが完了しないのはこのため。Secant に修正は入れていない。
+
+証拠（`vmm_research/external/e0-downloads/results/secant-p3/vk/vmm-logs/vmm-vk-run4-diag.log`、診断用に `SECANT_GPU3D_TRACE=all` と `VIRGL_LOG_LEVEL=info` を付けた起動。Secant の診断用一時変更は戻し済み）:
+
+- `CTX_CREATE ctx=73 init=0x4 name=venus-win32 -> OK_NODATA`（13551 行目）。ctx 73 の `SUBMIT_3D` は 13 件あり、すべて `ring=0`。各フェンスは作られた直後に retire された（`FENCE retired ctx=73 ring=0`）。`ring>0` のフェンスは 0 件。
+- 13635 行目（`RESOURCE_MAP_BLOB ctx=73 res=96`、8 MiB）の後、13639 行目に `virgl_render_server[19131] worker 20079 DIED on signal 6`（10:04:20）。以後、ctx 73 の命令は一つも記録されない。
+- 同じ異常終了は 3 回の起動（run1〜run3）でも起きた。`~/Library/Logs/DiagnosticReports/virgl_render_server-2026-12-02-095030.ips`、`-095306.0002.ips`、`-095543.0003.ips` は全て SIGABRT。crashed スレッドは `MTLCompiler compileRequestInternal` → `AGX::Compiler::compileProgram<BackgroundObjectProgramKey>` → `_os_crash_msg` で、読み込まれた図像に `libvulkan_kosmickrisp.dylib` が含まれる。
+- 診断ログの `vkr:` 行は 0 件（`VIRGL_LOG_LEVEL=info` でも vkr のエラーは出ていない）。ワーカーは vkr の処理中にエラーを出さずに Metal のコンパイルで落ちている。
+- `DIAG watch` の先頭 400 件は ctx 7 と 17 だけで、ctx 73 は含まれない。ctx 73 のフェンスは即座に retire したため、Secant が ctx 73 の poll fd を待つ場面は無かった。
+
+解釈と未確認の点:
+
+- Secant は ctx 73 の SUBMIT_3D を受け取り、virglrenderer に渡している（`createFence` も成功）。submit が届かなかったとは言えない。
+- 死因は Metal の背景シェーダー・コンパイル（KosmicKrisp の内部パイプライン）と見られる。どのパイプラインかは `.ips` のスタックからは特定できず、abort のメッセージも未取得。
+- プローブのゲスト側の出力は run4 では読んでいない。死亡時刻とプローブの各 Vulkan 呼び出しの対応は未確認。
+- 修正の対象は virglrenderer ではなく KosmicKrisp / Metal 側（スコープ外）。Secant 側では、ワーカー死亡を検知して Venus の文脈を失敗させる処理が無い点が気になる（ゲストの待ちが無期限になる）が、これは別途扱う。
