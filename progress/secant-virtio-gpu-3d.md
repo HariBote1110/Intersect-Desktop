@@ -254,3 +254,10 @@
 - Venus の capset 4 の max version は 0 が正しい。テストの期待値を直した（大きさ > 0、先頭 wire version 1）。
 - 未確認: 移動した prefix（コピー先）での Venus の起動。render server の path の上書きは読んだ上で入れたが、コピー先の試験は、コピーの libepoxy が元の prefix を向くため別の理由で失敗するので書いていない。
 - 所要（prefix-p5）: Vulkan-Loader 15 s、Mesa（host + target）65 s、virglrenderer（venus）12 s、libepoxy 3 s、DXMT 24 s。prefix-p5 は 191,116 KiB（約 187 MiB）。
+
+### P3 再配置（install name と rpath の相対化、2026-12-02）
+- `scripts/build-gpu-deps.sh` の `fixup_install_names` を全 Mach-O（lib/*.dylib・libexec・bin）に広げた。dylib の id は `@rpath/<名前>`、prefix 内の依存は `@rpath/<名前>`、LC_RPATH は lib/ が `@loader_path`、libexec/ と bin/ が `@loader_path/../lib`。変更したファイルは ad hoc で署名し直す。各段階の終わりでも呼ぶので、一部だけ作り直した場合も直る。
+- `scripts/make-app.sh` は Venus の部品（libvulkan.1.dylib・libvulkan.dylib・libvulkan_kosmickrisp.dylib・ICD の json）を複製する。複製後に検証し、バンドルの gpu-deps が `/Users/` や `/opt/homebrew` を load 参照（install name・依存・LC_RPATH）に持つ、または `@rpath` 依存が lib/ に無い場合は失敗する。
+- 既存の prefix には、ビルドし直さず fixup だけを当てた（全段の stamp は有効のまま）。結果、prefix の Mach-O に load 参照の `/Users/` は無い。例外は静的ライブラリ（lib/*.a、ビルド時のみ）の内部のオブジェクト名と、pkgconfig・cmake の数ファイル（バンドルには入らない）だけ。
+- 残り（読み込みには影響しない）: virglrenderer の render server の既定パスと、libvulkan_kosmickrisp・libdxmt の中の debug 用の文字列。render server の実行パスは vshim が `RENDER_SERVER_EXEC_PATH` で上書きする。
+- 相対化の確認: prefix の複製（reloc-prefix）を `SECANT_TEST_GPU_DEPS` に指定した `SecantVirgl` の 25 件が通る。`swift test` の子プロセスでは `DYLD_PRINT_LIBRARIES` が出力に現れなかったため、`vshim_open` を呼ぶ試験用の小さなプログラム（scratchpad）で見た。gpu-deps の dylib（libEGL・libGLESv2・libvirglrenderer・libepoxy・libvulkan）は全て複製の側から読まれ、元の prefix からは読まれなかった。
