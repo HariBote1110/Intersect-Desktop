@@ -177,7 +177,9 @@ public struct LicenceCatalogue: Sendable, Equatable {
     public func text(for component: LicenceComponent) throws -> String {
         var parts: [String] = []
         for file in component.files {
-            let url = baseURL.appendingPathComponent(file)
+            let url = baseURL
+                .appendingPathComponent(component.id, isDirectory: true)
+                .appendingPathComponent(file)
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw LicenceCatalogueError.textMissing(componentID: component.id, file: file)
             }
