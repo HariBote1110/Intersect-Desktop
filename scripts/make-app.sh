@@ -14,6 +14,9 @@ release_executable="${root_dir}/.build/release/IntersectApp"
 package_access_resources="${root_dir}/.build/release/IntersectAppPackageResources"
 
 cd "${root_dir}"
+
+# Third-party licence texts (Packaging/Licenses): fails the packaging when they do not match the sources.
+"${root_dir}/scripts/collect-licences.sh" --check
 swift build -c release --product IntersectApp
 
 rm -rf "${app_dir}"
@@ -29,11 +32,13 @@ fi
 # UI strings: SwiftUI and String(localized:) look them up in Contents/Resources/<lang>.lproj.
 cp -R "${root_dir}/Packaging/en.lproj" "${root_dir}/Packaging/ja.lproj" "${resources_dir}/"
 
-# Secant firmware and its licences, found by IntersectRuntime in Contents/Resources.
+# Secant firmware, found by IntersectRuntime in Contents/Resources, and its licence notes.
 secant_firmware_dir="${root_dir}/vmm_research/firmware"
 cp "${secant_firmware_dir}/SECANT_EFI.fd" "${secant_firmware_dir}/LICENSES.md" "${resources_dir}/"
-mkdir -p "${resources_dir}/licenses"
-cp -R "${secant_firmware_dir}/licenses/" "${resources_dir}/licenses/"
+
+# Third-party licence texts and manifest.json, read by the Licences screen (Bundle "Licenses").
+# Replaces the older Resources/licenses folder, which nothing read.
+ditto "${root_dir}/Packaging/Licenses" "${resources_dir}/Licenses"
 
 # Windows guest tools (drivers, WinFsp, clipboard agent, install.cmd), built by scripts/build-guest-tools.sh.
 cp -R "${root_dir}/Packaging/GuestTools" "${resources_dir}/GuestTools"
