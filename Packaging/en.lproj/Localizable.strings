@@ -123,3 +123,19 @@
 "Check the Windows settings." = "Check the Windows settings.";
 "The GuestTools folder is missing from the app." = "The GuestTools folder is missing from the app.";
 "Automatic install needs a Windows VM on the Secant Engine." = "Automatic install needs a Windows VM on the Secant Engine.";
+
+/* Settings: Licences */
+"Licences" = "Licences";
+"Search licences" = "Search licences";
+"No matching licences" = "No matching licences";
+"Select a component to see its licence." = "Select a component to see its licence.";
+"The licence list is missing from the app." = "The licence list is missing from the app.";
+"The licence list could not be read. Reinstall Intersect." = "The licence list could not be read. Reinstall Intersect.";
+"The licence text is missing from the app." = "The licence text is missing from the app.";
+"Version" = "Version";
+"Licence" = "Licence";
+"Usage" = "Usage";
+"Homepage" = "Homepage";
+"Notice" = "Notice";
+"Source code" = "Source code";
+"Licence text" = "Licence text";

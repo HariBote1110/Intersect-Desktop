@@ -14,6 +14,10 @@ struct IntersectApp: App {
         WindowGroup {
             LibraryContainer(appDelegate: appDelegate)
         }
+
+        Settings {
+            IntersectSettingsView()
+        }
     }
 
     init() {

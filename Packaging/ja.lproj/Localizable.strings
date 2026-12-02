@@ -122,3 +122,19 @@
 "Check the Windows settings." = "Windows の設定を確認してください。";
 "The GuestTools folder is missing from the app." = "アプリに GuestTools フォルダーがありません。";
 "Automatic install needs a Windows VM on the Secant Engine." = "自動インストールには Secant Engine の Windows VM が必要です。";
+
+/* Settings: Licences */
+"Licences" = "ライセンス";
+"Search licences" = "ライセンスを検索";
+"No matching licences" = "一致するライセンスはありません";
+"Select a component to see its licence." = "左の項目を選ぶと、そのライセンスを表示します。";
+"The licence list is missing from the app." = "アプリにライセンス一覧がありません。";
+"The licence list could not be read. Reinstall Intersect." = "ライセンス一覧を読み込めませんでした。Intersect を入れ直してください。";
+"The licence text is missing from the app." = "アプリにライセンス本文がありません。";
+"Version" = "バージョン";
+"Licence" = "ライセンス";
+"Usage" = "用途";
+"Homepage" = "ホームページ";
+"Notice" = "注意事項";
+"Source code" = "ソースコード";
+"Licence text" = "ライセンス本文";
