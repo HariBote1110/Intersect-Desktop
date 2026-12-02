@@ -49,10 +49,11 @@
 #          GPU_VENUS=0 GPU_PREFIX=... GPU_STAMPS=... scripts/build-gpu-deps.sh
 #              (Neptune only, without the Vulkan steps; use this for a prefix built before Venus)
 #
-# Patches: scripts/patches/dxmt and scripts/patches/virglrenderer are applied to the pinned
-#          checkouts (after a reset to the pin) in name order; a patch that fails stops the build.
-#          They add SECANT_DXMT_STATS counters, a user-interactive QoS on DXMT's encode and finish
-#          threads, and a pooled event handle for fired fences in Neptune.
+# Patches: scripts/patches/dxmt, scripts/patches/virglrenderer and scripts/patches/mesa are applied
+#          to the pinned checkouts (after a reset to the pin) in name order; a patch that fails stops
+#          the build. They add SECANT_DXMT_STATS counters, a user-interactive QoS on DXMT's encode and
+#          finish threads, a pooled event handle for fired fences in Neptune, and standalone private
+#          textures for OPTIMAL images bound to host-pointer-imported memory in KosmicKrisp.
 #
 # Output:  vmm_research/external/gpu-deps/{src,build,prefix,logs,stamps,downloads}
 #          (vmm_research/external/ is gitignored).
@@ -458,6 +459,7 @@ ensure_mesa_venv() {
 
 build_mesa_kosmickrisp() {
   fetch_git mesa "$MESA_REPO" "$MESA_COMMIT"
+  apply_patches "$SRC/mesa" "$ROOT/scripts/patches/mesa"
   dir_kib "$SRC/mesa/.git" > "$LOGS/mesa.dl"
   ensure_mesa_venv
   local host="$BUILD/mesa-host" icd_dir="$PREFIX/share/vulkan/icd.d" icd

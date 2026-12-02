@@ -1,0 +1,183 @@
+diff --git a/src/kosmickrisp/bridge/mtl_heap.h b/src/kosmickrisp/bridge/mtl_heap.h
+index 1a2f31a..d3e7d8c 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.h
++++ b/src/kosmickrisp/bridge/mtl_heap.h
+@@ -27,6 +27,10 @@ mtl_buffer *mtl_new_buffer_with_length(mtl_heap *heap, uint64_t size_B,
+ mtl_texture *mtl_new_texture_with_descriptor(
+    mtl_heap *heap, const struct kk_image_layout *layout, uint64_t offset);
+ 
++/* Standalone allocation for memory that has no heap (host pointer imports) */
++mtl_texture *mtl_new_private_texture_with_descriptor(
++   mtl_device *device, const struct kk_image_layout *layout);
++
+ void mtl_heap_set_label(mtl_heap *heap, const char *label);
+ void mtl_resource_set_label(mtl_resource *resource, const char *label);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_heap.m b/src/kosmickrisp/bridge/mtl_heap.m
+index dc1e66c..605690a 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.m
++++ b/src/kosmickrisp/bridge/mtl_heap.m
+@@ -82,6 +82,18 @@
+    }
+ }
+ 
++mtl_texture *
++mtl_new_private_texture_with_descriptor(mtl_device *device,
++                                        const struct kk_image_layout *layout)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      MTLTextureDescriptor *descriptor = [mtl_new_texture_descriptor(layout) autorelease];
++      descriptor.storageMode = MTLStorageModePrivate;
++      return [dev newTextureWithDescriptor:descriptor];
++   }
++}
++
+ void
+ mtl_heap_set_label(mtl_heap *heap, const char *label)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_heap.c b/src/kosmickrisp/bridge/stubs/mtl_heap.c
+index c43ae2e..150ba68 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_heap.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_heap.c
+@@ -36,6 +36,13 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
+    return NULL;
+ }
+ 
++mtl_texture *
++mtl_new_private_texture_with_descriptor(mtl_device *device,
++                                        const struct kk_image_layout *layout)
++{
++   return NULL;
++}
++
+ void
+ mtl_heap_set_label(mtl_heap *heap, const char *label)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 9950b19..ac72586 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -459,6 +459,24 @@ kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
++void
++kk_device_add_texture_to_residency_set(struct kk_device *dev,
++                                       mtl_texture *texture)
++{
++   simple_mtx_lock(&dev->residency_set.mutex);
++   mtl_residency_set_add_allocation(dev->residency_set.handle, texture);
++   simple_mtx_unlock(&dev->residency_set.mutex);
++}
++
++void
++kk_device_remove_texture_from_residency_set(struct kk_device *dev,
++                                            mtl_texture *texture)
++{
++   simple_mtx_lock(&dev->residency_set.mutex);
++   mtl_residency_set_remove_allocation(dev->residency_set.handle, texture);
++   simple_mtx_unlock(&dev->residency_set.mutex);
++}
++
+ void
+ kk_device_make_resources_resident(struct kk_device *dev)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index e3795ba..90ec4ab 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -124,6 +124,10 @@ void kk_device_add_buffer_to_residency_set(struct kk_device *dev,
+                                            mtl_buffer *buffer);
+ void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+                                                 mtl_buffer *buffer);
++void kk_device_add_texture_to_residency_set(struct kk_device *dev,
++                                            mtl_texture *texture);
++void kk_device_remove_texture_from_residency_set(struct kk_device *dev,
++                                                 mtl_texture *texture);
+ void kk_device_make_resources_resident(struct kk_device *dev);
+ 
+ /* Required to create a sampler */
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index de27a6d..d3d0339 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -582,6 +582,13 @@ kk_image_plane_finish(struct kk_device *dev, struct kk_image_plane *plane,
+                       VkImageCreateFlags create_flags,
+                       const VkAllocationCallbacks *pAllocator)
+ {
++   if (plane->mtl_standalone) {
++      if (plane->mtl_handle != NULL)
++         kk_device_remove_texture_from_residency_set(dev, plane->mtl_handle);
++      if (plane->mtl_handle_array != NULL)
++         kk_device_remove_texture_from_residency_set(dev,
++                                                     plane->mtl_handle_array);
++   }
+    if (plane->mtl_handle != NULL)
+       mtl_release(plane->mtl_handle);
+    if (plane->mtl_handle_array != NULL)
+@@ -852,16 +859,28 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
+                                &plane_align_B);
+    *offset_B = align64(*offset_B, plane_align_B);
+ 
+-   assert(plane->layout.linear || mem->bo->mtl_handle);
+-
+-   /* Linear textures in Metal need to be allocated through a buffer... */
+    plane->mem = mem;
+    plane->mem_offset_B = *offset_B;
+-   plane->mtl_handle = kk_image_plane_create_texture(plane, &plane->layout, 0u);
++
++   /* Memory without a heap (host pointer imports) only has a MTLBuffer, so a
++    * non-linear texture cannot be placed in it. Such a plane gets its own
++    * private texture instead. Its contents do not alias the host memory: the
++    * contents of OPTIMAL images are implementation-defined, so two images bound
++    * to the same host memory do not share contents. */
++   plane->mtl_standalone = !plane->layout.linear && !mem->bo->mtl_handle;
++   if (plane->mtl_standalone) {
++      plane->mtl_handle =
++         mtl_new_private_texture_with_descriptor(dev->mtl_handle, &plane->layout);
++      kk_device_add_texture_to_residency_set(dev, plane->mtl_handle);
++   } else {
++      /* Linear textures in Metal need to be allocated through a buffer... */
++      plane->mtl_handle =
++         kk_image_plane_create_texture(plane, &plane->layout, 0u);
++   }
+    if (image->vk.base.object_name)
+       mtl_resource_set_label(plane->mtl_handle, image->vk.base.object_name);
+ 
+-   plane->addr = mem->bo->gpu + *offset_B;
++   plane->addr = plane->mtl_standalone ? 0u : mem->bo->gpu + *offset_B;
+ 
+    /* Create auxiliary 2D array texture for 3D images so we can use 2D views of
+     * it */
+@@ -873,8 +892,14 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
+       array_layout.type = MTL_TEXTURE_TYPE_2D_ARRAY;
+       array_layout.layers = array_layout.layers * array_layout.depth_px;
+       array_layout.depth_px = 1u;
+-      plane->mtl_handle_array = mtl_new_texture_with_descriptor(
+-         mem->bo->mtl_handle, &array_layout, *offset_B);
++      if (plane->mtl_standalone) {
++         plane->mtl_handle_array = mtl_new_private_texture_with_descriptor(
++            dev->mtl_handle, &array_layout);
++         kk_device_add_texture_to_residency_set(dev, plane->mtl_handle_array);
++      } else {
++         plane->mtl_handle_array = mtl_new_texture_with_descriptor(
++            mem->bo->mtl_handle, &array_layout, *offset_B);
++      }
+       if (image->vk.base.object_name)
+          mtl_resource_set_label(plane->mtl_handle_array,
+                                 image->vk.base.object_name);
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 40e75a2..07895e7 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -39,6 +39,9 @@ struct kk_image_plane {
+    mtl_texture *mtl_handle;
+    /* Metal handle with 2D array type for 3D images */
+    mtl_texture *mtl_handle_array;
++   /* True when the handles are standalone textures, not placed in a heap,
++    * because the memory has none (host pointer imports) */
++   bool mtl_standalone;
+    uint64_t addr;
+ };
+ 
