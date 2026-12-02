@@ -145,3 +145,71 @@ win-e0（Windows 11 arm64）のゲストで小さな Vulkan プログラムを�
 - ワーカーの起動環境を Secant の起動に近づけて再試験する。Venus の命令列を virglrenderer 経由で再生するホスト harness があれば、ワーカーと同じ経路で再現できる可能性がある。
 - 中止のメッセージの引数（バンドル名）を取るには、Metal のコンパイルのログ（`MTL_DEBUG_LAYER`、コンパイルサービスのログ）が要る。取得方法は未確認。
 - 本件は Apple の内部 assert のため、KosmicKrisp 側での回避策は今のところ見つかっていない。Secant 側では、ワーカーの死亡を検知してゲストの待ちを失敗させる処理が無い点（前の節）が残る。これは別件として扱う。
+
+## 追加調査 (p3-vk-trig): 中止を起こすゲストの操作と、ホストでの再現
+
+### 結論
+
+- 引き金は、ゲストの probe の `vkCmdClearColorImage`。対象は OPTIMAL タイリングの 64x64 R8G8B8A8_UNORM の画像で、そのメモリは Venus が **ホストポインター取り込み**（`VkImportMemoryHostPointerInfoEXT`、`VK_EXT_external_memory_host`）で作ったもの。ワーカーはこの clear の呼び出しの中で、背景オブジェクト・フラグメントシェーダーのコンパイル要求を出し、Apple の AGX コンパイラの assert で MTLCompilerService ごと落ち、ワーカーが SIGABRT で死ぬ。
+- ホストだけでも再現した（`vkhostptr image` と `vkhostptr both`、終了コード 134、同じ assert）。通常のデバイスメモリでは再現しない（`plain` は成功）。
+- 最も近い代替（`imagelinear`: 取り込みメモリ + LINEAR タイリング）は再現せず、画素も 64,128,191,255 で一致。
+- 有力な原因箇所（仮説、未パッチ）: KosmicKrisp は取り込んだホストポインターを `MTLBuffer`（`newBufferWithBytesNoCopy`）にしかしないため、`bo->mtl_handle`（MTLHeap）が NULL のまま。OPTIMAL の画像を結びつけると `kk_image_plane_create_texture` が NULL のヒープから非線形テクスチャーを作る。この経路の前提は `assert(plane->layout.linear || mem->bo->mtl_handle)`（`kk_image.c:855`）で、ビルドは `--buildtype release` のため NDEBUG となり assert は効かない。
+
+### 環境と手順
+
+- ワーカーの起動環境: `proxy_server.c` の `proxy_server_spawn` は `posix_spawn` に `*_NSGetEnviron()` を渡すため、Secant の環境変数はワーカーに引き継がれる（`vmm_research/external/gpu-deps/src/virglrenderer/src/proxy/proxy_server.c:88`）。KosmicKrisp の debug 変数は `kk_debug.c`（`MESA_KK_DEBUG`: nir / msl / force_robustness）と `kk_physical_device.c:1096`（`MESA_KK_DISABLE_WORKAROUNDS`）のみ。VKR の変数は `VKR_DEBUG`（validate / udmabuf / gbm）で、Venus の呼び出しのログは出ない。そのため、API の呼び出しを記録するため、診断用の暗黙レイヤー（`vmm_research/tools/vk-host-repro/vktrace/vktrace.c`）を `VK_ADD_IMPLICIT_LAYER_PATH` と `VKTRACE_LOG` で読み込ませた。Secant のソースとプリフィックスは変更していない。
+- VM: win-e0 を 1 回起動（`vk-trig/t1`、`SECANT_GPU3D_TRACE=1`、release secant `.build/release/secant`、ISO `vkprobe-p3-r3.iso`）。クリーンに停止し、EFI 変数の退避ファイルは削除済み。ワーカーは 10:39:35 に SIGABRT で死んだ（`virgl_render_server` の `worker 42936 DIED on signal 6`）。新しい `MTLCompilerService-2026-12-02-104009/104010.ips` と `virgl_render_server-2026-12-02-104010.0003.ips` が出た。
+- ゲスト側の出力: 中止は probe の clear の直後。`vkQueueSubmit` の前に死んだため、probe は `vkWaitForFences` の 5 秒待ちでフェンスが完了せず、その後の往復は全て `VK_TIMEOUT`（前回までと同じ症状）。
+
+### 層のログ（ワーカー、中止の直前まで）
+
+```
+vkCreateInstance app='vkprobe' apiVersion=0x403000 exts=1 (VK_KHR_portability_enumeration)
+vkCreateDevice exts=2 (VK_EXT_external_memory_host, VK_KHR_external_fence_fd)
+vkCreateImage type=2D format=37 (R8G8B8A8_UNORM) 64x64 usage=0x3 tiling=OPTIMAL
+vkAllocateMemory 16384 (pNext: IMPORT_MEMORY_HOST_POINTER_INFO_EXT)
+vkCreateBuffer 16384 usage=0x2 / vkAllocateMemory (host pointer import)
+vkCreateBuffer 4096 usage=0x3 / vkAllocateMemory (host pointer import)
+vkCmdPipelineBarrier (UNDEFINED -> TRANSFER_DST)
+vkCmdClearColorImage color=(0.25,0.5,0.75,1) layout=TRANSFER_DST   <- 中止はこの呼び出しの中
+```
+
+ワーカーが記録した以降の呼び出し（`vkCmdPipelineBarrier` 2 回目、`vkCmdCopyImageToBuffer`、`vkQueueSubmit`）は、中止のため一度も届いていない。
+
+### クラッシュレポートの要点（`MTLCompilerService-2026-12-02-104010.ips`）
+
+- 中止: `libsystem_c` の `_os_crash_msg`、assert `bitcode_url`（`AGCLLVMObject::readBitcode`）。呼び出し元 `AGCLLVMBackgroundObjectFragmentShader::buildStateless` → `AGCLLVMBackgroundObjectFragmentShader(...AGCDrawBufferState...)` → `AGCCodeGenServiceBuildRequestInternal`。
+- ホストの再現（`vkhostptr-2026-12-02-104238.0004.ips`）も、同じ `_os_crash_msg` と、`AGXMetalG16G_B0` の `findOrCreateDriverProgramVariant<BackgroundObjectProgramVariant>` を経由する。`compileProgram<BackgroundObjectProgramKey>` の呼び出しと一致する。
+- 中止の文字列の引数（バンドル名）はレポートに含まれない。
+
+### ホストでの再現（`vk-host-repro/vkhostptr.c`）
+
+| モード | 内容 | 結果 |
+| :--- | :--- | :--- |
+| plain | 通常のデバイスメモリ（`vkhost.c` と同じ） | 成功（画素 64,128,191,255、往復 2 回成功） |
+| image | 画像だけ取り込みメモリ（OPTIMAL） | SIGABRT（終了 134）、`vkCmdClearColorImage` の中で死ぬ |
+| both | 画像と buffer を取り込みメモリ（ゲストの配置） | SIGABRT（終了 134） |
+| imagelinear | 取り込みメモリ + LINEAR タイリング | 成功（画素 64,128,191,255） |
+
+- 前提: `vkhostptr` は `VK_EXT_external_memory_host` を有効にし、`vkGetMemoryHostPointerPropertiesEXT`（拡張関数として取得）の結果の型を使う。ホストポインターは `posix_memalign` の 16 KiB 境界。
+- 再現は host 単独で可能。ゲストの VM 状態に依存しない。
+
+### 候補の回避策（未パッチ、file:line）
+
+1. `vulkan/kk_image.c:855`: `assert(plane->layout.linear || mem->bo->mtl_handle)` が、取り込みメモリ（`mtl_handle == NULL`）に非線形の画像を結びつけても、release ビルドでは止まらない。ここで取り込みメモリに対する非線形の結びつけを拒否する（`VK_ERROR_...`）か、線形レイアウトに切り替えるのが候補。
+2. `vulkan/kk_device_memory.c:132-139`: ホストポインターの取り込みは `MTLBuffer` のみで、ヒープを作らない（コメントにも「buffer 専用」と記載）。ここで取り込みメモリに結びつく画像の型を制限する。
+3. `vulkan/kk_image.c:402-406`: 画像のフォーマット照会は既に「host memory import image must be linear」を返す。Venus は画像作成時に照会しないため素通りする。照会に合わせて、結びつけ時も同じ判定を行うのが一貫した方法。
+4. `vulkan/kk_device_memory.c:67-82`（`kk_GetMemoryHostPointerPropertiesEXT`）: 取り込みメモリの型ビットを、OPTIMAL の画像に対しては返さないようにする案もある（ただし Venus の guest 側の型選択に影響する）。
+
+注意: 候補の 1 と 3 は仮説で、Metal の背景オブジェクトのコンパイルが本当に NULL のヒープに由来するかは未確認。Apple の内部 assert のため、`bitcode_url` の引数（バンドル名）は取れていない。Mesa へのパッチは行っていない。
+
+### 未確認の点
+
+- 背景プログラムの正確な状態（描画バッファの形式、ロードアクション）。ログから確定できるのは clear の呼び出しまで。
+- 他の取り込みメモリ（buffer 単独、LINEAR 以外のテクスチャー）が同じ中止を起こすか。
+- Secant 側の修正は無し。ワーカー死亡でゲストの待ちが無期限になる点は前回から変わらず、別途扱う。
+
+### 成果物
+
+- 再現ツール: `vmm_research/tools/vk-host-repro/vkhostptr.c`、`vktrace/vktrace.c`、`vktrace/VkLayer_vktrace.json.in`、`build.sh`（両方をビルド）。
+- VM のログ（コミットしない）: `vmm_research/external/e0-downloads/results/secant-p3/vk-trig/t1/`（`vktrace.log`、`vmm-logs/`、`guest-out/`）。

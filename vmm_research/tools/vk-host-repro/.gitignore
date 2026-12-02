@@ -2,3 +2,6 @@ vkhost
 vkpipe
 *.dSYM
 *.spv
+vkhostptr
+vktrace/libvktrace.dylib
+vktrace/VkLayer_vktrace.json

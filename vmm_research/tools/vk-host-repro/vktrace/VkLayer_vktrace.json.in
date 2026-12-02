@@ -1,0 +1,16 @@
+{
+  "file_format_version": "1.0.1",
+  "layer": {
+    "name": "VK_LAYER_SCRATCH_vktrace",
+    "type": "GLOBAL",
+    "library_path": "@LIBPATH@",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "diagnostic trace of Venus worker calls (research only)",
+    "functions": {
+      "vkGetInstanceProcAddr": "vktrace_vkGetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "vktrace_vkGetDeviceProcAddr"
+    },
+    "disable_environment": { "VKTRACE_DISABLE": "1" }
+  }
+}
