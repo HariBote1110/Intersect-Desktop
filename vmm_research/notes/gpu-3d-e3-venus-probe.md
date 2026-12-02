@@ -90,3 +90,58 @@ win-e0（Windows 11 arm64）のゲストで小さな Vulkan プログラムを�
 - 死因は Metal の背景シェーダー・コンパイル（KosmicKrisp の内部パイプライン）と見られる。どのパイプラインかは `.ips` のスタックからは特定できず、abort のメッセージも未取得。
 - プローブのゲスト側の出力は run4 では読んでいない。死亡時刻とプローブの各 Vulkan 呼び出しの対応は未確認。
 - 修正の対象は virglrenderer ではなく KosmicKrisp / Metal 側（スコープ外）。Secant 側では、ワーカー死亡を検知して Venus の文脈を失敗させる処理が無い点が気になる（ゲストの待ちが無期限になる）が、これは別途扱う。
+
+## 追加調査 (p3-vk-kk): ホストだけで再現するか、ツールチェーンの差か
+
+### 目的 / 仮説
+- 目的: Venus の描画ワーカーが KosmicKrisp の中で止まる（背景シェーダーのコンパイル中の SIGABRT）を、ホストだけの Vulkan 呼び出しで再現できるかを確かめる。再現できれば、原因が Mesa / KosmicKrisp 側かを切り分ける。
+- 仮説 H1: UTM は別の LLVM で Mesa をビルドしており、その差で生成物（事前コンパイル済みカーネル）が壊れている。
+- 仮説 H2: 単純な clear / copy の Vulkan 呼び出しで、ホスト上の KosmicKrisp が同じ中止を起こす。
+- 反証となる結果: H2 は、ホストの直接呼び出しが同じ条件で中止しなければ棄却する。H1 は、UTM が本リポジトリと異なる Mesa / Loader を固定していれば棄却する。
+
+### 環境
+- ホスト: Mac（Apple M4）、macOS (Darwin 25.6.0)。
+- KosmicKrisp: osy/mesa eed3e1d9（`scripts/build-gpu-deps.sh` の `MESA_COMMIT`）。`vmm_research/external/gpu-deps/prefix/lib/libvulkan_kosmickrisp.dylib`。ICD は `prefix/share/vulkan/icd.d/kosmickrisp_mesa_icd.json`。
+- Vulkan ローダー: osy/Vulkan-Loader 6df86907（prefix の `libvulkan.1.dylib`）。ヘッダーは Homebrew vulkan-headers 1.4.363.0。
+- LLVM: ビルド時のみ Homebrew llvm 23.1.6（mesa-clc と precomp のホスト側ツール）。prefix へは入れていない。
+- `otool -L prefix/lib/libvulkan_kosmickrisp.dylib` の依存は System の図像と libz / libexpat / libc++ のみで、Homebrew の LLVM は含まれない。
+- 試験プログラム: `vmm_research/tools/vk-host-repro/`（`vkhost.c`、`vkpipe.c`、`build.sh`、`build-pipe.sh`、`vert.vert`、`frag.frag`）。実行時は `VK_DRIVER_FILES=<prefix>/share/vulkan/icd.d/kosmickrisp_mesa_icd.json` を付ける。
+
+### 手順
+1. `vkhost 100`: 64x64 R8G8B8A8_UNORM への clear、buffer への copy、readback（ゲストのプローブと同じ操作）。その後、空の submit + フェンス待ちを 100 回（待ちは 5 秒）。
+2. `vkpipe <mode> 75`: 動的レンダリングで 1 枚の描画。モードは `fs`（頂点 + フラグメント、対照）、`nofs`（頂点のみ。KosmicKrisp が空のフラグメントシェーダーを生成する経路）、`discard`（頂点のみで rasterizerDiscard）。描画の後、異常終了を捉えるため 75 秒保持する。
+3. 最小環境（`env -i`、PATH と HOME のみ、ICD の指定だけ残す）で 1 と 2 を繰り返す。
+4. KosmicKrisp の環境変数（`MESA_KK_DEBUG=force_robustness`、`MESA_KK_DEBUG=msl`、`MESA_KK_DISABLE_WORKAROUNDS=all`）を付けて 1 と 2 を繰り返す。
+5. 既存の `~/Library/Logs/DiagnosticReports` の `.ips` を読み、中止の理由と呼び出しの流れを取り出す。
+
+### 結果（ホスト直接呼び出し）
+
+| 試験 | 内容 | 結果 |
+| :--- | :--- | :--- |
+| vkhost 100 | clear / copy / readback、空 submit 100 往復 | 画素 64,128,191,255 で一致。100/100 成功。個々の往復は約 50〜170 µs（表示された値の範囲） |
+| vkpipe fs 75 s | 頂点 + フラグメント | 描画フェンス完了。75 秒保持後も異常終了なし |
+| vkpipe nofs 75 s | 頂点のみ（空フラグメントを KosmicKrisp が生成） | 描画フェンス完了。異常終了なし |
+| vkpipe discard 75 s | 頂点のみ、rasterizerDiscard | 描画フェンス完了。異常終了なし |
+| 最小環境 | vkhost 50、vkpipe discard 20 s、fs 20 s | 全て成功 |
+| MESA_KK_DEBUG=force_robustness | vkhost 20、vkpipe fs 10 s | 全て成功 |
+| MESA_KK_DEBUG=msl | vkhost 20、vkpipe fs 10 s | 全て成功 |
+| MESA_KK_DISABLE_WORKAROUNDS=all | vkhost 20、vkpipe fs 10 s | 全て成功 |
+
+- 試験中に新しい `virgl_render_server` / `MTLCompilerService` の `.ips` は出なかった。
+
+### 中止の理由（既存の `.ips` から）
+- `virgl_render_server-2026-12-02-095543.0003.ips`（SIGABRT）: 中止しているのはワーカーのプロセスで、`_os_crash_msg` を呼んでいるのは MTLCompiler のコンパイル完了ハンドラ（`compileRequestInternal` → `AGX::Compiler::compileProgram<BackgroundObjectProgramKey>`）。ワーカーはコンパイル結果のエラーを受けて中止している。
+- `MTLCompilerService-2026-12-02-100509.ips` と `-100510.ips`（run4、10:04〜10:05）: 中止の文言は `bitcode_url is NULL for bundle '%s', filename '%s', extension '%s' and subdirectory '%s'`。呼び出し元は `AGCLLVMObject::readBitcode` ← `AGCLLVMBackgroundObjectFragmentShader::buildStateless`。Apple の AGX コンパイラが、背景オブジェクトのフラグメントシェーダー用のビットコードを資源バンドルから引けず、assert で XPC のコンパイルサービスごと落ちている。ワーカー側の中止は、その失敗を受けた後続の結果である。
+- 引数（バンドル名など）は `.ips` に含まれないため、どの背景プログラムかは特定できていない。
+
+### 結論
+- 原因の所在: Apple の Metal / AGX コンパイラ（システム側）の内部 assert。「背景オブジェクト・フラグメントのビットコード資源が見つからない」。KosmicKrisp や Mesa が生成した MSL の文法不正ではなく、Apple 側の資源参照の失敗として読める。
+- H1（UTM と LLVM の差）: 棄却（根拠付き）。UTM master の `patches/sources` は、KosmicKrisp の本体を osy/mesa `eed3e1d9`、Vulkan-Loader を `6df86907` に固定しており、本リポジトリと同一。UTM の Mesa ホスト側ツールも `brew --prefix llvm`（ビルド時の Homebrew の版）を使う。つまり LLVM 版はどちらも未固定で、差があるとすれば Homebrew の版だけである。さらに、Mesa の LLVM は mesa-clc と precomp（Mesa 側のカーネル）にだけ使われ、Apple が後でコンパイルする MSL のビットコード資源には関与しない。このため LLVM 版で本件の assert を説明することはできない。LLVM 20 / 19 の追加導入、KosmicKrisp の再ビルド、prefix-kk は行っていない（必要性が無いと判断）。
+- H2（ホストだけで再現する）: 棄却。上記の全試験で中止は起きなかった。
+- 未棄却（未確認）: ゲストの Venus が送る具体的な状態（パイプラインの種類、レンダーパスの属性、デバイスの拡張や機能の組み合わせ）、およびワーカーの起動環境（Secant からの posix_spawn の子プロセス）。試したのは上記の環境変数とプローブの操作だけで、Venus の命令列は再生していない。
+- 修正: 行っていない。Mesa にも Secant にも変更は無い。よって VM（win-e0）の再起動による検証も行っていない。
+
+### 次の一手 / 未検証事項
+- ワーカーの起動環境を Secant の起動に近づけて再試験する。Venus の命令列を virglrenderer 経由で再生するホスト harness があれば、ワーカーと同じ経路で再現できる可能性がある。
+- 中止のメッセージの引数（バンドル名）を取るには、Metal のコンパイルのログ（`MTL_DEBUG_LAYER`、コンパイルサービスのログ）が要る。取得方法は未確認。
+- 本件は Apple の内部 assert のため、KosmicKrisp 側での回避策は今のところ見つかっていない。Secant 側では、ワーカーの死亡を検知してゲストの待ちを失敗させる処理が無い点（前の節）が残る。これは別件として扱う。
