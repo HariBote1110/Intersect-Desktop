@@ -240,6 +240,40 @@ private final class FuseHarness {
         return Reply(raw: ram.read(at: replyAt, count: replyCapacity))
     }
 
+    /// One request split across arbitrary readable and writable descriptor chunks.
+    func callScatter(
+        _ opcode: UInt32, node: UInt64 = 1,
+        readableChunks: [[UInt8]],
+        writableSizes: [Int]
+    ) -> Reply {
+        let id = unique
+        unique += 1
+        let bodyBytes = readableChunks.reduce(0) { $0 + $1.count }
+        let hdr = inHeader(length: 40 + bodyBytes, opcode: opcode, unique: id, node: node)
+        var allReadable: [[UInt8]] = [hdr]
+        allReadable.append(contentsOf: readableChunks)
+
+        var buffers: [VirtQueueBuffer] = []
+        for chunk in allReadable {
+            let at = ram.allocate(max(chunk.count, 1))
+            ram.write(chunk, at: at)
+            buffers.append(VirtQueueBuffer(address: ram.address(at), length: UInt32(chunk.count), deviceWritable: false))
+        }
+        var replyOffsets: [(offset: Int, size: Int)] = []
+        for size in writableSizes {
+            let at = ram.allocate(max(size, 1))
+            replyOffsets.append((at, size))
+            buffers.append(VirtQueueBuffer(address: ram.address(at), length: UInt32(size), deviceWritable: true))
+        }
+        requests.submit(buffers)
+        _ = fs.processQueue(index: 1, queue: requests.queue)
+        var raw: [UInt8] = []
+        for entry in replyOffsets {
+            raw.append(contentsOf: ram.read(at: entry.offset, count: entry.size))
+        }
+        return Reply(raw: raw)
+    }
+
     /// A request without a reply (FORGET, BATCH_FORGET) on the high priority queue (index 0).
     /// Returns the length the device reported on the used ring.
     func sendWithoutReply(_ opcode: UInt32, node: UInt64, _ body: [UInt8]) -> UInt32 {
@@ -716,5 +750,51 @@ struct VirtioFSTests {
         #expect(VirtioFS.linuxErrno(fromHost: EDQUOT) == 122)
         #expect(VirtioFS.linuxErrno(fromHost: EAGAIN) == 11)
         #expect(VirtioFS.linuxErrno(fromHost: 9999) == 5)
+    }
+
+    @Test("FUSE_READ and FUSE_WRITE handle multi-descriptor scatter-gather chains and short EOF reads")
+    func scatterGatherReadWrite() throws {
+        let sandbox = try ShareSandbox()
+        let harness = try FuseHarness(share: sandbox.share)
+
+        let created = harness.call(Op.create, le32(0o2 | 0o100) + le32(0o644) + le32(0) + le32(0) + cstr("sg.bin"))
+        #expect(created.error == 0)
+        let node = harness.entry(created)
+        let fh = u64(created.body, 128)
+
+        let part1 = [UInt8](repeating: 0xAB, count: 5000)
+        let part2 = [UInt8](repeating: 0xCD, count: 7000)
+        let expected = part1 + part2
+        // fuse_write_in is 40 bytes: fh (8), offset (8), size (4), write_flags (4), lock_owner (8), flags (4), padding (4)
+        let writeHeader = le64(fh) + le64(0) + le32(UInt32(expected.count)) + le32(0) + le64(0) + le32(0) + le32(0)
+        let writeReply = harness.callScatter(
+            Op.write, node: node,
+            readableChunks: [writeHeader, part1, part2],
+            writableSizes: [16, 8]
+        )
+        #expect(writeReply.error == 0)
+        #expect(u32(writeReply.body, 0) == UInt32(expected.count))
+
+        // Read back across split header + 3 data descriptors.
+        let readReply = harness.callScatter(
+            Op.read, node: node,
+            readableChunks: [readIn(fh: fh, offset: 0, size: UInt32(expected.count))],
+            writableSizes: [16, 4096, 4096, 4096]
+        )
+        #expect(readReply.error == 0)
+        #expect(readReply.length == 16 + expected.count)
+        #expect(readReply.body == expected)
+
+        // Read with the 16-byte FUSE out-header split across two 8-byte descriptors + partial EOF.
+        let eofReply = harness.callScatter(
+            Op.read, node: node,
+            readableChunks: [readIn(fh: fh, offset: UInt64(expected.count - 100), size: 500)],
+            writableSizes: [8, 8, 256, 256]
+        )
+        #expect(eofReply.error == 0)
+        #expect(eofReply.length == 16 + 100)
+        #expect(eofReply.body == Array(expected.suffix(100)))
+
+        _ = harness.call(Op.release, node: node, releaseIn(fh: fh))
     }
 }
