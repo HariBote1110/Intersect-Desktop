@@ -548,4 +548,63 @@ struct VirtioGPUScanoutTextureTests {
         #expect(snapshot?.pixels.count == 6 * 3 * 4)
         #expect(snapshot?.pixels.prefix(4) == [0x10, 0x20, 0x40, 255])
     }
+
+    private func unref(_ id: UInt32) -> [UInt8] {
+        header(0x0102) + w32(id) + w32(0)
+    }
+
+    @Test("repeated SET_SCANOUT_BLOB for the same resource and layout reuses the cached handle")
+    func repeatedSetScanoutBlobReusesHandle() {
+        let harness = Harness()
+        _ = harness.send(blobCreate(resource: 11, memory: 2, size: 4096))
+        for _ in 0..<10 {
+            #expect(harness.send(setScanoutBlob(resource: 11, width: 4, height: 2, stride: 16)) == 0x1100)
+        }
+        let scanoutCalls = harness.backend.calls.filter {
+            if case .scanoutTexture = $0 { return true } else { return false }
+        }
+        #expect(scanoutCalls.count == 1, "same blob and layout must reuse the handle without recreating it")
+        #expect(harness.backend.releasedResources.isEmpty)
+    }
+
+    @Test("3-buffer swapchain SET_SCANOUT_BLOB caches all three handles and releases them on unref and reset")
+    func swapchainBlobsCacheHandles() {
+        let harness = Harness()
+        for id: UInt32 in [10, 11, 12] {
+            _ = harness.send(blobCreate(resource: id, memory: 2, size: 4096))
+        }
+        for round in 0..<30 {
+            let id = UInt32(10 + (round % 3))
+            #expect(harness.send(setScanoutBlob(resource: id, width: 4, height: 2, stride: 16)) == 0x1100)
+        }
+        let scanoutCalls = harness.backend.calls.filter {
+            if case .scanoutTexture = $0 { return true } else { return false }
+        }
+        #expect(scanoutCalls.count == 3, "each swapchain buffer acquires its handle once")
+        #expect(harness.backend.releasedResources.isEmpty, "switching between cached swapchain buffers does not release handles")
+
+        // Unreferencing one cached blob releases its handle.
+        #expect(harness.send(unref(10)) == 0x1100)
+        #expect(harness.backend.releasedResources.contains(10))
+
+        // Reset releases the remaining cached handles.
+        harness.gpu.reset()
+        harness.gpu.drainGPUThread()
+        #expect(harness.backend.releasedResources.contains(11))
+        #expect(harness.backend.releasedResources.contains(12))
+    }
+
+    @Test("SET_SCANOUT_BLOB with a changed layout replaces the cached handle for that resource")
+    func changedLayoutReplacesCachedBlobHandle() {
+        let harness = Harness()
+        _ = harness.send(blobCreate(resource: 11, memory: 2, size: 4096))
+        #expect(harness.send(setScanoutBlob(resource: 11, width: 4, height: 2, stride: 16)) == 0x1100)
+        #expect(harness.send(setScanoutBlob(resource: 11, width: 6, height: 3, stride: 24)) == 0x1100)
+
+        let scanoutCalls = harness.backend.calls.filter {
+            if case .scanoutTexture = $0 { return true } else { return false }
+        }
+        #expect(scanoutCalls.count == 2)
+        #expect(harness.backend.releasedResources == [11])
+    }
 }
