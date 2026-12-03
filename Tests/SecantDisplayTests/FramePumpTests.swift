@@ -133,6 +133,13 @@ private final class TextureProbe: @unchecked Sendable {
         return deliveredFrames.filter { if case .surface = $0 { return true } else { return false } }.count
     }
 
+    /// How many texture packets were delivered.
+    var textureDeliverCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return deliveredFrames.filter { if case .texture = $0 { return true } else { return false } }.count
+    }
+
     var presents: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -376,5 +383,61 @@ struct FramePumpTests {
 
         #expect(textures.presents == 2, "a new size is presented again")
         #expect(probe.captureCount == 0)
+    }
+
+    @Test("Repeated texture frames of the same size deliver to the main thread only once")
+    func omitsRedundantTextureDeliverWhenSizeUnchanged() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        let texture = NSObject()
+
+        for serial: UInt64 in 1...5 {
+            textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: serial))
+            pump.simulateTimerTick()
+        }
+
+        #expect(textures.presents == 5, "every new serial is still blitted to the Metal layer")
+        #expect(probe.captureCount == 0)
+        #expect(textures.textureDeliverCount == 1, "unchanged size must not schedule redundant main-thread updates")
+    }
+
+    @Test("Texture delivery resumes after a size change or after a surface fallback")
+    func deliversTextureAgainWhenSizeChangesOrAfterSurfaceFallback() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = FramePump(
+            captureSource: { frame in
+                probe.captured()
+                fillFrame(frame)
+                return 0...1
+            },
+            deliver: { textures.deliver($0) },
+            textureSource: { textures.snapshot() },
+            presentTexture: { texture, width, height in textures.present(texture, width, height) })
+        let texture = NSObject()
+
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 1))
+        pump.simulateTimerTick()
+        #expect(textures.textureDeliverCount == 1)
+
+        // Size change must deliver so the window updates layout and title.
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 128, height: 72, serial: 2))
+        pump.simulateTimerTick()
+        #expect(textures.textureDeliverCount == 2)
+
+        // Same new size again: no redundant deliver.
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 128, height: 72, serial: 3))
+        pump.simulateTimerTick()
+        #expect(textures.textureDeliverCount == 2)
+
+        // Fallback to surface hides the Metal layer; returning to texture must deliver again to unhide it.
+        textures.set(nil)
+        pump.simulateTimerTick()
+        #expect(textures.surfaceCount == 1)
+
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 128, height: 72, serial: 4))
+        pump.simulateTimerTick()
+        #expect(textures.textureDeliverCount == 3)
     }
 }
