@@ -35,8 +35,9 @@ package func handleException(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
 /// accessed IPA is not mapped. With ISV=1 the ESR carries the transfer
 /// details needed to emulate the access.
 ///
-/// Dispatch order: PL011, PL031, the two flash banks, then PCIe (ECAM and the
-/// BARs inside the MMIO window), then anything else.
+/// Dispatch order: PCIe (MMIO window and ECAM — the hot path once the OS has
+/// booted), then PL011, PL031, fw_cfg, GED, TPM, MSI frame, the two flash
+/// banks, and anything else.
 package func handleDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
                              physicalAddress: UInt64, devices: Devices) throws -> RunOutcome {
     control.countDataAbort(index)
@@ -106,6 +107,44 @@ package func accessDevice(_ address: UInt64, width: Int, isWrite: Bool, validSyn
                           transferValue: () throws -> UInt64,
                           storeResult: (UInt64) throws -> Void) throws -> RunOutcome {
     let valueMask: UInt64 = width >= 8 ? ~0 : (UInt64(1) << (8 * width)) - 1
+
+    // -- PCIe (MMIO window and ECAM configuration space — hot path) -------
+    let inMMIOWindow = address >= pcieMMIOBase && address + UInt64(width) <= pcieMMIOBase + pcieMMIOSize
+    let inECAM = !inMMIOWindow && address >= pcieECAMBase && address + UInt64(width) <= pcieECAMBase + pcieECAMSize
+
+    if inMMIOWindow || inECAM {
+        mmioStatistics.record(address, isWrite: isWrite)
+        if isWrite {
+            // The BAR assignment is what tells the tracer where the controller
+            // lives. Slot 3, function 0, BAR 0 is ECAM + (3 << 15) + 0x10.
+            if xhciTraceEnabled,
+               address == pcieECAMBase + (3 << 15) + 0x10,
+               width == 4,
+               let base = xhciBARAddress(from: try transferValue()) {
+                xhciTraceBase = base
+                log("[v2] xhci BAR assigned at \(hex(base))..\(hex(base + XHCIController.barSize))")
+            }
+            if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
+                logError("[xhci] W \(hex(address - base)) w\(width)"
+                    + " v=\(hex(try transferValue()))\n")
+            }
+            // A write to the configuration space of an unimplemented function
+            // has no effect (PCI Express Base Specification, configuration
+            // mechanisms); the bridge reports it by returning false.
+            _ = devices.pci.mmioWrite(address: address, size: width, value: try transferValue())
+        } else if let value = devices.pci.mmioRead(address: address, size: width) {
+            if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
+                logError("[xhci] R \(hex(address - base)) w\(width)"
+                    + " -> \(hex(value & valueMask))\n")
+            }
+            try storeResult(value & valueMask)
+        } else {
+            // A configuration read from an unimplemented function and a read
+            // from an unassigned part of the MMIO window both return all ones.
+            try storeResult(~0 & valueMask)
+        }
+        return .keepRunning
+    }
 
     // -- PL011 ------------------------------------------------------------
     if address >= uartBase, address + UInt64(width) <= uartBase + uartSize {
@@ -225,44 +264,6 @@ package func accessDevice(_ address: UInt64, width: Int, isWrite: Bool, validSyn
         return .keepRunning
     }
 
-    // -- PCIe (ECAM configuration space and the MMIO window) --------------
-    let inECAM = address >= pcieECAMBase && address + UInt64(width) <= pcieECAMBase + pcieECAMSize
-    let inMMIOWindow = address >= pcieMMIOBase && address + UInt64(width) <= pcieMMIOBase + pcieMMIOSize
-
-    if inECAM || inMMIOWindow {
-        mmioStatistics.record(address, isWrite: isWrite)
-        if isWrite {
-            // The BAR assignment is what tells the tracer where the controller
-            // lives. Slot 3, function 0, BAR 0 is ECAM + (3 << 15) + 0x10.
-            if xhciTraceEnabled,
-               address == pcieECAMBase + (3 << 15) + 0x10,
-               width == 4,
-               let base = xhciBARAddress(from: try transferValue()) {
-                xhciTraceBase = base
-                log("[v2] xhci BAR assigned at \(hex(base))..\(hex(base + XHCIController.barSize))")
-            }
-            if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
-                logError("[xhci] W \(hex(address - base)) w\(width)"
-                    + " v=\(hex(try transferValue()))\n")
-            }
-            // A write to the configuration space of an unimplemented function
-            // has no effect (PCI Express Base Specification, configuration
-            // mechanisms); the bridge reports it by returning false.
-            _ = devices.pci.mmioWrite(address: address, size: width, value: try transferValue())
-        } else if let value = devices.pci.mmioRead(address: address, size: width) {
-            if let base = xhciTraceBase, address >= base, address < base + XHCIController.barSize {
-                logError("[xhci] R \(hex(address - base)) w\(width)"
-                    + " -> \(hex(value & valueMask))\n")
-            }
-            try storeResult(value & valueMask)
-        } else {
-            // A configuration read from an unimplemented function and a read
-            // from an unassigned part of the MMIO window both return all ones.
-            try storeResult(~0 & valueMask)
-        }
-        return .keepRunning
-    }
-
     // -- Unknown ----------------------------------------------------------
     mmioStatistics.record(address, isWrite: isWrite)
     if control.firstUnknownMMIO() {
@@ -271,7 +272,6 @@ package func accessDevice(_ address: UInt64, width: Int, isWrite: Bool, validSyn
               + " x\(transferRegister)); reads return 0 from now on")
     }
     try storeResult(0)
-    return .keepRunning
     return .keepRunning
 }
 

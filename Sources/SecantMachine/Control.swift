@@ -1,5 +1,6 @@
 import Hypervisor
 import SecantCore
+import Synchronization
 
 /// Where a vCPU is in the PSCI state machine: parked until CPU_ON, asked to
 /// start but not yet running, or running.
@@ -28,11 +29,6 @@ package final class Control: @unchecked Sendable {
         var phase: VCpuPhase = .off
         var startPC: UInt64 = 0
         var context: UInt64 = 0
-        var dataAborts = 0
-        var hvc = 0
-        var systemRegisterTraps = 0
-        var vtimer = 0
-        var wfi = 0
         var lastReason = "none"
         var lastPC: UInt64 = 0
         var lastESR: UInt64 = 0
@@ -44,18 +40,45 @@ package final class Control: @unchecked Sendable {
         var joinedResetEpoch = 0
     }
 
+    /// Lock-free exit counters for one vCPU. Padded to 128 bytes to avoid false
+    /// sharing across Apple Silicon cores on the VM-exit hot path.
+    private final class VCpuCounters: @unchecked Sendable {
+        let dataAborts = Atomic<Int>(0)
+        let hvc = Atomic<Int>(0)
+        let systemRegisterTraps = Atomic<Int>(0)
+        let vtimer = Atomic<Int>(0)
+        let wfi = Atomic<Int>(0)
+        private let _pad0: UInt64 = 0
+        private let _pad1: UInt64 = 0
+        private let _pad2: UInt64 = 0
+        private let _pad3: UInt64 = 0
+        private let _pad4: UInt64 = 0
+        private let _pad5: UInt64 = 0
+        private let _pad6: UInt64 = 0
+        private let _pad7: UInt64 = 0
+        private let _pad8: UInt64 = 0
+        private let _pad9: UInt64 = 0
+        private let _pad10: UInt64 = 0
+    }
+
     private var slots = [Slot()]
+    /// One entry per vCPU, sized once in `configure(cpuCount:)` before vCPU threads start.
+    private var counters = [VCpuCounters()]
     /// V4f: per vCPU, true while the vCPU waits in PSCI for CPU_ON (or for the
     /// CPU_OFF restart). Such a vCPU never reaches the top of its run loop, so a
     /// state dump reads this flag instead of waiting for a report. Guarded by
     /// `mutex`, which the waiter holds except while it sleeps on `condition`.
     private var waitingForStart = [false]
     private var exitRequested = false
+    /// Lock-free mirror of `exitRequested` for the vCPU run loop; updated under `mutex`.
+    private let exitRequestedFlag = Atomic<Bool>(false)
     private var inputPending = false
     private var exitCode: Int32 = 0
     /// V4e: a warm reset is being coordinated. Set by `requestReset()`, cleared
     /// by `finishReset()` once the machine has been put back.
     private var resetRequested = false
+    /// Lock-free mirror of `resetRequested` for the vCPU run loop; updated under `mutex`.
+    private let resetRequestedFlag = Atomic<Bool>(false)
     /// Which vCPUs have reached the barrier of the reset in progress, and which
     /// have stopped for good. The decisions live in `ResetBarrier`, so the
     /// barrier's outcome (waiting, satisfied, or failed because a vCPU is gone)
@@ -69,10 +92,10 @@ package final class Control: @unchecked Sendable {
     /// The reset epoch so far, for the initial-state tests.
     package var currentResetEpoch: Int { mutex.withLock { resetEpoch } }
 
-    private var loggedVTimer = false
-    private var loggedUnknownMMIO = false
-    private var loggedSystemRegister = false
-    private var loggedCodeWrite = false
+    private let loggedVTimer = Atomic<Bool>(false)
+    private let loggedUnknownMMIO = Atomic<Bool>(false)
+    private let loggedSystemRegister = Atomic<Bool>(false)
+    private let loggedCodeWrite = Atomic<Bool>(false)
     /// Per-PC limits on the ISV=0 log lines, one for emulations and one for skipped accesses.
     private var isv0Emulations = ISV0LogLimiter(limit: ISV0LogLimiter.defaultLimit)
     private var isv0Skips = ISV0LogLimiter(limit: ISV0LogLimiter.defaultLimit)
@@ -86,18 +109,20 @@ package final class Control: @unchecked Sendable {
         mutex.withLock {
             precondition(cpuCount >= 1)
             slots = (0 ..< cpuCount).map { _ in Slot() }
+            counters = (0 ..< cpuCount).map { _ in VCpuCounters() }
             waitingForStart = Array(repeating: false, count: cpuCount)
             resetBarrier = ResetBarrier(vcpuCount: cpuCount)
         }
     }
 
     package var shouldExit: Bool {
-        mutex.withLock { exitRequested }
+        exitRequestedFlag.load(ordering: .acquiring)
     }
 
     package func requestExit() {
         mutex.withLock {
             exitRequested = true
+            exitRequestedFlag.store(true, ordering: .releasing)
             condition.broadcast()
         }
     }
@@ -171,7 +196,7 @@ package final class Control: @unchecked Sendable {
     /// leave `hv_vcpu_run` and go to the barrier instead of re-entering the
     /// guest, so that no vCPU is running while the machine is put back.
     package var isResetRequested: Bool {
-        mutex.withLock { resetRequested }
+        resetRequestedFlag.load(ordering: .acquiring)
     }
 
     /// Called by the vCPU that took PSCI SYSTEM_RESET. Every thread is woken so
@@ -183,6 +208,7 @@ package final class Control: @unchecked Sendable {
         let accepted = mutex.withLock { () -> Bool in
             guard !exitRequested, !resetRequested else { return false }
             resetRequested = true
+            resetRequestedFlag.store(true, ordering: .releasing)
             resetEpoch += 1
             resetBarrier.beginReset()
             condition.broadcast()
@@ -249,6 +275,7 @@ package final class Control: @unchecked Sendable {
     package func finishReset() {
         mutex.withLock {
             resetRequested = false
+            resetRequestedFlag.store(false, ordering: .releasing)
             resetBarrier.beginReset()
             condition.broadcast()
         }
@@ -291,27 +318,18 @@ package final class Control: @unchecked Sendable {
     }
 
     package func firstVTimerExit() -> Bool {
-        mutex.withLock {
-            if loggedVTimer { return false }
-            loggedVTimer = true
-            return true
-        }
+        guard !loggedVTimer.load(ordering: .relaxed) else { return false }
+        return !loggedVTimer.exchange(true, ordering: .acquiringAndReleasing)
     }
 
     package func firstUnknownMMIO() -> Bool {
-        mutex.withLock {
-            if loggedUnknownMMIO { return false }
-            loggedUnknownMMIO = true
-            return true
-        }
+        guard !loggedUnknownMMIO.load(ordering: .relaxed) else { return false }
+        return !loggedUnknownMMIO.exchange(true, ordering: .acquiringAndReleasing)
     }
 
     package func firstSystemRegisterTrap() -> Bool {
-        mutex.withLock {
-            if loggedSystemRegister { return false }
-            loggedSystemRegister = true
-            return true
-        }
+        guard !loggedSystemRegister.load(ordering: .relaxed) else { return false }
+        return !loggedSystemRegister.exchange(true, ordering: .acquiringAndReleasing)
     }
 
     /// System registers already reported by the PMU trace, with their access
@@ -378,11 +396,8 @@ package final class Control: @unchecked Sendable {
     }
 
     package func firstCodeWrite() -> Bool {
-        mutex.withLock {
-            if loggedCodeWrite { return false }
-            loggedCodeWrite = true
-            return true
-        }
+        guard !loggedCodeWrite.load(ordering: .relaxed) else { return false }
+        return !loggedCodeWrite.exchange(true, ordering: .acquiringAndReleasing)
     }
 
     /// Records the exit code of one vCPU. The first non-zero code wins, so a
@@ -415,43 +430,45 @@ package final class Control: @unchecked Sendable {
         }
     }
 
-    package func countDataAbort(_ index: Int) { mutex.withLock { slots[index].dataAborts += 1 } }
-    package func countHVC(_ index: Int) { mutex.withLock { slots[index].hvc += 1 } }
-    package func countSystemRegisterTrap(_ index: Int) { mutex.withLock { slots[index].systemRegisterTraps += 1 } }
-    package func countVTimer(_ index: Int) { mutex.withLock { slots[index].vtimer += 1 } }
-    package func countWFI(_ index: Int) { mutex.withLock { slots[index].wfi += 1 } }
+    package func countDataAbort(_ index: Int) { counters[index].dataAborts.wrappingAdd(1, ordering: .relaxed) }
+    package func countHVC(_ index: Int) { counters[index].hvc.wrappingAdd(1, ordering: .relaxed) }
+    package func countSystemRegisterTrap(_ index: Int) { counters[index].systemRegisterTraps.wrappingAdd(1, ordering: .relaxed) }
+    package func countVTimer(_ index: Int) { counters[index].vtimer.wrappingAdd(1, ordering: .relaxed) }
+    package func countWFI(_ index: Int) { counters[index].wfi.wrappingAdd(1, ordering: .relaxed) }
 
     /// This vCPU's exit counters, for a state dump.
     package func exitCounts(_ index: Int) -> [(name: String, value: Int)] {
-        mutex.withLock {
-            let slot = slots[index]
-            return [("data_aborts", slot.dataAborts), ("hvc", slot.hvc),
-                    ("sysreg_traps", slot.systemRegisterTraps), ("vtimer_exits", slot.vtimer),
-                    ("wfi_wfe", slot.wfi)]
-        }
+        let counter = counters[index]
+        return [("data_aborts", counter.dataAborts.load(ordering: .relaxed)),
+                ("hvc", counter.hvc.load(ordering: .relaxed)),
+                ("sysreg_traps", counter.systemRegisterTraps.load(ordering: .relaxed)),
+                ("vtimer_exits", counter.vtimer.load(ordering: .relaxed)),
+                ("wfi_wfe", counter.wfi.load(ordering: .relaxed))]
     }
 
     /// Totals over every vCPU, for the one-line end-of-run summary.
     package func summary() -> String {
-        mutex.withLock {
-            let dataAborts = slots.reduce(0) { $0 + $1.dataAborts }
-            let hvc = slots.reduce(0) { $0 + $1.hvc }
-            let traps = slots.reduce(0) { $0 + $1.systemRegisterTraps }
-            let vtimer = slots.reduce(0) { $0 + $1.vtimer }
-            let wfi = slots.reduce(0) { $0 + $1.wfi }
-            return "data aborts=\(dataAborts) hvc=\(hvc) sysreg traps=\(traps)"
-                + " vtimer=\(vtimer) wfi/wfe=\(wfi)"
-        }
+        let dataAborts = counters.reduce(0) { $0 + $1.dataAborts.load(ordering: .relaxed) }
+        let hvc = counters.reduce(0) { $0 + $1.hvc.load(ordering: .relaxed) }
+        let traps = counters.reduce(0) { $0 + $1.systemRegisterTraps.load(ordering: .relaxed) }
+        let vtimer = counters.reduce(0) { $0 + $1.vtimer.load(ordering: .relaxed) }
+        let wfi = counters.reduce(0) { $0 + $1.wfi.load(ordering: .relaxed) }
+        return "data aborts=\(dataAborts) hvc=\(hvc) sysreg traps=\(traps)"
+            + " vtimer=\(vtimer) wfi/wfe=\(wfi)"
     }
 
     /// The per-vCPU breakdown printed when the VMM stops.
     package func perVCpuSummary() -> [String] {
         mutex.withLock {
             slots.enumerated().map { index, slot in
-                "vCPU \(index) (MPIDR \(hex(0x8000_0000 | UInt64(index)))):"
-                    + " data aborts=\(slot.dataAborts) hvc=\(slot.hvc)"
-                    + " sysreg traps=\(slot.systemRegisterTraps) vtimer=\(slot.vtimer)"
-                    + " wfi/wfe=\(slot.wfi) exit=\(slot.exitCode)"
+                let counter = counters[index]
+                return "vCPU \(index) (MPIDR \(hex(0x8000_0000 | UInt64(index)))):"
+                    + " data aborts=\(counter.dataAborts.load(ordering: .relaxed))"
+                    + " hvc=\(counter.hvc.load(ordering: .relaxed))"
+                    + " sysreg traps=\(counter.systemRegisterTraps.load(ordering: .relaxed))"
+                    + " vtimer=\(counter.vtimer.load(ordering: .relaxed))"
+                    + " wfi/wfe=\(counter.wfi.load(ordering: .relaxed))"
+                    + " exit=\(slot.exitCode)"
                     + " last=\(slot.lastReason) pc=\(hex(slot.lastPC))"
             }
         }

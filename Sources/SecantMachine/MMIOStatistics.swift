@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Per-address MMIO access counts, collected only when `--trace-mmio-stats` is
 /// given. One entry per guest physical address keeps the table small: the guest
@@ -11,18 +12,18 @@ package final class MMIOStatistics: @unchecked Sendable {
     }
 
     private let mutex = Mutex()
+    private let enabledFlag = Atomic<Bool>(false)
 
     package init() {}
     private var entries: [UInt64: Entry] = [:]
-    private var enabled = false
 
-    package var isEnabled: Bool { mutex.withLock { enabled } }
+    package var isEnabled: Bool { enabledFlag.load(ordering: .acquiring) }
 
-    package func enable() { mutex.withLock { enabled = true } }
+    package func enable() { enabledFlag.store(true, ordering: .releasing) }
 
     package func record(_ address: UInt64, isWrite: Bool) {
+        guard enabledFlag.load(ordering: .relaxed) else { return }
         mutex.withLock {
-            guard enabled else { return }
             var entry = entries[address] ?? Entry()
             if isWrite { entry.writes += 1 } else { entry.reads += 1 }
             entries[address] = entry

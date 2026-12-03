@@ -67,13 +67,16 @@ struct ControlConcurrencyTests {
 
     @Test("One-shot log flags return true exactly once under concurrent calls")
     func oneShotLogFlagsAreAtomic() {
+        final class Tally: @unchecked Sendable {
+            let lock = NSLock()
+            var vtimerWins = 0
+            var mmioWins = 0
+            var sysregWins = 0
+            var codeWriteWins = 0
+        }
         let control = Control()
         let threads = 8
-        let lock = NSLock()
-        var vtimerWins = 0
-        var mmioWins = 0
-        var sysregWins = 0
-        var codeWriteWins = 0
+        let tally = Tally()
 
         let group = DispatchGroup()
         for _ in 0..<threads {
@@ -89,21 +92,21 @@ struct ControlConcurrencyTests {
                     if control.firstSystemRegisterTrap() { localSysreg += 1 }
                     if control.firstCodeWrite() { localCode += 1 }
                 }
-                lock.lock()
-                vtimerWins += localVTimer
-                mmioWins += localMMIO
-                sysregWins += localSysreg
-                codeWriteWins += localCode
-                lock.unlock()
+                tally.lock.lock()
+                tally.vtimerWins += localVTimer
+                tally.mmioWins += localMMIO
+                tally.sysregWins += localSysreg
+                tally.codeWriteWins += localCode
+                tally.lock.unlock()
                 group.leave()
             }
         }
         group.wait()
 
-        #expect(vtimerWins == 1)
-        #expect(mmioWins == 1)
-        #expect(sysregWins == 1)
-        #expect(codeWriteWins == 1)
+        #expect(tally.vtimerWins == 1)
+        #expect(tally.mmioWins == 1)
+        #expect(tally.sysregWins == 1)
+        #expect(tally.codeWriteWins == 1)
     }
 
     @Test("MMIOStatistics ignores accesses while disabled and counts accurately once enabled")

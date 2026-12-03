@@ -190,13 +190,17 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                                 devices: Devices,
                                 pmu: VirtualPMU,
                                 placeRegisters: (UInt64, UInt64) throws -> Void) throws -> Int32 {
-    var lastReason = "none"
+    var lastReasonRaw: hv_exit_reason_t?
     var lastPC = entryPC
     var lastESR: UInt64 = 0
     var lastFAR: UInt64 = 0
     var lastIPA: UInt64 = 0
     var exitCode: Int32 = 0
     var consecutiveVTimerExits = 0
+
+    func formattedLastReason() -> String {
+        lastReasonRaw.map(exitReasonName) ?? "none"
+    }
 
     boot: while true {
         var resetReady = false
@@ -213,7 +217,8 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
             // of the vCPU, before the guest runs again; a parked dump holds the
             // vCPU in report() until the RAM has been written.
             if let round = stateRound, let generation = round.pending(for: index) {
-                let text = try collectVCPUState(vcpu, index: index, lastReason: lastReason,
+                lastPC = (try? readRegister(vcpu, HV_REG_PC)) ?? lastPC
+                let text = try collectVCPUState(vcpu, index: index, lastReason: formattedLastReason(),
                                             lastPC: lastPC, lastESR: lastESR,
                                             lastFAR: lastFAR, lastIPA: lastIPA)
                 round.report(index: index, generation: generation, text: text)
@@ -228,7 +233,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
             }
 
             let exit = exitInfo.pointee
-            lastReason = exitReasonName(exit.reason)
+            lastReasonRaw = exit.reason
             lastESR = exit.exception.syndrome
             lastFAR = exit.exception.virtual_address
             lastIPA = exit.exception.physical_address
@@ -238,9 +243,9 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 let outcome = try handleException(index, vcpu, syndrome: lastESR,
                                               virtualAddress: lastFAR, physicalAddress: lastIPA,
                                               devices: devices, pmu: pmu)
-                lastPC = try readRegister(vcpu, HV_REG_PC)
                 switch outcome {
                 case .stop:
+                    lastPC = try readRegister(vcpu, HV_REG_PC)
                     break runLoop
                 case .reset:
                     // PSCI SYSTEM_RESET: the machine is put back by the
@@ -257,7 +262,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                         log("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry))"
                               + " context=\(hex(context))")
                         control.markRunning(index)
-                        lastReason = "none"
+                        lastReasonRaw = nil
                         lastPC = entry
                         consecutiveVTimerExits = 0
                     case .reset:
@@ -290,7 +295,6 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 // cleared again right away and the guest reprograms CNTV_CVAL_EL0
                 // when it services the interrupt.
                 try check("hv_vcpu_set_vtimer_mask", hv_vcpu_set_vtimer_mask(vcpu, false))
-                lastPC = try readRegister(vcpu, HV_REG_PC)
 
             case HV_EXIT_REASON_CANCELED:
                 if control.shouldExit || externalStopRequested() {
@@ -307,7 +311,8 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
 
             default:
                 lastPC = try readRegister(vcpu, HV_REG_PC)
-                log("[v2] unexpected exit on vCPU \(index): reason=\(lastReason)"
+                let reason = formattedLastReason()
+                log("[v2] unexpected exit on vCPU \(index): reason=\(reason)"
                       + " esr=\(hex(lastESR)) far=\(hex(lastFAR)) ipa=\(hex(lastIPA))"
                       + " pc=\(hex(lastPC))")
                 exitCode = 1
@@ -325,7 +330,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
             log("[v4e] vCPU 0: restarted at PC=\(hex(entryPC))"
                   + (devices.firmwareMode ? " (reset vector)" : " (kernel entry)"))
             control.markRunning(0)
-            lastReason = "none"
+            lastReasonRaw = nil
             lastPC = entryPC
             lastESR = 0
             lastFAR = 0
@@ -341,7 +346,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 try placeRegisters(entry, context)
                 log("[v2] vCPU \(index): PSCI CPU_ON PC=\(hex(entry)) context=\(hex(context))")
                 control.markRunning(index)
-                lastReason = "none"
+                lastReasonRaw = nil
                 lastPC = entry
                 lastESR = 0
                 lastFAR = 0
@@ -352,7 +357,7 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
                 // Another reset arrived before this CPU was started again: join
                 // that barrier too, then keep waiting to be switched on.
                 guard control.awaitResetBarrier(index) else { break boot }
-                lastReason = "none"
+                lastReasonRaw = nil
                 continue awaitingStart
             case .exit:
                 break boot
@@ -361,6 +366,8 @@ package func runVirtualCPUBoots(index: Int, entryPC: UInt64, dtbAddress: UInt64,
         continue boot
     }
 
+    lastPC = (try? readRegister(vcpu, HV_REG_PC)) ?? lastPC
+    let lastReason = formattedLastReason()
     log("")
     log("[v2] vCPU \(index) last exit: \(lastReason) pc=\(hex(lastPC)) esr=\(hex(lastESR))"
           + " far=\(hex(lastFAR)) ipa=\(hex(lastIPA))")
