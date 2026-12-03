@@ -402,5 +402,257 @@ struct GamePerfCoreBenchmark {
         Self.report("VirtioFS FUSE_READ 1 MiB x100", nanos: samples)
         #expect(samples.count == 100)
     }
+
+    @Test("NVMe 4 KiB read throughput (inline and 4-worker pool)")
+    func nvme4KiBReadThroughput() throws {
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secant-perf-nvme-\(UUID().uuidString).img")
+        let diskBytes = 4 * 1024 * 1024
+        let diskData = Data(repeating: 0xA5, count: diskBytes)
+        try diskData.write(to: tmpFile)
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+        let fd = open(tmpFile.path, O_RDONLY)
+        #expect(fd >= 0)
+        defer { if fd >= 0 { close(fd) } }
+
+        let totalBlocks = diskBytes / 512
+        let adminSQOffset = 0x1000
+        let adminCQOffset = 0x2000
+        let ioSQOffset = 0x3000
+        let ioCQOffset = 0x4000
+        let dataBaseOffset = 0x1_0000
+        let adminEntries = 16
+        let ioEntries = 64
+
+        func writeSQEntry(_ words: [UInt32], ram: LargeRAM, sqOffset: Int, slot: Int) {
+            let base = sqOffset + slot * 64
+            for i in 0..<16 {
+                let word = i < words.count ? words[i] : 0
+                ram.pointer.storeBytes(of: word.littleEndian, toByteOffset: base + i * 4, as: UInt32.self)
+            }
+        }
+
+        func readCQStatus(_ ram: LargeRAM, cqOffset: Int, slot: Int) -> (phase: Bool, status: UInt16) {
+            let statusWord = UInt32(littleEndian: ram.pointer.load(fromByteOffset: cqOffset + slot * 16 + 12, as: UInt32.self))
+            let phase = (statusWord & (1 << 16)) != 0
+            let status = UInt16(truncatingIfNeeded: (statusWord >> 17) & 0x7FF)
+            return (phase, status)
+        }
+
+        func setupQueues(controller: NVMeController, ram: LargeRAM, enableMSIX: Bool) {
+            if enableMSIX {
+                // Unmask MSI-X vector 1 and enable MSI-X.
+                let vec1Base: UInt64 = 0x2000 + 16
+                controller.barWrite(bar: 0, offset: vec1Base, size: 4, value: 0xFEE0_0000)
+                controller.barWrite(bar: 0, offset: vec1Base + 4, size: 4, value: 0)
+                controller.barWrite(bar: 0, offset: vec1Base + 8, size: 4, value: 0x41)
+                controller.barWrite(bar: 0, offset: vec1Base + 12, size: 4, value: 0)
+                controller.capabilityWrite(capabilityIndex: 0, offset: 0, size: 2, value: 0x8000)
+            }
+
+            let aqa = UInt64(UInt32(adminEntries - 1) | (UInt32(adminEntries - 1) << 16))
+            controller.barWrite(bar: 0, offset: 0x24, size: 4, value: aqa)
+            controller.barWrite(bar: 0, offset: 0x28, size: 8, value: ram.address(adminSQOffset))
+            controller.barWrite(bar: 0, offset: 0x30, size: 8, value: ram.address(adminCQOffset))
+            // CC: EN=1, IOSQES=6 (64B), IOCQES=4 (16B)
+            let cc: UInt64 = 1 | (6 << 16) | (4 << 20)
+            controller.barWrite(bar: 0, offset: 0x14, size: 4, value: cc)
+
+            // Create I/O CQ 1 (64 entries, interrupts enabled, vector 1).
+            let cqFlags: UInt32 = 1 | 2 | (1 << 16)
+            writeSQEntry([
+                0x05 | (1 << 16), 0, 0, 0, 0, 0,
+                UInt32(truncatingIfNeeded: ram.address(ioCQOffset)),
+                UInt32(ram.address(ioCQOffset) >> 32),
+                0, 0,
+                1 | (UInt32(ioEntries - 1) << 16),
+                cqFlags,
+            ], ram: ram, sqOffset: adminSQOffset, slot: 0)
+            controller.barWrite(bar: 0, offset: 0x1000, size: 4, value: 1)
+            let cqCreate = readCQStatus(ram, cqOffset: adminCQOffset, slot: 0)
+            #expect(cqCreate.phase && cqCreate.status == 0)
+            controller.barWrite(bar: 0, offset: 0x1004, size: 4, value: 1)
+
+            // Create I/O SQ 1 (64 entries, paired with CQ 1).
+            writeSQEntry([
+                0x01 | (2 << 16), 0, 0, 0, 0, 0,
+                UInt32(truncatingIfNeeded: ram.address(ioSQOffset)),
+                UInt32(ram.address(ioSQOffset) >> 32),
+                0, 0,
+                1 | (UInt32(ioEntries - 1) << 16),
+                1 | (1 << 16),
+            ], ram: ram, sqOffset: adminSQOffset, slot: 1)
+            controller.barWrite(bar: 0, offset: 0x1000, size: 4, value: 2)
+            let sqCreate = readCQStatus(ram, cqOffset: adminCQOffset, slot: 1)
+            #expect(sqCreate.phase && sqCreate.status == 0)
+            controller.barWrite(bar: 0, offset: 0x1004, size: 4, value: 2)
+        }
+
+        // Case 1: Inline executor
+        do {
+            let ram = LargeRAM(size: 4 * 1024 * 1024)
+            let controller = try NVMeController(
+                fileDescriptor: fd,
+                readOnly: true,
+                memory: ram.memory,
+                serial: "perf-inline",
+                ioExecutor: { $0() }
+            )
+            setupQueues(controller: controller, ram: ram, enableMSIX: false)
+
+            var sqTail = 0
+            var cqHead = 0
+            var expectedPhase = true
+            let pageAddr = ram.address(dataBaseOffset)
+
+            func runInlineRead(lba: UInt32, cmdID: UInt16) {
+                writeSQEntry([
+                    0x02 | (UInt32(cmdID) << 16),
+                    1,
+                    0, 0, 0, 0,
+                    UInt32(truncatingIfNeeded: pageAddr),
+                    UInt32(pageAddr >> 32),
+                    0, 0,
+                    lba,
+                    0,
+                    7, // 8 * 512 B = 4 KiB
+                ], ram: ram, sqOffset: ioSQOffset, slot: sqTail)
+                sqTail = (sqTail + 1) % ioEntries
+                controller.barWrite(bar: 0, offset: 0x1008, size: 4, value: UInt64(sqTail))
+
+                let cqe = readCQStatus(ram, cqOffset: ioCQOffset, slot: cqHead)
+                #expect(cqe.phase == expectedPhase && cqe.status == 0)
+                cqHead += 1
+                if cqHead == ioEntries {
+                    cqHead = 0
+                    expectedPhase.toggle()
+                }
+                controller.barWrite(bar: 0, offset: 0x100C, size: 4, value: UInt64(cqHead))
+            }
+
+            // Warm-up: 100 reads
+            for i in 0..<100 {
+                runInlineRead(lba: UInt32((i * 8) % totalBlocks), cmdID: UInt16(i & 0xFFFF))
+            }
+
+            // Measured: 2,000 sequential 4 KiB reads
+            var samples: [UInt64] = []
+            samples.reserveCapacity(2000)
+            for i in 0..<2000 {
+                let lba = UInt32(((i + 100) * 8) % totalBlocks)
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                runInlineRead(lba: lba, cmdID: UInt16((i + 100) & 0xFFFF))
+                samples.append(DispatchTime.now().uptimeNanoseconds &- t0)
+            }
+
+            #expect(ram.pointer.load(fromByteOffset: dataBaseOffset, as: UInt8.self) == 0xA5)
+            #expect(ram.pointer.load(fromByteOffset: dataBaseOffset + 4095, as: UInt8.self) == 0xA5)
+            Self.report("NVMe 4KiB inline read x2000", nanos: samples)
+        }
+
+        // Case 2: 4-worker pool
+        do {
+            final class CompletionCounter: @unchecked Sendable {
+                private let condition = NSCondition()
+                private(set) var count = 0
+
+                func increment() {
+                    condition.lock()
+                    count += 1
+                    condition.signal()
+                    condition.unlock()
+                }
+
+                func wait(until target: Int) {
+                    condition.lock()
+                    while count < target {
+                        condition.wait()
+                    }
+                    condition.unlock()
+                }
+            }
+
+            let ram = LargeRAM(size: 4 * 1024 * 1024)
+            let pool = NVMeWorkerPool(threadCount: 4)
+            let counter = CompletionCounter()
+            let controller = try NVMeController(
+                fileDescriptor: fd,
+                readOnly: true,
+                memory: ram.memory,
+                serial: "perf-pool",
+                ioExecutor: { pool.submit($0) }
+            )
+            controller.connectMSI { _, data in
+                if data == 0x41 {
+                    counter.increment()
+                }
+            }
+            setupQueues(controller: controller, ram: ram, enableMSIX: true)
+
+            let batchSize = 32
+            var sqTail = 0
+            var cqHead = 0
+            var expectedPhase = true
+            var expectedCompletions = 0
+
+            func runBatch(batchIndex: Int) {
+                for j in 0..<batchSize {
+                    let pageAddr = ram.address(dataBaseOffset + j * 4096)
+                    let lba = UInt32(((batchIndex * batchSize + j) * 8) % totalBlocks)
+                    let cmdID = UInt16(((batchIndex * batchSize + j) & 0xFFFF))
+                    writeSQEntry([
+                        0x02 | (UInt32(cmdID) << 16),
+                        1,
+                        0, 0, 0, 0,
+                        UInt32(truncatingIfNeeded: pageAddr),
+                        UInt32(pageAddr >> 32),
+                        0, 0,
+                        lba,
+                        0,
+                        7, // 8 * 512 B = 4 KiB
+                    ], ram: ram, sqOffset: ioSQOffset, slot: sqTail)
+                    sqTail = (sqTail + 1) % ioEntries
+                }
+                controller.barWrite(bar: 0, offset: 0x1008, size: 4, value: UInt64(sqTail))
+
+                expectedCompletions += batchSize
+                counter.wait(until: expectedCompletions)
+
+                for _ in 0..<batchSize {
+                    let cqe = readCQStatus(ram, cqOffset: ioCQOffset, slot: cqHead)
+                    #expect(cqe.phase == expectedPhase && cqe.status == 0)
+                    cqHead += 1
+                    if cqHead == ioEntries {
+                        cqHead = 0
+                        expectedPhase.toggle()
+                    }
+                }
+                controller.barWrite(bar: 0, offset: 0x100C, size: 4, value: UInt64(cqHead))
+            }
+
+            // Warm-up: 5 batches of 32 reads
+            for b in 0..<5 {
+                runBatch(batchIndex: b)
+            }
+
+            // Measured: 100 batches of 32 concurrent 4 KiB reads
+            var batchSamples: [UInt64] = []
+            batchSamples.reserveCapacity(100)
+            for b in 0..<100 {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                runBatch(batchIndex: b + 5)
+                batchSamples.append(DispatchTime.now().uptimeNanoseconds &- t0)
+            }
+
+            #expect(counter.count == 3200 + 5 * batchSize)
+            for j in 0..<batchSize {
+                #expect(ram.pointer.load(fromByteOffset: dataBaseOffset + j * 4096, as: UInt8.self) == 0xA5)
+            }
+            Self.report("NVMe 4KiB x32 batch (4w, x100)", nanos: batchSamples,
+                        extra: "completions=\(counter.count)")
+            _ = pool
+        }
+    }
 }
 #endif
