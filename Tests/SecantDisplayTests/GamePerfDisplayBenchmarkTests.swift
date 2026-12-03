@@ -68,7 +68,7 @@ struct GamePerfDisplayBenchmark {
                 state.lock.lock()
                 state.lastPresentStart = DispatchTime.now().uptimeNanoseconds
                 state.lock.unlock()
-                return true
+                return .presented
             }
         )
         relay.bind { pump.requestCapture() }
@@ -133,7 +133,7 @@ struct GamePerfDisplayBenchmark {
             },
             presentTexture: { _, _, _ in
                 // Simulates transient `layer.nextDrawable() == nil`.
-                return false
+                return .skipped
             }
         )
 

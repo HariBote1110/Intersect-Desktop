@@ -71,7 +71,7 @@ private final class TextureProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshotValue: GPUScanoutTextureSlot.Snapshot?
     private var presentCount = 0
-    private var presentResult = true
+    private var presentResult: MetalScanoutPresentOutcome = .presented
     private var delivered: FrameImage?
     private var deliveredFrames: [FrameImage] = []
 
@@ -82,8 +82,8 @@ private final class TextureProbe: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// What the presenter answers: true when the texture can be shown.
-    var result: Bool {
+    /// What the presenter answers.
+    var result: MetalScanoutPresentOutcome {
         get {
             lock.lock()
             defer { lock.unlock() }
@@ -104,7 +104,7 @@ private final class TextureProbe: @unchecked Sendable {
     }
 
     /// The presenter's answer, recorded.
-    func present(_ texture: AnyObject, _ width: Int, _ height: Int) -> Bool {
+    func present(_ texture: AnyObject, _ width: Int, _ height: Int) -> MetalScanoutPresentOutcome {
         lock.lock()
         presentCount += 1
         let answer = presentResult
@@ -302,13 +302,43 @@ struct FramePumpTests {
         let probe = PumpProbe()
         let textures = TextureProbe()
         let pump = makeTexturePump(probe, textures)
-        textures.result = false
+        textures.result = .unsupported
         textures.set(GPUScanoutTextureSlot.Snapshot(texture: NSObject(), width: 64, height: 32, serial: 1))
 
         pump.simulateTimerTick()
 
         #expect(textures.presents == 1)
         #expect(probe.captureCount == 1, "the refused texture falls back to the copy")
+    }
+
+    @Test("A temporarily skipped texture skips CPU fallback and retries on the next tick")
+    func skipsCPUFallbackWhenPresenterSkips() {
+        let probe = PumpProbe()
+        let textures = TextureProbe()
+        let pump = makeTexturePump(probe, textures)
+        let texture = NSObject()
+        textures.result = .skipped
+        textures.set(GPUScanoutTextureSlot.Snapshot(texture: texture, width: 64, height: 32, serial: 1))
+
+        pump.simulateTimerTick()
+        #expect(textures.presents == 1)
+        #expect(probe.captureCount == 0, "transient skip must not fall back to CPU copy")
+
+        // Next tick retries the same snapshot because it was not yet presented.
+        pump.simulateTimerTick()
+        #expect(textures.presents == 2)
+        #expect(probe.captureCount == 0)
+
+        // Once the drawable becomes available, presentation succeeds and settles.
+        textures.result = .presented
+        pump.simulateTimerTick()
+        #expect(textures.presents == 3)
+        #expect(probe.captureCount == 0)
+        #expect(textures.textureDeliverCount == 1)
+
+        // Same snapshot on a subsequent tick is now unchanged.
+        pump.simulateTimerTick()
+        #expect(textures.presents == 3)
     }
 
     @Test("No texture at all falls back to the copy")
