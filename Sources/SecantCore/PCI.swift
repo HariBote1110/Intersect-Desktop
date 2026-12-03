@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A memory mapped window requested by a PCI function.
 ///
@@ -269,7 +270,16 @@ public final class PCIHostBridge: @unchecked Sendable {
         let register: Int
     }
 
-    private let lock = NSLock()
+    /// Flat cache entry for an enabled, window-valid BAR so MMIO lookup scans
+    /// only active BARs instead of all 32 slots x 6 BARs.
+    private struct ActiveBAR {
+        let base: UInt64
+        let size: UInt64
+        let device: PCIDevice
+        let bar: Int
+    }
+
+    private let lock = OSAllocatedUnfairLock()
     private let ecamBase: UInt64
     private let busCount: Int
     private let mmioWindow: Range<UInt64>
@@ -278,6 +288,8 @@ public final class PCIHostBridge: @unchecked Sendable {
     private let raiseSPI: (UInt32, Bool) -> Void
 
     private var slots = [Slot?](repeating: nil, count: PCIHostBridge.slotCount)
+    /// Flat cache of active decoded BARs in slot/bar order. Guarded by `lock`.
+    private var activeBARs: [ActiveBAR] = []
     /// Number of functions currently asserting each SPI.
     private var assertedCounts: [UInt32: Int] = [:]
     /// Called after a configuration write or a reset that may have moved a BAR or
@@ -371,12 +383,13 @@ public final class PCIHostBridge: @unchecked Sendable {
     public func mmioRead(address: UInt64, size: Int) -> UInt64? {
         guard size > 0 else { return nil }
 
-        lock.lock()
         if let decoded = decodeECAM(address) {
+            lock.lock()
             let value = readConfiguration(decoded, size: size)
             lock.unlock()
             return value
         }
+        lock.lock()
         guard let target = findBAR(address: address, size: size) else {
             lock.unlock()
             return nil
@@ -392,10 +405,13 @@ public final class PCIHostBridge: @unchecked Sendable {
     public func mmioWrite(address: UInt64, size: Int, value: UInt64) -> Bool {
         guard size > 0 else { return false }
 
-        lock.lock()
         if let decoded = decodeECAM(address) {
+            lock.lock()
             var accesses: [CapabilityAccess] = []
             writeConfiguration(decoded, size: size, value: value, accesses: &accesses)
+            if decoded.register < 0x28 {
+                rebuildActiveBARsLocked()
+            }
             let reports = decodeReportsAfterWrite(decoded)
             let notify = decoded.register < 0x28 ? claimsChanged : nil
             lock.unlock()
@@ -416,6 +432,7 @@ public final class PCIHostBridge: @unchecked Sendable {
             }
             return true
         }
+        lock.lock()
         guard let target = findBAR(address: address, size: size) else {
             lock.unlock()
             return false
@@ -463,17 +480,26 @@ public final class PCIHostBridge: @unchecked Sendable {
         )
     }
 
-    private func findBAR(address: UInt64, size: Int) -> Target? {
+    private func rebuildActiveBARsLocked() {
+        activeBARs.removeAll(keepingCapacity: true)
         for entry in slots {
             guard let entry, entry.command & Self.commandMemorySpace != 0 else { continue }
             for (index, bar) in entry.bars.enumerated() {
                 guard let bar, bar.address != 0 else { continue }
                 guard mmioWindow.contains(bar.address)
                     || mmioWindow64?.contains(bar.address) == true else { continue }
-                guard address >= bar.address else { continue }
-                let offset = address - bar.address
-                guard offset + UInt64(size) <= bar.size else { continue }
-                return Target(device: entry.device, bar: index, offset: offset)
+                activeBARs.append(ActiveBAR(base: bar.address, size: bar.size, device: entry.device, bar: index))
+            }
+        }
+    }
+
+    private func findBAR(address: UInt64, size: Int) -> Target? {
+        let width = UInt64(size)
+        for entry in activeBARs {
+            guard address >= entry.base else { continue }
+            let offset = address - entry.base
+            if offset + width <= entry.size {
+                return Target(device: entry.device, bar: entry.bar, offset: offset)
             }
         }
         return nil
@@ -754,6 +780,7 @@ public final class PCIHostBridge: @unchecked Sendable {
         var reports: [DecodeReport] = []
 
         lock.lock()
+        activeBARs.removeAll(keepingCapacity: true)
         let notify = claimsChanged
         for slot in slots {
             guard let slot else { continue }
