@@ -69,6 +69,8 @@ final class FramePump: @unchecked Sendable {
     /// True when the last packet delivered was a texture: the Metal layer shows the
     /// guest's texture, and a fallback must replace it.
     private var deliveredTexture = false
+    /// Size of the last texture packet delivered to the main thread. Touched only on `queue`.
+    private var deliveredTextureSize: (width: Int, height: Int)?
     /// Guards `requestPending`.
     private let requestLock = NSLock()
     /// True while a requested tick is queued and has not started yet.
@@ -161,6 +163,7 @@ final class FramePump: @unchecked Sendable {
             LatencyTrace.shared?.record(.captureChanged, changedRows.count)
             guard let surface = frame.surface else { return }
             deliveredTexture = false
+            deliveredTextureSize = nil
             deliver(FrameImage.surface(surface: surface, width: frame.width, height: frame.height))
             return
         }
@@ -169,6 +172,7 @@ final class FramePump: @unchecked Sendable {
         guard deliveredTexture, let surface = frame.surface,
               frame.width > 0, frame.height > 0 else { return }
         deliveredTexture = false
+        deliveredTextureSize = nil
         deliver(FrameImage.surface(surface: surface, width: frame.width, height: frame.height))
     }
 
@@ -221,8 +225,16 @@ final class FramePump: @unchecked Sendable {
         }
         presentedTexture = PresentedTexture(texture: texture, serial: snapshot.serial,
                                             width: snapshot.width, height: snapshot.height)
+        let needsDeliver = !deliveredTexture
+            || deliveredTextureSize?.width != snapshot.width
+            || deliveredTextureSize?.height != snapshot.height
         deliveredTexture = true
-        deliver(FrameImage.texture(width: snapshot.width, height: snapshot.height))
+        deliveredTextureSize = (width: snapshot.width, height: snapshot.height)
+        if needsDeliver {
+            deliver(FrameImage.texture(width: snapshot.width, height: snapshot.height))
+        } else {
+            LatencyTrace.shared?.record(.present)
+        }
         return .presented
     }
 }
