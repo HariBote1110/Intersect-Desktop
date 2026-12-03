@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Summarise FFXIV: Dawntrail benchmark A/B result directories as a Markdown table.
+
+Usage:
+    analyse_ffxiv.py <result-dir> [<result-dir> ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import os
+import re
+import statistics
+import sys
+from typing import Any
+
+
+def read_text_auto(path: str) -> str:
+    """Read text file handling UTF-8, UTF-16 LE/BE (with or without BOM), and CP1252."""
+    raw = open(path, "rb").read()
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if b"\x00" in raw[:256]:
+        return raw.decode("utf-16-le", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def percentile(sorted_vals: list[float], pct: float) -> float:
+    """Return the linear-interpolated percentile (0..100) of a non-empty sorted list."""
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(rank))
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = rank - lo
+    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
+
+
+def parse_ini(path: str) -> dict[str, Any]:
+    """Extract FFXIV score, average FPS, duration, and LOADING_TIME* keys."""
+    if not os.path.isfile(path):
+        return {}
+    kv: dict[str, str] = {}
+    for line in read_text_auto(path).splitlines():
+        line = line.strip()
+        if not line or line.startswith("[") or line.startswith(";") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip()
+
+    loading_times: dict[str, float] = {}
+    for k, v in sorted(kv.items()):
+        if k.startswith("LOADING_TIME"):
+            try:
+                loading_times[k] = float(v)
+            except ValueError:
+                pass
+
+    return {
+        "score": kv.get("SCORE"),
+        "fps_avg": kv.get("SCORE_FPSAVERAGE"),
+        "time_s": kv.get("SCORE_TIMESECOND"),
+        "loading_times": loading_times,
+        "loading_sum_s": sum(loading_times.values()) if loading_times else None,
+        "width": kv.get("SCORE_SCREENWIDTH") or kv.get("SCREENWIDTH_DX11"),
+        "height": kv.get("SCORE_SCREENHEIGHT") or kv.get("SCREENHEIGHT_DX11"),
+    }
+
+
+def parse_presentmon(path: str) -> dict[str, Any]:
+    """Parse PresentMon v2.6 CSV for frame-time distribution and CPU busy metrics."""
+    if not os.path.isfile(path):
+        return {}
+    frame_times: list[float] = []
+    cpu_busy_vals: list[float] = []
+    ft_col: str | None = None
+
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if reader.fieldnames is None:
+            return {}
+        fields = [f.strip() for f in reader.fieldnames]
+        reader.fieldnames = fields
+        for candidate in ("FrameTime", "MsBetweenPresents"):
+            if candidate in fields:
+                ft_col = candidate
+                break
+        if ft_col is None:
+            return {}
+        has_cpu_busy = "CPUBusy" in fields
+
+        for row in reader:
+            raw_ft = row.get(ft_col)
+            if raw_ft is None:
+                continue
+            try:
+                ft = float(raw_ft)
+            except ValueError:
+                continue
+            if ft <= 0.0 or math.isnan(ft):
+                continue
+            frame_times.append(ft)
+            if has_cpu_busy:
+                raw_cb = row.get("CPUBusy")
+                if raw_cb is not None:
+                    try:
+                        cb = float(raw_cb)
+                        if not math.isnan(cb):
+                            cpu_busy_vals.append(cb)
+                    except ValueError:
+                        pass
+
+    if not frame_times:
+        return {}
+
+    sorted_ft = sorted(frame_times)
+    n = len(sorted_ft)
+    mean_ft = sum(sorted_ft) / n
+    p50 = percentile(sorted_ft, 50.0)
+    p95 = percentile(sorted_ft, 95.0)
+    p99 = percentile(sorted_ft, 99.0)
+    p999 = percentile(sorted_ft, 99.9)
+    max_ft = sorted_ft[-1]
+    gt_33 = sum(1 for x in sorted_ft if x > 33.3)
+    gt_50 = sum(1 for x in sorted_ft if x > 50.0)
+    gt_100 = sum(1 for x in sorted_ft if x > 100.0)
+
+    return {
+        "ft_col": ft_col,
+        "frames": n,
+        "avg_fps": 1000.0 / mean_ft,
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "p99_ms": p99,
+        "p999_ms": p999,
+        "max_ms": max_ft,
+        "low_1pct_fps": 1000.0 / p99 if p99 > 0 else 0.0,
+        "low_01pct_fps": 1000.0 / p999 if p999 > 0 else 0.0,
+        "gt_33_cnt": gt_33,
+        "gt_33_pct": 100.0 * gt_33 / n,
+        "gt_50_cnt": gt_50,
+        "gt_50_pct": 100.0 * gt_50 / n,
+        "gt_100_cnt": gt_100,
+        "gt_100_pct": 100.0 * gt_100 / n,
+        "cpu_busy_mean": statistics.fmean(cpu_busy_vals) if cpu_busy_vals else None,
+    }
+
+
+def parse_host_cpu(path: str) -> dict[str, Any]:
+    """Parse watch_host.py `host-cpu.csv` summary statistics."""
+    if not os.path.isfile(path):
+        return {}
+    secant_cpu: list[float] = []
+    secant_cum: list[float] = []
+    virgl_cum: list[float] = []
+    ws_cpu: list[float] = []
+
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            try:
+                secant_cpu.append(float(row["secant_cpu_pct"]))
+                secant_cum.append(float(row["secant_cum_cpu_s"]))
+                virgl_cum.append(float(row["virgl_cum_cpu_s"]))
+                ws_cpu.append(float(row["windowserver_cpu_pct"]))
+            except (KeyError, ValueError):
+                continue
+
+    if not secant_cpu:
+        return {}
+    return {
+        "secant_cpu_mean": statistics.fmean(secant_cpu),
+        "secant_cpu_max": max(secant_cpu),
+        "secant_cum_max": max(secant_cum),
+        "virgl_cum_max": max(virgl_cum),
+        "ws_cpu_mean": statistics.fmean(ws_cpu),
+    }
+
+
+def parse_vmm_log(path: str) -> dict[str, Any]:
+    """Extract wall duration, data aborts, SET_SCANOUT_BLOB, and RESOURCE_FLUSH from vmm.log."""
+    if not os.path.isfile(path):
+        return {}
+    text = open(path, "r", encoding="utf-8", errors="replace").read()
+    m_stop = re.search(r"stopped after\s+([\d.]+)\s*s", text)
+    m_aborts = re.search(r"data aborts=(\d+)", text)
+    scanout_blobs = len(re.findall(r"\bSET_SCANOUT_BLOB\b", text))
+    flushes = len(re.findall(r"\bRESOURCE_FLUSH\b", text))
+    return {
+        "wall_s": float(m_stop.group(1)) if m_stop else None,
+        "data_aborts": int(m_aborts.group(1)) if m_aborts else None,
+        "set_scanout_blob": scanout_blobs,
+        "resource_flush": flushes,
+    }
+
+
+def fmt(val: Any, spec: str = ".2f", suffix: str = "") -> str:
+    if val is None:
+        return "N/A"
+    if isinstance(val, (int, float)):
+        return f"{val:{spec}}{suffix}"
+    return f"{val}{suffix}"
+
+
+def summarise_dir(res_dir: str) -> dict[str, Any]:
+    tag = os.path.basename(os.path.normpath(res_dir))
+    ffxiv_dir = os.path.join(res_dir, "guest-out", "ffxiv")
+    return {
+        "tag": tag,
+        "ini": parse_ini(os.path.join(ffxiv_dir, "ffxivbenchmarklauncher.ini")),
+        "pm": parse_presentmon(os.path.join(ffxiv_dir, "presentmon.csv")),
+        "host": parse_host_cpu(os.path.join(res_dir, "host-cpu.csv")),
+        "vmm": parse_vmm_log(os.path.join(res_dir, "vmm.log")),
+    }
+
+
+def print_report(summaries: list[dict[str, Any]]) -> None:
+    tags = [s["tag"] for s in summaries]
+    print("| Metric | " + " | ".join(tags) + " |")
+    print("| :--- | " + " | ".join("---:" for _ in tags) + " |")
+
+    def row(label: str, fn) -> None:
+        cells = [fn(s) for s in summaries]
+        print(f"| {label} | " + " | ".join(cells) + " |")
+
+    row("FFXIV Score", lambda s: fmt(s["ini"].get("score"), "s"))
+    row("FFXIV Avg FPS", lambda s: fmt(s["ini"].get("fps_avg"), "s"))
+    row("FFXIV Time (s)", lambda s: fmt(s["ini"].get("time_s"), "s"))
+    row("Loading Time Sum (s)", lambda s: fmt(s["ini"].get("loading_sum_s"), ".3f"))
+    row("PresentMon Column", lambda s: fmt(s["pm"].get("ft_col"), "s"))
+    row("PresentMon Frames", lambda s: fmt(s["pm"].get("frames"), ",d"))
+    row("PresentMon Avg FPS", lambda s: fmt(s["pm"].get("avg_fps"), ".2f"))
+    row("1% Low FPS", lambda s: fmt(s["pm"].get("low_1pct_fps"), ".2f"))
+    row("0.1% Low FPS", lambda s: fmt(s["pm"].get("low_01pct_fps"), ".2f"))
+    row("FrameTime p50 (ms)", lambda s: fmt(s["pm"].get("p50_ms"), ".2f"))
+    row("FrameTime p95 (ms)", lambda s: fmt(s["pm"].get("p95_ms"), ".2f"))
+    row("FrameTime p99 (ms)", lambda s: fmt(s["pm"].get("p99_ms"), ".2f"))
+    row("FrameTime p99.9 (ms)", lambda s: fmt(s["pm"].get("p999_ms"), ".2f"))
+    row("FrameTime max (ms)", lambda s: fmt(s["pm"].get("max_ms"), ".2f"))
+    row(
+        "Frames > 33.3 ms",
+        lambda s: (
+            f"{s['pm']['gt_33_cnt']:,d} ({s['pm']['gt_33_pct']:.2f}%)"
+            if s["pm"]
+            else "N/A"
+        ),
+    )
+    row(
+        "Frames > 50 ms",
+        lambda s: (
+            f"{s['pm']['gt_50_cnt']:,d} ({s['pm']['gt_50_pct']:.2f}%)"
+            if s["pm"]
+            else "N/A"
+        ),
+    )
+    row(
+        "Frames > 100 ms",
+        lambda s: (
+            f"{s['pm']['gt_100_cnt']:,d} ({s['pm']['gt_100_pct']:.2f}%)"
+            if s["pm"]
+            else "N/A"
+        ),
+    )
+    row("PresentMon CPUBusy mean (ms)", lambda s: fmt(s["pm"].get("cpu_busy_mean"), ".2f"))
+    row("secant %CPU mean", lambda s: fmt(s["host"].get("secant_cpu_mean"), ".1f", "%"))
+    row("secant %CPU max", lambda s: fmt(s["host"].get("secant_cpu_max"), ".1f", "%"))
+    row("secant cum CPU (s)", lambda s: fmt(s["host"].get("secant_cum_max"), ".2f"))
+    row("virgl cum CPU (s)", lambda s: fmt(s["host"].get("virgl_cum_max"), ".2f"))
+    row("WindowServer %CPU mean", lambda s: fmt(s["host"].get("ws_cpu_mean"), ".1f", "%"))
+    row("VMM wall time (s)", lambda s: fmt(s["vmm"].get("wall_s"), ".2f"))
+    row("VMM data aborts", lambda s: fmt(s["vmm"].get("data_aborts"), ",d"))
+    row("VMM SET_SCANOUT_BLOB", lambda s: fmt(s["vmm"].get("set_scanout_blob"), ",d"))
+    row("VMM RESOURCE_FLUSH", lambda s: fmt(s["vmm"].get("resource_flush"), ",d"))
+
+    # Print per-run LOADING_TIME* details if any exist.
+    all_loading_keys = sorted(
+        {k for s in summaries for k in s["ini"].get("loading_times", {}).keys()}
+    )
+    if all_loading_keys:
+        print("\n### Loading Time Breakdown\n")
+        print("| Key | " + " | ".join(tags) + " |")
+        print("| :--- | " + " | ".join("---:" for _ in tags) + " |")
+        for key in all_loading_keys:
+            cells = [
+                fmt(s["ini"].get("loading_times", {}).get(key), ".3f")
+                for s in summaries
+            ]
+            print(f"| {key} | " + " | ".join(cells) + " |")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Analyse FFXIV: Dawntrail benchmark result directories."
+    )
+    parser.add_argument(
+        "result_dirs",
+        nargs="+",
+        help="One or more result directories (e.g. vmm_research/external/ffxiv-bench/results/<tag>)",
+    )
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+    missing = [d for d in args.result_dirs if not os.path.isdir(d)]
+    if missing:
+        for d in missing:
+            print(f"error: result directory not found: {d}", file=sys.stderr)
+        return 1
+
+    summaries = [summarise_dir(d) for d in args.result_dirs]
+    print_report(summaries)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
