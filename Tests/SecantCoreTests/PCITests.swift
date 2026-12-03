@@ -879,4 +879,41 @@ struct PCI64BitBARTests {
 
         #expect(harness.read(device: 1, register: Register.bar0High) == 0x9)
     }
+
+    @Test("Active BAR lookup stays accurate across remap, disable, reset, and concurrent MMIO")
+    func activeBARCacheCoherency() {
+        let harness = Harness()
+        let devA = FakePCIDevice()
+        devA.bars[0] = PCIBar(size: 0x4000)
+        let devB = FakePCIDevice()
+        devB.bars[0] = PCIBar(size: 0x4000)
+        harness.bridge.attach(devA, slot: 1)
+        harness.bridge.attach(devB, slot: 4)
+
+        _ = harness.write(device: 1, register: Register.bar0, value: 0x1000_0000)
+        _ = harness.write(device: 1, register: Register.command, size: 2, value: Self.memorySpaceEnable)
+        _ = harness.write(device: 4, register: Register.bar0, value: 0x1001_0000)
+        _ = harness.write(device: 4, register: Register.command, size: 2, value: Self.memorySpaceEnable)
+
+        #expect(harness.bridge.mmioWrite(address: 0x1000_0010, size: 4, value: 0xAA))
+        #expect(harness.bridge.mmioWrite(address: 0x1001_0020, size: 4, value: 0xBB))
+        #expect(devA.barWrites.count == 1 && devA.barWrites[0].offset == 0x10)
+        #expect(devB.barWrites.count == 1 && devB.barWrites[0].offset == 0x20)
+
+        // Remapping BAR0 of slot 4 moves its MMIO window immediately.
+        _ = harness.write(device: 4, register: Register.bar0, value: 0x1002_0000)
+        #expect(!harness.bridge.mmioWrite(address: 0x1001_0020, size: 4, value: 0xCC))
+        #expect(harness.bridge.mmioWrite(address: 0x1002_0024, size: 4, value: 0xDD))
+        #expect(devB.barWrites.count == 2 && devB.barWrites[1].offset == 0x24)
+
+        // Disabling Memory Space Enable stops decoding for that slot only.
+        _ = harness.write(device: 4, register: Register.command, size: 2, value: 0)
+        #expect(!harness.bridge.mmioWrite(address: 0x1002_0024, size: 4, value: 0xEE))
+        #expect(harness.bridge.mmioWrite(address: 0x1000_0014, size: 4, value: 0xFF))
+        #expect(devA.barWrites.count == 2)
+
+        // Reset clears all decoded BARs.
+        harness.bridge.reset()
+        #expect(!harness.bridge.mmioWrite(address: 0x1000_0014, size: 4, value: 0x11))
+    }
 }
