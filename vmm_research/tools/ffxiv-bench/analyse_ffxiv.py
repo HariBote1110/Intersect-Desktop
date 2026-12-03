@@ -71,15 +71,28 @@ def parse_ini(path: str) -> dict[str, Any]:
     }
 
 
+def _append_float(values: list[float], raw: str | None) -> None:
+    if raw is None:
+        return
+    try:
+        val = float(raw)
+    except ValueError:
+        return
+    if not math.isnan(val):
+        values.append(val)
+
+
 def parse_presentmon(path: str) -> dict[str, Any]:
-    """Parse PresentMon v2.6 CSV for frame-time distribution and CPU busy metrics."""
+    """Parse PresentMon v2.6 CSV for frame-time distribution and CPU/GPU busy metrics."""
     if not os.path.isfile(path):
         return {}
     frame_times: list[float] = []
     cpu_busy_vals: list[float] = []
+    gpu_busy_vals: list[float] = []
+    in_present_api_vals: list[float] = []
     ft_col: str | None = None
 
-    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+    with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
         reader = csv.DictReader(fh)
         if reader.fieldnames is None:
             return {}
@@ -91,7 +104,13 @@ def parse_presentmon(path: str) -> dict[str, Any]:
                 break
         if ft_col is None:
             return {}
-        has_cpu_busy = "CPUBusy" in fields
+        cpu_busy_col: str | None = None
+        for candidate in ("MsCPUBusy", "CPUBusy"):
+            if candidate in fields:
+                cpu_busy_col = candidate
+                break
+        has_gpu_busy = "MsGPUBusy" in fields
+        has_in_present_api = "MsInPresentAPI" in fields
 
         for row in reader:
             raw_ft = row.get(ft_col)
@@ -104,15 +123,12 @@ def parse_presentmon(path: str) -> dict[str, Any]:
             if ft <= 0.0 or math.isnan(ft):
                 continue
             frame_times.append(ft)
-            if has_cpu_busy:
-                raw_cb = row.get("CPUBusy")
-                if raw_cb is not None:
-                    try:
-                        cb = float(raw_cb)
-                        if not math.isnan(cb):
-                            cpu_busy_vals.append(cb)
-                    except ValueError:
-                        pass
+            if cpu_busy_col is not None:
+                _append_float(cpu_busy_vals, row.get(cpu_busy_col))
+            if has_gpu_busy:
+                _append_float(gpu_busy_vals, row.get("MsGPUBusy"))
+            if has_in_present_api:
+                _append_float(in_present_api_vals, row.get("MsInPresentAPI"))
 
     if not frame_times:
         return {}
@@ -147,6 +163,10 @@ def parse_presentmon(path: str) -> dict[str, Any]:
         "gt_100_cnt": gt_100,
         "gt_100_pct": 100.0 * gt_100 / n,
         "cpu_busy_mean": statistics.fmean(cpu_busy_vals) if cpu_busy_vals else None,
+        "gpu_busy_mean": statistics.fmean(gpu_busy_vals) if gpu_busy_vals else None,
+        "in_present_api_mean": (
+            statistics.fmean(in_present_api_vals) if in_present_api_vals else None
+        ),
     }
 
 
@@ -182,19 +202,27 @@ def parse_host_cpu(path: str) -> dict[str, Any]:
 
 
 def parse_vmm_log(path: str) -> dict[str, Any]:
-    """Extract wall duration, data aborts, SET_SCANOUT_BLOB, and RESOURCE_FLUSH from vmm.log."""
+    """Extract wall duration, data aborts, virtio-gpu summary counts, and fence latency from vmm.log."""
     if not os.path.isfile(path):
         return {}
     text = open(path, "r", encoding="utf-8", errors="replace").read()
     m_stop = re.search(r"stopped after\s+([\d.]+)\s*s", text)
     m_aborts = re.search(r"data aborts=(\d+)", text)
-    scanout_blobs = len(re.findall(r"\bSET_SCANOUT_BLOB\b", text))
-    flushes = len(re.findall(r"\bRESOURCE_FLUSH\b", text))
+    m_blob = re.search(r"SET_SCANOUT_BLOB=(\d+)", text)
+    m_flush = re.search(r"RESOURCE_FLUSH=(\d+)", text)
+    m_fence = re.search(
+        r"fence latency n=(\d+)\s+median\s+(\d+)\s+us,\s+p90\s+(\d+)\s+us,\s+max\s+(\d+)\s+us",
+        text,
+    )
     return {
         "wall_s": float(m_stop.group(1)) if m_stop else None,
         "data_aborts": int(m_aborts.group(1)) if m_aborts else None,
-        "set_scanout_blob": scanout_blobs,
-        "resource_flush": flushes,
+        "set_scanout_blob": int(m_blob.group(1)) if m_blob else None,
+        "resource_flush": int(m_flush.group(1)) if m_flush else None,
+        "fence_n": int(m_fence.group(1)) if m_fence else None,
+        "fence_median_us": int(m_fence.group(2)) if m_fence else None,
+        "fence_p90_us": int(m_fence.group(3)) if m_fence else None,
+        "fence_max_us": int(m_fence.group(4)) if m_fence else None,
     }
 
 
@@ -266,6 +294,8 @@ def print_report(summaries: list[dict[str, Any]]) -> None:
         ),
     )
     row("PresentMon CPUBusy mean (ms)", lambda s: fmt(s["pm"].get("cpu_busy_mean"), ".2f"))
+    row("PresentMon GPUBusy mean (ms)", lambda s: fmt(s["pm"].get("gpu_busy_mean"), ".2f"))
+    row("PresentMon InPresentAPI mean (ms)", lambda s: fmt(s["pm"].get("in_present_api_mean"), ".2f"))
     row("secant %CPU mean", lambda s: fmt(s["host"].get("secant_cpu_mean"), ".1f", "%"))
     row("secant %CPU max", lambda s: fmt(s["host"].get("secant_cpu_max"), ".1f", "%"))
     row("secant cum CPU (s)", lambda s: fmt(s["host"].get("secant_cum_max"), ".2f"))
@@ -275,6 +305,10 @@ def print_report(summaries: list[dict[str, Any]]) -> None:
     row("VMM data aborts", lambda s: fmt(s["vmm"].get("data_aborts"), ",d"))
     row("VMM SET_SCANOUT_BLOB", lambda s: fmt(s["vmm"].get("set_scanout_blob"), ",d"))
     row("VMM RESOURCE_FLUSH", lambda s: fmt(s["vmm"].get("resource_flush"), ",d"))
+    row("VMM fence count", lambda s: fmt(s["vmm"].get("fence_n"), ",d"))
+    row("VMM fence median (us)", lambda s: fmt(s["vmm"].get("fence_median_us"), ",d"))
+    row("VMM fence p90 (us)", lambda s: fmt(s["vmm"].get("fence_p90_us"), ",d"))
+    row("VMM fence max (us)", lambda s: fmt(s["vmm"].get("fence_max_us"), ",d"))
 
     # Print per-run LOADING_TIME* details if any exist.
     all_loading_keys = sorted(

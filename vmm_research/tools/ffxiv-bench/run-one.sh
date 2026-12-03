@@ -81,6 +81,8 @@ BENCH="$EXT/ffxiv-bench"
 FW="$REPO/vmm_research/firmware/SECANT_EFI.fd"
 GPU_DEPS="$REPO/build/Intersect Desktop.app/Contents/Resources/gpu-deps"
 WATCH="$REPO/vmm_research/tools/ffxiv-bench/watch_host.py"
+BUILD_SHIM="$REPO/vmm_research/tools/ffxiv-bench/build-shim.sh"
+SHIM_DLL="$BENCH/tools/d3d11.dll"
 
 RES="$BENCH/results/$TAG"
 VMMLOG="$RES/vmm.log"
@@ -110,7 +112,7 @@ if [ -d /Volumes/Untitled/e0 ]; then
   exit 1
 fi
 
-for path in "$BIN" "$FW" "$WIN/disk-ffxiv-ready.img" "$WIN/efi-vars-ffxiv-ready.fd" "$GPU_DEPS" "$WATCH"; do
+for path in "$BIN" "$FW" "$WIN/disk-ffxiv-ready.img" "$WIN/efi-vars-ffxiv-ready.fd" "$GPU_DEPS" "$WATCH" "$BUILD_SHIM"; do
   if [ ! -e "$path" ]; then
     echo "error: required path not found: $path" >&2
     exit 1
@@ -121,9 +123,15 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
+if [ ! -f "$SHIM_DLL" ]; then
+  echo "[run:$TAG] building d3d11 BGRA8 UAV shim..."
+  "$BUILD_SHIM"
+fi
+
 mkdir -p "$RES/guest-out"
 STAGE=$(mktemp -d "$BENCH/.stage-$TAG.XXXXXX")
 mkdir -p "$STAGE/e0auto"
+cp "$SHIM_DLL" "$STAGE/d3d11.dll"
 
 python3 - "$STAGE/e0auto/loop.cmd" "$WIDTH" "$HEIGHT" "$PRESET" <<'PY'
 import pathlib
@@ -235,6 +243,7 @@ lines = [
     "timeout /t 2 /nobreak >nul",
     "",
     "cd /d C:\\ffxiv",
+    'copy /Y "%~d1\\d3d11.dll" C:\\ffxiv\\game\\d3d11.dll >> "%LOG%" 2>&1',
     'echo %DATE% %TIME% exec ffxiv_dx11.exe >> "%LOG%"',
     f".\\game\\ffxiv_dx11.exe {cli_args}",
     'set "FF_RC=%ERRORLEVEL%"',
