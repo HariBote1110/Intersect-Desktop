@@ -345,15 +345,28 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
     /// Serves one chain and returns the number of bytes written into it.
     private func serve(_ chain: DescriptorChain) -> UInt32 {
         requestCount &+= 1
-        let readable = chain.buffers.filter { !$0.deviceWritable }
-        let writable = chain.buffers.filter { $0.deviceWritable }
-        guard let request = gather(readable), request.count >= Size.inHeader else { return 0 }
+        let prefixLimit = Size.inHeader + Size.writeIn
+        guard let (prefix, totalReadable) = gatherReadablePrefix(chain.buffers, limit: prefixLimit),
+              prefix.count >= Size.inHeader else {
+            return 0
+        }
 
-        let length = Int(field32(request, 0))
-        let opcode = field32(request, 4)
-        let unique = field64(request, 8)
-        let nodeID = field64(request, 16)
-        let end = min(max(length, Size.inHeader), request.count)
+        let length = Int(field32(prefix, 0))
+        let opcode = field32(prefix, 4)
+        let unique = field64(prefix, 8)
+        let nodeID = field64(prefix, 16)
+        let end = min(max(length, Size.inHeader), totalReadable)
+
+        // Zero-copy fast paths for file I/O: read/write directly between the host file
+        // descriptor and guest RAM descriptors without allocating 1 MiB scratch buffers.
+        if opcode == Opcode.read {
+            return serveDirectRead(prefix: prefix, end: end, unique: unique, buffers: chain.buffers)
+        }
+        if opcode == Opcode.write {
+            return serveDirectWrite(prefix: prefix, end: end, unique: unique, buffers: chain.buffers)
+        }
+
+        guard let request = gatherReadable(chain.buffers), request.count >= Size.inHeader else { return 0 }
         let body = Array(request[Size.inHeader..<end])
 
         // FORGET and INTERRUPT are never answered, whatever happens to them.
@@ -372,13 +385,32 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
         case .reply(let payload):
             reply = header(length: Size.outHeader + payload.count, error: 0, unique: unique) + payload
         }
-        return scatter(reply, into: writable)
+        return scatterToWritable(reply, into: chain.buffers)
+    }
+
+    /// Reads up to `limit` bytes from the device-readable buffers and returns the total
+    /// readable byte count, or nil when the chain exceeds `maxChainBytes` or is unreadable.
+    private func gatherReadablePrefix(_ buffers: [VirtQueueBuffer], limit: Int) -> ([UInt8], Int)? {
+        var prefix: [UInt8] = []
+        prefix.reserveCapacity(limit)
+        var total = 0
+        for buffer in buffers where !buffer.deviceWritable && buffer.length > 0 {
+            let count = Int(buffer.length)
+            guard total + count <= Self.maxChainBytes else { return nil }
+            if prefix.count < limit {
+                let take = min(count, limit - prefix.count)
+                guard let pointer = memory.pointer(at: buffer.address, length: take) else { return nil }
+                prefix.append(contentsOf: UnsafeRawBufferPointer(start: pointer, count: take))
+            }
+            total += count
+        }
+        return (prefix, total)
     }
 
     /// Concatenates the device-readable buffers, or nil when they are too large or unreadable.
-    private func gather(_ buffers: [VirtQueueBuffer]) -> [UInt8]? {
+    private func gatherReadable(_ buffers: [VirtQueueBuffer]) -> [UInt8]? {
         var bytes: [UInt8] = []
-        for buffer in buffers where buffer.length > 0 {
+        for buffer in buffers where !buffer.deviceWritable && buffer.length > 0 {
             let count = Int(buffer.length)
             guard bytes.count + count <= Self.maxChainBytes,
                   let pointer = memory.pointer(at: buffer.address, length: count) else {
@@ -390,10 +422,10 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
     }
 
     /// Copies the reply into the device-writable buffers and returns the bytes placed.
-    private func scatter(_ bytes: [UInt8], into buffers: [VirtQueueBuffer]) -> UInt32 {
+    private func scatterToWritable(_ bytes: [UInt8], into buffers: [VirtQueueBuffer]) -> UInt32 {
         guard !bytes.isEmpty else { return 0 }
         var offset = 0
-        for buffer in buffers where buffer.length > 0 && offset < bytes.count {
+        for buffer in buffers where buffer.deviceWritable && buffer.length > 0 && offset < bytes.count {
             let count = min(Int(buffer.length), bytes.count - offset)
             guard let pointer = memory.pointer(at: buffer.address, length: count) else { break }
             bytes.withUnsafeBytes { source in
@@ -402,6 +434,139 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
             offset += count
         }
         return UInt32(offset)
+    }
+
+    /// Zero-copy `FUSE_READ`: `pread`s directly into the guest's writable descriptors
+    /// after the 16-byte FUSE out-header, then writes the out-header.
+    private func serveDirectRead(prefix: [UInt8], end: Int, unique: UInt64, buffers: [VirtQueueBuffer]) -> UInt32 {
+        do {
+            let bodyLength = end - Size.inHeader
+            guard bodyLength >= 20, prefix.count >= Size.inHeader + 20 else {
+                throw FuseFailure(errno: LinuxErrno.inval)
+            }
+            let fh = field64(prefix, Size.inHeader)
+            let offset = field64(prefix, Size.inHeader + 8)
+            let size = min(Int(field32(prefix, Size.inHeader + 16)), Self.maxTransfer)
+            let handle = try openHandle(fh)
+            guard handle.directory == nil else { throw FuseFailure(errno: LinuxErrno.isDir) }
+            guard offset <= UInt64(Int64.max) else { throw FuseFailure(errno: LinuxErrno.inval) }
+
+            var headerSkipped = 0
+            var totalRead = 0
+            var reachedEOF = false
+
+            for buffer in buffers where buffer.deviceWritable && buffer.length > 0 {
+                let bufLen = Int(buffer.length)
+                var bufOffset = 0
+                if headerSkipped < Size.outHeader {
+                    let skip = min(bufLen, Size.outHeader - headerSkipped)
+                    headerSkipped += skip
+                    bufOffset = skip
+                }
+                guard bufOffset < bufLen, totalRead < size, !reachedEOF else { continue }
+                let want = min(bufLen - bufOffset, size - totalRead)
+                guard let destination = memory.pointer(at: buffer.address + UInt64(bufOffset), length: want) else {
+                    break
+                }
+                var filled = 0
+                while filled < want {
+                    let result = pread(handle.fd, destination.advanced(by: filled),
+                                       want - filled, off_t(offset) + off_t(totalRead))
+                    if result < 0 {
+                        if errno == EINTR { continue }
+                        throw hostFailure()
+                    }
+                    if result == 0 {
+                        reachedEOF = true
+                        break
+                    }
+                    filled += result
+                    totalRead += result
+                }
+                if reachedEOF { break }
+            }
+
+            let outHeader = header(length: Size.outHeader + totalRead, error: 0, unique: unique)
+            let headerWritten = Int(scatterToWritable(outHeader, into: buffers))
+            return UInt32(headerWritten + totalRead)
+        } catch let failure as FuseFailure {
+            errorCount &+= 1
+            return scatterToWritable(header(length: Size.outHeader, error: -failure.errno, unique: unique),
+                                     into: buffers)
+        } catch {
+            errorCount &+= 1
+            return scatterToWritable(header(length: Size.outHeader, error: -LinuxErrno.io, unique: unique),
+                                     into: buffers)
+        }
+    }
+
+    /// Zero-copy `FUSE_WRITE`: `pwrite`s directly from the guest's readable descriptors
+    /// after the FUSE in-header and `fuse_write_in` header.
+    private func serveDirectWrite(prefix: [UInt8], end: Int, unique: UInt64, buffers: [VirtQueueBuffer]) -> UInt32 {
+        do {
+            try refuseIfReadOnly()
+            let headerBytes = Size.inHeader + Size.writeIn
+            guard prefix.count >= headerBytes, end >= headerBytes else {
+                throw FuseFailure(errno: LinuxErrno.inval)
+            }
+            let fh = field64(prefix, Size.inHeader)
+            let offset = field64(prefix, Size.inHeader + 8)
+            let size = Int(field32(prefix, Size.inHeader + 16))
+            guard end - Size.inHeader >= Size.writeIn + size, size <= Self.maxTransfer else {
+                throw FuseFailure(errno: LinuxErrno.inval)
+            }
+            guard offset <= UInt64(Int64.max) else { throw FuseFailure(errno: LinuxErrno.inval) }
+            let handle = try openHandle(fh)
+            guard handle.directory == nil else { throw FuseFailure(errno: LinuxErrno.isDir) }
+
+            var skipped = 0
+            var totalWritten = 0
+            var stopped = false
+
+            for buffer in buffers where !buffer.deviceWritable && buffer.length > 0 {
+                let bufLen = Int(buffer.length)
+                var bufOffset = 0
+                if skipped < headerBytes {
+                    let skip = min(bufLen, headerBytes - skipped)
+                    skipped += skip
+                    bufOffset = skip
+                }
+                guard bufOffset < bufLen, totalWritten < size, !stopped else { continue }
+                let chunkLen = min(bufLen - bufOffset, size - totalWritten)
+                guard let source = memory.pointer(at: buffer.address + UInt64(bufOffset), length: chunkLen) else {
+                    throw FuseFailure(errno: LinuxErrno.io)
+                }
+                var written = 0
+                while written < chunkLen {
+                    let result = pwrite(handle.fd, source.advanced(by: written),
+                                        chunkLen - written, off_t(offset) + off_t(totalWritten))
+                    if result < 0 {
+                        if errno == EINTR { continue }
+                        throw hostFailure()
+                    }
+                    if result == 0 {
+                        stopped = true
+                        break
+                    }
+                    written += result
+                    totalWritten += result
+                }
+                if stopped { break }
+            }
+
+            var reply = header(length: Size.outHeader + 8, error: 0, unique: unique)
+            append32(UInt32(totalWritten), to: &reply)
+            append32(0, to: &reply)
+            return scatterToWritable(reply, into: buffers)
+        } catch let failure as FuseFailure {
+            errorCount &+= 1
+            return scatterToWritable(header(length: Size.outHeader, error: -failure.errno, unique: unique),
+                                     into: buffers)
+        } catch {
+            errorCount &+= 1
+            return scatterToWritable(header(length: Size.outHeader, error: -LinuxErrno.io, unique: unique),
+                                     into: buffers)
+        }
     }
 
     private func header(length: Int, error: Int32, unique: UInt64) -> [UInt8] {
