@@ -1,0 +1,1 @@
+Cold-archived to Unraid (Sedna) /mnt/user/main/mac-mini-evac/20261202/vmm_research_external on 2026-12-02 (Mac mini storage evacuation). Restore: rsync it back to this path.
