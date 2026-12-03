@@ -854,20 +854,19 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// executes it and writes the reply into the device-writable buffers. Returns the
     /// number of bytes written.
     func handleControl(_ chain: DescriptorChain) -> UInt32 {
-        let readable = chain.buffers.filter { !$0.deviceWritable }
-        let writable = chain.buffers.filter { $0.deviceWritable }
-
-        guard let request = readBytes(readable), request.count >= Self.headerSize,
+        var request: [UInt8] = []
+        guard readReadableBytes(from: chain.buffers, into: &request), request.count >= Self.headerSize,
               let header = parseHeader(request) else {
             // Without a readable header there is no fence to echo.
-            return copyOut(reply(type: Response.errorUnspecified, payload: [], to: nil), to: writable)
+            return copyOut(reply(type: Response.errorUnspecified, payload: [], to: nil),
+                           toWritableIn: chain.buffers)
         }
 
-        let (type, payload) = execute(request, header: header)
+        let (type, payload) = execute(&request, header: header)
         commandTrace?.command(request, header: header, reply: type)
         notifyScanoutFlushIfPending()
         notifyCursorChangeIfPending()
-        return copyOut(reply(type: type, payload: payload, to: header), to: writable)
+        return copyOut(reply(type: type, payload: payload, to: header), toWritableIn: chain.buffers)
     }
 
     /// Calls `onScanoutFlush` when the command just executed was a scanout flush.
@@ -928,12 +927,11 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// Serves one cursor chain. `UPDATE_CURSOR` and `MOVE_CURSOR` keep the cursor's
     /// image and position; every cursor command is answered with `OK_NODATA`.
     func handleCursor(_ chain: DescriptorChain) -> UInt32 {
-        let readable = chain.buffers.filter { !$0.deviceWritable }
-        let writable = chain.buffers.filter { $0.deviceWritable }
-
-        guard let request = readBytes(readable), request.count >= Self.headerSize,
+        var request: [UInt8] = []
+        guard readReadableBytes(from: chain.buffers, into: &request), request.count >= Self.headerSize,
               let header = parseHeader(request) else {
-            return copyOut(reply(type: Response.errorUnspecified, payload: [], to: nil), to: writable)
+            return copyOut(reply(type: Response.errorUnspecified, payload: [], to: nil),
+                           toWritableIn: chain.buffers)
         }
 
         if header.type == Command.updateCursor || header.type == Command.moveCursor {
@@ -941,7 +939,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         }
         let type = executeCursor(request, header: header)
         notifyCursorChangeIfPending()
-        return copyOut(reply(type: type, payload: [], to: header), to: writable)
+        return copyOut(reply(type: type, payload: [], to: header), toWritableIn: chain.buffers)
     }
 
     /// Applies one cursor command under the lock, counting it first. Returns the response type.
@@ -1060,7 +1058,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// `TRANSFER_FROM_HOST_3D` in 3D mode with a backend: those call the renderer with the
     /// lock released (see `executeBackendCommand`), so a cursor command on a vCPU does not
     /// wait for a long renderer call on the GPU thread.
-    func execute(_ request: [UInt8], header: ControlHeader) -> (UInt32, [UInt8]) {
+    func execute(_ request: inout [UInt8], header: ControlHeader) -> (UInt32, [UInt8]) {
         lock.lock()
         commandCounts[header.type, default: 0] += 1
         totalCommandCounts[header.type, default: 0] += 1
@@ -1069,7 +1067,7 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         case Command.submit3D, Command.transferToHost3D, Command.transferFromHost3D:
             if let backend {
                 lock.unlock()
-                return executeBackendCommand(request, header: header, backend: backend)
+                return executeBackendCommand(&request, header: header, backend: backend)
             }
         default:
             break
@@ -1493,13 +1491,13 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Writes the reply into the device-writable buffers in order: the header, then the payload.
     /// Returns the number of bytes written, which is what the used ring reports.
-    func copyOut(_ reply: ControlReply, to buffers: [VirtQueueBuffer]) -> UInt32 {
+    func copyOut(_ reply: ControlReply, toWritableIn buffers: [VirtQueueBuffer]) -> UInt32 {
         let headerSize = ReplyHeader.size
         let total = headerSize + reply.payload.count
         var written = 0
         reply.header.withUnsafeBytes { header in
             reply.payload.withUnsafeBytes { body in
-                for buffer in buffers where written < total {
+                for buffer in buffers where buffer.deviceWritable && written < total {
                     let count = min(Int(buffer.length), total - written)
                     guard count > 0, let destination = memory.pointer(at: buffer.address, length: count) else {
                         continue
@@ -1526,21 +1524,17 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         return UInt32(written)
     }
 
-    /// Concatenates the device-readable buffers of a request. Returns `nil` when a
-    /// buffer does not resolve or the request is larger than the device accepts.
-    func readBytes(_ buffers: [VirtQueueBuffer]) -> [UInt8]? {
-        var bytes: [UInt8] = []
-        return readBytes(buffers, into: &bytes) ? bytes : nil
-    }
-
-    /// As `readBytes(_:)`, into `bytes`. The storage of `bytes` is kept, so a caller that reuses
-    /// it needs no new array per request. Returns false when the request cannot be read.
-    func readBytes(_ buffers: [VirtQueueBuffer], into bytes: inout [UInt8]) -> Bool {
-        let total = buffers.reduce(0) { $0 + Int($1.length) }
+    /// Reads the device-readable buffers of a descriptor chain directly into `bytes` without
+    /// allocating an intermediate filtered buffer array.
+    func readReadableBytes(from buffers: [VirtQueueBuffer], into bytes: inout [UInt8]) -> Bool {
+        var total = 0
+        for buffer in buffers where !buffer.deviceWritable {
+            total += Int(buffer.length)
+        }
         guard total <= Self.maximumRequestBytes else { return false }
         bytes.removeAll(keepingCapacity: true)
         bytes.reserveCapacity(total)
-        for buffer in buffers where buffer.length > 0 {
+        for buffer in buffers where !buffer.deviceWritable && buffer.length > 0 {
             guard let pointer = memory.pointer(at: buffer.address, length: Int(buffer.length)) else {
                 return false
             }
@@ -1594,11 +1588,15 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 // MARK: - Little endian helpers
 
 private func littleEndian32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
-    (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[offset + $1]) << (8 * UInt32($1)) }
+    UInt32(bytes[offset])
+        | (UInt32(bytes[offset + 1]) << 8)
+        | (UInt32(bytes[offset + 2]) << 16)
+        | (UInt32(bytes[offset + 3]) << 24)
 }
 
 private func littleEndian64(_ bytes: [UInt8], at offset: Int) -> UInt64 {
-    (0..<8).reduce(UInt64(0)) { $0 | UInt64(bytes[offset + $1]) << (8 * UInt64($1)) }
+    UInt64(littleEndian32(bytes, at: offset))
+        | (UInt64(littleEndian32(bytes, at: offset + 4)) << 32)
 }
 
 private func littleEndianBytes(_ value: UInt32) -> [UInt8] {

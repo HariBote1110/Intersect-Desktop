@@ -319,6 +319,10 @@ final class GPU3DWorker: @unchecked Sendable {
     /// sent since that wait began. Guarded by `condition`.
     private var waiting = false
     private var wakeSent = false
+    /// Whether the GPU thread is parked in `condition.wait()`. Guarded by `condition`.
+    private var conditionWaiting = false
+    /// Number of callers currently blocked inside `drain()`. Guarded by `condition`.
+    private var drainWaiters = 0
     /// How many wake triggers were sent. Guarded by `condition`.
     private(set) var wakeSignalsSent: UInt64 = 0
     private var thread: Thread?
@@ -379,7 +383,9 @@ final class GPU3DWorker: @unchecked Sendable {
     func request() {
         condition.lock()
         requested += 1
-        condition.broadcast()
+        if conditionWaiting {
+            condition.signal()
+        }
         let trigger = wakeNeededLocked()
         condition.unlock()
         if trigger { triggerWake() }
@@ -390,7 +396,9 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.lock()
         jobs.append(job)
         requested += 1
-        condition.broadcast()
+        if conditionWaiting {
+            condition.signal()
+        }
         let trigger = wakeNeededLocked()
         condition.unlock()
         if trigger { triggerWake() }
@@ -414,7 +422,9 @@ final class GPU3DWorker: @unchecked Sendable {
                 done.signal()
             }
             requested += 1
-            condition.broadcast()
+            if conditionWaiting {
+                condition.signal()
+            }
             trigger = wakeNeededLocked()
         }
         condition.unlock()
@@ -444,14 +454,18 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.lock()
         requested += 1
         let target = requested
-        condition.broadcast()
+        if conditionWaiting {
+            condition.signal()
+        }
         let trigger = wakeNeededLocked()
         condition.unlock()
         if trigger { triggerWake() }
         condition.lock()
+        drainWaiters += 1
         while served < target && !finished {
             condition.wait()
         }
+        drainWaiters -= 1
         condition.unlock()
     }
 
@@ -580,7 +594,9 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.lock()
         while !stopping {
             if served == requested && !polling {
+                conditionWaiting = true
                 condition.wait()
+                conditionWaiting = false
                 continue
             }
             if served == requested {
@@ -589,7 +605,9 @@ final class GPU3DWorker: @unchecked Sendable {
                 if pollPolicy.isExplicit {
                     lastWakeTimedOut = false
                     if pollPolicy.intervalMicroseconds > 0 {
+                        conditionWaiting = true
                         _ = condition.wait(until: Date(timeIntervalSinceNow: pollPolicy.interval))
+                        conditionWaiting = false
                     } else {
                         condition.unlock()
                         sched_yield()
@@ -611,8 +629,13 @@ final class GPU3DWorker: @unchecked Sendable {
                 }
             }
             let target = requested
-            let pending = jobs
-            jobs.removeAll()
+            let pending: [() -> Void]
+            if jobs.isEmpty {
+                pending = []
+            } else {
+                pending = jobs
+                jobs.removeAll(keepingCapacity: true)
+            }
             condition.unlock()
 
             for job in pending {
@@ -623,7 +646,9 @@ final class GPU3DWorker: @unchecked Sendable {
             condition.lock()
             polling = stillPolling
             served = target
-            condition.broadcast()
+            if drainWaiters > 0 {
+                condition.broadcast()
+            }
         }
         finished = true
         condition.broadcast()
@@ -734,13 +759,12 @@ extension VirtioGPU {
     /// chain was queued behind a fence.
     private func serveControl(_ chain: DescriptorChain, queue: VirtQueue) -> ControlReply? {
         guard let backend else { return nil }
-        let readable = chain.buffers.filter { !$0.deviceWritable }
-        guard readBytes(readable, into: &requestScratch), requestScratch.count >= Self.headerSize,
+        guard readReadableBytes(from: chain.buffers, into: &requestScratch), requestScratch.count >= Self.headerSize,
               let header = parseHeader(requestScratch) else {
             return reply(type: Response.errorUnspecified, payload: [], to: nil)
         }
 
-        let (type, payload) = execute(requestScratch, header: header)
+        let (type, payload) = execute(&requestScratch, header: header)
         commandTrace?.command(requestScratch, header: header, reply: type)
         notifyScanoutFlushIfPending()
         notifyCursorChangeIfPending()
@@ -820,8 +844,7 @@ extension VirtioGPU {
     /// Writes a reply into the chain's device-writable buffers and places the chain in
     /// the used ring. The caller signals the transport.
     private func complete(chain: DescriptorChain, queue: VirtQueue, reply: ControlReply) {
-        let writable = chain.buffers.filter { $0.deviceWritable }
-        let written = copyOut(reply, to: writable)
+        let written = copyOut(reply, toWritableIn: chain.buffers)
         try? queue.pushUsed(head: chain.head, writtenLength: written)
     }
 
@@ -964,9 +987,9 @@ extension VirtioGPU {
     /// stay serialised without a lock of their own. Touches no device state except, after a
     /// successful `TRANSFER_TO_HOST_3D` of the scanout resource, `scanoutHasContent`, which is
     /// set under the lock again.
-    func executeBackendCommand(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> (UInt32, [UInt8]) {
+    func executeBackendCommand(_ request: inout [UInt8], header: ControlHeader, backend: GPU3DBackend) -> (UInt32, [UInt8]) {
         if header.type == Command.submit3D {
-            return (submit3D(request, header: header, backend: backend), [])
+            return (submit3D(&request, header: header, backend: backend), [])
         }
         let response = transfer3D(request, header: header, backend: backend)
         // A successful transfer has a request of at least 72 bytes, so the resource id is in range.
@@ -1014,15 +1037,16 @@ extension VirtioGPU {
     /// `SUBMIT_3D`: `size` at 24, then the command buffer from 32. A buffer that is not a
     /// multiple of four bytes is refused, as virglrenderer refuses it (EFAULT). Called without
     /// the device lock, from `executeBackendCommand`.
-    private func submit3D(_ request: [UInt8], header: ControlHeader, backend: GPU3DBackend) -> UInt32 {
+    private func submit3D(_ request: inout [UInt8], header: ControlHeader, backend: GPU3DBackend) -> UInt32 {
         guard request.count >= 32 else { return Response.errorInvalidParameter }
         let size = Int(wire32(request, at: 24))
         guard size <= request.count - 32 else { return Response.errorInvalidParameter }
         guard size % 4 == 0 else { return Response.errorUnspecified }
-        // The command bytes are handed over in place, from the request; the backend copies what it keeps.
-        let status = request.withUnsafeBytes { raw in
+        // The command bytes are handed over in place as a mutable slice of `requestScratch` so
+        // backends taking a non-const C pointer (virgl_renderer_submit_cmd) avoid a second copy.
+        let status = request.withUnsafeMutableBytes { raw in
             backend.submit3D(context: header.context,
-                             commands: UnsafeRawBufferPointer(rebasing: raw[32..<(32 + size)]))
+                             commands: UnsafeMutableRawBufferPointer(rebasing: raw[32..<(32 + size)]))
         }
         guard status == 0 else {
             return Response.errorUnspecified

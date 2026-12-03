@@ -343,6 +343,12 @@ public final class VirglRendererBackend: GPU3DBackend {
         }
     }
 
+    public func submit3D(context: UInt32, commands: UnsafeMutableRawBufferPointer) -> Int32 {
+        guard let shim else { return -ENODEV }
+        guard commands.count % 4 == 0 else { return -EINVAL }
+        return vshim_submit_cmd(shim, commands.baseAddress, Int32(bitPattern: context), Int32(commands.count / 4))
+    }
+
     private static func box(_ box: GPUBox) -> vshim_box_t {
         vshim_box_t(x: box.x, y: box.y, z: box.z, width: box.width, height: box.height, depth: box.depth)
     }

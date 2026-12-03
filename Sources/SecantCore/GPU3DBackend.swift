@@ -176,6 +176,9 @@ public protocol GPU3DBackend: AnyObject {
     /// `SUBMIT_3D`; `commands` is the guest's command buffer (a multiple of 4 bytes), valid only
     /// for the duration of the call: a backend that keeps the bytes must copy them.
     func submit3D(context: UInt32, commands: UnsafeRawBufferPointer) -> Int32
+    /// `SUBMIT_3D` with a mutable buffer so backends whose C API takes a non-const pointer
+    /// (such as `virgl_renderer_submit_cmd`) can pass the buffer straight through without copying.
+    func submit3D(context: UInt32, commands: UnsafeMutableRawBufferPointer) -> Int32
 
     func createBlob(_ arguments: GPUBlobCreate, iovecs: [GPUHostIOVec]) -> Int32
     func mapBlob(resourceID: UInt32) -> GPUBlobMapping?
@@ -214,4 +217,10 @@ public protocol GPU3DBackend: AnyObject {
     /// Releases the texture the backend handed out for the resource, when the device stops
     /// showing it. Runs on the GPU thread.
     func releaseScanoutTexture(resourceID: UInt32)
+}
+
+public extension GPU3DBackend {
+    func submit3D(context: UInt32, commands: UnsafeMutableRawBufferPointer) -> Int32 {
+        submit3D(context: context, commands: UnsafeRawBufferPointer(commands))
+    }
 }
