@@ -59,7 +59,7 @@ final class FramePump: @unchecked Sendable {
     /// The guest's scanout texture, when the source has one. Nil: no texture to show.
     private let textureSource: (@Sendable () -> GPUScanoutTextureSlot.Snapshot?)?
     /// Shows a texture in the Metal layer. Nil: the texture cannot be shown.
-    private let presentTexture: (@Sendable (AnyObject, Int, Int) -> Bool)?
+    private let presentTexture: (@Sendable (AnyObject, Int, Int) -> MetalScanoutPresentOutcome)?
     /// Touched only on `queue`.
     private let frame = BGRXFrame()
     /// Touched only on `queue`: the clock reading of the last safety capture.
@@ -88,7 +88,7 @@ final class FramePump: @unchecked Sendable {
          clock: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
          flushRelay: CaptureRequestRelay? = nil,
          textureSource: (@Sendable () -> GPUScanoutTextureSlot.Snapshot?)? = nil,
-         presentTexture: (@Sendable (AnyObject, Int, Int) -> Bool)? = nil) {
+         presentTexture: (@Sendable (AnyObject, Int, Int) -> MetalScanoutPresentOutcome)? = nil) {
         self.captureSource = captureSource
         self.deliver = deliver
         self.skipsTimerTick = skipsTimerTick
@@ -154,7 +154,7 @@ final class FramePump: @unchecked Sendable {
     private func tick() {
         // The guest's texture is shown in the Metal layer: no copy of the pixels is made.
         switch presentTextureIfChanged() {
-        case .presented, .unchanged:
+        case .presented, .unchanged, .skipped:
             return
         case .fallback:
             break
@@ -200,6 +200,9 @@ final class FramePump: @unchecked Sendable {
         case presented
         /// The texture holds the same frame as last time; nothing is shown or copied.
         case unchanged
+        /// Presentation was transiently unavailable (e.g. drawable pool busy); skip this tick
+        /// without falling back to the CPU copy so the next tick retries.
+        case skipped
         /// There is no texture, or it cannot be shown: the frame is copied.
         case fallback
     }
@@ -218,24 +221,28 @@ final class FramePump: @unchecked Sendable {
             // The texture holds the same frame: nothing to show.
             return .unchanged
         }
-        guard presentTexture(texture, snapshot.width, snapshot.height) else {
+        switch presentTexture(texture, snapshot.width, snapshot.height) {
+        case .presented:
+            presentedTexture = PresentedTexture(texture: texture, serial: snapshot.serial,
+                                                width: snapshot.width, height: snapshot.height)
+            let needsDeliver = !deliveredTexture
+                || deliveredTextureSize?.width != snapshot.width
+                || deliveredTextureSize?.height != snapshot.height
+            deliveredTexture = true
+            deliveredTextureSize = (width: snapshot.width, height: snapshot.height)
+            if needsDeliver {
+                deliver(FrameImage.texture(width: snapshot.width, height: snapshot.height))
+            } else {
+                LatencyTrace.shared?.record(.present)
+            }
+            return .presented
+        case .skipped:
+            return .skipped
+        case .unsupported:
             // The texture cannot be shown: the copy is used, and the next texture is tried again.
             presentedTexture = nil
             return .fallback
         }
-        presentedTexture = PresentedTexture(texture: texture, serial: snapshot.serial,
-                                            width: snapshot.width, height: snapshot.height)
-        let needsDeliver = !deliveredTexture
-            || deliveredTextureSize?.width != snapshot.width
-            || deliveredTextureSize?.height != snapshot.height
-        deliveredTexture = true
-        deliveredTextureSize = (width: snapshot.width, height: snapshot.height)
-        if needsDeliver {
-            deliver(FrameImage.texture(width: snapshot.width, height: snapshot.height))
-        } else {
-            LatencyTrace.shared?.record(.present)
-        }
-        return .presented
     }
 }
 

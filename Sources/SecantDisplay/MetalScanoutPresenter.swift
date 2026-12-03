@@ -2,6 +2,18 @@ import Metal
 import QuartzCore
 import SecantCore
 
+/// Outcome of presenting a guest scanout texture through `CAMetalLayer`.
+enum MetalScanoutPresentOutcome: Equatable, Sendable {
+    /// The texture was blitted into a drawable and committed.
+    case presented
+    /// Presentation was transiently unavailable (for example, no drawable in the pool);
+    /// the caller should keep the previous Metal frame and retry later rather than fall back to CPU copy.
+    case skipped
+    /// The texture, size, or pixel format cannot be presented by `CAMetalLayer`;
+    /// the caller should fall back to the CPU copy.
+    case unsupported
+}
+
 /// Shows the guest's scanout texture through a CAMetalLayer, with no copy of the
 /// pixels on the CPU.
 ///
@@ -21,8 +33,11 @@ final class MetalScanoutPresenter: @unchecked Sendable {
     private var didLogShown = false
     /// True after the first refusal: the line is printed once.
     private var didLogRefused = false
+    /// Acquires the next drawable from `layer`. Overridable in tests to simulate transient exhaustion.
+    private let acquireDrawable: (CAMetalLayer) -> CAMetalDrawable?
 
-    init() {
+    init(acquireDrawable: @escaping (CAMetalLayer) -> CAMetalDrawable? = { $0.nextDrawable() }) {
+        self.acquireDrawable = acquireDrawable
         layer.framebufferOnly = false
         layer.isOpaque = true
         layer.maximumDrawableCount = 3
@@ -46,33 +61,34 @@ final class MetalScanoutPresenter: @unchecked Sendable {
     /// `width` and `height` are the size of the scanout: the layer takes that size,
     /// and only the region of the texture that fits it is copied.
     ///
-    /// Returns false when the texture cannot be shown: the caller falls back to the
-    /// CPU copy.
-    func present(texture: AnyObject, width: Int, height: Int) -> Bool {
+    /// Returns `.presented` when committed, `.skipped` when presentation was transiently
+    /// unavailable (no drawable or command buffer), or `.unsupported` when the caller
+    /// should fall back to the CPU copy.
+    func present(texture: AnyObject, width: Int, height: Int) -> MetalScanoutPresentOutcome {
         guard width > 0, height > 0 else {
             refuse("the scanout has no size")
-            return false
+            return .unsupported
         }
         guard let metalTexture = texture as? MTLTexture else {
             refuse("the object is not a Metal texture")
-            return false
+            return .unsupported
         }
         guard Self.presentableFormats.contains(metalTexture.pixelFormat) else {
             refuse("pixel format \(metalTexture.pixelFormat.rawValue) is not accepted by CAMetalLayer")
-            return false
+            return .unsupported
         }
         let textureDevice = metalTexture.device
         if device !== textureDevice || commandQueue == nil {
             guard let queue = textureDevice.makeCommandQueue() else {
                 refuse("the device makes no command queue")
-                return false
+                return .unsupported
             }
             device = textureDevice
             commandQueue = queue
         }
         guard let queue = commandQueue else {
             refuse("the device makes no command queue")
-            return false
+            return .unsupported
         }
 
         // The layer follows the scanout: the drawable has the scanout's size.
@@ -80,26 +96,20 @@ final class MetalScanoutPresenter: @unchecked Sendable {
         if layer.pixelFormat != metalTexture.pixelFormat { layer.pixelFormat = metalTexture.pixelFormat }
         let size = CGSize(width: width, height: height)
         if layer.drawableSize != size { layer.drawableSize = size }
-        layer.framebufferOnly = false
-        layer.isOpaque = true
-        layer.maximumDrawableCount = 3
-        layer.allowsNextDrawableTimeout = true
 
-        guard let drawable = layer.nextDrawable() else {
-            refuse("the layer has no drawable")
-            return false
+        guard let drawable = acquireDrawable(layer) else {
+            return .skipped
         }
         guard let commandBuffer = queue.makeCommandBuffer(),
               let blit = commandBuffer.makeBlitCommandEncoder() else {
-            refuse("the command buffer cannot be made")
-            return false
+            return .skipped
         }
         // Only the part of the texture that fits the scanout and the drawable is copied.
         let copyWidth = min(width, metalTexture.width, drawable.texture.width)
         let copyHeight = min(height, metalTexture.height, drawable.texture.height)
         guard copyWidth > 0, copyHeight > 0 else {
             refuse("the texture and the drawable have no common pixels")
-            return false
+            return .unsupported
         }
         blit.copy(from: metalTexture,
                   sourceSlice: 0,
@@ -114,7 +124,7 @@ final class MetalScanoutPresenter: @unchecked Sendable {
         commandBuffer.present(drawable)
         commandBuffer.commit()
         logShown(metalTexture, width: copyWidth, height: copyHeight)
-        return true
+        return .presented
     }
 
     /// Prints the line that says the scanout is shown through the Metal layer, once.

@@ -89,22 +89,20 @@ struct MetalScanoutPresenterTests {
     func returnsSkippedWhenDrawablesAreTemporarilyExhausted() throws {
         let device = try #require(MTLCreateSystemDefaultDevice(), "no Metal device on this host")
         let texture = try #require(makeTexture(device, .bgra8Unorm, width: 64, height: 32))
-        let presenter = MetalScanoutPresenter()
+        var simulateExhausted = false
+        let presenter = MetalScanoutPresenter { layer in
+            simulateExhausted ? nil : layer.nextDrawable()
+        }
 
-        presenter.layer.allowsNextDrawableTimeout = false
-        // Configure layer device/size/format on first present.
+        // First present configures layer and succeeds.
         #expect(presenter.present(texture: texture, width: 64, height: 32) == .presented)
 
-        // Hold every drawable in the pool so the next nextDrawable() returns nil immediately.
-        var held: [CAMetalDrawable] = []
-        while let drawable = presenter.layer.nextDrawable() {
-            held.append(drawable)
-            if held.count >= 8 { break }
-        }
+        // When nextDrawable() returns nil transiently, outcome is .skipped (not .unsupported).
+        simulateExhausted = true
         #expect(presenter.present(texture: texture, width: 64, height: 32) == .skipped)
 
-        // Releasing the held drawables allows presentation to resume.
-        held.removeAll()
+        // Once drawables become available again, presentation resumes.
+        simulateExhausted = false
         #expect(presenter.present(texture: texture, width: 64, height: 32) == .presented)
     }
 }
