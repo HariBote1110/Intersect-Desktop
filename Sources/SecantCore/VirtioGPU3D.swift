@@ -369,6 +369,7 @@ final class GPU3DWorker: @unchecked Sendable {
         condition.lock()
         let thread = Thread { [self] in self.run() }
         thread.name = "secant.virtio-gpu.3d"
+        thread.qualityOfService = .userInteractive
         self.thread = thread
         condition.unlock()
         thread.start()

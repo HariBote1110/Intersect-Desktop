@@ -28,6 +28,7 @@ final class NVMeWorkerPool: @unchecked Sendable {
             }
             thread.name = "vmm.nvme.io.\(index)"
             thread.stackSize = 512 * 1024
+            thread.qualityOfService = .userInitiated
             thread.start()
         }
     }

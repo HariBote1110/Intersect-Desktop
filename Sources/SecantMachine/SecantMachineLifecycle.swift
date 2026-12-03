@@ -28,14 +28,29 @@ package enum MachineLifecycle: Equatable {
 }
 
 /// Starts a thread that runs `body`. The caller joins it or detaches it.
-public func startThread(_ body: @escaping @Sendable () -> Void) throws -> pthread_t {
+/// When `qos` is given, the thread is created with that Darwin QoS class so
+/// macOS schedules latency-sensitive work (such as vCPUs) onto performance cores.
+public func startThread(qos: qos_class_t? = nil, _ body: @escaping @Sendable () -> Void) throws -> pthread_t {
     let box = Unmanaged.passRetained(ThreadBox(body))
     var thread: pthread_t?
-    let result = pthread_create(&thread, nil, { rawPointer in
-        let box = Unmanaged<ThreadBox>.fromOpaque(rawPointer).takeRetainedValue()
-        box.body()
-        return nil
-    }, box.toOpaque())
+    let result: Int32
+    if let qos {
+        var attr = pthread_attr_t()
+        pthread_attr_init(&attr)
+        defer { pthread_attr_destroy(&attr) }
+        pthread_attr_set_qos_class_np(&attr, qos, 0)
+        result = pthread_create(&thread, &attr, { rawPointer in
+            let box = Unmanaged<ThreadBox>.fromOpaque(rawPointer).takeRetainedValue()
+            box.body()
+            return nil
+        }, box.toOpaque())
+    } else {
+        result = pthread_create(&thread, nil, { rawPointer in
+            let box = Unmanaged<ThreadBox>.fromOpaque(rawPointer).takeRetainedValue()
+            box.body()
+            return nil
+        }, box.toOpaque())
+    }
     guard result == 0, let thread else {
         if result != 0 { box.release() }
         throw SecantMachineError.failed("pthread_create failed with errno \(result)")
@@ -79,6 +94,10 @@ extension SecantMachine {
             switch lifecycle {
             case .built:
                 lifecycle = .running
+                activityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .latencyCritical],
+                    reason: "Secant VM execution"
+                )
             case .idle:
                 throw SecantMachineError.failed("start() needs build() to finish first")
             case .running:
@@ -95,8 +114,9 @@ extension SecantMachine {
         do {
             // One thread per vCPU: hv_vcpu_create and hv_vcpu_run must run on the
             // thread that owns the vCPU, so the whole life of a vCPU stays there.
+            // USER_INITIATED prioritises P-core scheduling without starving macOS UI.
             for index in 0 ..< configuration.cpuCount {
-                threads.append(try startThread {
+                threads.append(try startThread(qos: QOS_CLASS_USER_INITIATED) {
                     self.runVCPUThread(index: index, entryPC: entryPC,
                                        dtbAddress: dtbEntryAddress, devices: devices)
                 })
@@ -386,6 +406,14 @@ extension SecantMachine {
     /// has been joined, so `hv_vm_destroy` never meets a live vCPU. Each step is skipped
     /// when it was never done, so this also serves a `build` that failed half-way.
     package func releaseResources() {
+        let token = lifecycleMutex.withLock { () -> NSObjectProtocol? in
+            let current = activityToken
+            activityToken = nil
+            return current
+        }
+        if let token {
+            ProcessInfo.processInfo.endActivity(token)
+        }
         // The TPM first: save any state that changed, then let go of the engine, which
         // frees the process-wide claim a restart needs.
         tpmDevice = nil

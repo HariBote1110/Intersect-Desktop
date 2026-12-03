@@ -120,6 +120,8 @@ public final class SecantMachine: @unchecked Sendable {
     package var finalExitCode: Int32 = 0
     /// True between a successful `hv_vm_create` and `hv_vm_destroy`.
     package var virtualMachineCreated = false
+    /// Prevents macOS App Nap and timer coalescing while the VM is running. Guarded by `lifecycleMutex`.
+    package var activityToken: NSObjectProtocol?
 
     // MARK: Set-up results (S6)
     //
