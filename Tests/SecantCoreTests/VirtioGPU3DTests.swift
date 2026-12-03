@@ -133,9 +133,24 @@ final class FakeGPU3DBackend: GPU3DBackend, @unchecked Sendable {
         record(.transferFromHost3D(arguments), method: "transferFromHost3D")
     }
 
+    private var mutableSubmitCount = 0
+
+    var mutableSubmitCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return mutableSubmitCount
+    }
+
     func submit3D(context: UInt32, commands: UnsafeRawBufferPointer) -> Int32 {
         beforeSubmit?()
         return record(.submit3D(context: context, commands: Array(commands)), method: "submit3D")
+    }
+
+    func submit3D(context: UInt32, commands: UnsafeMutableRawBufferPointer) -> Int32 {
+        lock.lock()
+        mutableSubmitCount += 1
+        lock.unlock()
+        return submit3D(context: context, commands: UnsafeRawBufferPointer(commands))
     }
 
     func createBlob(_ arguments: GPUBlobCreate, iovecs: [GPUHostIOVec]) -> Int32 {
@@ -1548,5 +1563,41 @@ struct VirtioGPU3DUnlockedBackendTests {
         harness.gpu.drainGPUThread()
         #expect(replyType(harness.response(at: replyAt, count: 24)) == 0x1100)
         #expect(harness.gpu.hasScanoutContent == true)
+    }
+
+    @Test("SUBMIT_3D uses the mutable-buffer backend overload directly without an extra copy")
+    func submit3DUsesMutableOverloadDirectly() throws {
+        let harness = GPU3DHarness()
+        let backend = try #require(harness.backend)
+        let commands: [UInt8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+        #expect(replyType(harness.sendControl(submit3D(context: 3, size: 8, commands: commands))) == 0x1100)
+        #expect(backend.mutableSubmitCalls == 1)
+        #expect(backend.calls == [.submit3D(context: 3, commands: commands)])
+    }
+
+    @Test("GPU3DWorker handles rapid request bursts and drain without lost wakeups")
+    func gpu3DWorkerBurstAndDrain() {
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var rounds = 0
+        }
+        let counter = Counter()
+        let worker = GPU3DWorker(serve: {
+            counter.lock.lock()
+            counter.rounds += 1
+            counter.lock.unlock()
+            return false
+        })
+        worker.start()
+        defer { worker.stop() }
+
+        for _ in 0..<200 {
+            worker.request()
+        }
+        worker.drain()
+        counter.lock.lock()
+        let totalRounds = counter.rounds
+        counter.lock.unlock()
+        #expect(totalRounds >= 1)
     }
 }
