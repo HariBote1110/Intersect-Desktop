@@ -705,13 +705,34 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         return (queue.completionTail + 1) % queue.completionEntries != queue.completionHead
     }
 
+    private struct CommandWords {
+        var cdw10: UInt32
+        var cdw11: UInt32
+        var cdw12: UInt32
+        var cdw13: UInt32
+        var cdw14: UInt32
+        var cdw15: UInt32
+
+        subscript(index: Int) -> UInt32 {
+            switch index {
+            case 0: cdw10
+            case 1: cdw11
+            case 2: cdw12
+            case 3: cdw13
+            case 4: cdw14
+            case 5: cdw15
+            default: 0
+            }
+        }
+    }
+
     private struct SubmissionEntry {
         var opcode: UInt8
         var identifier: UInt16
         var namespace: UInt32
         var prp1: UInt64
         var prp2: UInt64
-        var commandWords: [UInt32]
+        var commandWords: CommandWords
     }
 
     private struct CommandResult {
@@ -723,17 +744,53 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     }
 
     private func readSubmissionEntryLocked(address: UInt64) -> SubmissionEntry {
-        let words = (0..<16).map { memory.read32(address + UInt64($0 * 4)) ?? 0 }
         // NVMe 1.4 §4.3 (command format): CDW0 at byte 0, NSID at 4,
         // reserved at 8, MPTR at 12, reserved at 20, PRP1 at 24, PRP2 at 32
         // and the command specific dword 10 at byte 40.
+        if let pointer = memory.pointer(at: address, length: 64) {
+            let cdw0 = UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+            let nsid = UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+            let prp1Low = UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 24, as: UInt32.self))
+            let prp1High = UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 28, as: UInt32.self))
+            let prp2Low = UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 32, as: UInt32.self))
+            let prp2High = UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 36, as: UInt32.self))
+            return SubmissionEntry(
+                opcode: UInt8(truncatingIfNeeded: cdw0 & 0xFF),
+                identifier: UInt16(truncatingIfNeeded: cdw0 >> 16),
+                namespace: nsid,
+                prp1: UInt64(prp1Low) | (UInt64(prp1High) << 32),
+                prp2: UInt64(prp2Low) | (UInt64(prp2High) << 32),
+                commandWords: CommandWords(
+                    cdw10: UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 40, as: UInt32.self)),
+                    cdw11: UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 44, as: UInt32.self)),
+                    cdw12: UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 48, as: UInt32.self)),
+                    cdw13: UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 52, as: UInt32.self)),
+                    cdw14: UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 56, as: UInt32.self)),
+                    cdw15: UInt32(littleEndian: pointer.loadUnaligned(fromByteOffset: 60, as: UInt32.self))
+                )
+            )
+        }
+
+        let cdw0 = memory.read32(address) ?? 0
+        let nsid = memory.read32(address + 4) ?? 0
+        let prp1Low = memory.read32(address + 24) ?? 0
+        let prp1High = memory.read32(address + 28) ?? 0
+        let prp2Low = memory.read32(address + 32) ?? 0
+        let prp2High = memory.read32(address + 36) ?? 0
         return SubmissionEntry(
-            opcode: UInt8(truncatingIfNeeded: words[0] & 0xFF),
-            identifier: UInt16(truncatingIfNeeded: words[0] >> 16),
-            namespace: words[1],
-            prp1: UInt64(words[6]) | (UInt64(words[7]) << 32),
-            prp2: UInt64(words[8]) | (UInt64(words[9]) << 32),
-            commandWords: Array(words[10..<16])
+            opcode: UInt8(truncatingIfNeeded: cdw0 & 0xFF),
+            identifier: UInt16(truncatingIfNeeded: cdw0 >> 16),
+            namespace: nsid,
+            prp1: UInt64(prp1Low) | (UInt64(prp1High) << 32),
+            prp2: UInt64(prp2Low) | (UInt64(prp2High) << 32),
+            commandWords: CommandWords(
+                cdw10: memory.read32(address + 40) ?? 0,
+                cdw11: memory.read32(address + 44) ?? 0,
+                cdw12: memory.read32(address + 48) ?? 0,
+                cdw13: memory.read32(address + 52) ?? 0,
+                cdw14: memory.read32(address + 56) ?? 0,
+                cdw15: memory.read32(address + 60) ?? 0
+            )
         )
     }
 
@@ -1224,19 +1281,21 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         guard var queue = queues[queueIndex] else { return Effects() }
 
         let address = queue.completion + UInt64(queue.completionTail * 16)
-        var entry = [UInt8](repeating: 0, count: 16)
-        store32(&entry, at: 0, result)
-        store32(&entry, at: 4, 0)
-        store32(&entry, at: 8, UInt32(submissionHead & 0xFFFF) | (UInt32(queueIndex) << 16))
+        let queueWord = UInt32(submissionHead & 0xFFFF) | (UInt32(queueIndex) << 16)
         var statusWord = UInt32(commandID)
         if queue.phase {
             statusWord |= 1 << 16
         }
         statusWord |= UInt32(status) << 17
-        store32(&entry, at: 12, statusWord)
 
         if let destination = memory.pointer(at: address, length: 16) {
-            entry.withUnsafeBytes { source in
+            let entry = (
+                result.littleEndian,
+                UInt32(0),
+                queueWord.littleEndian,
+                statusWord.littleEndian
+            )
+            withUnsafeBytes(of: entry) { source in
                 destination.copyMemory(from: source.baseAddress!, byteCount: 16)
             }
         }
