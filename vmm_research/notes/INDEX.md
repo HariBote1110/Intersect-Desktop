@@ -1,5 +1,7 @@
 # vmm_research ノート索引
 
+- [game-performance-benchmarks-2026-12-04.md](game-performance-benchmarks-2026-12-04.md) — ゲーム性能最適化 Phase 0〜3 の実測レポート（Apple M4 / `--no-parallel` 分離 3 試行中央値）。`SET_SCANOUT_BLOB` 3.4〜3.7 倍、`FramePump` 4.1 倍・2.5 ms スパイク消滅、`Control+MMIOStats` 51〜102 倍、`SUBMIT_3D` 2.65 倍、`VirtioFS` 5.24 倍、`NVMe` 4 ワーカー並列 -38.7%、`PCIHostBridge` +8.4% を確認。`USBTablet.bInterval`・`VirtioPCI.apply(effects)` ロック外化は棄却、`-cross-module-optimization` は誤差範囲のため見送り
+- [game-performance-optimization-plan.md](game-performance-optimization-plan.md) — 実ゲームプレイ（窓あり・マルチ vCPU・並行 I/O）に向けた表示・GPU 3D・QoS・VMM ホットパス・ストレージ最適化計画書（レビュー反映・実測結果反映済み）
 - [gpu-3d-e3-venus-probe.md](gpu-3d-e3-venus-probe.md) — E3 研究: win-e0 の Venus 経路で Vulkan を動かす試み。ゲストのローダーは Mesa の Venus（`Virtio-GPU Venus (Apple M4)`）を読み、インスタンスとデバイスまで作れた。ただし submit のフェンスは完了せず（5 秒で VK_TIMEOUT）、画素の検査と往復時間は未計測。capset 4 の Venus 文脈（ctx 73）は作られた。プロセスは 3 回とも 0xC0000409 で終わった
 - [gpu-3d-e3-phase3-verify.md](gpu-3d-e3-phase3-verify.md) — E3 フェーズ 3 の検証: hw 5 回の中央値は present 2,581 / tris 1,691 / fill 80.8（e3p2-1 比で −5 % / −3 % / −0.5 %、ばらつきの範囲内）。resize 1280x800 と 1600x900 でゲストは 1 秒未満で切り替わった（DWM の swapchain が新しい大きさで作られた）。窓なしの画面取得が boot framebuffer を読む不具合が見つかった
 - [gpu-3d-e3-phase3-profile.md](gpu-3d-e3-phase3-profile.md) — E3 フェーズ 3（計測のみ）: 1 フレームの内訳。fill は GPU 律速（描画 GPU 占有 74 %）で VMM 側では 93 fps に届かない見込み。present は Metal 送信（描画の CPU 約 19 %）とイベント fd の作り直しが主で、3,060 は候補 1〜3 次第。tris は GPU の仕事（0.43 ms/フレーム）が天井に近い。

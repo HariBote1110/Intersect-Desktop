@@ -258,20 +258,26 @@
 
 ## 推奨する実行ロードマップ（レビュー反映後）
 
-0. **フェーズ 0（計測の土台）**
+0. **フェーズ 0（計測の土台）** — **ホスト側 Release ベンチマーク完了（`40781be`、`0c2c5aa`） / 実 VM 計測は未実施**
    - 窓を表示したまま・複数 vCPU（4〜8）・NVMe 読み込みとネットワークが同時に走る計測環境を用意する（実ゲーム、またはそれに近い合成負荷）。
    - 基準値を取る: フレーム時間の中央値・p99・最大、ホスト `secant`・`WindowServer` の CPU/GPU 占有、`dataAbortLock` の待ち時間、`--trace-latency` の入力 → 窓の遅れ。
    - この結果で、以降の項目の採否と順位を見直す。計測スクリプトは scratchpad ではなくリポジトリに置く。
-1. **フェーズ 1（即効・低リスク）**
-   - 項目 2（`SET_SCANOUT_BLOB` のハンドルキャッシュ）
-   - 項目 1 のうち「`nextDrawable()` 失敗時は飛ばす（`.skipped`）」と「同一サイズ時のメインスレッド通知の省略」（FLUSH 駆動は維持）
-   - 項目 4 前半の安いもの（`MMIOStatistics` の無効時ロック除去・`Control` の `Atomic` 化・重複 `HV_REG_PC` 読み出し除去・PCIe MMIO 先頭判定）
-2. **フェーズ 2（計測で値を選ぶもの）**
-   - 項目 3（QoS と App Nap 抑止。vCPU は `USER_INITIATED` から始め、`USER_INTERACTIVE` と比べて決める）
-   - 項目 5（`submit3D` 単一コピー化・`.filter` 配列確保除去・`GPU3DWorker` 整備）
-3. **フェーズ 3（計測で効果が見えたものだけ）**
-   - 項目 4 後半（`dataAbortLock` の RW ロック化は、競合の実測と全デバイスのロック洗い出しの後）、`PCIHostBridge` 有効 BAR キャッシュ
-   - 項目 6（NVMe ロック/確保削減・MDTS 拡大・VirtIO-FS 直接 I/O・クロスモジュール最適化）。6-3 は xHCI の interval 確認が先
-   - 項目 5 の `VIRTIO_F_EVENT_IDX` 対応
-   - 項目 7（DXMT シェーダキャッシュ／fast-math、Venus / DXVK 実ゲーム計測）。d3d11bench の数字詰めは目的にしない
+1. **フェーズ 1（即効・低リスク）** — **全項目完了・実測確認済み**
+   - ✅ 項目 2（`SET_SCANOUT_BLOB` のハンドルキャッシュ、`9d74ae1`: p50 3.4〜3.7x、解放 599→0）
+   - ✅ 項目 1 のうち「`nextDrawable()` 失敗時は飛ばす（`.skipped`）」と「同一サイズ時のメインスレッド通知の省略」（`c39ffbe`, `26b7076`: p50 4.15x、2.5 ms スパイク完全消滅。FLUSH 駆動は維持）
+   - ✅ 項目 4 前半の安いもの（`f4ed5d6`: `MMIOStatistics` 無効時ロック除去・`Control` の `Atomic` 化・重複 `HV_REG_PC` 読み出し除去・PCIe MMIO 先頭判定 → 4 vCPU 51x / 8 vCPU 102x）
+2. **フェーズ 2（計測で値を選ぶもの）** — **実装・実測完了（QoS 比較は実 VM 待ち）**
+   - ✅ 項目 3（`fe60108`: QoS と App Nap 抑止。vCPU は `USER_INITIATED`、GPU 3D は `.userInteractive`、NVMe は `.userInitiated`。`USER_INTERACTIVE` との比較は実 VM 計測待ち）
+   - ✅ 項目 5（`77e1d85`: `submit3D` 単一コピー化・`.filter` 配列確保除去・`GPU3DWorker` 整備 → `SUBMIT_3D` p50 2.65x / p99 3.73x）
+3. **フェーズ 3（計測で効果が見えたものだけ）** — **一部完了・一部棄却／見送り・一部残**
+   - ✅ 項目 4 後半のうち `PCIHostBridge` 有効 BAR キャッシュ（`eb5046c`: +8.4%）
+   - ⏸️ 項目 4 後半の `dataAbortLock` RW ロック化（保留: 実 VM 計測での競合確認＋全デバイスロック／再入監査一覧の作成が前提）
+   - ❌ 項目 4-4 `VirtioPCI.apply(effects)` ロック外移動（**棄却**: 割り込みライン通知順序の保証に必須であり既存テスト `VirtioPCITests.swift:1271-1309` が失敗するため）
+   - ✅ 項目 6-1 NVMe ロック・確保削減（`9a8028f`, `a1cd67c`: `backingFileCalls` Atomic 化＋`SubmissionEntry` 値型化・完了エントリ直接書き出し → 単体 -17.4%、4 ワーカー並列 -38.7%）。`MDTS` 拡大は未着手
+   - ✅ 項目 6-2 `VirtioFS` 直接 I/O ゼロコピー化（`cb49175`: p50 5.24x / p99 8.45x / 合計 6.64x）
+   - ❌ 項目 6-3 `USBTablet.bInterval` 短縮（**棄却**: `XHCIController` が `EndpointState.interval` を強制しておらず効果ゼロと確定）
+   - ❌ 項目 6-4 `-Xswiftc -cross-module-optimization`（**見送り**: クリーンビルド時間 +12.9% に対し大半のベンチマークが ±5% の誤差範囲）
+   - ⏳ 項目 5 の `VIRTIO_F_EVENT_IDX` 対応・項目 1 段階 2（フルスクリーンクワッド描画）・項目 7（DXMT シェーダキャッシュ／fast-math、Venus / DXVK 実ゲーム計測）は未着手
 - 計画外（別機能）: 相対マウス HID ＋ポインタロック
+
+> 実測結果の全一覧・環境・採否根拠は [game-performance-benchmarks-2026-12-04.md](game-performance-benchmarks-2026-12-04.md) および [progress/game-performance-optimisation.md](../../progress/game-performance-optimisation.md) を参照。
