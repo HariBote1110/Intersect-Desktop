@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 
@@ -74,5 +75,22 @@ struct SecantMachineLifecycleTests {
         #expect(machine.control.registeredVCpuIDs == [7, 9])
         machine.control.clearVCpuIDs()
         #expect(machine.control.registeredVCpuIDs.isEmpty)
+    }
+
+    @Test("startThread applies the requested pthread QoS class")
+    func startThreadAppliesRequestedQoS() throws {
+        final class Capture: @unchecked Sendable {
+            var qos: qos_class_t = QOS_CLASS_UNSPECIFIED
+        }
+        let capture = Capture()
+        let done = DispatchSemaphore(value: 0)
+        let thread = try startThread(qos: QOS_CLASS_USER_INITIATED) {
+            capture.qos = qos_class_self()
+            done.signal()
+        }
+        done.wait()
+        pthread_join(thread, nil)
+
+        #expect(capture.qos == QOS_CLASS_USER_INITIATED)
     }
 }
