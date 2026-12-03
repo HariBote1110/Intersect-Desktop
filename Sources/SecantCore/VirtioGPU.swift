@@ -295,6 +295,19 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
 
     /// The texture of the shown resource, published for the display to read from any thread.
     let scanoutSlot = GPUScanoutTextureSlot()
+    /// A cached Metal scanout texture handle for a blob resource, keyed by resource ID so that
+    /// swapchain flips reuse handles instead of recreating them on every frame.
+    struct CachedBlobScanoutTexture {
+        var layout: GPUScanoutLayout
+        var texture: AnyObject
+        var lastUsedOrder: UInt64
+    }
+    /// Maximum number of blob scanout handles cached at once (fits well inside vshim's 16 slots).
+    static let blobScanoutTextureCacheLimit = 8
+    /// Cached blob scanout handles by resource ID. Guarded by `lock`.
+    var blobScanoutTextureCache: [UInt32: CachedBlobScanoutTexture] = [:]
+    /// Monotonic counter for LRU eviction of `blobScanoutTextureCache`. Guarded by `lock`.
+    var blobScanoutTextureUseOrder: UInt64 = 0
     /// The resource the slot shows, and the layout it was made for: a different resource or
     /// layout needs a new texture. Guarded by `lock`.
     var scanoutTextureResource: UInt32?
@@ -503,7 +516,14 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         scanoutHasContent = false
         // The shown texture is dropped at once: the slot publishes nil before the GPU thread
         // runs, so no reader sees the texture of a resource the reset has already dropped.
-        let previousScanoutResource = scanoutTextureResource
+        var scanoutResourcesToRelease = Array(blobScanoutTextureCache.keys)
+        if scanoutTexturePublished,
+           let previousScanoutResource = scanoutTextureResource,
+           blobScanoutTextureCache[previousScanoutResource] == nil {
+            scanoutResourcesToRelease.append(previousScanoutResource)
+        }
+        blobScanoutTextureCache.removeAll()
+        blobScanoutTextureUseOrder = 0
         scanoutTextureResource = nil
         scanoutTextureLayout = nil
         scanoutTexturePublished = false
@@ -524,13 +544,15 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
             threadLock.unlock()
             worker.post { [weak self] in
                 // The backend is only used on the GPU thread, so the release waits for it.
-                if let previousScanoutResource {
-                    self?.backend?.releaseScanoutTexture(resourceID: previousScanoutResource)
+                for resourceID in scanoutResourcesToRelease {
+                    self?.backend?.releaseScanoutTexture(resourceID: resourceID)
                 }
                 self?.releaseBackend(resourceIDs: resourceIDs, mappedIDs: mappedIDs, contexts: contexts)
             }
-        } else if let previousScanoutResource {
-            backend?.releaseScanoutTexture(resourceID: previousScanoutResource)
+        } else {
+            for resourceID in scanoutResourcesToRelease {
+                backend?.releaseScanoutTexture(resourceID: resourceID)
+            }
         }
         for (offset, mapping) in removedMappings {
             handler?(offset, mapping)
@@ -1187,6 +1209,17 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
         // unmapped here, as before.
         if blobHostMappings.removeValue(forKey: id) != nil {
             _ = backend?.unmapBlob(resourceID: id)
+        }
+        let hadCachedScanout = blobScanoutTextureCache.removeValue(forKey: id) != nil
+        if hadCachedScanout || (scanoutTexturePublished && scanoutTextureResource == id) {
+            backend?.releaseScanoutTexture(resourceID: id)
+        }
+        if scanoutTextureResource == id {
+            scanoutTextureResource = nil
+            scanoutTextureLayout = nil
+            scanoutTexturePublished = false
+            scanoutFrameStale = false
+            scanoutSlot.publish(texture: nil, width: 0, height: 0)
         }
         backend?.unrefResource(id)
         if let mapping = blobMappings.removeValue(forKey: id) {

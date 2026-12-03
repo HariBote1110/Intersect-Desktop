@@ -1208,11 +1208,14 @@ extension VirtioGPU {
     // MARK: - Scanout textures
 
     /// Publishes the texture of the shown resource, or nil when the renderer cannot share it.
-    /// The previous texture is released when the resource or the layout changed. Runs on the
-    /// GPU thread, like every other backend call.
+    /// Blob scanout handles are cached per `(resourceID, layout)` so swapchain flips reuse them
+    /// without recreating Metal textures every frame; non-blob resources keep single-slot release.
+    /// Runs on the GPU thread, like every other backend call.
     func publishScanoutTexture(resourceID: UInt32, layout: GPUScanoutLayout?, width: Int, height: Int) {
         guard let backend else {
             // Without a backend the frame is copied on every flush, as before.
+            blobScanoutTextureCache.removeAll()
+            blobScanoutTextureUseOrder = 0
             scanoutTextureResource = nil
             scanoutTextureLayout = nil
             scanoutTexturePublished = false
@@ -1220,29 +1223,95 @@ extension VirtioGPU {
             scanoutSlot.publish(texture: nil, width: 0, height: 0)
             return
         }
-        if scanoutTextureResource != resourceID || scanoutTextureLayout != layout {
-            if let previous = scanoutTextureResource {
+
+        if let layout {
+            // Switching from a non-blob scanout releases its non-cached handle.
+            if let previous = scanoutTextureResource, scanoutTextureLayout == nil {
                 backend.releaseScanoutTexture(resourceID: previous)
             }
+            if var cached = blobScanoutTextureCache[resourceID], cached.layout == layout {
+                blobScanoutTextureUseOrder &+= 1
+                cached.lastUsedOrder = blobScanoutTextureUseOrder
+                blobScanoutTextureCache[resourceID] = cached
+                scanoutTextureResource = resourceID
+                scanoutTextureLayout = layout
+                scanoutTexturePublished = true
+                scanoutFrameStale = false
+                scanoutSlot.publish(texture: cached.texture, width: width, height: height)
+                return
+            }
+            if blobScanoutTextureCache.removeValue(forKey: resourceID) != nil {
+                backend.releaseScanoutTexture(resourceID: resourceID)
+            }
+            if blobScanoutTextureCache.count >= Self.blobScanoutTextureCacheLimit,
+               let evicted = blobScanoutTextureCache.min(by: { $0.value.lastUsedOrder < $1.value.lastUsedOrder })?.key {
+                blobScanoutTextureCache.removeValue(forKey: evicted)
+                backend.releaseScanoutTexture(resourceID: evicted)
+            }
+            guard let texture = backend.scanoutTexture(resourceID: resourceID, layout: layout) else {
+                scanoutTextureResource = nil
+                scanoutTextureLayout = nil
+                scanoutTexturePublished = false
+                scanoutFrameStale = false
+                scanoutSlot.publish(texture: nil, width: 0, height: 0)
+                return
+            }
+            blobScanoutTextureUseOrder &+= 1
+            blobScanoutTextureCache[resourceID] = CachedBlobScanoutTexture(
+                layout: layout, texture: texture, lastUsedOrder: blobScanoutTextureUseOrder)
             scanoutTextureResource = resourceID
             scanoutTextureLayout = layout
+            scanoutTexturePublished = true
+            scanoutFrameStale = false
+            scanoutSlot.publish(texture: texture, width: width, height: height)
+            return
         }
-        guard let texture = backend.scanoutTexture(resourceID: resourceID, layout: layout) else {
+
+        // Non-blob 2D/3D scanout: release any cached blob handles and keep single-slot release.
+        if !blobScanoutTextureCache.isEmpty {
+            for cachedID in blobScanoutTextureCache.keys {
+                backend.releaseScanoutTexture(resourceID: cachedID)
+            }
+            blobScanoutTextureCache.removeAll()
+            blobScanoutTextureUseOrder = 0
+        }
+        if scanoutTextureResource != resourceID || scanoutTextureLayout != nil {
+            if scanoutTexturePublished, let previous = scanoutTextureResource, scanoutTextureLayout == nil {
+                backend.releaseScanoutTexture(resourceID: previous)
+            }
+        } else if scanoutTexturePublished {
+            let current = scanoutSlot.snapshot()
+            if current.width == width, current.height == height, current.texture != nil {
+                scanoutFrameStale = false
+                return
+            }
+        }
+        guard let texture = backend.scanoutTexture(resourceID: resourceID, layout: nil) else {
+            scanoutTextureResource = nil
+            scanoutTextureLayout = nil
             scanoutTexturePublished = false
             scanoutFrameStale = false
             scanoutSlot.publish(texture: nil, width: 0, height: 0)
             return
         }
+        scanoutTextureResource = resourceID
+        scanoutTextureLayout = nil
         scanoutTexturePublished = true
         scanoutFrameStale = false
         scanoutSlot.publish(texture: texture, width: width, height: height)
     }
 
-    /// Releases the texture of the shown resource and publishes nil. Runs on the GPU thread.
+    /// Releases the texture of the shown resource (and any cached blob handles) and publishes nil.
+    /// Runs on the GPU thread.
     func releaseScanoutTexture() {
-        if let previous = scanoutTextureResource {
+        for cachedID in blobScanoutTextureCache.keys {
+            backend?.releaseScanoutTexture(resourceID: cachedID)
+        }
+        if scanoutTexturePublished, let previous = scanoutTextureResource, blobScanoutTextureCache[previous] == nil {
             backend?.releaseScanoutTexture(resourceID: previous)
         }
+        blobScanoutTextureCache.removeAll()
+        blobScanoutTextureUseOrder = 0
         scanoutTextureResource = nil
         scanoutTextureLayout = nil
         scanoutTexturePublished = false
