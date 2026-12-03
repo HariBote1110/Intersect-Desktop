@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// NVMe controller on a single 32-bit MMIO BAR (NVM Express Base 1.4, parts of
 /// sections 3, 4 and 5).
@@ -223,9 +224,8 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         repeating: [], count: NVMeController.msixVectorCount
     )
     private var epochCounter: UInt64 = 0
-    /// Guards `backingFileCalls`, which the worker threads update.
-    private let backingFileCallLock = NSLock()
-    private var backingFileCalls = 0
+    /// Lock-free count of backing-file syscalls across all worker threads.
+    private let backingFileCalls = Atomic<Int>(0)
 
     /// Threads that run the backing-file commands: at most eight at once. They
     /// are dedicated threads, not GCD workers, so that a blocked `pread` or
@@ -1445,15 +1445,11 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     /// The tests use it to count the system calls a command needs; the
     /// controller does not depend on it.
     internal var backingFileCallCount: Int {
-        backingFileCallLock.lock()
-        defer { backingFileCallLock.unlock() }
-        return backingFileCalls
+        backingFileCalls.load(ordering: .relaxed)
     }
 
     private func countBackingFileCall() {
-        backingFileCallLock.lock()
-        backingFileCalls += 1
-        backingFileCallLock.unlock()
+        backingFileCalls.wrappingAdd(1, ordering: .relaxed)
     }
 
     /// Reads the backing file at `offset` into the guest pages in `chunks`
