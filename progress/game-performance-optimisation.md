@@ -23,7 +23,11 @@
   - `07-empty-signal-defer.patch`（`SECANT_DXMT_COALESCE_EMPTY_SIGNAL=1` / `d3d11.coalesceEmptySignal`）: `Flush()` 直後の空チャンク `Signal()` で空 `MTLCommandBuffer` を発行せず、`CommandQueue` の完了順序保証キュー経由で `WaitForFinishThread` から `WMT::SharedEvent::signalValue()` を通知。空 CB `18,462〜18,921` 回削減（総 CB `-52.2%` vs 標準 DXMT）、同一負荷 A/B で `+0.59 fps`・`FrameTime max 39.2 ms`。
   - `08-clear-merge-arraylen.patch`: `dxmt_context.cpp` `(Clear, Render)` の `array_length` 比較を `std::max(1u, ...)` で正規化し、単一スライス配列 (`1`) と非配列 (`0`) 混在時の `ClearPass` 統合失敗を解消（同一負荷 A/B で `+1.01 fps`、3D 中央値 `+2.0 fps`）。
 
+- **同梱への反映と 04/05/07 の既定有効化（2026-12-05、`eb87bc3` / `a03bb30`）**: `scripts/build-gpu-deps.sh` で DXMT を再ビルドし、`04`〜`08` を当てた `libdxmt-native.dylib` を `scripts/make-app.sh` で `Contents/Resources/gpu-deps` に同梱した。`04`/`05`/`07` はパッチ側では既定 OFF のままにし、Secant が `VirglRendererBackend.open` の冒頭で `DXMTTuningDefaults.apply()` により `SECANT_DXMT_FAST_MATH` / `SECANT_DXMT_DEFER_QUERY_FLUSH` / `SECANT_DXMT_COALESCE_EMPTY_SIGNAL` を `setenv(…, "1", 0)` で立てる。`virgl_render_server` は子プロセスなのでこれを継承する。利用者がすでに値を置いていれば（`0` や空文字を含む）上書きしないので、個別に切りたいときは `=0` を渡す。
+
 ## Alternatives considered
+
+- **パッチ側で 04/05/07 の既定を ON に書き換える（不採用）**: DXMT の上流パッチを小さく保ち、A/B 計測で個別に切れる環境変数の経路を残すため、既定値は Secant 側で与えることにした。
 
 - **表示駆動の `CVDisplayLink` / `CADisplayLink` 化（棄却）**: `RESOURCE_FLUSH` 駆動（取り込み待ち 9→1 ms）と逆向きとなり、入力→表示の遅延が平均半フレーム〜1 フレーム悪化するため採用しなかった。問題の本質は FLUSH 駆動のまま `.skipped` 分離と配送間引きで解消できた。
 - **`USBTablet.bInterval` の短縮（棄却）**: `XHCIController` の `EndpointState.interval` はコンテキスト読み書きのみでポーリング間隔を強制しておらず、`dataReady` で即時 TRB 完了しているため効果ゼロと確認し棄却した。
@@ -37,6 +41,8 @@
 - **`dataAbortLock` の RW ロック化（保留）**: バックグラウンド経路を含む 5 箇所で取得されており、実 VM 計測でフレーム時間 p99 への競合影響を確認し、全デバイスのロック／再入監査一覧を整備するまで着手しない。
 
 ## Constraints / Gotchas
+
+- **`collect-licences.sh --check` の書き込み不具合（`b1e31ea` で修正）**: 以前は `copy_patches` が出力先を無視して常に `Packaging/Licenses` に書き込んでいた。そのため照合モードでチェックイン済みの側が書き換わり、パッチを追加すると `make-app.sh` が「Only in Packaging/Licenses/…/patches」で失敗していた。`scripts/patches/<name>` にパッチを足したら、`scripts/collect-licences.sh` を実行して `Packaging/Licenses/<name>/patches` の複製もコミットすること（LGPL の対応ソースとして同梱される）。
 
 - **Swift Testing の並列実行による計測ノイズ**: `swift test -c release --filter "GamePerf"` をそのまま実行すると 4 スイート（8 スレッド全力スピンの `Control+MMIOStats` を含む）が同時実行され、4 P-core の Apple M4 上で他ベンチマークのレイテンシが 2〜3 倍に膨らむ。性能比較時は必ずスイート別に `--no-parallel` で分離実行すること。
 - **Release テストビルドの `--build-tests` 制約**: `swift build -c release --build-tests` は testability を有効化せず `@testable import SecantTPM` 等で失敗する。Release テストの事前ビルドには `swift test -c release --list-tests` を使用する。

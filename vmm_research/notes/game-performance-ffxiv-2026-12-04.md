@@ -183,7 +183,7 @@
 
 ## 8. 今後の残余ボトルネックと展開
 
-- **バンドル `gpu-deps` への反映**: `04`〜`08` パッチ（うち `04`/`05`/`07` は既定 OFF のオプトイン、`06`/`08` は常時有効の純粋修正）は `scripts/build-gpu-deps.sh` の再実行で `build/Intersect Desktop.app/Contents/Resources/gpu-deps` へ安全に取り込める（オプトイン有効化は `SECANT_DXMT_FAST_MATH=1 SECANT_DXMT_DEFER_QUERY_FLUSH=1 SECANT_DXMT_COALESCE_EMPTY_SIGNAL=1`）。
+- **バンドル `gpu-deps` への反映（2026-12-05 完了）**: `04`〜`08` を当てた DXMT を再ビルドしてアプリに同梱した。`04`/`05`/`07` は Secant が起動時に既定で有効にする（`DXMTTuningDefaults`、個別に切るには `SECANT_DXMT_*=0`）。経緯は [progress/game-performance-optimisation.md](../../progress/game-performance-optimisation.md) を参照。
 - **さらなる上積み余地（未着手）**:
   1. 静穏ホスト（`WebKit.WebContent` 等の P-core 占有がない状態）での `secant-fb-only` ＋ `prefix-dxmt-best` 最終ピーク FPS 確認
   2. ゲスト `viogpu3d` 側の `DXGI_FORMAT_B8G8R8A8_UNORM` UAV サポート修正（現在はベンチハーネスの `d3d11.dll` シムで回避）

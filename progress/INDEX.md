@@ -1,6 +1,6 @@
 # progress 索引
 
-- [game-performance-optimisation.md](game-performance-optimisation.md) — 2026-12-04/05: ゲーム性能最適化 Phase 0〜3 ＋ 実ゲーム（FFXIV）＆ DXMT → Metal・`MetalScanoutPresenter` 検証の設計判断（Phase 1〜3 で `26.99 → 43.08 fps`、8 vCPU＋DXMT `04`〜`08` で `51.02 fps`＋さらに `06` +2.54 / `05v2` +2.36 / `07` 総 CB -52% / `08` +1.01 fps、`MetalScanoutPresenter` `framebufferOnly = true` 化で +0.85 fps・`WindowServer` -17.4%・最大フレーム時間 -52.1%。vCPU `USER_INTERACTIVE`・共有 SQLite キャッシュ・`virglrenderer` lookup cache・`05v3` 閾値 256 は実測棄却）
+- [game-performance-optimisation.md](game-performance-optimisation.md) — 2026-12-04/05: ゲーム性能最適化 Phase 0〜3 ＋ 実ゲーム（FFXIV）＆ DXMT → Metal・`MetalScanoutPresenter` 検証の設計判断（Phase 1〜3 で `26.99 → 43.08 fps`、8 vCPU＋DXMT `04`〜`08` で `51.02 fps`＋さらに `06` +2.54 / `05v2` +2.36 / `07` 総 CB -52% / `08` +1.01 fps、`MetalScanoutPresenter` `framebufferOnly = true` 化で +0.85 fps・`WindowServer` -17.4%・最大フレーム時間 -52.1%。vCPU `USER_INTERACTIVE`・共有 SQLite キャッシュ・`virglrenderer` lookup cache・`05v3` 閾値 256 は実測棄却。12-05 に `04`〜`08` を同梱し `04`/`05`/`07` を既定有効化）
 - [secant-virtio-gpu-3d.md](secant-virtio-gpu-3d.md) — Secant の virtio-gpu の 3D（`--virtio-gpu-3d`。E2a で機能ビットと Neptune の capset、E2b で 64 ビットの BAR と共有メモリー、E3 で virglrenderer、E3b で黒画面の原因（読み出しの文脈）と trace）
 - [ibeam-colour-cursor.md](ibeam-colour-cursor.md) — Text Select の色付き I-beam（32 bpp の .cur を生成スクリプトで作り、IBeam が空のときだけ設定する。viogpudo のハードウェアカーソルを文字入力欄でも使うため）
 - [windows-unattended-install.md](windows-unattended-install.md) — Windows の無人インストール（答えメディアを 2 台目の USB CD-ROM で渡す、GuestTools の同梱、ISO からエディションと言語を読む。段階 W1〜W6）

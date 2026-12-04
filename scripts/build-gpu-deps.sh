@@ -52,8 +52,10 @@
 # Patches: scripts/patches/dxmt, scripts/patches/virglrenderer and scripts/patches/mesa are applied
 #          to the pinned checkouts (after a reset to the pin) in name order; a patch that fails stops
 #          the build. They add SECANT_DXMT_STATS counters, a user-interactive QoS on DXMT's encode and
-#          finish threads, a pooled event handle for fired fences in Neptune, and standalone private
-#          textures for OPTIMAL images bound to host-pointer-imported memory in KosmicKrisp.
+#          finish threads, DXMT translation-layer optimisations (04-08; 04/05/07 are opt-in switches
+#          that Secant turns on by default, see DXMTTuningDefaults), a pooled event handle for fired
+#          fences in Neptune, and standalone private textures for OPTIMAL images bound to
+#          host-pointer-imported memory in KosmicKrisp.
 #
 # Output:  vmm_research/external/gpu-deps/{src,build,prefix,logs,stamps,downloads}
 #          (vmm_research/external/ is gitignored).
