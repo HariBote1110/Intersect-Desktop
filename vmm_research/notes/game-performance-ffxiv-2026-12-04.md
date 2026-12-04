@@ -155,10 +155,35 @@
 
 ---
 
-## 7. 今後の残余ボトルネックと展開
+## 7. `MetalScanoutPresenter` の `framebufferOnly = true` フルスクリーントライアングル描画（計画項目 1-4）
+
+### 7-1. 実装内容（TDD: `8bab235` / `3878d42`）
+- [MetalScanoutPresenter.swift](../../Sources/SecantDisplay/MetalScanoutPresenter.swift) を `MTLBlitCommandEncoder.copy`（`layer.framebufferOnly = false`、`displaySyncEnabled` 既定 `true`）から、3 頂点フルスクリーントライアングル `MTLRenderCommandEncoder`（`loadAction = .dontCare`・`storeAction = .store`・`setScissorRect` による 1:1 テクセル読み出し、`layer.framebufferOnly = true`・`layer.displaySyncEnabled = false`）へ移行した。
+- Metal シェーダ・`MTLRenderPipelineState` は `(device, pixelFormat)` ごとにキャッシュし、`.shaderRead` を持たないテクスチャは `.unsupported` で安全に CPU フォールバックへ返す。
+- [MetalScanoutPresenterTests.swift](../../Tests/SecantDisplayTests/MetalScanoutPresenterTests.swift) で 4 象限ピクセル一致（Y 反転・R/B 逆転なし）・クロップ精度・`.rgba16Float` キャッシュ・`.shaderRead` 欠落拒否を追加し、`SecantDisplayTests` 45/45 合格・Release `GamePerfDisplayBenchmark` `p50 = 2.79 us`（回帰なし）を確認。
+
+### 7-2. 実ゲーム連続 A/B 計測（`prefix-dxmt-best`, 8 vCPU, 1280x720 ウィンドウ表示）
+
+| 指標 | `exp-m5-blit` (`secant-04d34cd`, Blit) | **`exp-m5-fbonly` (`secant-fb-only`, RenderPass)** | 差分 |
+| :--- | ---: | ---: | :--- |
+| ホスト背景負荷（実行前） | `duetexpertd 96.6%` + `siriknowledged 40.5%` | `WebKit 99.7%` + `mds 30.6%` | 同程度の 1 P-core 背景負荷 |
+| **FFXIV Score** | 6,100 | **6,247** | **+147** |
+| **FFXIV 平均 FPS** | 45.67 | **46.52** | **+0.85 fps** |
+| **3D Ghost FPS (med/p10/min/max)** | 44.0 / 25.0 / 8 / 98 | **45.0 / 27.0 / 14 / 99** | med `+1.0`, p10 `+2.0`, **min `+6.0`** |
+| **0.1% Low FPS** | 16.98 | **22.88** | **+34.7%** |
+| **FrameTime p99.9 / max** | 58.91 / 196.78 ms | **43.71 / 94.18 ms** | **p99.9 -25.8% / max -52.1%** |
+| **Frames > 33.3 / > 50 / > 100 ms** | 19 / 10 / 2 | **13 / 5 / 0** | **`>100 ms` ゼロ化** |
+| **`secant` CPU 平均 / 最大** | 90.1% / 371.9% | **81.1% / 226.3%** | **-9.0 pt / ピーク -145 pt** |
+| **`WindowServer` CPU 平均** | 28.7% | **23.7%** | **-5.0 pt (-17.4%)** |
+
+- `vmm.log` で `[ui] scanout shown through CAMetalLayer (80, 1024x768)`（CPU フォールバック **0 件**）を確認。
+- Visual QA（`qa-fbonly.png`、Stage Manager サムネイル取得）で正立表示（Y 反転なし）および色再現正常（R/B 逆転なし）を確認（ピクセル厳密一致はユニットテストで保証）。
+
+---
+
+## 8. 今後の残余ボトルネックと展開
 
 - **バンドル `gpu-deps` への反映**: `04`〜`08` パッチ（うち `04`/`05`/`07` は既定 OFF のオプトイン、`06`/`08` は常時有効の純粋修正）は `scripts/build-gpu-deps.sh` の再実行で `build/Intersect Desktop.app/Contents/Resources/gpu-deps` へ安全に取り込める（オプトイン有効化は `SECANT_DXMT_FAST_MATH=1 SECANT_DXMT_DEFER_QUERY_FLUSH=1 SECANT_DXMT_COALESCE_EMPTY_SIGNAL=1`）。
 - **さらなる上積み余地（未着手）**:
-  1. `MetalScanoutPresenter` の `layer.framebufferOnly = true` + 3 頂点フルスクリーントライアングル描画＋`displaySyncEnabled = false`（`exp-m4-dxmt-best-headless` で前面 `WindowServer` 負荷が最低でも `+3〜6 fps` 相当と実測確認済み、計画項目 1-4）
-  2. 静穏ホストでの `prefix-dxmt-best`（`04`+`05v2`+`06`+`07`+`08`）最終ピーク FPS 確認（55〜60 fps 到達度測定）
-  3. ゲスト `viogpu3d` 側の `DXGI_FORMAT_B8G8R8A8_UNORM` UAV サポート修正（現在はベンチハーネスの `d3d11.dll` シムで回避）
+  1. 静穏ホスト（`WebKit.WebContent` 等の P-core 占有がない状態）での `secant-fb-only` ＋ `prefix-dxmt-best` 最終ピーク FPS 確認
+  2. ゲスト `viogpu3d` 側の `DXGI_FORMAT_B8G8R8A8_UNORM` UAV サポート修正（現在はベンチハーネスの `d3d11.dll` シムで回避）

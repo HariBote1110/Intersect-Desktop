@@ -276,7 +276,8 @@
    - ❌ 項目 6-3 `USBTablet.bInterval` 短縮（**棄却**: `XHCIController` が `EndpointState.interval` を強制しておらず効果ゼロと確定）
    - ❌ 項目 6-4 `-Xswiftc -cross-module-optimization`（**見送り**: クリーンビルド時間 +12.9% に対し大半のベンチマークが ±5% の誤差範囲）
    - ✅ 項目 7 の DXMT → Metal 最適化（`04-fast-math.patch`・`05-defer-query-flush.patch` v2・`06-constexpr-guid.patch`・`07-empty-signal-defer.patch`・`08-clear-merge-arraylen.patch`: `51.02 fps` 達成後さらに前面表示 A/B で `06` +2.54 fps・`05v2` +2.36 fps・`07` 空 CB 18.9k 削減 [総 CB -52%]・`08` +1.01 fps、Visual QA 正常。共有 SQLite シェーダキャッシュ・`virglrenderer` lookup cache・`05v3` 閾値 256 は棄却／見送り）
-   - ⏳ 残余項目: 項目 5 の `VIRTIO_F_EVENT_IDX` 対応・項目 1 段階 2（`MetalScanoutPresenter` の `framebufferOnly = true` フルスクリーンクワッド描画）・Venus / DXVK 実ゲーム計測
+   - ✅ 項目 1 段階 2（`MetalScanoutPresenter` の `framebufferOnly = true` ＋ `displaySyncEnabled = false` ＋ 3 頂点フルスクリーントライアングル描画、`8bab235`/`3878d42`: 実ゲーム A/B で `+0.85 fps`、`3D min 8 → 14 fps`、`FrameTime max -52.1%`、`WindowServer` CPU -17.4%、`secant` CPU -9.0 pt、CPU フォールバック 0 件）
+   - ⏳ 残余項目: 項目 5 の `VIRTIO_F_EVENT_IDX` 対応・Venus / DXVK 実ゲーム計測
 - 計画外（別機能）: 相対マウス HID ＋ポインタロック
 
 > 実測結果の全一覧・環境・採否根拠は [game-performance-benchmarks-2026-12-04.md](game-performance-benchmarks-2026-12-04.md)、実ゲーム計測は [game-performance-ffxiv-2026-12-04.md](game-performance-ffxiv-2026-12-04.md)、設計判断は [progress/game-performance-optimisation.md](../../progress/game-performance-optimisation.md) を参照。
