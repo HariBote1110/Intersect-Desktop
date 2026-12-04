@@ -57,9 +57,9 @@ copy_llvm_member() {
     fi
 }
 
-# copy_patches NAME: scripts/patches/NAME/*.patch into Packaging/Licenses/NAME/patches.
+# copy_patches NAME OUT: scripts/patches/NAME/*.patch into OUT/NAME/patches (OUT mirrors Packaging/Licenses).
 copy_patches() {
-    local name="$1" dest="${lic_dir}/$1/patches"
+    local name="$1" dest="$2/$1/patches"
     rm -rf "${dest}"
     mkdir -p "${dest}"
     cp "${root_dir}/scripts/patches/${name}"/*.patch "${dest}/"
@@ -77,11 +77,11 @@ generate() {
     copy_text "${gpu_dir}/src/libepoxy/COPYING" "${out}/libepoxy/LICENSE.txt"
 
     copy_text "${gpu_dir}/src/virglrenderer/COPYING" "${out}/virglrenderer/LICENSE.txt"
-    copy_patches virglrenderer
+    copy_patches virglrenderer "${out}"
 
     copy_text "${gpu_dir}/src/dxmt/COPYING.LIB" "${out}/dxmt/LGPL-2.1.txt"
     copy_text "${gpu_dir}/src/dxmt/LICENSE" "${out}/dxmt/DXMT-LICENSE.txt"
-    copy_patches dxmt
+    copy_patches dxmt "${out}"
 
     copy_llvm_member llvm/LICENSE.TXT "${out}/llvm/LICENSE.txt"
     copy_llvm_member llvm/lib/Support/BLAKE3/LICENSE "${out}/llvm/BLAKE3-LICENSE.txt"
