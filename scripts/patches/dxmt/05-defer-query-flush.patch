@@ -1,0 +1,151 @@
+From 9aa1b3496d2a6e64485e5e6a67120be12fa16ecf Mon Sep 17 00:00:00 2001
+From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 11:51:59 +0900
+Subject: [PATCH] d3d11: add opt-in defer-query-flush via
+ SECANT_DXMT_DEFER_QUERY_FLUSH / d3d11.deferQueryFlush
+
+---
+ src/d3d11/d3d11_context_imm.cpp | 68 +++++++++++++++++++++++++++++----
+ 1 file changed, 60 insertions(+), 8 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 46326e1..1cc8b75 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -6,6 +6,7 @@
+ #include "d3d11_context_impl.cpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_staging.hpp"
++#include "util_env.hpp"
+ 
+ namespace dxmt {
+ struct ContextInternalState {
+@@ -78,8 +79,23 @@ public:
+       ctx_state({cmd_queue}),
+       d3dmt_(this, mutex) {
+         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
++        defer_query_flush_ = Config::getInstance().getOption<bool>("d3d11.deferQueryFlush", false) ||
++                             env::getEnvVar("SECANT_DXMT_DEFER_QUERY_FLUSH") == "1";
++        if (defer_query_flush_) {
++          Logger::info("d3d11: defer-query-flush enabled");
++        }
+       }
+ 
++  ~MTLD3D11ImmediateContext() override {
++    if (defer_query_flush_ && deferred_query_ends_ > 0) {
++      Logger::info(str::format(
++          "d3d11: defer-query-flush summary: deferred_ends=", deferred_query_ends_,
++          " poll_flushes=", deferred_query_poll_flushes_.load(std::memory_order_relaxed),
++          " commits=", commits_
++      ));
++    }
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) override {
+@@ -368,7 +384,12 @@ public:
+         EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
+           enc.signalEvent(event_id);
+         });
+-        promote_flush = true;
++        if (defer_query_flush_) {
++          has_deferred_query_.store(true, std::memory_order_relaxed);
++          deferred_query_ends_++;
++        } else {
++          promote_flush = true;
++        }
+         ctx_state.has_dirty_op_since_last_event = false;
+       } else {
+         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
+@@ -381,17 +402,30 @@ public:
+         EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
+           enc.sampleTimestamp(std::move(query));
+         });
+-        promote_flush = true;
++        if (defer_query_flush_) {
++          has_deferred_query_.store(true, std::memory_order_relaxed);
++          deferred_query_ends_++;
++        } else {
++          promote_flush = true;
++        }
+       }
+       break;
+     }
+     case D3D11_QUERY_OCCLUSION:
+     case D3D11_QUERY_OCCLUSION_PREDICATE: {
+-      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End())
++      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End()) {
+         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
+           enc.endVisibilityResultQuery(std::move(query));
+         });
+-      promote_flush = true;
++        if (defer_query_flush_) {
++          has_deferred_query_.store(true, std::memory_order_relaxed);
++          deferred_query_ends_++;
++        } else {
++          promote_flush = true;
++        }
++      } else if (!defer_query_flush_) {
++        promote_flush = true;
++      }
+       break;
+     }
+     case D3D11_QUERY_PIPELINE_STATISTICS: {
+@@ -478,9 +512,18 @@ public:
+       ERR("Unknown query type ", desc.Query);
+       return E_FAIL;
+     }
+-    if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
+-      cmd_queue.CurrentFrameStatistics().event_stall++;
+-      Flush();
++    if (hr == S_FALSE) {
++      if ((GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
++        cmd_queue.CurrentFrameStatistics().event_stall++;
++        Flush();
++      } else if (has_deferred_query_.load(std::memory_order_relaxed)) {
++        /* Guard against spin-polling with DONOTFLUSH when a query flush was deferred
++         * and the application has not called Present or Flush. */
++        if (deferred_query_polls_.fetch_add(1, std::memory_order_relaxed) + 1 >= 4) {
++          deferred_query_poll_flushes_.fetch_add(1, std::memory_order_relaxed);
++          Flush();
++        }
++      }
+     }
+     return hr;
+   }
+@@ -496,7 +539,7 @@ public:
+   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
+     std::lock_guard<d3d11_device_mutex> lock(mutex);
+ 
+-    if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
++    if (ctx_state.has_dirty_op_since_last_event || promote_flush || has_deferred_query_.load(std::memory_order_relaxed)) {
+       InvalidateCurrentPass(true);
+       Commit();
+     }
+@@ -596,6 +639,9 @@ public:
+   void
+   Commit() override {
+     promote_flush = false;
++    has_deferred_query_.store(false, std::memory_order_relaxed);
++    deferred_query_polls_.store(0, std::memory_order_relaxed);
++    commits_++;
+     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
+     ctx_state.cmd_queue.CommitCurrentChunk();
+     ctx_state.has_dirty_op_since_last_event = false;
+@@ -637,6 +683,12 @@ private:
+   std::atomic<uint32_t> refcount = 0;
+   D3D11Multithread d3dmt_;
+   bool ignore_map_flag_no_wait_;
++  bool defer_query_flush_ = false;
++  std::atomic<bool> has_deferred_query_{false};
++  std::atomic<uint32_t> deferred_query_polls_{0};
++  uint64_t deferred_query_ends_ = 0;
++  std::atomic<uint64_t> deferred_query_poll_flushes_{0};
++  uint64_t commits_ = 0;
+ };
+ 
+ std::unique_ptr<MTLD3D11DeviceContextBase>
+-- 
+2.50.1 (Apple Git-155)
+

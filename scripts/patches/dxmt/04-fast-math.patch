@@ -1,0 +1,310 @@
+From 59bc5c6a2cd885bb48c50feeeefdcfd32a8939f9 Mon Sep 17 00:00:00 2001
+From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 11:02:08 +0900
+Subject: [PATCH] airconv: add opt-in fast-math via SECANT_DXMT_FAST_MATH /
+ d3d11.fastMath
+
+---
+ src/airconv/airconv_public.h           |  1 +
+ src/airconv/dxbc_converter.cpp         |  3 ++
+ src/airconv/dxbc_converter_gs.cpp      |  2 ++
+ src/airconv/dxbc_converter_ts.cpp      |  2 ++
+ src/airconv/dxbc_instructions.cpp      |  3 +-
+ src/airconv/dxbc_instructions.hpp      |  1 +
+ src/airconv/nt/air_builder.hpp         |  3 ++
+ src/airconv/nt/dxbc_converter_base.cpp | 38 ++++++++++++++++++--------
+ src/airconv/nt/dxbc_converter_base.hpp |  2 +-
+ src/d3d11/d3d11_shader.cpp             |  6 ++++
+ 10 files changed, 47 insertions(+), 14 deletions(-)
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index cc1be7b..0bd0e69 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -236,6 +236,7 @@ enum SM50_SHADER_METAL_VERSION {
+ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
+   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
++  SM50_SHADER_FLAG_FAST_MATH = 1 << 2,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 7c9d49f..ad5731c 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -328,6 +328,7 @@ llvm::Error convert_dxbc_pixel_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .fastMath = bool(shader_flags & SM50_SHADER_FLAG_FAST_MATH),
+       },
+       builder, nulldbg
+   );
+@@ -453,6 +454,7 @@ llvm::Error convert_dxbc_compute_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .fastMath = bool(shader_flags & SM50_SHADER_FLAG_FAST_MATH),
+       },
+       builder, nulldbg
+   );
+@@ -655,6 +657,7 @@ llvm::Error convert_dxbc_vertex_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .fastMath = bool(shader_flags & SM50_SHADER_FLAG_FAST_MATH),
+       },
+       builder, nulldbg
+   );
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 467bbc2..1a2342f 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -179,6 +179,7 @@ convert_dxbc_geometry_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .fastMath = bool(shader_flags & SM50_SHADER_FLAG_FAST_MATH),
+       },
+       builder, nulldbg
+   );
+@@ -620,6 +621,7 @@ convert_dxbc_vertex_for_geometry_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .fastMath = bool(shader_flags & SM50_SHADER_FLAG_FAST_MATH),
+       },
+       builder, nulldbg
+   );
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index d895271..f520771 100644
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -333,6 +333,7 @@ convert_dxbc_vertex_hull_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .fastMath = bool(shader_flags & SM50_SHADER_FLAG_FAST_MATH),
+       },
+       builder, nulldbg
+   );
+@@ -872,6 +873,7 @@ convert_dxbc_tesselator_domain_shader(
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .fastMath = bool(shader_flags & SM50_SHADER_FLAG_FAST_MATH),
+       },
+       builder, nulldbg
+   );
+diff --git a/src/airconv/dxbc_instructions.cpp b/src/airconv/dxbc_instructions.cpp
+index 0bb439b..7f4694f 100644
+--- a/src/airconv/dxbc_instructions.cpp
++++ b/src/airconv/dxbc_instructions.cpp
+@@ -553,7 +553,8 @@ readInstructionCommon(const microsoft::D3D10ShaderBinary::CInstruction &Inst, Sh
+     -> InstructionCommon {
+   return InstructionCommon{
+       .saturate = Inst.m_bSaturate != 0,
+-      .precise_mask = shader_info.refactoringAllowed ? (uint8_t)Inst.m_PreciseMask : (uint8_t)0b1111
++      .precise_mask = shader_info.refactoringAllowed ? (uint8_t)Inst.m_PreciseMask : (uint8_t)0b1111,
++      .explicit_precise_mask = (uint8_t)Inst.m_PreciseMask
+   };
+ };
+ 
+diff --git a/src/airconv/dxbc_instructions.hpp b/src/airconv/dxbc_instructions.hpp
+index cd1a126..a4f346a 100644
+--- a/src/airconv/dxbc_instructions.hpp
++++ b/src/airconv/dxbc_instructions.hpp
+@@ -252,6 +252,7 @@ struct DstOperandOutputStencilRef {
+ struct InstructionCommon {
+   bool saturate;
+   uint8_t precise_mask;
++  uint8_t explicit_precise_mask;
+ };
+ 
+ struct DclConstantBuffer {};
+diff --git a/src/airconv/nt/air_builder.hpp b/src/airconv/nt/air_builder.hpp
+index 509e3bf..2df2e4c 100644
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -107,6 +107,7 @@ class AIRBuilderOptions {
+ public:
+   bool sampleNaNToZero = false;
+   bool defuseFma = false;
++  bool fastMath = false;
+ };
+ 
+ class AIRBuilder {
+@@ -118,6 +119,8 @@ public:
+       debug(debug),
+       options(options) {}
+ 
++  bool fastMath() const { return options.fastMath; }
++
+   /* Texture Operations */
+ 
+   std::pair<Value *, Value *>
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 7b42744..c8a0173 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -855,7 +855,7 @@ Converter::MaskSwizzle(llvm::Value *Value, mask_t Mask, Swizzle Swizzle) {
+ 
+ void
+ Converter::operator()(const InstMov &mov) {
+-  auto FM = UseFastMath(mov._.precise_mask);
++  auto FM = UseFastMath(mov._);
+   mask_t Mask = GetMask(mov.dst);
+   auto Value = LoadOperand(mov.src, Mask);
+   StoreOperand(mov.dst, Value, mov._.saturate);
+@@ -863,7 +863,7 @@ Converter::operator()(const InstMov &mov) {
+ 
+ void
+ Converter::operator()(const InstMovConditional &movc) {
+-  auto FM = UseFastMath(movc._.precise_mask);
++  auto FM = UseFastMath(movc._);
+   mask_t Mask = GetMask(movc.dst);
+   auto Src0 = LoadOperand(movc.src0, Mask);
+   auto Src1 = LoadOperand(movc.src1, Mask);
+@@ -897,7 +897,7 @@ Converter::operator()(const InstSwapConditional &swapc) {
+ 
+ void
+ Converter::operator()(const InstDotProduct &dot) {
+-  auto FM = UseFastMath(dot._.precise_mask);
++  auto FM = UseFastMath(dot._);
+   static mask_t DimensionMask[] = {kMaskVecXY, kMaskVecXYZ, kMaskAll};
+   if (dot.dimension < 2 || dot.dimension > 4) {
+     return;
+@@ -913,7 +913,7 @@ void
+ Converter::operator()(const InstFloatUnaryOp &unary) {
+   using namespace llvm::air;
+ 
+-  auto FM = UseFastMath(unary._.precise_mask);
++  auto FM = UseFastMath(unary._);
+   mask_t Mask = GetMask(unary.dst);
+   auto Value = LoadOperand(unary.src, Mask);
+ 
+@@ -957,7 +957,7 @@ void
+ Converter::operator()(const InstFloatBinaryOp &bin) {
+   using namespace llvm::air;
+ 
+-  auto FM = UseFastMath(bin._.precise_mask);
++  auto FM = UseFastMath(bin._);
+   mask_t Mask = GetMask(bin.dst);
+   auto LHS = LoadOperand(bin.src0, Mask);
+   auto RHS = LoadOperand(bin.src1, Mask);
+@@ -1079,7 +1079,7 @@ Converter::operator()(const InstIntegerBinaryOp &bin) {
+ 
+ void
+ Converter::operator()(const InstPartialDerivative &deriv) {
+-  auto FM = UseFastMath(deriv._.precise_mask);
++  auto FM = UseFastMath(deriv._);
+   mask_t Mask = GetMask(deriv.dst);
+   auto SrcValue = LoadOperand(deriv.src, Mask);
+   auto Result = air.CreateDerivative(SrcValue, deriv.ddy);
+@@ -1119,7 +1119,7 @@ Converter::operator()(const InstConvert &convert) {
+ 
+ void
+ Converter::operator()(const InstFloatCompare &cmp) {
+-  auto FM = UseFastMath(cmp._.precise_mask);
++  auto FM = UseFastMath(cmp._);
+   mask_t Mask = GetMask(cmp.dst);
+   auto LHS = LoadOperand(cmp.src0, Mask);
+   auto RHS = LoadOperand(cmp.src1, Mask);
+@@ -1148,7 +1148,7 @@ Converter::operator()(const InstFloatCompare &cmp) {
+ 
+ void
+ Converter::operator()(const InstFloatMAD &mad) {
+-  auto FM = UseFastMath(mad._.precise_mask);
++  auto FM = UseFastMath(mad._);
+   mask_t Mask = GetMask(mad.dst);
+   auto A = LoadOperand(mad.src0, Mask);
+   auto B = LoadOperand(mad.src1, Mask);
+@@ -1161,7 +1161,7 @@ void
+ Converter::operator()(const InstSinCos &sincos) {
+   using namespace llvm::air;
+ 
+-  auto FM = UseFastMath(sincos._.precise_mask);
++  auto FM = UseFastMath(sincos._);
+   mask_t MaskCos = GetMask(sincos.dst_cos);
+   mask_t MaskSin = GetMask(sincos.dst_sin);
+   mask_t MaskCombined = MaskCos | MaskSin;
+@@ -2924,8 +2924,17 @@ Converter::CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm
+ }
+ 
+ std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard>
+-Converter::UseFastMath(bool OptOut) {
+-  if (OptOut)
++Converter::UseFastMath(const InstructionCommon &Common) {
++  const bool is_raster_or_compute =
++      ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER ||
++      ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER;
++  const bool opt_in_fast_math = air.fastMath();
++  /* Bypass the !refactoringAllowed blanket disable on pixel/compute shaders when
++   * fast-math is explicitly opted in, while still respecting per-instruction precise masks. */
++  const bool opt_out = (opt_in_fast_math && is_raster_or_compute)
++                           ? (Common.explicit_precise_mask != 0)
++                           : (Common.precise_mask != 0);
++  if (opt_out)
+     return nullptr;
+   auto Guard = std::make_unique<llvm::IRBuilder<>::FastMathFlagGuard>(ir);
+   llvm::FastMathFlags FMF;
+@@ -2936,12 +2945,17 @@ Converter::UseFastMath(bool OptOut) {
+   chance of depth prepass z-fighting. However if the game (e.g. SotTR) uses two versions of expression (mul+add vs. fma)
+   this is not handled yet (need further investigation, probably need a pass for un-fuse/re-fuse)
+   */
+-  if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER || ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
++  if (is_raster_or_compute) {
+     FMF.setAllowContract();
+     FMF.setAllowReassoc();
+     FMF.setAllowReciprocal();
+   }
+ 
++  if (opt_in_fast_math) {
++    FMF.setNoNaNs();
++    FMF.setNoInfs();
++  }
++
+   FMF.setApproxFunc();
+   FMF.setNoSignedZeros();
+   ir.setFastMathFlags(FMF);
+diff --git a/src/airconv/nt/dxbc_converter_base.hpp b/src/airconv/nt/dxbc_converter_base.hpp
+index c600d3d..f394ea4 100644
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -501,7 +501,7 @@ public:
+   llvm::Value * CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm::Value* Index);
+ 
+   [[nodiscard]]
+-  std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);
++  std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(const InstructionCommon &Common);
+ 
+   bool
+   IsConstantZero(llvm::Value *Value) const {
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 631c2c8..87d42e9 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -4,6 +4,7 @@
+ #include "config/config.hpp"
+ #include "d3d11_input_layout.hpp"
+ #include "sha1/sha1_util.hpp"
++#include "util_env.hpp"
+ #include <mutex>
+ 
+ namespace dxmt {
+@@ -18,6 +19,11 @@ getGlobalShaderFlag() {
+       shader_flag |= SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO;
+     if (Config::getInstance().getOption<bool>("d3d11.defuseFma", false))
+       shader_flag |= SM50_SHADER_FLAG_DEFUSE_FMA;
++    if (Config::getInstance().getOption<bool>("d3d11.fastMath", false) ||
++        env::getEnvVar("SECANT_DXMT_FAST_MATH") == "1") {
++      shader_flag |= SM50_SHADER_FLAG_FAST_MATH;
++      Logger::info("d3d11: fast-math enabled (SM50_SHADER_FLAG_FAST_MATH)");
++    }
+   });
+   return shader_flag;
+ };
+-- 
+2.50.1 (Apple Git-155)
+
