@@ -1,0 +1,339 @@
+From 6589ef7e0a6c0906f513654280869d7c958ddb7d Mon Sep 17 00:00:00 2001
+From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 17:27:17 +0900
+Subject: [PATCH] d3d11: track per-query issued chunk seq id in
+ defer-query-flush
+
+---
+ src/d3d11/d3d11_context_imm.cpp | 109 ++++++++++++++++++++++++++++----
+ src/d3d11/d3d11_query.cpp       |  22 +++++++
+ src/d3d11/d3d11_query.hpp       |  16 +++++
+ 3 files changed, 133 insertions(+), 14 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 46326e1..bab33ea 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -6,6 +6,7 @@
+ #include "d3d11_context_impl.cpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_staging.hpp"
++#include "util_env.hpp"
+ 
+ namespace dxmt {
+ struct ContextInternalState {
+@@ -78,8 +79,24 @@ public:
+       ctx_state({cmd_queue}),
+       d3dmt_(this, mutex) {
+         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
++        defer_query_flush_ = Config::getInstance().getOption<bool>("d3d11.deferQueryFlush", false) ||
++                             env::getEnvVar("SECANT_DXMT_DEFER_QUERY_FLUSH") == "1";
++        if (defer_query_flush_) {
++          Logger::info("d3d11: defer-query-flush enabled");
++        }
+       }
+ 
++  ~MTLD3D11ImmediateContext() override {
++    if (defer_query_flush_ && deferred_query_ends_ > 0) {
++      Logger::info(str::format(
++          "d3d11: defer-query-flush summary: deferred_ends=", deferred_query_ends_,
++          " poll_flushes=", deferred_query_poll_flushes_.load(std::memory_order_relaxed),
++          " skipped_committed=", skipped_committed_flushes_.load(std::memory_order_relaxed),
++          " commits=", commits_
++      ));
++    }
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) override {
+@@ -361,37 +378,62 @@ public:
+     switch (desc.Query) {
+     case D3D11_QUERY_TIMESTAMP_DISJOINT:
+     case D3D11_QUERY_EVENT: {
++      auto *event_query = static_cast<MTLD3D11EventQuery *>(pAsync);
+       if (ctx_state.has_dirty_op_since_last_event) {
+         auto event_id = cmd_queue.GetNextEventSeqId();
+-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
++        event_query->Issue(event_id);
++        event_query->SetIssuedChunkSeqId(cmd_queue.CurrentSeqId());
+         InvalidateCurrentPass(true);
+         EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
+           enc.signalEvent(event_id);
+         });
+-        promote_flush = true;
++        if (defer_query_flush_) {
++          has_deferred_query_.store(true, std::memory_order_relaxed);
++          deferred_query_ends_++;
++        } else {
++          promote_flush = true;
++        }
+         ctx_state.has_dirty_op_since_last_event = false;
+       } else {
+-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
++        event_query->Issue(cmd_queue.GetCurrentEventSeqId());
++        event_query->SetIssuedChunkSeqId(0);
+       }
+       break;
+     }
+     case D3D11_QUERY_TIMESTAMP: {
+-      if (auto query = static_cast<MTLD3D11TimestampQuery *>(pAsync)->End()) {
++      auto *ts_query = static_cast<MTLD3D11TimestampQuery *>(pAsync);
++      if (auto query = ts_query->End()) {
++        ts_query->SetIssuedChunkSeqId(cmd_queue.CurrentSeqId());
+         InvalidateCurrentPass(true);
+         EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
+           enc.sampleTimestamp(std::move(query));
+         });
+-        promote_flush = true;
++        if (defer_query_flush_) {
++          has_deferred_query_.store(true, std::memory_order_relaxed);
++          deferred_query_ends_++;
++        } else {
++          promote_flush = true;
++        }
+       }
+       break;
+     }
+     case D3D11_QUERY_OCCLUSION:
+     case D3D11_QUERY_OCCLUSION_PREDICATE: {
+-      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End())
++      auto *occ_query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
++      if (auto query = occ_query->End()) {
++        occ_query->SetIssuedChunkSeqId(cmd_queue.CurrentSeqId());
+         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
+           enc.endVisibilityResultQuery(std::move(query));
+         });
+-      promote_flush = true;
++        if (defer_query_flush_) {
++          has_deferred_query_.store(true, std::memory_order_relaxed);
++          deferred_query_ends_++;
++        } else {
++          promote_flush = true;
++        }
++      } else if (!defer_query_flush_) {
++        promote_flush = true;
++      }
+       break;
+     }
+     case D3D11_QUERY_PIPELINE_STATISTICS: {
+@@ -438,34 +480,43 @@ public:
+     default:
+       break;
+     }
++    uint64_t issued_seq = 0;
+     switch (desc.Query) {
+     case D3D11_QUERY_EVENT: {
+       if (pData)
+         *static_cast<BOOL *>(pData) = (hr == S_OK);
++      issued_seq = static_cast<MTLD3D11EventQuery *>(pAsync)->GetIssuedChunkSeqId();
+       break;
+     }
+     case D3D11_QUERY_OCCLUSION: {
+       uint64_t null_data;
+       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
+-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
++      auto *occ_query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
++      hr = occ_query->GetData(data_ptr);
++      issued_seq = occ_query->GetIssuedChunkSeqId();
+       break;
+     }
+     case D3D11_QUERY_OCCLUSION_PREDICATE: {
+       BOOL null_data;
+       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
+-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
++      auto *occ_query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
++      hr = occ_query->GetData(data_ptr);
++      issued_seq = occ_query->GetIssuedChunkSeqId();
+       break;
+     }
+     case D3D11_QUERY_TIMESTAMP: {
+       uint64_t null_data;
+       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
+-      hr = static_cast<MTLD3D11TimestampQuery *>(pAsync)->GetData(data_ptr);
++      auto *ts_query = static_cast<MTLD3D11TimestampQuery *>(pAsync);
++      hr = ts_query->GetData(data_ptr);
++      issued_seq = ts_query->GetIssuedChunkSeqId();
+       break;
+     }
+     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+       if (pData) {
+         (*static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData)) = {1'000'000'000, FALSE};
+       }
++      issued_seq = static_cast<MTLD3D11EventQuery *>(pAsync)->GetIssuedChunkSeqId();
+       break;
+     }
+     case D3D11_QUERY_PIPELINE_STATISTICS: {
+@@ -478,9 +529,28 @@ public:
+       ERR("Unknown query type ", desc.Query);
+       return E_FAIL;
+     }
+-    if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
+-      cmd_queue.CurrentFrameStatistics().event_stall++;
+-      Flush();
++    if (hr == S_FALSE) {
++      if (defer_query_flush_) {
++        const uint64_t current_seq = cmd_queue.CurrentSeqId();
++        if (issued_seq < current_seq) {
++          /* Chunk containing this query was already committed; flushing the
++           * current uncommitted chunk will not accelerate its completion. */
++          skipped_committed_flushes_.fetch_add(1, std::memory_order_relaxed);
++        } else if ((GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
++          cmd_queue.CurrentFrameStatistics().event_stall++;
++          Flush();
++        } else if (has_deferred_query_.load(std::memory_order_relaxed)) {
++          /* Guard against spin-polling with DONOTFLUSH when a query flush was deferred
++           * and the application has not called Present or Flush. */
++          if (deferred_query_polls_.fetch_add(1, std::memory_order_relaxed) + 1 >= 4) {
++            deferred_query_poll_flushes_.fetch_add(1, std::memory_order_relaxed);
++            Flush();
++          }
++        }
++      } else if ((GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
++        cmd_queue.CurrentFrameStatistics().event_stall++;
++        Flush();
++      }
+     }
+     return hr;
+   }
+@@ -496,7 +566,7 @@ public:
+   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
+     std::lock_guard<d3d11_device_mutex> lock(mutex);
+ 
+-    if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
++    if (ctx_state.has_dirty_op_since_last_event || promote_flush || has_deferred_query_.load(std::memory_order_relaxed)) {
+       InvalidateCurrentPass(true);
+       Commit();
+     }
+@@ -528,6 +598,7 @@ public:
+     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
+       query_list[index] = new VisibilityResultQuery();
+       query->DoDeferredQuery(query_list[index].ptr());
++      query->SetIssuedChunkSeqId(seq_id);
+     }
+ 
+     for (const auto &query : cmdlist->issued_event_query) {
+@@ -596,6 +667,9 @@ public:
+   void
+   Commit() override {
+     promote_flush = false;
++    has_deferred_query_.store(false, std::memory_order_relaxed);
++    deferred_query_polls_.store(0, std::memory_order_relaxed);
++    commits_++;
+     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
+     ctx_state.cmd_queue.CommitCurrentChunk();
+     ctx_state.has_dirty_op_since_last_event = false;
+@@ -637,6 +711,13 @@ private:
+   std::atomic<uint32_t> refcount = 0;
+   D3D11Multithread d3dmt_;
+   bool ignore_map_flag_no_wait_;
++  bool defer_query_flush_ = false;
++  std::atomic<bool> has_deferred_query_{false};
++  std::atomic<uint32_t> deferred_query_polls_{0};
++  uint64_t deferred_query_ends_ = 0;
++  std::atomic<uint64_t> deferred_query_poll_flushes_{0};
++  std::atomic<uint64_t> skipped_committed_flushes_{0};
++  uint64_t commits_ = 0;
+ };
+ 
+ std::unique_ptr<MTLD3D11DeviceContextBase>
+diff --git a/src/d3d11/d3d11_query.cpp b/src/d3d11/d3d11_query.cpp
+index fd44ebd..89e81da 100644
+--- a/src/d3d11/d3d11_query.cpp
++++ b/src/d3d11/d3d11_query.cpp
+@@ -10,6 +10,17 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
+ 
+   Rc<VisibilityResultQuery> query_ = new VisibilityResultQuery();
+   uint64_t accumulated_value_ = 0;
++  std::atomic<uint64_t> issued_chunk_seq_id_{0};
++
++  virtual void
++  SetIssuedChunkSeqId(uint64_t seq) override {
++    issued_chunk_seq_id_.store(seq, std::memory_order_relaxed);
++  }
++
++  virtual uint64_t
++  GetIssuedChunkSeqId() const override {
++    return issued_chunk_seq_id_.load(std::memory_order_relaxed);
++  }
+ 
+   virtual UINT STDMETHODCALLTYPE
+   GetDataSize() override {
+@@ -88,6 +99,17 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
+ 
+   Rc<TimestampQuery> query_ = new TimestampQuery();
+   uint64_t latest_value_ = 0;
++  std::atomic<uint64_t> issued_chunk_seq_id_{0};
++
++  virtual void
++  SetIssuedChunkSeqId(uint64_t seq) override {
++    issued_chunk_seq_id_.store(seq, std::memory_order_relaxed);
++  }
++
++  virtual uint64_t
++  GetIssuedChunkSeqId() const override {
++    return issued_chunk_seq_id_.load(std::memory_order_relaxed);
++  }
+ 
+   virtual UINT STDMETHODCALLTYPE
+   GetDataSize() override {
+diff --git a/src/d3d11/d3d11_query.hpp b/src/d3d11/d3d11_query.hpp
+index 9b7f2c2..8784bee 100644
+--- a/src/d3d11/d3d11_query.hpp
++++ b/src/d3d11/d3d11_query.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <atomic>
+ #include "com/com_guid.hpp"
+ #include "d3d11_device_child.hpp"
+ #include "dxmt_occlusion_query.hpp"
+@@ -120,6 +121,8 @@ constexpr size_t kEventStallThreshold = 64;
+ struct MTLD3D11EventQuery : public ID3D11Query1 {
+   virtual void Issue(uint64_t current_seq_id) = 0;
+   virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
++  virtual void SetIssuedChunkSeqId(uint64_t seq) = 0;
++  virtual uint64_t GetIssuedChunkSeqId() const = 0;
+ };
+ 
+ template <typename DataType>
+@@ -154,10 +157,19 @@ public:
+     return EventState::Stall;
+   };
+ 
++  void SetIssuedChunkSeqId(uint64_t seq) override {
++    issued_chunk_seq_id_.store(seq, std::memory_order_relaxed);
++  }
++
++  uint64_t GetIssuedChunkSeqId() const override {
++    return issued_chunk_seq_id_.load(std::memory_order_relaxed);
++  }
++
+ private:
+   QueryState state = QueryState::Undefined;
+   uint32_t stall_counter = 0;
+   uint64_t should_be_signaled_at = 0;
++  std::atomic<uint64_t> issued_chunk_seq_id_{0};
+ };
+ 
+ class MTLD3D11OcclusionQuery : public ID3D11Query1 {
+@@ -166,6 +178,8 @@ public:
+   virtual VisibilityResultQuery *Begin() = 0;
+   virtual VisibilityResultQuery *End() = 0;
+   virtual void DoDeferredQuery(VisibilityResultQuery *deferred_query) = 0;
++  virtual void SetIssuedChunkSeqId(uint64_t seq) = 0;
++  virtual uint64_t GetIssuedChunkSeqId() const = 0;
+ };
+ 
+ HRESULT CreateOcclusionQuery(MTLD3D11Device *pDevice,
+@@ -176,6 +190,8 @@ class MTLD3D11TimestampQuery : public ID3D11Query1 {
+ public:
+   virtual HRESULT GetData(void *data) = 0;
+   virtual TimestampQuery *End() = 0;
++  virtual void SetIssuedChunkSeqId(uint64_t seq) = 0;
++  virtual uint64_t GetIssuedChunkSeqId() const = 0;
+ };
+ 
+ HRESULT CreateTimestampQuery(MTLD3D11Device *pDevice,
+-- 
+2.50.1 (Apple Git-155)
+

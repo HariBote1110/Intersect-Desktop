@@ -1,0 +1,35 @@
+From 8c5edc92ad4451d73ec90b1a0ffe66de0e792c27 Mon Sep 17 00:00:00 2001
+From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 18:02:56 +0900
+Subject: [PATCH] dxmt: normalise array_length 0 and 1 when merging Clear into
+ Render encoder
+
+---
+ src/dxmt/dxmt_context.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 9134fc2..9936fe6 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -25,6 +25,7 @@
+ #include "dxmt_presenter.hpp"
+ #include "wsi_platform.hpp"
+ #include "util_stats.hpp"
++#include <algorithm>
+ #include <cstdint>
+ #include <cfloat>
+ 
+@@ -1311,7 +1312,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+       auto render = reinterpret_cast<RenderEncoderData *>(latter);
+       auto clear = reinterpret_cast<ClearEncoderData *>(former);
+ 
+-      if (render->render_target_array_length != clear->array_length)
++      if (std::max(1u, static_cast<unsigned>(render->render_target_array_length)) !=
++          std::max(1u, clear->array_length))
+         break;
+ 
+       if (clear->clear_dsv) {
+-- 
+2.50.1 (Apple Git-155)
+

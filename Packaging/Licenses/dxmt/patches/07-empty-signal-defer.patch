@@ -1,0 +1,178 @@
+From df55ff0cc28f605ce19dacfd65439860ff543221 Mon Sep 17 00:00:00 2001
+From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 18:02:13 +0900
+Subject: [PATCH] d3d11: coalesce empty-chunk fence Signal() onto previous
+ chunk completion
+
+---
+ src/d3d11/d3d11_context_imm.cpp | 24 ++++++++++++++++++++++
+ src/dxmt/dxmt_command_queue.cpp | 36 +++++++++++++++++++++++++++++++++
+ src/dxmt/dxmt_command_queue.hpp | 13 ++++++++++++
+ 3 files changed, 73 insertions(+)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 7f9c084..90f682d 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -84,6 +84,11 @@ public:
+         if (defer_query_flush_) {
+           Logger::info("d3d11: defer-query-flush enabled");
+         }
++        coalesce_empty_signal_ = Config::getInstance().getOption<bool>("d3d11.coalesceEmptySignal", false) ||
++                                 env::getEnvVar("SECANT_DXMT_COALESCE_EMPTY_SIGNAL") == "1";
++        if (coalesce_empty_signal_) {
++          Logger::info("d3d11: coalesce-empty-signal enabled");
++        }
+       }
+ 
+   ~MTLD3D11ImmediateContext() override {
+@@ -95,6 +100,11 @@ public:
+           " commits=", commits_
+       ));
+     }
++    if (coalesce_empty_signal_ && empty_signals_coalesced_ > 0) {
++      Logger::info(str::format(
++          "d3d11: coalesce-empty-signal summary: empty_signals_coalesced=", empty_signals_coalesced_
++      ));
++    }
+   }
+ 
+   HRESULT
+@@ -678,8 +688,20 @@ public:
+   };
+ 
+   HRESULT STDMETHODCALLTYPE Signal(ID3D11Fence *pFence, UINT64 Value) override {
++    if (!pFence)
++      return E_INVALIDARG;
++
++    std::lock_guard<d3d11_device_mutex> lock(mutex);
+     auto fence = static_cast<MTLD3D11Fence *>(pFence);
+ 
++    if (coalesce_empty_signal_ && cmdbuf_state == CommandBufferState::Idle &&
++        !ctx_state.has_dirty_op_since_last_event && !promote_flush &&
++        !has_deferred_query_.load(std::memory_order_relaxed)) {
++      cmd_queue.SignalFenceAfterCommittedChunk(fence->event, Value);
++      empty_signals_coalesced_++;
++      return S_OK;
++    }
++
+     InvalidateCurrentPass();
+     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
+       enc.signalEvent(std::move(event), Value);
+@@ -720,6 +742,8 @@ private:
+   std::atomic<uint64_t> deferred_query_poll_flushes_{0};
+   std::atomic<uint64_t> skipped_committed_flushes_{0};
+   uint64_t commits_ = 0;
++  bool coalesce_empty_signal_ = false;
++  uint64_t empty_signals_coalesced_ = 0;
+ };
+ 
+ std::unique_ptr<MTLD3D11DeviceContextBase>
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 163497f..86d014f 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -24,6 +24,8 @@
+ #include "util_win32_compat.h"
+ #include "util_stats.hpp"
+ #include <atomic>
++#include <mutex>
++#include <vector>
+ #if defined(__APPLE__)
+ #include <pthread.h>
+ #include <sys/qos.h>
+@@ -96,6 +98,7 @@ CommandQueue::~CommandQueue() {
+   SharedEventListener_destroy(shared_event_listener);
+   encodeThread.join();
+   finishThread.join();
++  DrainPendingFenceSignals(~0ull);
+   for (unsigned i = 0; i < kCommandChunkCount; i++) {
+     auto &chunk = chunks[i];
+     chunk.reset();
+@@ -233,6 +236,7 @@ CommandQueue::WaitForFinishThread() {
+ 
+     chunk.reset();
+     cpu_coherent.signal(internal_seq);
++    DrainPendingFenceSignals(internal_seq);
+     chunk_ongoing.fetch_sub(1, std::memory_order_release);
+     chunk_ongoing.notify_one();
+ 
+@@ -256,4 +260,36 @@ void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
+   }
+ };
+ 
++void
++CommandQueue::SignalFenceAfterCommittedChunk(WMT::Reference<WMT::SharedEvent> event, uint64_t value) {
++  std::unique_lock<dxmt::mutex> lock(pending_signals_mutex_);
++  const uint64_t current_seq = ready_for_encode.load(std::memory_order_relaxed);
++  const uint64_t target_seq = current_seq > 1 ? (current_seq - 1) : 0;
++  if (target_seq == 0 || (pending_signals_.empty() && cpu_coherent.signaledValue() >= target_seq)) {
++    lock.unlock();
++    if (event.signaledValue() < value) {
++      event.signalValue(value);
++    }
++    return;
++  }
++  pending_signals_.push_back({target_seq, std::move(event), value});
++}
++
++void
++CommandQueue::DrainPendingFenceSignals(uint64_t completed_seq) {
++  std::vector<PendingFenceSignal> ready;
++  {
++    std::lock_guard<dxmt::mutex> lock(pending_signals_mutex_);
++    while (!pending_signals_.empty() && pending_signals_.front().target_seq <= completed_seq) {
++      ready.push_back(std::move(pending_signals_.front()));
++      pending_signals_.pop_front();
++    }
++  }
++  for (auto &entry : ready) {
++    if (entry.event.signaledValue() < entry.value) {
++      entry.event.signalValue(entry.value);
++    }
++  }
++}
++
+ } // namespace dxmt
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 920239f..4628e93 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -37,6 +37,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
++#include <deque>
+ #include <span>
+ 
+ namespace dxmt {
+@@ -162,6 +163,16 @@ private:
+ 
+   uint32_t WaitForFinishThread();
+ 
++  void DrainPendingFenceSignals(uint64_t completed_seq);
++
++  struct PendingFenceSignal {
++    uint64_t target_seq;
++    WMT::Reference<WMT::SharedEvent> event;
++    uint64_t value;
++  };
++  dxmt::mutex pending_signals_mutex_;
++  std::deque<PendingFenceSignal> pending_signals_;
++
+   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
+   std::atomic_uint64_t ready_for_commit = 1;
+   std::atomic_uint64_t chunk_ongoing = 0;
+@@ -315,6 +326,8 @@ public:
+   }
+ 
+   void Retain(uint64_t seq, Allocation *allocation);
++
++  void SignalFenceAfterCommittedChunk(WMT::Reference<WMT::SharedEvent> event, uint64_t value);
+ };
+ 
+ } // namespace dxmt
+\ No newline at end of file
+-- 
+2.50.1 (Apple Git-155)
+
