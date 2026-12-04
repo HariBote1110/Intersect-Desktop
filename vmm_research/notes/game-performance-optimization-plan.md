@@ -258,26 +258,25 @@
 
 ## 推奨する実行ロードマップ（レビュー反映後）
 
-0. **フェーズ 0（計測の土台）** — **ホスト側 Release ベンチマーク完了（`40781be`、`0c2c5aa`） / 実 VM 計測は未実施**
-   - 窓を表示したまま・複数 vCPU（4〜8）・NVMe 読み込みとネットワークが同時に走る計測環境を用意する（実ゲーム、またはそれに近い合成負荷）。
-   - 基準値を取る: フレーム時間の中央値・p99・最大、ホスト `secant`・`WindowServer` の CPU/GPU 占有、`dataAbortLock` の待ち時間、`--trace-latency` の入力 → 窓の遅れ。
-   - この結果で、以降の項目の採否と順位を見直す。計測スクリプトは scratchpad ではなくリポジトリに置く。
+0. **フェーズ 0（計測の土台）** — **完了（ホスト Release ベンチマーク `40781be`/`0c2c5aa` ＋ 実ゲーム FFXIV ハーネス `1af1f98`/`ff5bf8a`/`0a3a256`/`36fafc0`）**
+   - 窓あり・複数 vCPU（4〜8）・NVMe I/O を伴う実ゲーム計測環境（FFXIV: 黄金のレガシー ベンチマーク Ver. 1.1、`vmm_research/tools/ffxiv-bench/`）を整備し、Before/After A/B 計測を完了（4 vCPU で `26.99 → 43.08 fps`、Score `3,446 → 5,757`、ロード `49.70 → 21.27 s`）。
 1. **フェーズ 1（即効・低リスク）** — **全項目完了・実測確認済み**
    - ✅ 項目 2（`SET_SCANOUT_BLOB` のハンドルキャッシュ、`9d74ae1`: p50 3.4〜3.7x、解放 599→0）
    - ✅ 項目 1 のうち「`nextDrawable()` 失敗時は飛ばす（`.skipped`）」と「同一サイズ時のメインスレッド通知の省略」（`c39ffbe`, `26b7076`: p50 4.15x、2.5 ms スパイク完全消滅。FLUSH 駆動は維持）
    - ✅ 項目 4 前半の安いもの（`f4ed5d6`: `MMIOStatistics` 無効時ロック除去・`Control` の `Atomic` 化・重複 `HV_REG_PC` 読み出し除去・PCIe MMIO 先頭判定 → 4 vCPU 51x / 8 vCPU 102x）
-2. **フェーズ 2（計測で値を選ぶもの）** — **実装・実測完了（QoS 比較は実 VM 待ち）**
-   - ✅ 項目 3（`fe60108`: QoS と App Nap 抑止。vCPU は `USER_INITIATED`、GPU 3D は `.userInteractive`、NVMe は `.userInitiated`。`USER_INTERACTIVE` との比較は実 VM 計測待ち）
+2. **フェーズ 2（計測で値を選ぶもの）** — **全項目完了・実 VM 比較済み**
+   - ✅ 項目 3（`fe60108`: QoS と App Nap 抑止。実ゲーム比較で vCPU `USER_INTERACTIVE` は `-5.63 fps` 悪化を確認し、`QOS_CLASS_USER_INITIATED` 維持を確定）
    - ✅ 項目 5（`77e1d85`: `submit3D` 単一コピー化・`.filter` 配列確保除去・`GPU3DWorker` 整備 → `SUBMIT_3D` p50 2.65x / p99 3.73x）
-3. **フェーズ 3（計測で効果が見えたものだけ）** — **一部完了・一部棄却／見送り・一部残**
+3. **フェーズ 3（計測で効果が見えたものだけ）** — **主要項目完了・実ゲーム 51.02 fps 達成**
    - ✅ 項目 4 後半のうち `PCIHostBridge` 有効 BAR キャッシュ（`eb5046c`: +8.4%）
-   - ⏸️ 項目 4 後半の `dataAbortLock` RW ロック化（保留: 実 VM 計測での競合確認＋全デバイスロック／再入監査一覧の作成が前提）
+   - ⏸️ 項目 4 後半の `dataAbortLock` RW ロック化（保留: 実ゲーム計測で `secant` VMM オーバーヘッドは 3% 未満と判明、優先度低）
    - ❌ 項目 4-4 `VirtioPCI.apply(effects)` ロック外移動（**棄却**: 割り込みライン通知順序の保証に必須であり既存テスト `VirtioPCITests.swift:1271-1309` が失敗するため）
    - ✅ 項目 6-1 NVMe ロック・確保削減（`9a8028f`, `a1cd67c`: `backingFileCalls` Atomic 化＋`SubmissionEntry` 値型化・完了エントリ直接書き出し → 単体 -17.4%、4 ワーカー並列 -38.7%）。`MDTS` 拡大は未着手
    - ✅ 項目 6-2 `VirtioFS` 直接 I/O ゼロコピー化（`cb49175`: p50 5.24x / p99 8.45x / 合計 6.64x）
    - ❌ 項目 6-3 `USBTablet.bInterval` 短縮（**棄却**: `XHCIController` が `EndpointState.interval` を強制しておらず効果ゼロと確定）
    - ❌ 項目 6-4 `-Xswiftc -cross-module-optimization`（**見送り**: クリーンビルド時間 +12.9% に対し大半のベンチマークが ±5% の誤差範囲）
-   - ⏳ 項目 5 の `VIRTIO_F_EVENT_IDX` 対応・項目 1 段階 2（フルスクリーンクワッド描画）・項目 7（DXMT シェーダキャッシュ／fast-math、Venus / DXVK 実ゲーム計測）は未着手
+   - ✅ 項目 7 の DXMT オプトイン最適化（`04-fast-math.patch` ＋ `05-defer-query-flush.patch`: 8 vCPU で `49.30 → 49.88 → 51.02 fps`、`command_buffers` -25.2%、`submit_to_complete_us` -37.2%、Visual QA 正常。共有 SQLite シェーダキャッシュは 24 ワーカー競合で -5.03 fps のため棄却、`virglrenderer` lookup cache は +0.10 fps 誤差で見送り）
+   - ⏳ 残余項目: 項目 5 の `VIRTIO_F_EVENT_IDX` 対応・項目 1 段階 2（`MetalScanoutPresenter` の `framebufferOnly = true` フルスクリーンクワッド描画）・Venus / DXVK 実ゲーム計測
 - 計画外（別機能）: 相対マウス HID ＋ポインタロック
 
-> 実測結果の全一覧・環境・採否根拠は [game-performance-benchmarks-2026-12-04.md](game-performance-benchmarks-2026-12-04.md) および [progress/game-performance-optimisation.md](../../progress/game-performance-optimisation.md) を参照。
+> 実測結果の全一覧・環境・採否根拠は [game-performance-benchmarks-2026-12-04.md](game-performance-benchmarks-2026-12-04.md)、実ゲーム計測は [game-performance-ffxiv-2026-12-04.md](game-performance-ffxiv-2026-12-04.md)、設計判断は [progress/game-performance-optimisation.md](../../progress/game-performance-optimisation.md) を参照。

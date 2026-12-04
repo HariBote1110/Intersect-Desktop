@@ -1,7 +1,8 @@
-# ゲームパフォーマンス最適化の設計判断（Phase 0〜3）
+# ゲームパフォーマンス最適化の設計判断（Phase 0〜3 ＋ 実ゲーム検証）
 
 - 日付: 2026-12-04
-- 計測詳細: [vmm_research/notes/game-performance-benchmarks-2026-12-04.md](../vmm_research/notes/game-performance-benchmarks-2026-12-04.md)
+- ホスト側マイクロベンチマーク詳細: [vmm_research/notes/game-performance-benchmarks-2026-12-04.md](../vmm_research/notes/game-performance-benchmarks-2026-12-04.md)
+- 実ゲーム（FFXIV: 黄金のレガシー）計測詳細: [vmm_research/notes/game-performance-ffxiv-2026-12-04.md](../vmm_research/notes/game-performance-ffxiv-2026-12-04.md)
 - 全体計画書: [vmm_research/notes/game-performance-optimization-plan.md](../vmm_research/notes/game-performance-optimization-plan.md)
 
 ## Decision
@@ -15,6 +16,9 @@
 - **VirtIO-GPU 3D ホットパスのコピー・確保削減（`VirtioGPU` / `VirtioGPU3D` / `VirglRendererBackend`）**: コマンドチェーンの `.filter` 配列確保を除去し、`GPU3DBackend.submit3D` に可変バッファオーバーロードを追加して `VirglRendererBackend` の `SUBMIT_3D` 二重コピーを解消。`GPU3DWorker` も待機者がいる時のみ `condition.broadcast()` するよう変更（2.65 倍・p99 3.73 倍高速化）。
 - **PCI BAR ルックアップのフラットキャッシュ（`PCIHostBridge`）**: 有効な BAR のみを保持するフラット配列 `activeBARs` と `OSAllocatedUnfairLock` を導入し、非 ECAM 判定をロック外へ出した（4 スレッド競合下でも +8.4% 改善）。
 - **ストレージ I/O のゼロコピー・ゼロ確保（`VirtioFS` / `NVMeController`）**: `VirtioFS` の `FUSE_READ` / `FUSE_WRITE` をゲスト RAM への直接 `pread` / `pwrite` へ移行し 1 MiB 一時配列確保×3 を撤去（5.24 倍・p99 8.45 倍高速化）。`NVMeController` は `backingFileCalls` を `Atomic<Int>` 化し、`SubmissionEntry` の固定長値型 `CommandWords` 化・ゲスト RAM 直接読み出し・完了エントリのスタックタプル経由直接書き出しで毎コマンド 3 回の配列確保を除去（単体 -17.4%、4 ワーカー並列 -38.7%）。
+- **DXMT オプトイン最適化パッチ（`04-fast-math.patch` / `05-defer-query-flush.patch`）**: 実ゲーム（FFXIV: 黄金のレガシー 1280x720 StandardDesktop、Phase 1〜3 で `26.99 → 43.08 fps`、8 vCPU で `49.30 fps`）を 50 fps 超へ押し上げるため、既定 OFF のオプトインパッチ 2 本を採用した。
+  - `04-fast-math.patch`（`SECANT_DXMT_FAST_MATH=1` / `d3d11.fastMath`）: PS/CS で `!refactoringAllowed` 一括無効化をバイパスしつつ命令単位 `explicit_precise_mask` を維持し `nnan`/`ninf` 含む全 FMF を付与（VS/HS/DS/GS は Z-fighting 防止のため `nnan+ninf+afn+nsz` のみ）。8 vCPU で `49.30 → 49.88 fps`（3D 中央値 `47 → 49 fps`）。
+  - `05-defer-query-flush.patch`（`SECANT_DXMT_DEFER_QUERY_FLUSH=1` / `d3d11.deferQueryFlush`）: D3D11 クエリ `End()` ごとの `promote_flush` によるフレーム途中分割を `Present1` / 明示 `Flush` / ブロッキング `GetData` まで遅延（`DONOTFLUSH` 4 回連続ポーリングで自動 `Flush` する `std::atomic` ガード付き）。`command_buffers` -25.2%・`submit_to_complete_us` 中央値 -37.2%・VMM `fence p90` -13.3% を達成し、FFXIV 平均 **`51.02 fps`（Score `6,867`、ロード `16.18 s`）** へ到達。Visual QA（3D 戦闘・夕景シーン）で描画破綻なしを確認。
 
 ## Alternatives considered
 
@@ -22,6 +26,9 @@
 - **`USBTablet.bInterval` の短縮（棄却）**: `XHCIController` の `EndpointState.interval` はコンテキスト読み書きのみでポーリング間隔を強制しておらず、`dataReady` で即時 TRB 完了しているため効果ゼロと確認し棄却した。
 - **`VirtioPCI.swift` の `apply(effects)` ロック外移動（棄却）**: `interruptLineActive` の状態遷移順と `interruptHandler` 配信順の一致を保証するため意図的にロック保持中で呼び出されている（`VirtioPCI.swift:1048-1058`）。ロック外へ移すと既存の並行割り込み順序テスト（`VirtioPCITests.swift:1271-1309`）が破綻するため棄却した。
 - **`-Xswiftc -cross-module-optimization` のビルド適用（見送り）**: 交互 3 ラウンドの単一変数比較で、クリーンビルド時間が +12.9%（31.2 s → 35.2 s）増加する一方、主要ホットパスが `SecantCore` 内に閉じて標準 WMO が効いているため大半のベンチマークが ±5% の誤差範囲に留まった（`Control+MMIOStats` 4 vCPU で -0.4 ns/exit のみ）。費用対効果が見合わないため不採用とした。
+- **vCPU スレッドの `QOS_CLASS_USER_INTERACTIVE` 昇格（棄却）**: 実ゲーム（FFXIV 6 vCPU）で単一変数計測した結果、`47.59 → 41.96 fps`（-5.63 fps、ロード `18.22 → 22.86 s`）と大幅悪化。`virgl_render_server`（DXMT encode/finish）や `WindowServer` とスケジューリング競合するため、`QOS_CLASS_USER_INITIATED` 維持を確定した。
+- **複数ワーカー共有の `DXMT_SHADER_CACHE_PATH`（棄却）**: 24 個の `virgl_render_server` ワーカーが単一 SQLite WAL キャッシュへ同時アクセスしロック競合を起こし、`47.59 → 42.56 fps`（-5.03 fps）へ悪化したため不採用。
+- **`virglrenderer` `03-resource-lookup-cache.patch`（見送り・削除）**: `NPT_TRANSPORT_RESOURCE_UNMAP` のミューテックス 5 回・ハッシュ探索 4 回を削減したが、実ゲーム計測では `47.59 → 47.69 fps`（+0.10 fps、誤差範囲）。`npt-ring` が 70% アイドルでボトルネックではなかったため削除した。
 - **`dataAbortLock` の RW ロック化（保留）**: バックグラウンド経路を含む 5 箇所で取得されており、実 VM 計測でフレーム時間 p99 への競合影響を確認し、全デバイスのロック／再入監査一覧を整備するまで着手しない。
 
 ## Constraints / Gotchas

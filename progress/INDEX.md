@@ -1,6 +1,6 @@
 # progress 索引
 
-- [game-performance-optimisation.md](game-performance-optimisation.md) — 2026-12-04: ゲーム性能最適化 Phase 0〜3 の設計判断（`SET_SCANOUT_BLOB` キャッシュ・`FramePump` 枯渇スキップ・`Control`/`MMIOStats` ロックフリー化・QoS/App Nap・`SUBMIT_3D` 単一コピー・`PCIHostBridge` 有効 BAR キャッシュ・`VirtioFS` 直接 I/O・`NVMe` 値型化を採用、`DisplayLink`/`USBTablet.bInterval`/`VirtioPCI.apply` ロック外化を棄却、CMO は見送り）
+- [game-performance-optimisation.md](game-performance-optimisation.md) — 2026-12-04: ゲーム性能最適化 Phase 0〜3 ＋ 実ゲーム（FFXIV）検証の設計判断（Phase 1〜3 で `26.99 → 43.08 fps`、さらに 8 vCPU ＋ DXMT オプトイン `04-fast-math` / `05-defer-query-flush` で **`51.02 fps`** 達成。vCPU `USER_INTERACTIVE`・共有 SQLite シェーダキャッシュ・`virglrenderer` lookup cache 等は実測に基づき棄却・見送り）
 - [secant-virtio-gpu-3d.md](secant-virtio-gpu-3d.md) — Secant の virtio-gpu の 3D（`--virtio-gpu-3d`。E2a で機能ビットと Neptune の capset、E2b で 64 ビットの BAR と共有メモリー、E3 で virglrenderer、E3b で黒画面の原因（読み出しの文脈）と trace）
 - [ibeam-colour-cursor.md](ibeam-colour-cursor.md) — Text Select の色付き I-beam（32 bpp の .cur を生成スクリプトで作り、IBeam が空のときだけ設定する。viogpudo のハードウェアカーソルを文字入力欄でも使うため）
 - [windows-unattended-install.md](windows-unattended-install.md) — Windows の無人インストール（答えメディアを 2 台目の USB CD-ROM で渡す、GuestTools の同梱、ISO からエディションと言語を読む。段階 W1〜W6）
