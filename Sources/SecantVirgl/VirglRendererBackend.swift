@@ -123,6 +123,8 @@ public final class VirglRendererBackend: GPU3DBackend {
     /// - Parameter blobMapGranule: The granule a blob's host pointer must be aligned to, which
     ///   the VM maps it with (`BlobMapGranule`).
     public static func open(prefix: URL, blobMapGranule: UInt64 = BlobMapGranule.sixteenKiB) throws -> VirglRendererBackend {
+        // The render server is a child process and inherits these DXMT switches from this environment.
+        DXMTTuningDefaults.apply()
         for name in requiredLibraries {
             let path = prefix.appendingPathComponent(name).path
             if !FileManager.default.fileExists(atPath: path) {
