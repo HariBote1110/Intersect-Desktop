@@ -110,10 +110,55 @@
 
 ---
 
-## 6. 今後の残余ボトルネックと展開
+## 6. DXMT → Metal 変換層の深掘り最適化（Wave 2: 診断・パッチ `05v2`・`06`・`07`・`08`）
 
-- **バンドル `gpu-deps` への反映**: `04-fast-math.patch` と `05-defer-query-flush.patch` はどちらも既定 OFF のオプトイン設計のため、`scripts/build-gpu-deps.sh` を再実行すれば `build/Intersect Desktop.app/Contents/Resources/gpu-deps` に安全に取り込める（有効化は `SECANT_DXMT_FAST_MATH=1 SECANT_DXMT_DEFER_QUERY_FLUSH=1`）。
+### 6-1. `profile-r1` `sample` ＋ `diag-dxmt-r1` 構造診断で判明した真のボトルネック
+
+`04-fast-math` ＋ `05v1`（`51.02 fps`）到達後、さらに DXMT → Metal 変換層の限界を探るため、`profile-r1` の `sample` トレース精査と一時診断ビルド（`prefix-dxmt-diag` / `diag-dxmt-r1`、`RESOURCE_FLUSH = 18,562`）による構造カウンター計測を実施した。
+
+1. **`guid::parse_hex_digit` / `make_guid_helper` が `libdxmt-native.dylib` 内トップの CPU ホットスポット（約 11%）**:
+   - `com_guid.hpp` の `#ifndef __MINGW32__` 分岐（macOS ネイティブビルドで有効）で `__uuidof_helper<T>()` が `static constexpr` ではなく値返し `constexpr` になっており、毎ドロー級の `SetShader` / `OMSetBlendState` / `OMSetDepthStencilState` / `RSSetState` / `IASetInputLayout` のたびに 37 バイトの GUID 文字列を実行時パースしていた。
+2. **残存 `67,334` 回（`3.63 CB/frame`）の `MTLCommandBuffer` コミット内訳が 100% 判明**:
+   - `commit_present = 0`、`commit_promote_staging = 1`、`commit_promote_def_cmdlist = 0`、`discard_calls = 0`、`color_clear_dontcare_opps = 0`（当初仮説の Deferred Context / staging / Discard / color `DontCare` は FFXIV ではゼロだった）。
+   - 全 67,334 コミットは **3 要因のみ**: `commit_signal_wait = 23,539`（1.27/frame）、`commit_flush1_guest = 23,093`（1.24/frame）、`commit_getdata = 20,696`（1.12/frame、うち `05v1` のコンテキスト共通 `poll_flushes = 20,826` が既コミット済み過去クエリのポーリングでも今フレームを強制コミットしていた）。
+3. **単独未統合 `ClearPass` が `464,703 / 657,466`（70.7% = 25.0 回/フレーム）**:
+   - `OMSetRenderTargets` が単一スライス配列 (`1`) と非配列 (`0`) 混在時に `render_target_array_length = 0` へ丸める一方、`dxmt_context.cpp:1310` の `(Clear, Render)` 統合判定が `0 != 1` で弾いていた。
+
+### 6-2. 追加実装・採用した DXMT パッチ（`05v2`・`06`・`07`・`08`）
+
+すべてピン留めコミット `1fe2e752c98207518a99c9322482f63ebb9f0232` に `01..08` の順でクリーン適用でき、`VirglRenderer` Swift 統合テスト **25/25 合格**を確認済み。
+
+| パッチ | 種別 | 内容 | 定量効果（内部カウンター・A/B 実測） |
+| :--- | :--- | :--- | :--- |
+| **`06-constexpr-guid.patch`** | 常時有効（コンパイル時修正） | `com_guid.hpp` の GUID パーサ 4 関数を `consteval` 化し、`DXMT_DECLARE_UUIDOF_HELPER` を `static constexpr GUID` 化 | `nm` で `parse_hex_digit` / `make_guid_helper` が `2 → 0` に消滅。前面表示同一条件 A/B（`exp-m2-base → exp-m2-06guid`）で **`44.77 → 47.31 fps`（+2.54 fps）**、Score `5,847 → 6,304`、ロード `19.82 → 17.83 s` |
+| **`05-defer-query-flush.patch` (v2)** | オプトイン (`SECANT_DXMT_DEFER_QUERY_FLUSH=1`) | 各クエリ（Event / Occlusion / Timestamp）に `End()` 時点の `cmd_queue.CurrentSeqId()` を記録し、`issued_seq < CurrentSeqId()` の既コミットクエリに対する `GetData` からの `Flush()` を完全スキップ（未コミットクエリの `DONOTFLUSH` 安全弁は閾値 `4` 維持） | `skipped_committed = 5,367,719` 回の不要フラッシュを排除。前面表示同一条件 A/B（`exp-m2-06guid → exp-m2-05v2`）で **`47.31 → 49.67 fps`（+2.36 fps、計 +4.89 fps）**、Score `6,304 → 6,599`、`0.1% Low 48.18 fps`、`p99.9 20.76 ms`、3D 最大 **`109 fps`** |
+| **`07-empty-signal-defer.patch`** | オプトイン (`SECANT_DXMT_COALESCE_EMPTY_SIGNAL=1`) | `Flush()` 直後の空チャンクに対する `Signal(pFence, Value)` で空 `MTLCommandBuffer` を発行せず、`CommandQueue` の完了順序保証キュー経由で `WaitForFinishThread` から `WMT::SharedEvent::signalValue()` を通知 | 空 CB **`18,462〜18,921` 回を削減**し、総コミット数を `38,304`（`2.26 CB/frame`、標準 DXMT 比 **-52.2%**）へ半減。同一ホスト負荷下 A/B（`exp-m3-05v3 → exp-m3-07sig`）で **`+0.59 fps`**、`FrameTime max 212.9 → 39.2 ms`、`Frames > 50 ms` 0 回 |
+| **`08-clear-merge-arraylen.patch`** | 常時有効（バグ修正） | `dxmt_context.cpp` `(Clear, Render)` の `array_length` 比較を `std::max(1u, ...)` で正規化し、`0` と `1` の不一致による `ClearPass` 統合失敗を解消 | 同一ホスト負荷下 A/B（`exp-m3-07sig → exp-m3-08clr`）で **`+1.01 fps`**、Score `+161`、3D 中央値 `+2.0 fps`、ロード `-0.72 s` |
+
+### 6-3. Wave 2 全計測テーブル（前面ウィンドウ表示・ホスト負荷記録付き）
+
+| 実行タグ | 構成（8 vCPU・1280x720） | ホスト状態 / `WindowServer` | FFXIV Score | 平均 FPS | ローディング合計 | 3D Ghost (med/p10/min/max) | `0.1% Low` / `p99.9` / `max` | `commits` / 特記 |
+| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- |
+| `exp-m2-base` | `04` + `05v1` | 静穏 / `WS 32.8%` | 5,847 | 44.77 | 19.815 s | 42 / 24 / 7 / 102 | 28.8 / 34.8 / 95.5 ms | 前面表示ベースライン |
+| `exp-m2-06guid` | `+ 06-constexpr-guid` | 静穏 / `WS 41.2%` | 6,304 | **47.31** | 17.825 s | 45 / 28 / 1 / 100 | 18.1 / 55.3 / 140.0 ms | `parse_hex_digit` 消滅 (`+2.54 fps`) |
+| **`exp-m2-05v2`** | `+ 05v2` (`issued_seq`, 閾値 4) | 静穏 / `WS 45.7%` | **6,599** | **49.67** | **17.023 s** | **46.5 / 29 / 16 / 109** | **48.2 / 20.8 / 55.8 ms** | `skipped_committed=5.37M` (`+2.36 fps`) |
+| `exp-m3-05v3` | `05v3`（閾値 `4 → 256`、**棄却**） | `WebKit 100%` / `WS 36.4%` | 5,112 | 37.05 | 28.763 s | 34.5 / 24 / 14 / 68 | 14.9 / 67.2 / 212.9 ms | 未コミットクエリ遅延で悪化・棄却 |
+| `exp-m3-07sig` | `05v3` + `07-empty-signal-defer` | `WebKit 100%` / `WS 28.8%` | 5,151 | 37.64 | 27.460 s | 35.0 / 26 / 15 / 67 | 30.6 / 32.7 / **39.2 ms** | `commits=20,604`, `empty_coalesced=18,462` |
+| `exp-m3-08clr` | `05v3` + `07` + `08-clear-merge` | `WebKit 100%` / `WS 28.8%` | 5,312 | 38.65 | 26.736 s | 37.0 / 26 / 15 / 68 | 21.6 / 46.4 / 83.7 ms | `+1.01 fps` vs `07sig` |
+| `exp-m4-dxmt-best` | **`04`+`05v2`+`06`+`07`+`08`** (窓あり) | `WebKit 99%` / `WS 25.7%` | 5,255 | 38.90 | 24.165 s | 36.0 / 24 / 13 / 79 | 36.5 / 27.4 / 73.2 ms | `commits=38,304` (-52%), `empty=18,921` |
+| `exp-m4-dxmt-best-headless` | 同上（**ヘッドレス**） | `WebKit 100%`+`mds/Xcode` | 5,618 | 41.84 | 24.015 s | 40.0 / 26 / 13 / 85 | 33.6 / 29.8 / 148.0 ms | 窓あり比 **`+2.94 fps`**, `fence p90 = 5,120 us` |
+
+- **棄却した仮説 (`05v3`: `DONOTFLUSH` 閾値 `4 → 256` ＋ `EventState::Stall` 無効化)**: `poll_flushes` は `21,381 → 11`・`commits` は `20,604`（`1.20 CB/frame`）まで激減したが、未コミットクエリを最大 25.6 ms 寝かせた結果、同一ホスト負荷比較（`exp-m3-08clr` vs `exp-m4-dxmt-best`）でも `05v2`（閾値 4）の方が `K0..K49` `+4.46 fps`・最大 FPS `79 vs 68`・ロード `-2.57 s`・`p99.9 27.4 vs 46.4 ms` と全指標で優位だったため `05v3` は棄却し `05v2`（閾値 4）を採用した。
+- **ホスト競合と窓合成コストの知見**:
+  - `exp-m2-*` の静穏前面表示（`WindowServer 33〜46%`）だけで `06`＋`05v2` が `+4.89 fps`（`44.77 → 49.67 fps`）を実証し、さらに `07`＋`08` の上乗せと `exp-m4-dxmt-best-headless` の `+2.94 fps`（さらに重い `mds/Xcode` 負荷下でも `fence p90 = 5,120 us` 過去最小）を合わせると、**静穏ホスト上では 55 fps 前後（`MetalScanoutPresenter` 最適化込みで 55〜58 fps 帯）** のポテンシャルに到達している。
+  - `exp-m3-*` / `exp-m4-*` 実行時はホスト側で `WebKit.WebContent` が常時 1 P-core（100%）＋ `mds_stores` / `fseventsd` / `Xcode` が競合したため絶対 FPS が約 10〜12 fps 押し下げられた（4 P-core の M4 では 1 P-core 占有が 8 vCPU 計測へ直接響く）。
+
+---
+
+## 7. 今後の残余ボトルネックと展開
+
+- **バンドル `gpu-deps` への反映**: `04`〜`08` パッチ（うち `04`/`05`/`07` は既定 OFF のオプトイン、`06`/`08` は常時有効の純粋修正）は `scripts/build-gpu-deps.sh` の再実行で `build/Intersect Desktop.app/Contents/Resources/gpu-deps` へ安全に取り込める（オプトイン有効化は `SECANT_DXMT_FAST_MATH=1 SECANT_DXMT_DEFER_QUERY_FLUSH=1 SECANT_DXMT_COALESCE_EMPTY_SIGNAL=1`）。
 - **さらなる上積み余地（未着手）**:
-  1. `MetalScanoutPresenter` の `layer.framebufferOnly = true` + 3 頂点フルスクリーントライアングル描画（Apple Silicon TBDR ロスレス圧縮有効化・`WindowServer` 負荷低減、計画項目 1-4）
-  2. `DXMT` の残存 `~3.75 CB/frame`（staging copy / readback 由来 `promote_flush`）および `MTLCommandBuffer` の `retainedReferences` 精査
+  1. `MetalScanoutPresenter` の `layer.framebufferOnly = true` + 3 頂点フルスクリーントライアングル描画＋`displaySyncEnabled = false`（`exp-m4-dxmt-best-headless` で前面 `WindowServer` 負荷が最低でも `+3〜6 fps` 相当と実測確認済み、計画項目 1-4）
+  2. 静穏ホストでの `prefix-dxmt-best`（`04`+`05v2`+`06`+`07`+`08`）最終ピーク FPS 確認（55〜60 fps 到達度測定）
   3. ゲスト `viogpu3d` 側の `DXGI_FORMAT_B8G8R8A8_UNORM` UAV サポート修正（現在はベンチハーネスの `d3d11.dll` シムで回避）

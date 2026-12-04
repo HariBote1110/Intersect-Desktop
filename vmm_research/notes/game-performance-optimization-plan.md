@@ -275,7 +275,7 @@
    - ✅ 項目 6-2 `VirtioFS` 直接 I/O ゼロコピー化（`cb49175`: p50 5.24x / p99 8.45x / 合計 6.64x）
    - ❌ 項目 6-3 `USBTablet.bInterval` 短縮（**棄却**: `XHCIController` が `EndpointState.interval` を強制しておらず効果ゼロと確定）
    - ❌ 項目 6-4 `-Xswiftc -cross-module-optimization`（**見送り**: クリーンビルド時間 +12.9% に対し大半のベンチマークが ±5% の誤差範囲）
-   - ✅ 項目 7 の DXMT オプトイン最適化（`04-fast-math.patch` ＋ `05-defer-query-flush.patch`: 8 vCPU で `49.30 → 49.88 → 51.02 fps`、`command_buffers` -25.2%、`submit_to_complete_us` -37.2%、Visual QA 正常。共有 SQLite シェーダキャッシュは 24 ワーカー競合で -5.03 fps のため棄却、`virglrenderer` lookup cache は +0.10 fps 誤差で見送り）
+   - ✅ 項目 7 の DXMT → Metal 最適化（`04-fast-math.patch`・`05-defer-query-flush.patch` v2・`06-constexpr-guid.patch`・`07-empty-signal-defer.patch`・`08-clear-merge-arraylen.patch`: `51.02 fps` 達成後さらに前面表示 A/B で `06` +2.54 fps・`05v2` +2.36 fps・`07` 空 CB 18.9k 削減 [総 CB -52%]・`08` +1.01 fps、Visual QA 正常。共有 SQLite シェーダキャッシュ・`virglrenderer` lookup cache・`05v3` 閾値 256 は棄却／見送り）
    - ⏳ 残余項目: 項目 5 の `VIRTIO_F_EVENT_IDX` 対応・項目 1 段階 2（`MetalScanoutPresenter` の `framebufferOnly = true` フルスクリーンクワッド描画）・Venus / DXVK 実ゲーム計測
 - 計画外（別機能）: 相対マウス HID ＋ポインタロック
 
