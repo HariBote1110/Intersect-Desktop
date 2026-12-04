@@ -1,0 +1,62 @@
+From a77a4385dfae10d5996206fe9566c7653981db25 Mon Sep 17 00:00:00 2001
+From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 17:25:19 +0900
+Subject: [PATCH] com: force compile-time GUID evaluation with consteval and
+ static constexpr
+
+---
+ src/util/com/com_guid.hpp | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/src/util/com/com_guid.hpp b/src/util/com/com_guid.hpp
+index 867ac49..a7df02e 100644
+--- a/src/util/com/com_guid.hpp
++++ b/src/util/com/com_guid.hpp
+@@ -44,7 +44,7 @@ constexpr const size_t GUID_STRING_LENGTH =
+     36; // XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX
+ 
+ //
+-constexpr int parse_hex_digit(const char c) {
++consteval int parse_hex_digit(const char c) {
+   using namespace std::string_literals;
+   if ('0' <= c && c <= '9')
+     return c - '0';
+@@ -56,7 +56,7 @@ constexpr int parse_hex_digit(const char c) {
+     throw std::domain_error{"invalid character in GUID"s};
+ }
+ 
+-template <class T> constexpr T parse_hex(const char *ptr) {
++template <class T> consteval T parse_hex(const char *ptr) {
+   constexpr size_t digits = sizeof(T) * 2;
+   T result{};
+   for (size_t i = 0; i < digits; ++i)
+@@ -64,7 +64,7 @@ template <class T> constexpr T parse_hex(const char *ptr) {
+   return result;
+ }
+ 
+-constexpr GUID make_guid_helper(const char *begin) {
++consteval GUID make_guid_helper(const char *begin) {
+   GUID result{};
+   result.Data1 = parse_hex<uint32_t>(begin);
+   begin += 8 + 1;
+@@ -81,7 +81,7 @@ constexpr GUID make_guid_helper(const char *begin) {
+   return result;
+ }
+ 
+-template <size_t N> constexpr GUID make_guid(const char (&str)[N]) {
++template <size_t N> consteval GUID make_guid(const char (&str)[N]) {
+   using namespace std::string_literals;
+   static_assert(
+       N == (GUID_STRING_LENGTH + 1),
+@@ -99,7 +99,7 @@ template <size_t N> constexpr GUID make_guid(const char (&str)[N]) {
+   constexpr GUID iid = dxmt::guid::make_guid(guid_str);
+ 
+ # define DXMT_DECLARE_UUIDOF_HELPER(type, guid_str) \
+-  extern "C++" { template <> constexpr GUID __uuidof_helper<type>() { return dxmt::guid::make_guid(guid_str); } } \
++  extern "C++" { template <> constexpr GUID __uuidof_helper<type>() { static constexpr GUID __uuid_inst = dxmt::guid::make_guid(guid_str); return __uuid_inst; } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<type*>() { return __uuidof_helper<type>(); } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<const type*>() { return __uuidof_helper<type>(); } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<type&>() { return __uuidof_helper<type>(); } } \
+-- 
+2.50.1 (Apple Git-155)
+
