@@ -5,11 +5,11 @@
 # Usage:
 #   run-one.sh <tag> <secant-bin> [--window|--headless] [--cpus 4]
 #              [--width 1280] [--height 720] [--preset standard|high]
-#              [--profile] [--env KEY=VALUE]...
+#              [--profile] [--gpu-deps <dir>] [--env KEY=VALUE]...
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <tag> <secant-bin> [--window|--headless] [--cpus 4] [--width 1280] [--height 720] [--preset standard|high] [--profile] [--env KEY=VALUE]..." >&2
+  echo "Usage: $0 <tag> <secant-bin> [--window|--headless] [--cpus 4] [--width 1280] [--height 720] [--preset standard|high] [--profile] [--gpu-deps <dir>] [--env KEY=VALUE]..." >&2
   exit 2
 }
 
@@ -27,6 +27,7 @@ WIDTH=1280
 HEIGHT=720
 PRESET="standard"
 PROFILE=0
+GPU_DEPS_OVERRIDE=""
 EXTRA_ENVS=()
 
 while [ $# -gt 0 ]; do
@@ -63,6 +64,11 @@ while [ $# -gt 0 ]; do
       PROFILE=1
       shift
       ;;
+    --gpu-deps)
+      [ $# -ge 2 ] || usage
+      GPU_DEPS_OVERRIDE="$2"
+      shift 2
+      ;;
     --env)
       [ $# -ge 2 ] || usage
       case "$2" in
@@ -98,7 +104,7 @@ EXT="$REPO/vmm_research/external"
 WIN="$EXT/images/win-e0"
 BENCH="$EXT/ffxiv-bench"
 FW="$REPO/vmm_research/firmware/SECANT_EFI.fd"
-GPU_DEPS="$REPO/build/Intersect Desktop.app/Contents/Resources/gpu-deps"
+GPU_DEPS="${GPU_DEPS_OVERRIDE:-$REPO/build/Intersect Desktop.app/Contents/Resources/gpu-deps}"
 WATCH="$REPO/vmm_research/tools/ffxiv-bench/watch_host.py"
 BUILD_SHIM="$REPO/vmm_research/tools/ffxiv-bench/build-shim.sh"
 SHIM_DLL="$BENCH/tools/d3d11.dll"
@@ -313,6 +319,7 @@ fi
   echo "height=$HEIGHT"
   echo "preset=$PRESET"
   echo "profile=$PROFILE"
+  echo "gpu_deps=$GPU_DEPS"
   if [ "${#EXTRA_ENVS[@]}" -gt 0 ]; then
     for env_entry in "${EXTRA_ENVS[@]}"; do
       echo "env=$env_entry"
