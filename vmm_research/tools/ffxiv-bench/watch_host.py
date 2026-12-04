@@ -10,6 +10,7 @@ FIFO and escalating to SIGKILL after 120 seconds if secant has not exited.
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict, deque
 import csv
 import os
 import re
@@ -22,6 +23,9 @@ import time
 
 TOP_HEADER_RE = re.compile(r"(?m)^\s*PID\s+%CPU\s+COMMAND\s*$")
 TOP_ROW_RE = re.compile(r"^\s*(\d+)\s+([\d.]+)\s+(.*)$")
+FFXIV_VIRGL_RE = re.compile(
+    r"virgl_render_server\[(\d+)\].*created Neptune context \d+ \(ffxiv_dx11\.exe\)"
+)
 
 
 def parse_ps_time(text: str) -> float:
@@ -60,6 +64,7 @@ def query_ps_processes(secant_pid: int) -> tuple[dict[int, tuple[int, float]], l
     """Return (proc_stats, virgl_pids, windowserver_pid).
 
     proc_stats maps pid -> (rss_kib, cum_cpu_seconds).
+    virgl_pids includes all descendant processes of secant_pid whose command contains 'virgl'.
     """
     out = subprocess.run(
         ["ps", "-axo", "pid=,ppid=,rss=,time=,comm="],
@@ -68,7 +73,8 @@ def query_ps_processes(secant_pid: int) -> tuple[dict[int, tuple[int, float]], l
         check=False,
     ).stdout
     proc_stats: dict[int, tuple[int, float]] = {}
-    virgl_pids: list[int] = []
+    children_by_ppid: dict[int, list[int]] = defaultdict(list)
+    comm_by_pid: dict[int, str] = {}
     ws_pid: int | None = None
     for line in out.splitlines():
         parts = line.split(None, 4)
@@ -83,10 +89,25 @@ def query_ps_processes(secant_pid: int) -> tuple[dict[int, tuple[int, float]], l
             continue
         comm = parts[4].strip()
         proc_stats[pid] = (rss_kib, cum_s)
-        if ppid == secant_pid and "virgl" in comm:
-            virgl_pids.append(pid)
+        children_by_ppid[ppid].append(pid)
+        comm_by_pid[pid] = comm
         if ws_pid is None and os.path.basename(comm) == "WindowServer":
             ws_pid = pid
+
+    virgl_pids: list[int] = []
+    visited: set[int] = {secant_pid}
+    queue: deque[int] = deque(children_by_ppid.get(secant_pid, ()))
+    while queue:
+        child = queue.popleft()
+        if child in visited:
+            continue
+        visited.add(child)
+        if "virgl" in comm_by_pid.get(child, ""):
+            virgl_pids.append(child)
+        for grand in children_by_ppid.get(child, ()):
+            if grand not in visited:
+                queue.append(grand)
+
     return proc_stats, virgl_pids, ws_pid
 
 
@@ -149,6 +170,8 @@ def sampler_loop(
             "secant_rss_kib",
             "virgl_cpu_pct",
             "virgl_cum_cpu_s",
+            "virgl_rss_kib",
+            "virgl_worker_count",
             "windowserver_cpu_pct",
         ])
         csv_file.flush()
@@ -168,11 +191,13 @@ def sampler_loop(
 
                     virgl_cpu = 0.0
                     virgl_cum_live = 0.0
+                    virgl_rss_kib = 0
                     for vpid in virgl_pids:
                         virgl_cpu += top_cpu.get(vpid, 0.0)
-                        vcum = proc_stats.get(vpid, (0, 0.0))[1]
+                        vrss, vcum = proc_stats.get(vpid, (0, 0.0))
                         last_virgl_cpu[vpid] = vcum
                         virgl_cum_live += vcum
+                        virgl_rss_kib += vrss
 
                     ws_cpu = top_cpu.get(ws_pid, 0.0) if ws_pid is not None else 0.0
                     now = time.time()
@@ -184,6 +209,8 @@ def sampler_loop(
                         secant_rss_kib,
                         f"{virgl_cpu:.1f}",
                         f"{retired_virgl_cpu + virgl_cum_live:.2f}",
+                        virgl_rss_kib,
+                        len(virgl_pids),
                         f"{ws_cpu:.1f}",
                     ])
                     csv_file.flush()
@@ -191,6 +218,111 @@ def sampler_loop(
                 log_event(f"sampler error: {exc}")
 
             stop_event.wait(3.0)
+
+
+def _run_sample_capture(pid: int, duration_s: int, out_path: str, log_event) -> None:
+    """Invoke macOS `sample` on `pid` and write output to `out_path`."""
+    log_event(f"starting sample pid={pid} duration={duration_s}s -> {out_path}")
+    try:
+        res = subprocess.run(
+            ["sample", str(pid), str(duration_s), "-file", out_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip().splitlines()
+            tail = err[-1] if err else ""
+            log_event(f"sample pid={pid} exited rc={res.returncode}: {tail}")
+        else:
+            log_event(f"finished sample pid={pid} -> {out_path}")
+    except Exception as exc:  # pragma: no cover - defensive host sampler guard
+        log_event(f"sample pid={pid} failed: {exc}")
+
+
+class ProfileMonitor:
+    """Watch vmm.log for ffxiv_dx11.exe virgl worker and trigger parallel `sample` captures."""
+
+    def __init__(self, secant_pid: int, vmm_log: str, result_dir: str, log_event) -> None:
+        self.secant_pid = secant_pid
+        self.vmm_log = vmm_log
+        self.result_dir = result_dir
+        self.log_event = log_event
+        self.offset = 0
+        self.remainder = ""
+        self.ffxiv_virgl_pid: int | None = None
+        self.t_ffxiv: float | None = None
+        self.windows: list[tuple[float, str, bool]] = [
+            (180.0, "", False),
+            (260.0, "-2", False),
+        ]
+        self.threads: list[threading.Thread] = []
+
+    def _poll_vmm_log(self) -> None:
+        if self.ffxiv_virgl_pid is not None or not os.path.isfile(self.vmm_log):
+            return
+        try:
+            with open(self.vmm_log, "r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(self.offset)
+                chunk = fh.read()
+                self.offset = fh.tell()
+        except OSError:
+            return
+        if not chunk:
+            return
+        text = self.remainder + chunk
+        lines = text.splitlines(keepends=True)
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            self.remainder = lines.pop()
+        else:
+            self.remainder = ""
+        for line in lines:
+            match = FFXIV_VIRGL_RE.search(line)
+            if match:
+                self.ffxiv_virgl_pid = int(match.group(1))
+                self.t_ffxiv = time.time()
+                self.log_event(
+                    f"detected ffxiv_dx11.exe virgl worker pid={self.ffxiv_virgl_pid}"
+                )
+                break
+
+    def step(self) -> None:
+        """Poll log if needed and trigger scheduled parallel `sample` captures."""
+        self._poll_vmm_log()
+        if self.ffxiv_virgl_pid is None or self.t_ffxiv is None:
+            return
+        now = time.time()
+        for idx, (offset_s, suffix, triggered) in enumerate(self.windows):
+            if triggered or now < self.t_ffxiv + offset_s:
+                continue
+            self.windows[idx] = (offset_s, suffix, True)
+            if not process_alive(self.secant_pid) or not process_alive(self.ffxiv_virgl_pid):
+                self.log_event(
+                    f"skipping sample window +{int(offset_s)}s: "
+                    f"secant_alive={process_alive(self.secant_pid)} "
+                    f"virgl_alive={process_alive(self.ffxiv_virgl_pid)}"
+                )
+                continue
+            virgl_out = os.path.join(self.result_dir, f"sample-ffxiv-virgl{suffix}.txt")
+            secant_out = os.path.join(self.result_dir, f"sample-secant{suffix}.txt")
+            t_virgl = threading.Thread(
+                target=_run_sample_capture,
+                args=(self.ffxiv_virgl_pid, 5, virgl_out, self.log_event),
+                daemon=True,
+            )
+            t_secant = threading.Thread(
+                target=_run_sample_capture,
+                args=(self.secant_pid, 5, secant_out, self.log_event),
+                daemon=True,
+            )
+            t_virgl.start()
+            t_secant.start()
+            self.threads.extend((t_virgl, t_secant))
+
+    def join(self, timeout: float = 15.0) -> None:
+        """Wait for any running sample capture threads to complete."""
+        for th in self.threads:
+            th.join(timeout=timeout)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -207,6 +339,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=25.0,
         help="Watchdog deadline in minutes before power button + SIGKILL (default: 25)",
     )
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="Detect ffxiv_dx11.exe virgl worker and run parallel macOS sample captures",
+    )
     return parser.parse_args(argv)
 
 
@@ -215,19 +352,26 @@ def main(argv: list[str] | None = None) -> int:
     os.makedirs(args.result_dir, exist_ok=True)
     csv_path = os.path.join(args.result_dir, "host-cpu.csv")
     event_log = os.path.join(args.result_dir, "watch-events.log")
+    log_lock = threading.Lock()
 
     def log_event(message: str) -> None:
         line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n"
-        with open(event_log, "a", encoding="utf-8") as fh:
-            fh.write(line)
+        with log_lock:
+            with open(event_log, "a", encoding="utf-8") as fh:
+                fh.write(line)
 
     start_time = time.time()
     deadline = start_time + args.timeout_min * 60.0
     stop_event = threading.Event()
+    profiler = (
+        ProfileMonitor(args.secant_pid, args.vmm_log, args.result_dir, log_event)
+        if args.profile
+        else None
+    )
 
     log_event(
         f"watcher started secant_pid={args.secant_pid} vmm_log={args.vmm_log} "
-        f"timeout_min={args.timeout_min}"
+        f"timeout_min={args.timeout_min} profile={args.profile}"
     )
     sampler = threading.Thread(
         target=sampler_loop,
@@ -238,6 +382,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         while process_alive(args.secant_pid):
+            if profiler is not None:
+                profiler.step()
             if time.time() >= deadline:
                 log_event("watchdog deadline reached: requesting ACPI power off")
                 send_fifo_power(args.control_fifo, log_event)
@@ -255,6 +401,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         stop_event.set()
         sampler.join(timeout=5.0)
+        if profiler is not None:
+            profiler.join(timeout=15.0)
         log_event("watcher stopped")
 
     return 0

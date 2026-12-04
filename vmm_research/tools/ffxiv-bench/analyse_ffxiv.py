@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime
 import math
 import os
 import re
@@ -40,35 +41,160 @@ def percentile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
+GHOST_WINDOWS: list[tuple[str, int, int | None]] = [
+    ("K0..K49", 0, 50),
+    ("K50..K99", 50, 100),
+    ("K100..K149", 100, 150),
+    ("K150..K199", 150, 200),
+    ("K200..K249", 200, 250),
+    ("K250..end", 250, None),
+]
+LOOP_TS_RE = re.compile(
+    r"^\s*(\d{4}/\d{1,2}/\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?\s+(.*)$"
+)
+
+
 def parse_ini(path: str) -> dict[str, Any]:
-    """Extract FFXIV score, average FPS, duration, and LOADING_TIME* keys."""
+    """Extract FFXIV score, average FPS, T0..Tn loading times (s), and [GHOST] FPS stats."""
     if not os.path.isfile(path):
         return {}
     kv: dict[str, str] = {}
+    ghost_kv: dict[str, str] = {}
+    section = ""
     for line in read_text_auto(path).splitlines():
         line = line.strip()
-        if not line or line.startswith("[") or line.startswith(";") or "=" not in line:
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().upper()
+            continue
+        if "=" not in line:
             continue
         k, v = line.split("=", 1)
-        kv[k.strip()] = v.strip()
+        k = k.strip()
+        v = v.strip()
+        kv[k] = v
+        if section == "GHOST":
+            ghost_kv[k] = v
 
     loading_times: dict[str, float] = {}
-    for k, v in sorted(kv.items()):
-        if k.startswith("LOADING_TIME"):
+    raw_loading_cnt = kv.get("LOADING_TIMES_COUNT")
+    if raw_loading_cnt is not None:
+        try:
+            loading_cnt = int(raw_loading_cnt)
+        except ValueError:
+            loading_cnt = 0
+        for idx in range(loading_cnt):
+            key = f"T{idx}"
+            if key in kv:
+                try:
+                    loading_times[key] = float(kv[key]) / 1000.0
+                except ValueError:
+                    pass
+    else:
+        t_keys: list[tuple[int, str]] = []
+        for k in kv:
+            m = re.fullmatch(r"T(\d+)", k)
+            if m:
+                t_keys.append((int(m.group(1)), k))
+        for _, key in sorted(t_keys):
             try:
-                loading_times[k] = float(v)
+                loading_times[key] = float(kv[key]) / 1000.0
             except ValueError:
                 pass
+
+    ghost_source = ghost_kv if ghost_kv else kv
+    ghost_fps: list[float] = []
+    raw_keys_cnt = ghost_source.get("KEYS_COUNT")
+    if raw_keys_cnt is not None:
+        try:
+            keys_cnt = int(raw_keys_cnt)
+        except ValueError:
+            keys_cnt = 0
+        for idx in range(keys_cnt):
+            key = f"K{idx}"
+            if key in ghost_source:
+                try:
+                    ghost_fps.append(float(ghost_source[key]))
+                except ValueError:
+                    pass
+    else:
+        k_keys: list[tuple[int, str]] = []
+        for k in ghost_source:
+            m = re.fullmatch(r"K(\d+)", k)
+            if m:
+                k_keys.append((int(m.group(1)), k))
+        for _, key in sorted(k_keys):
+            try:
+                ghost_fps.append(float(ghost_source[key]))
+            except ValueError:
+                pass
+
+    ghost_windows: dict[str, float] = {}
+    if ghost_fps:
+        sorted_ghost = sorted(ghost_fps)
+        ghost_mean = statistics.fmean(ghost_fps)
+        ghost_median = statistics.median(ghost_fps)
+        ghost_p10 = percentile(sorted_ghost, 10.0)
+        ghost_min = sorted_ghost[0]
+        ghost_max = sorted_ghost[-1]
+        for label, start, end in GHOST_WINDOWS:
+            window = ghost_fps[start:end]
+            if window:
+                ghost_windows[label] = statistics.fmean(window)
+    else:
+        ghost_mean = None
+        ghost_median = None
+        ghost_p10 = None
+        ghost_min = None
+        ghost_max = None
 
     return {
         "score": kv.get("SCORE"),
         "fps_avg": kv.get("SCORE_FPSAVERAGE"),
-        "time_s": kv.get("SCORE_TIMESECOND"),
         "loading_times": loading_times,
         "loading_sum_s": sum(loading_times.values()) if loading_times else None,
+        "ghost_fps": ghost_fps,
+        "ghost_count": len(ghost_fps) if ghost_fps else None,
+        "ghost_mean": ghost_mean,
+        "ghost_median": ghost_median,
+        "ghost_p10": ghost_p10,
+        "ghost_min": ghost_min,
+        "ghost_max": ghost_max,
+        "ghost_windows": ghost_windows,
         "width": kv.get("SCORE_SCREENWIDTH") or kv.get("SCREENWIDTH_DX11"),
         "height": kv.get("SCORE_SCREENHEIGHT") or kv.get("SCREENHEIGHT_DX11"),
     }
+
+
+def _parse_loop_timestamp(line: str) -> tuple[datetime, str] | None:
+    match = LOOP_TS_RE.match(line)
+    if not match:
+        return None
+    date_part, hour, minute, second, frac, rest = match.groups()
+    micro = int((frac or "0").ljust(6, "0")[:6])
+    dt = datetime.strptime(f"{date_part} {int(hour):02d}:{minute}:{second}", "%Y/%m/%d %H:%M:%S")
+    return dt.replace(microsecond=micro), rest
+
+
+def parse_loop_log(path: str) -> dict[str, Any]:
+    """Extract exact benchmark wall-clock execution duration (`exec ffxiv_dx11.exe` -> `exec done`)."""
+    if not os.path.isfile(path):
+        return {}
+    t_start: datetime | None = None
+    t_done: datetime | None = None
+    for line in read_text_auto(path).splitlines():
+        parsed = _parse_loop_timestamp(line)
+        if parsed is None:
+            continue
+        dt, rest = parsed
+        if "exec ffxiv_dx11.exe" in rest:
+            t_start = dt
+        elif "exec done" in rest:
+            t_done = dt
+    if t_start is None or t_done is None:
+        return {}
+    return {"bench_wall_s": (t_done - t_start).total_seconds()}
 
 
 def _append_float(values: list[float], raw: str | None) -> None:
@@ -176,7 +302,10 @@ def parse_host_cpu(path: str) -> dict[str, Any]:
         return {}
     secant_cpu: list[float] = []
     secant_cum: list[float] = []
+    virgl_cpu: list[float] = []
     virgl_cum: list[float] = []
+    virgl_workers: list[int] = []
+    virgl_rss: list[int] = []
     ws_cpu: list[float] = []
 
     with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
@@ -187,6 +316,12 @@ def parse_host_cpu(path: str) -> dict[str, Any]:
                 secant_cum.append(float(row["secant_cum_cpu_s"]))
                 virgl_cum.append(float(row["virgl_cum_cpu_s"]))
                 ws_cpu.append(float(row["windowserver_cpu_pct"]))
+                if "virgl_cpu_pct" in row and row["virgl_cpu_pct"] != "":
+                    virgl_cpu.append(float(row["virgl_cpu_pct"]))
+                if "virgl_worker_count" in row and row["virgl_worker_count"] != "":
+                    virgl_workers.append(int(row["virgl_worker_count"]))
+                if "virgl_rss_kib" in row and row["virgl_rss_kib"] != "":
+                    virgl_rss.append(int(row["virgl_rss_kib"]))
             except (KeyError, ValueError):
                 continue
 
@@ -196,7 +331,11 @@ def parse_host_cpu(path: str) -> dict[str, Any]:
         "secant_cpu_mean": statistics.fmean(secant_cpu),
         "secant_cpu_max": max(secant_cpu),
         "secant_cum_max": max(secant_cum),
+        "virgl_cpu_mean": statistics.fmean(virgl_cpu) if virgl_cpu else None,
+        "virgl_cpu_max": max(virgl_cpu) if virgl_cpu else None,
         "virgl_cum_max": max(virgl_cum),
+        "virgl_workers_max": max(virgl_workers) if virgl_workers else None,
+        "virgl_rss_max_mib": (max(virgl_rss) / 1024.0) if virgl_rss else None,
         "ws_cpu_mean": statistics.fmean(ws_cpu),
     }
 
@@ -234,12 +373,23 @@ def fmt(val: Any, spec: str = ".2f", suffix: str = "") -> str:
     return f"{val}{suffix}"
 
 
+def _format_ghost_summary(ini: dict[str, Any]) -> str:
+    med = ini.get("ghost_median")
+    p10 = ini.get("ghost_p10")
+    mn = ini.get("ghost_min")
+    mx = ini.get("ghost_max")
+    if med is None or p10 is None or mn is None or mx is None:
+        return "N/A"
+    return f"{med:.1f} / {p10:.1f} / {mn:g} / {mx:g}"
+
+
 def summarise_dir(res_dir: str) -> dict[str, Any]:
     tag = os.path.basename(os.path.normpath(res_dir))
     ffxiv_dir = os.path.join(res_dir, "guest-out", "ffxiv")
     return {
         "tag": tag,
         "ini": parse_ini(os.path.join(ffxiv_dir, "ffxivbenchmarklauncher.ini")),
+        "loop": parse_loop_log(os.path.join(ffxiv_dir, "loop.log")),
         "pm": parse_presentmon(os.path.join(ffxiv_dir, "presentmon.csv")),
         "host": parse_host_cpu(os.path.join(res_dir, "host-cpu.csv")),
         "vmm": parse_vmm_log(os.path.join(res_dir, "vmm.log")),
@@ -257,8 +407,10 @@ def print_report(summaries: list[dict[str, Any]]) -> None:
 
     row("FFXIV Score", lambda s: fmt(s["ini"].get("score"), "s"))
     row("FFXIV Avg FPS", lambda s: fmt(s["ini"].get("fps_avg"), "s"))
-    row("FFXIV Time (s)", lambda s: fmt(s["ini"].get("time_s"), "s"))
+    row("Bench Wall Time (s)", lambda s: fmt(s["loop"].get("bench_wall_s"), ".2f"))
     row("Loading Time Sum (s)", lambda s: fmt(s["ini"].get("loading_sum_s"), ".3f"))
+    row("3D Ghost FPS (med / p10 / min / max)", lambda s: _format_ghost_summary(s["ini"]))
+    row("3D Ghost FPS mean", lambda s: fmt(s["ini"].get("ghost_mean"), ".2f"))
     row("PresentMon Column", lambda s: fmt(s["pm"].get("ft_col"), "s"))
     row("PresentMon Frames", lambda s: fmt(s["pm"].get("frames"), ",d"))
     row("PresentMon Avg FPS", lambda s: fmt(s["pm"].get("avg_fps"), ".2f"))
@@ -299,7 +451,10 @@ def print_report(summaries: list[dict[str, Any]]) -> None:
     row("secant %CPU mean", lambda s: fmt(s["host"].get("secant_cpu_mean"), ".1f", "%"))
     row("secant %CPU max", lambda s: fmt(s["host"].get("secant_cpu_max"), ".1f", "%"))
     row("secant cum CPU (s)", lambda s: fmt(s["host"].get("secant_cum_max"), ".2f"))
+    row("virgl %CPU mean", lambda s: fmt(s["host"].get("virgl_cpu_mean"), ".1f", "%"))
+    row("virgl %CPU max", lambda s: fmt(s["host"].get("virgl_cpu_max"), ".1f", "%"))
     row("virgl cum CPU (s)", lambda s: fmt(s["host"].get("virgl_cum_max"), ".2f"))
+    row("virgl workers max", lambda s: fmt(s["host"].get("virgl_workers_max"), "d"))
     row("WindowServer %CPU mean", lambda s: fmt(s["host"].get("ws_cpu_mean"), ".1f", "%"))
     row("VMM wall time (s)", lambda s: fmt(s["vmm"].get("wall_s"), ".2f"))
     row("VMM data aborts", lambda s: fmt(s["vmm"].get("data_aborts"), ",d"))
@@ -310,12 +465,13 @@ def print_report(summaries: list[dict[str, Any]]) -> None:
     row("VMM fence p90 (us)", lambda s: fmt(s["vmm"].get("fence_p90_us"), ",d"))
     row("VMM fence max (us)", lambda s: fmt(s["vmm"].get("fence_max_us"), ",d"))
 
-    # Print per-run LOADING_TIME* details if any exist.
+    # Print per-run T0..Tn loading times in seconds if any exist.
     all_loading_keys = sorted(
-        {k for s in summaries for k in s["ini"].get("loading_times", {}).keys()}
+        {k for s in summaries for k in s["ini"].get("loading_times", {}).keys()},
+        key=lambda k: (0, int(k[1:])) if re.fullmatch(r"T\d+", k) else (1, k),
     )
     if all_loading_keys:
-        print("\n### Loading Time Breakdown\n")
+        print("\n### Loading Time Breakdown (s)\n")
         print("| Key | " + " | ".join(tags) + " |")
         print("| :--- | " + " | ".join("---:" for _ in tags) + " |")
         for key in all_loading_keys:
@@ -324,6 +480,23 @@ def print_report(summaries: list[dict[str, Any]]) -> None:
                 for s in summaries
             ]
             print(f"| {key} | " + " | ".join(cells) + " |")
+
+    # Print 50-second [GHOST] FPS window averages if any exist.
+    active_windows = [
+        label
+        for label, _, _ in GHOST_WINDOWS
+        if any(label in s["ini"].get("ghost_windows", {}) for s in summaries)
+    ]
+    if active_windows:
+        print("\n### 3D Ghost FPS 50s Windows\n")
+        print("| Window | " + " | ".join(tags) + " |")
+        print("| :--- | " + " | ".join("---:" for _ in tags) + " |")
+        for label in active_windows:
+            cells = [
+                fmt(s["ini"].get("ghost_windows", {}).get(label), ".2f")
+                for s in summaries
+            ]
+            print(f"| {label} | " + " | ".join(cells) + " |")
 
 
 def main(argv: list[str] | None = None) -> int:

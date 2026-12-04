@@ -5,10 +5,11 @@
 # Usage:
 #   run-one.sh <tag> <secant-bin> [--window|--headless] [--cpus 4]
 #              [--width 1280] [--height 720] [--preset standard|high]
+#              [--profile] [--env KEY=VALUE]...
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <tag> <secant-bin> [--window|--headless] [--cpus 4] [--width 1280] [--height 720] [--preset standard|high]" >&2
+  echo "Usage: $0 <tag> <secant-bin> [--window|--headless] [--cpus 4] [--width 1280] [--height 720] [--preset standard|high] [--profile] [--env KEY=VALUE]..." >&2
   exit 2
 }
 
@@ -25,6 +26,8 @@ CPUS=4
 WIDTH=1280
 HEIGHT=720
 PRESET="standard"
+PROFILE=0
+EXTRA_ENVS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,6 +57,22 @@ while [ $# -gt 0 ]; do
     --preset)
       [ $# -ge 2 ] || usage
       PRESET="$2"
+      shift 2
+      ;;
+    --profile)
+      PROFILE=1
+      shift
+      ;;
+    --env)
+      [ $# -ge 2 ] || usage
+      case "$2" in
+        *=*) ;;
+        *)
+          echo "error: --env argument must be KEY=VALUE (got '$2')" >&2
+          exit 2
+          ;;
+      esac
+      EXTRA_ENVS+=("$2")
       shift 2
       ;;
     -h|--help)
@@ -276,6 +295,14 @@ rm -f "$WIN/disk.img" "$WIN/efi-vars.fd" "$FIFO"
 cp -c "$WIN/disk-ffxiv-ready.img" "$WIN/disk.img"
 cp -c "$WIN/efi-vars-ffxiv-ready.fd" "$WIN/efi-vars.fd"
 
+SECANT_ENVS=("SECANT_VIRTIO_TRACE=0")
+if [ "$PROFILE" -eq 1 ]; then
+  SECANT_ENVS+=("SECANT_DXMT_STATS=1" "NPT_DEBUG=profile")
+fi
+if [ "${#EXTRA_ENVS[@]}" -gt 0 ]; then
+  SECANT_ENVS+=("${EXTRA_ENVS[@]}")
+fi
+
 {
   echo "tag=$TAG"
   echo "binary=$BIN"
@@ -285,6 +312,12 @@ cp -c "$WIN/efi-vars-ffxiv-ready.fd" "$WIN/efi-vars.fd"
   echo "width=$WIDTH"
   echo "height=$HEIGHT"
   echo "preset=$PRESET"
+  echo "profile=$PROFILE"
+  if [ "${#EXTRA_ENVS[@]}" -gt 0 ]; then
+    for env_entry in "${EXTRA_ENVS[@]}"; do
+      echo "env=$env_entry"
+    done
+  fi
   echo "start=$(date +%FT%T)"
 } > "$RES/meta.txt"
 
@@ -309,8 +342,8 @@ if [ "$MODE" = "window" ]; then
   SECANT_ARGS+=(--window --no-auto-resize)
 fi
 
-echo "[run:$TAG] booting $BIN ($MODE, cpus=$CPUS, ${WIDTH}x${HEIGHT}, preset=$PRESET)..."
-SECANT_VIRTIO_TRACE=0 caffeinate -dimsu "$BIN" "${SECANT_ARGS[@]}" > "$VMMLOG" 2>&1 &
+echo "[run:$TAG] booting $BIN ($MODE, cpus=$CPUS, ${WIDTH}x${HEIGHT}, preset=$PRESET, profile=$PROFILE)..."
+env "${SECANT_ENVS[@]}" caffeinate -dimsu "$BIN" "${SECANT_ARGS[@]}" > "$VMMLOG" 2>&1 &
 CAF=$!
 
 sleep 3
@@ -320,7 +353,11 @@ if ! kill -0 "$CAF" 2>/dev/null; then
 fi
 echo "secant_pid=$CAF" >> "$RES/meta.txt"
 
-python3 "$WATCH" "$CAF" "$VMMLOG" "$RES" "$FIFO" --timeout-min 25 > "$RES/watch-stdout.log" 2>&1 &
+WATCH_ARGS=(--timeout-min 25)
+if [ "$PROFILE" -eq 1 ]; then
+  WATCH_ARGS+=(--profile)
+fi
+python3 "$WATCH" "$CAF" "$VMMLOG" "$RES" "$FIFO" "${WATCH_ARGS[@]}" > "$RES/watch-stdout.log" 2>&1 &
 WPID=$!
 
 set +e
