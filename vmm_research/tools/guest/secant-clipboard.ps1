@@ -1,10 +1,16 @@
-# secant-clipboard.ps1: the guest end of the shared clipboard of the Secant VMM
-# (vmm --clipboard). It opens the virtio-serial port org.secant.clipboard, which
-# vioser exposes as \\.\Global\org.secant.clipboard, and keeps the Windows
-# clipboard and the host pasteboard in step, one text at a time.
+# secant-clipboard.ps1: the guest end of the shared clipboard and drag-and-drop
+# file transfer of the Secant VMM (vmm --clipboard). It opens the virtio-serial
+# port org.secant.clipboard, which vioser exposes as \\.\Global\org.secant.clipboard,
+# and keeps the Windows clipboard (text and PNG images) in step with the host
+# pasteboard while saving files dropped onto the VM window to the Desktop.
 #
-# Wire format: one line per message, "T <base64 of the UTF-8 text>", the same as
-# VMMCore's ClipboardFrame. Lines that are not understood are ignored.
+# Wire format (one line per message, matching SecantCore's ClipboardFrame):
+#   T <base64 of UTF-8 text>
+#   I <base64 of PNG bytes>
+#   FB <id> <byteSize> <base64 of UTF-8 relative path>
+#   FD <id> <base64 of chunk bytes>
+#   FE <id>
+# Lines that are not understood are ignored.
 #
 # Run with powershell.exe (Windows PowerShell 5.1, STA by default), hidden, at
 # logon. It has no window. The log is %LOCALAPPDATA%\Secant\clipboard.log and is
@@ -27,6 +33,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -75,6 +82,37 @@ public static class SecantNative
     public static extern bool CloseHandle(IntPtr handle);
 }
 
+public sealed class SecantInboundMessage
+{
+    public readonly string Kind; // "T" or "I"
+    public readonly string Text;
+    public readonly byte[] Bytes;
+
+    public SecantInboundMessage(string kind, string text, byte[] bytes)
+    {
+        Kind = kind;
+        Text = text;
+        Bytes = bytes;
+    }
+}
+
+internal sealed class ActiveFileTransfer
+{
+    public readonly string RelativePath;
+    public readonly string TempPath;
+    public readonly string FinalPath;
+    public readonly FileStream Stream;
+    public long WrittenBytes;
+
+    public ActiveFileTransfer(string relativePath, string tempPath, string finalPath, FileStream stream)
+    {
+        RelativePath = relativePath;
+        TempPath = tempPath;
+        FinalPath = finalPath;
+        Stream = stream;
+    }
+}
+
 public sealed class SecantPort
 {
     public const string PortPath = @"\\.\Global\org.secant.clipboard";
@@ -86,8 +124,9 @@ public sealed class SecantPort
     /// Where Log writes. Set by the script before anything else runs.
     public static string LogPath = "";
 
-    private readonly ConcurrentQueue<string> inbound = new ConcurrentQueue<string>();
+    private readonly ConcurrentQueue<SecantInboundMessage> inbound = new ConcurrentQueue<SecantInboundMessage>();
     private readonly ConcurrentQueue<string> outbound = new ConcurrentQueue<string>();
+    private readonly Dictionary<string, ActiveFileTransfer> transfers = new Dictionary<string, ActiveFileTransfer>();
     private readonly List<byte> line = new List<byte>();
     private bool discarding;
     private volatile bool connected;
@@ -111,13 +150,24 @@ public sealed class SecantPort
         }
     }
 
+    public static string Sha256Hex(byte[] bytes)
+    {
+        using (SHA256 sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(bytes);
+            StringBuilder sb = new StringBuilder(hash.Length * 2);
+            foreach (byte b in hash) sb.Append(b.ToString("x2"));
+            return sb.ToString();
+        }
+    }
+
     public bool Connected { get { return connected; } }
 
-    /// The next text received from the host, or null.
-    public string TakeInbound()
+    /// The next clipboard message (text or PNG image) received from the host, or null.
+    public SecantInboundMessage TakeInboundMessage()
     {
-        string text;
-        return inbound.TryDequeue(out text) ? text : null;
+        SecantInboundMessage msg;
+        return inbound.TryDequeue(out msg) ? msg : null;
     }
 
     /// Queues a text for the host. Texts too long for one line are not sent.
@@ -131,6 +181,101 @@ public sealed class SecantPort
         }
         outbound.Enqueue("T " + encoded + "\n");
         return true;
+    }
+
+    /// Queues a PNG image for the host. Images too long for one line are not sent.
+    public bool SendImage(byte[] pngBytes)
+    {
+        if (pngBytes == null || pngBytes.Length == 0) return false;
+        string encoded = Convert.ToBase64String(pngBytes);
+        if (encoded.Length + 2 > MaximumLine)
+        {
+            Log("clipboard image too large to send: " + pngBytes.Length + " bytes");
+            return false;
+        }
+        outbound.Enqueue("I " + encoded + "\n");
+        return true;
+    }
+
+    private long fileTransferSeq;
+
+    /// Queues local Windows files or folders to be transferred to the macOS host
+    /// using the same FB/FD/FE framing on a background thread.
+    public void SendFiles(string[] paths)
+    {
+        if (paths == null || paths.Length == 0) return;
+        string[] copy = (string[])paths.Clone();
+        Thread worker = new Thread(() => SendFilesWorker(copy));
+        worker.IsBackground = true;
+        worker.Name = "secant-clipboard file-send";
+        worker.Start();
+    }
+
+    private void SendFilesWorker(string[] paths)
+    {
+        const long maxFileBytes = 256L * 1024 * 1024;
+        const int chunkSize = 64 * 1024;
+        byte[] buffer = new byte[chunkSize];
+
+        foreach (string rawPath in paths)
+        {
+            if (string.IsNullOrEmpty(rawPath)) continue;
+            try
+            {
+                if (File.Exists(rawPath))
+                {
+                    FileInfo fi = new FileInfo(rawPath);
+                    if (fi.Length <= maxFileBytes)
+                    {
+                        EnqueueFileTransfer(rawPath, fi.Name, fi.Length, buffer);
+                    }
+                }
+                else if (Directory.Exists(rawPath))
+                {
+                    DirectoryInfo di = new DirectoryInfo(rawPath);
+                    string rootName = di.Name;
+                    string baseFull = di.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    foreach (string file in Directory.EnumerateFiles(di.FullName, "*", SearchOption.AllDirectories))
+                    {
+                        FileInfo fi = new FileInfo(file);
+                        if (fi.Length > maxFileBytes) continue;
+                        if (!fi.FullName.StartsWith(baseFull, StringComparison.OrdinalIgnoreCase)) continue;
+                        string rel = rootName + "/" + fi.FullName.Substring(baseFull.Length).Replace('\\', '/');
+                        EnqueueFileTransfer(fi.FullName, rel, fi.Length, buffer);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("guest to host file send error (" + rawPath + "): " + ex.Message);
+            }
+        }
+    }
+
+    private void EnqueueFileTransfer(string fullPath, string relativePath, long size, byte[] buffer)
+    {
+        string safe = SanitizeRelativePath(relativePath);
+        if (safe == null) return;
+        long seq = Interlocked.Increment(ref fileTransferSeq);
+        string id = "g" + seq;
+        string encodedName = Convert.ToBase64String(Encoding.UTF8.GetBytes(safe));
+        outbound.Enqueue("FB " + id + " " + size + " " + encodedName + "\n");
+
+        using (FileStream fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            int read;
+            while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                string chunkB64 = Convert.ToBase64String(buffer, 0, read);
+                outbound.Enqueue("FD " + id + " " + chunkB64 + "\n");
+                while (outbound.Count > 16)
+                {
+                    Thread.Sleep(5);
+                }
+            }
+        }
+        outbound.Enqueue("FE " + id + "\n");
+        Log("guest to host file queued [" + id + "]: " + safe + " (" + size + " bytes)");
     }
 
     /// Starts the port thread. It runs until the process ends.
@@ -175,6 +320,7 @@ public sealed class SecantPort
             finally
             {
                 connected = false;
+                AbortAllTransfers();
                 SecantNative.CloseHandle(file);
             }
             Thread.Sleep(2000);
@@ -333,16 +479,174 @@ public sealed class SecantPort
 
     private void Complete()
     {
-        if (line.Count < 2 || line[0] != 0x54 || line[1] != 0x20) return;
+        if (line.Count < 3) return;
+        byte[] raw = line.ToArray();
+        int space = Array.IndexOf(raw, (byte)0x20);
+        if (space <= 0 || space >= raw.Length - 1) return;
+
+        string tag = Encoding.ASCII.GetString(raw, 0, space);
+        string rest = Encoding.ASCII.GetString(raw, space + 1, raw.Length - space - 1);
+
         try
         {
-            string encoded = Encoding.ASCII.GetString(line.ToArray(), 2, line.Count - 2);
-            inbound.Enqueue(Encoding.UTF8.GetString(Convert.FromBase64String(encoded)));
+            if (tag == "T")
+            {
+                string text = Encoding.UTF8.GetString(Convert.FromBase64String(rest));
+                inbound.Enqueue(new SecantInboundMessage("T", text, null));
+            }
+            else if (tag == "I")
+            {
+                byte[] png = Convert.FromBase64String(rest);
+                if (png.Length > 0)
+                {
+                    inbound.Enqueue(new SecantInboundMessage("I", null, png));
+                }
+            }
+            else if (tag == "FB")
+            {
+                HandleFileBegin(rest);
+            }
+            else if (tag == "FD")
+            {
+                HandleFileChunk(rest);
+            }
+            else if (tag == "FE")
+            {
+                HandleFileEnd(rest);
+            }
         }
         catch (FormatException)
         {
-            Log("ignored a line that is not valid base64");
+            Log("ignored a line with invalid base64 for tag " + tag);
         }
+        catch (Exception ex)
+        {
+            Log("error handling tag " + tag + ": " + ex.Message);
+        }
+    }
+
+    private void HandleFileBegin(string rest)
+    {
+        string[] parts = rest.Split(new char[] { ' ' }, 3);
+        if (parts.Length != 3) return;
+        string id = parts[0];
+        string relativePath = Encoding.UTF8.GetString(Convert.FromBase64String(parts[2]));
+        string safeRelative = SanitizeRelativePath(relativePath);
+        if (safeRelative == null)
+        {
+            Log("rejected unsafe file path: " + relativePath);
+            return;
+        }
+
+        AbortTransfer(id);
+
+        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (string.IsNullOrEmpty(desktop))
+        {
+            desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Desktop");
+        }
+        string targetPath = Path.Combine(desktop, safeRelative.Replace('/', Path.DirectorySeparatorChar));
+        string parentDir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        string finalPath = UniquePath(targetPath);
+        string tempPath = finalPath + ".secant-part";
+        FileStream stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        transfers[id] = new ActiveFileTransfer(safeRelative, tempPath, finalPath, stream);
+        Log("file transfer begin [" + id + "]: " + safeRelative);
+    }
+
+    private void HandleFileChunk(string rest)
+    {
+        string[] parts = rest.Split(new char[] { ' ' }, 2);
+        if (parts.Length != 2) return;
+        ActiveFileTransfer transfer;
+        if (!transfers.TryGetValue(parts[0], out transfer)) return;
+        byte[] bytes = Convert.FromBase64String(parts[1]);
+        if (bytes.Length > 0)
+        {
+            transfer.Stream.Write(bytes, 0, bytes.Length);
+            transfer.WrittenBytes += bytes.Length;
+        }
+    }
+
+    private void HandleFileEnd(string id)
+    {
+        ActiveFileTransfer transfer;
+        if (!transfers.TryGetValue(id, out transfer)) return;
+        transfers.Remove(id);
+        try
+        {
+            transfer.Stream.Flush();
+            transfer.Stream.Dispose();
+            if (File.Exists(transfer.FinalPath))
+            {
+                string unique = UniquePath(transfer.FinalPath);
+                File.Move(transfer.TempPath, unique);
+                Log("file transfer complete [" + id + "]: " + unique + " (" + transfer.WrittenBytes + " bytes)");
+            }
+            else
+            {
+                File.Move(transfer.TempPath, transfer.FinalPath);
+                Log("file transfer complete [" + id + "]: " + transfer.FinalPath + " (" + transfer.WrittenBytes + " bytes)");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("file transfer finish failed [" + id + "]: " + ex.Message);
+            try { if (File.Exists(transfer.TempPath)) File.Delete(transfer.TempPath); } catch { }
+        }
+    }
+
+    private void AbortTransfer(string id)
+    {
+        ActiveFileTransfer transfer;
+        if (!transfers.TryGetValue(id, out transfer)) return;
+        transfers.Remove(id);
+        try { transfer.Stream.Dispose(); } catch { }
+        try { if (File.Exists(transfer.TempPath)) File.Delete(transfer.TempPath); } catch { }
+    }
+
+    private void AbortAllTransfers()
+    {
+        foreach (string id in new List<string>(transfers.Keys))
+        {
+            AbortTransfer(id);
+        }
+    }
+
+    private static string SanitizeRelativePath(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return null;
+        if (raw.StartsWith("/") || raw.StartsWith("\\")) return null;
+        if (raw.IndexOf('\0') >= 0 || raw.IndexOf('\\') >= 0) return null;
+        string[] parts = raw.Split('/');
+        if (parts.Length == 0) return null;
+        char[] invalid = Path.GetInvalidFileNameChars();
+        foreach (string part in parts)
+        {
+            if (string.IsNullOrEmpty(part) || part == "." || part == "..") return null;
+            if (part.IndexOf(':') >= 0) return null;
+            if (part.IndexOfAny(invalid) >= 0) return null;
+        }
+        return string.Join("/", parts);
+    }
+
+    private static string UniquePath(string path)
+    {
+        if (!File.Exists(path)) return path;
+        string dir = Path.GetDirectoryName(path);
+        string stem = Path.GetFileNameWithoutExtension(path);
+        string ext = Path.GetExtension(path);
+        for (int i = 1; i < 10000; i++)
+        {
+            string candidate = Path.Combine(dir, stem + " (" + i + ")" + ext);
+            if (!File.Exists(candidate)) return candidate;
+        }
+        return Path.Combine(dir, stem + " (" + Guid.NewGuid().ToString("N").Substring(0, 8) + ")" + ext);
     }
 
     private static string LastError()
@@ -355,6 +659,7 @@ public sealed class SecantPort
 
 Add-Type -TypeDefinition $source -Language CSharp
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 
 [SecantPort]::LogPath = $LogPath
 [SecantPort]::Log("agent started, pid $PID")
@@ -362,13 +667,38 @@ Add-Type -AssemblyName System.Windows.Forms
 $port = New-Object SecantPort
 $port.Start()
 
-# The clipboard text the two sides last agreed on. A change of the Windows clipboard
-# away from it goes to the host; text written from the host is remembered here, so
-# it is not sent back. Whatever is on the clipboard at start stays with the guest.
+function Convert-ImageToPngBytes([System.Drawing.Image]$image) {
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        $image.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        return ,$ms.ToArray()
+    } finally {
+        $ms.Dispose()
+    }
+}
+
+# The clipboard content the two sides last agreed on. Changes away from it go
+# to the host; values written from the host are remembered here so they are not
+# echoed back. Whatever is on the clipboard at start stays with the guest.
 $script:lastText = $null
+$script:lastImageHash = $null
+$script:lastFileDropSig = $null
 try {
     if ([System.Windows.Forms.Clipboard]::ContainsText()) {
         $script:lastText = [System.Windows.Forms.Clipboard]::GetText()
+    } elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+        $img = [System.Windows.Forms.Clipboard]::GetImage()
+        if ($null -ne $img) {
+            try {
+                $png = Convert-ImageToPngBytes $img
+                $script:lastImageHash = [SecantPort]::Sha256Hex($png)
+            } finally {
+                $img.Dispose()
+            }
+        }
+    } elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+        $list = [System.Windows.Forms.Clipboard]::GetFileDropList()
+        $script:lastFileDropSig = ($list -join '|')
     }
 } catch {
     [SecantPort]::Log("clipboard not readable at start: $($_.Exception.Message)")
@@ -378,20 +708,77 @@ $script:timer = New-Object System.Windows.Forms.Timer
 $script:timer.Interval = 500
 $script:timer.add_Tick({
     try {
-        $incoming = $port.TakeInbound()
+        $incoming = $port.TakeInboundMessage()
         while ($null -ne $incoming) {
-            [System.Windows.Forms.Clipboard]::SetText($incoming)
-            $script:lastText = [System.Windows.Forms.Clipboard]::GetText()
-            [SecantPort]::Log("host to guest: $($incoming.Length) characters")
-            $incoming = $port.TakeInbound()
+            if ($incoming.Kind -eq 'T') {
+                [System.Windows.Forms.Clipboard]::SetText($incoming.Text)
+                $script:lastText = [System.Windows.Forms.Clipboard]::GetText()
+                $script:lastImageHash = $null
+                [SecantPort]::Log("host to guest text: $($incoming.Text.Length) characters")
+            } elseif ($incoming.Kind -eq 'I') {
+                $ms = New-Object System.IO.MemoryStream(, $incoming.Bytes)
+                try {
+                    $decoded = [System.Drawing.Image]::FromStream($ms)
+                    try {
+                        $bitmap = New-Object System.Drawing.Bitmap($decoded)
+                        try {
+                            [System.Windows.Forms.Clipboard]::SetImage($bitmap)
+                            $pngCheck = Convert-ImageToPngBytes $bitmap
+                            $script:lastImageHash = [SecantPort]::Sha256Hex($pngCheck)
+                            $script:lastText = $null
+                            [SecantPort]::Log("host to guest image: $($incoming.Bytes.Length) bytes")
+                        } finally {
+                            $bitmap.Dispose()
+                        }
+                    } finally {
+                        $decoded.Dispose()
+                    }
+                } finally {
+                    $ms.Dispose()
+                }
+            }
+            $incoming = $port.TakeInboundMessage()
         }
 
         if ([System.Windows.Forms.Clipboard]::ContainsText()) {
             $text = [System.Windows.Forms.Clipboard]::GetText()
             if ($text -cne $script:lastText) {
                 $script:lastText = $text
+                $script:lastImageHash = $null
                 if ($port.SendText($text)) {
-                    [SecantPort]::Log("guest to host: $($text.Length) characters")
+                    [SecantPort]::Log("guest to host text: $($text.Length) characters")
+                }
+            }
+        } elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+            $img = [System.Windows.Forms.Clipboard]::GetImage()
+            if ($null -ne $img) {
+                try {
+                    $png = Convert-ImageToPngBytes $img
+                    $hash = [SecantPort]::Sha256Hex($png)
+                    if ($hash -ne $script:lastImageHash) {
+                        $script:lastImageHash = $hash
+                        $script:lastText = $null
+                        $script:lastFileDropSig = $null
+                        if ($port.SendImage($png)) {
+                            [SecantPort]::Log("guest to host image: $($png.Length) bytes")
+                        }
+                    }
+                } finally {
+                    $img.Dispose()
+                }
+            }
+        } elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+            $dropList = [System.Windows.Forms.Clipboard]::GetFileDropList()
+            if ($null -ne $dropList -and $dropList.Count -gt 0) {
+                $paths = New-Object string[] $dropList.Count
+                $dropList.CopyTo($paths, 0)
+                $sig = ($paths -join '|')
+                if ($sig -cne $script:lastFileDropSig) {
+                    $script:lastFileDropSig = $sig
+                    $script:lastText = $null
+                    $script:lastImageHash = $null
+                    $port.SendFiles($paths)
+                    [SecantPort]::Log("guest to host file drop list: $($paths.Length) item(s)")
                 }
             }
         }

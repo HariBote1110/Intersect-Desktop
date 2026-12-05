@@ -180,7 +180,15 @@ public enum SecantHelperSessions {
         guard bundle.definition.backend == .intersect else {
             throw VMLaunchError.failed("'\(name)' is not a Secant VM")
         }
-        let request = VMLaunchRequest(name: name, installMedia: installMedia, answerMedia: answerMedia)
+        var request = VMLaunchRequest(
+            name: name,
+            installMedia: installMedia,
+            answerMedia: answerMedia,
+            clipboard: true
+        )
+        if bundle.definition.virtioGPU3D == true {
+            request.graphics = .virtioGPU
+        }
         let preparation = try VMLauncher.prepare(request, store: store, environment: environment)
         guard case .secant(let plan) = preparation.plan else {
             throw VMLaunchError.failed("'\(name)' is not a Secant VM")

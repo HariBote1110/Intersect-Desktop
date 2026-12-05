@@ -56,4 +56,56 @@ struct ClipboardFrameTests {
         let text = String(repeating: "x", count: ClipboardFrame.maximumLineLength)
         #expect(ClipboardFrame.encode(text) == nil)
     }
+
+    @Test("PNG image frames encode as I <base64> and round trip through appendMessages")
+    func imageRoundTrip() throws {
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03])
+        let encoded = try #require(ClipboardFrame.encodeImage(png))
+        #expect(encoded.starts(with: Data("I ".utf8)))
+        #expect(encoded.last == 0x0A)
+
+        var decoder = ClipboardFrame.Decoder()
+        #expect(decoder.appendMessages(encoded) == [.image(png)])
+    }
+
+    @Test("Empty image payload is rejected")
+    func emptyImageRejected() {
+        #expect(ClipboardFrame.encodeImage(Data()) == nil)
+        var decoder = ClipboardFrame.Decoder()
+        #expect(decoder.appendMessages(Data("I \n".utf8)).isEmpty)
+    }
+
+    @Test("File transfer frames (FB, FD, FE) round trip cleanly")
+    func fileTransferRoundTrip() throws {
+        let payload = Data("hello windows desktop!".utf8)
+        let begin = try #require(ClipboardFrame.encode(.fileBegin(id: "f1", name: "folder/notes.txt", size: UInt64(payload.count))))
+        let chunk = try #require(ClipboardFrame.encode(.fileChunk(id: "f1", data: payload)))
+        let end = try #require(ClipboardFrame.encode(.fileEnd(id: "f1")))
+
+        var decoder = ClipboardFrame.Decoder()
+        let messages = decoder.appendMessages(begin + chunk + end)
+        #expect(messages == [
+            .fileBegin(id: "f1", name: "folder/notes.txt", size: UInt64(payload.count)),
+            .fileChunk(id: "f1", data: payload),
+            .fileEnd(id: "f1"),
+        ])
+    }
+
+    @Test("Path traversal and absolute paths are rejected in file transfer frames")
+    func unsafeFilePathsRejected() {
+        for bad in ["", "/etc/passwd", "../secret.txt", "a/../b.txt", "dir\\file.txt", "C:file.txt", "."] {
+            #expect(ClipboardFrame.sanitizedRelativePath(bad) == nil)
+            #expect(ClipboardFrame.encode(.fileBegin(id: "f1", name: bad, size: 10)) == nil)
+        }
+    }
+
+    @Test("Legacy append(_:) returns only text messages when mixed with images and files")
+    func legacyAppendFiltersTextOnly() throws {
+        let text = try #require(ClipboardFrame.encode("hello"))
+        let image = try #require(ClipboardFrame.encodeImage(Data([1, 2, 3, 4])))
+        let end = try #require(ClipboardFrame.encode(.fileEnd(id: "f1")))
+
+        var decoder = ClipboardFrame.Decoder()
+        #expect(decoder.append(image + text + end) == ["hello"])
+    }
 }
