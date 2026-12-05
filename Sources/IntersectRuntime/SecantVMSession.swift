@@ -98,6 +98,7 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
     private var hasStarted = false
     private var stopRequested = false
     private var logFile: SecantLogFile?
+    private var agentServer: VMAgentServer?
     /// True from `attach` until the matching `detach`, so `detach` runs once.
     private var isDisplayAttached = false
 
@@ -149,7 +150,9 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
             try machine.build(logSink: SecantLogSink { _, text in log.write(text) })
             attachDisplay()
             try machine.start()
+            startAgentServer()
         } catch {
+            stopAgentServer()
             detachDisplay()
             let message = describe(error)
             setState(.failed(message))
@@ -177,6 +180,7 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
         stopRequested = true
         lock.unlock()
 
+        stopAgentServer()
         machine.stop()
         _ = machine.waitUntilStopped()
         detachDisplay()
@@ -197,6 +201,7 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
 
     /// Records the machine's own end. A stop requested by `stop()` keeps its `.stopped` state.
     private func machineEnded(_ code: Int32) {
+        stopAgentServer()
         detachDisplay()
         lock.lock()
         let log = logFile
@@ -207,6 +212,85 @@ public final class SecantVMSession: VMSession, @unchecked Sendable {
         log?.close()
         guard !stopped else { return }
         setState(.exited(code))
+    }
+
+    // MARK: - AI Agent Automation Server
+
+    private func startAgentServer() {
+        guard machine is SecantMachineAdapter else { return }
+        let liveMachine = machine.machine
+        let socketPath = VMAgentServer.defaultSocketPath(for: bundle.url)
+        let pointerFile = bundle.url.appendingPathComponent("secant/agent-socket")
+        let vmName = bundle.definition.name
+        let logPath = logURL.path
+
+        let server = VMAgentServer(socketPath: socketPath, pointerFileURL: pointerFile) { request in
+            switch request.action {
+            case "info":
+                let size = liveMachine.currentDisplaySize()
+                return VMAgentResponse(
+                    ok: true,
+                    name: vmName,
+                    width: size.width,
+                    height: size.height,
+                    logPath: logPath,
+                    socketPath: socketPath
+                )
+
+            case "screenshot":
+                let destPath = request.path ?? "/tmp/intersect-screen.png"
+                do {
+                    let size = try liveMachine.captureScreenshot(to: URL(fileURLWithPath: destPath))
+                    return VMAgentResponse(
+                        ok: true,
+                        width: size.width,
+                        height: size.height,
+                        path: destPath
+                    )
+                } catch {
+                    return VMAgentResponse(ok: false, error: String(describing: error))
+                }
+
+            case "control":
+                do {
+                    let result = try liveMachine.executeControlCommands(request.commands ?? [])
+                    return VMAgentResponse(
+                        ok: true,
+                        executed: result.executed,
+                        ignored: result.ignored
+                    )
+                } catch {
+                    return VMAgentResponse(ok: false, error: String(describing: error))
+                }
+
+            case "logs":
+                let maxLines = max(1, min(request.lines ?? 80, 1000))
+                if let text = try? String(contentsOfFile: logPath, encoding: .utf8) {
+                    let tail = text.split(separator: "\n", omittingEmptySubsequences: false)
+                        .suffix(maxLines)
+                        .joined(separator: "\n")
+                    return VMAgentResponse(ok: true, logs: tail)
+                }
+                return VMAgentResponse(ok: false, error: "could not read log file \(logPath)")
+
+            default:
+                return VMAgentResponse(ok: false, error: "unknown action: \(request.action)")
+            }
+        }
+
+        if (try? server.start()) != nil {
+            lock.lock()
+            agentServer = server
+            lock.unlock()
+        }
+    }
+
+    private func stopAgentServer() {
+        lock.lock()
+        let server = agentServer
+        agentServer = nil
+        lock.unlock()
+        server?.stop()
     }
 
     // MARK: - Display
