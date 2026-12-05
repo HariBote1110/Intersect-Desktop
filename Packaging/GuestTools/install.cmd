@@ -31,6 +31,10 @@ REM 1c. Text Select: replace the monochrome I-beam with the colour one (cursors\
 REM    so that viogpudo's hardware cursor is used over text fields. Set only where no pointer is set.
 call :ibeam
 
+REM 1d. Ethernet: set the USB NCM adapter description to Intersect Ethernet so Task Manager
+REM    shows it instead of the inbox UsbNcm Host Device name.
+call :ethernet_name
+
 REM 2. WinFsp: install silently, unless the WinFsp launcher service is already there.
 call :winfsp
 
@@ -81,6 +85,12 @@ goto :eof
 REM Runs display\set-ibeam-cursor.ps1. Exit code 1 when a step failed.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SRC%display\set-ibeam-cursor.ps1"
 call :report "set colour I-beam cursor" %errorlevel%
+goto :eof
+
+:ethernet_name
+REM Runs network\set-ethernet-name.ps1. Exit code 1 when no USB NCM driver key is found.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SRC%network\set-ethernet-name.ps1"
+call :report "set Intersect Ethernet name" %errorlevel%
 goto :eof
 
 :winfsp

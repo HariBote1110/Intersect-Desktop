@@ -396,6 +396,23 @@ struct USBNCMDescriptorTests {
         ])
     }
 
+    @Test("The manufacturer and product strings identify Intersect Ethernet")
+    func identityStrings() throws {
+        let device = device()
+        let manufacturer = try #require(device.stringDescriptor(1, language: 0x0409))
+        let product = try #require(device.stringDescriptor(2, language: 0x0409))
+
+        let manufacturerText = String(decoding: stride(from: 2, to: manufacturer.count, by: 2).map {
+            UInt8(manufacturer[$0])
+        }, as: UTF8.self)
+        let productText = String(decoding: stride(from: 2, to: product.count, by: 2).map {
+            UInt8(product[$0])
+        }, as: UTF8.self)
+
+        #expect(manufacturerText == "Intersect")
+        #expect(productText == "Intersect Ethernet")
+    }
+
     @Test("The MAC address string is twelve upper-case hex digits of the guest's own MAC")
     func macString() throws {
         let device = device()

@@ -324,7 +324,7 @@ public final class USBNCMDevice: USBDevice, @unchecked Sendable {
         case StringIndex.manufacturer:
             return Self.stringDescriptor("Intersect")
         case StringIndex.product:
-            return Self.stringDescriptor("Intersect USB NCM")
+            return Self.stringDescriptor("Intersect Ethernet")
         case StringIndex.macAddress:
             return Self.stringDescriptor(Self.macString(guestMACAddress))
         default:

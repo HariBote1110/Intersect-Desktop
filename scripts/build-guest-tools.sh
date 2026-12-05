@@ -60,7 +60,7 @@ iso_driver_files=(
 
 mkdir -p "${stage_dir}/drivers/viogpudo" "${stage_dir}/drivers/vioser" "${stage_dir}/drivers/viofs" \
     "${stage_dir}/clipboard" "${stage_dir}/winfsp" "${stage_dir}/licenses" \
-    "${stage_dir}/display" "${stage_dir}/cursors"
+    "${stage_dir}/display" "${stage_dir}/network" "${stage_dir}/cursors"
 
 # Some w11 files in the ISO are hard links to the 2k25 entries, so those folders are read too (.pdb skipped).
 bsdtar --no-same-permissions --exclude '*.pdb' -xf "${virtio_iso}" -C "${work_dir}" \
@@ -88,6 +88,7 @@ cp "${clipboard_script}" "${stage_dir}/clipboard/secant-clipboard.ps1"
 # scripts/make-ibeam-cursor.py. Packaging/GuestTools is checked in, so these must stay identical.
 cp "${root_dir}/scripts/guest-tools/install.cmd" "${stage_dir}/install.cmd"
 cp -R "${root_dir}/scripts/guest-tools/display/." "${stage_dir}/display/"
+cp -R "${root_dir}/scripts/guest-tools/network/." "${stage_dir}/network/"
 python3 "${root_dir}/scripts/make-ibeam-cursor.py" --out "${stage_dir}/cursors/intersect-ibeam.cur"
 
 # MANIFEST.txt: every file, with its path relative to GuestTools, size in bytes and SHA-256.
