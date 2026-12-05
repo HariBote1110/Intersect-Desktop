@@ -159,6 +159,9 @@ public struct VMDefinition: Codable, Equatable, Sendable {
     public var display: DisplayDefinition?
     /// Secant only: whether the virtio-gpu device runs 3D. `nil` means off; absent from the JSON when `nil`.
     public var virtioGPU3D: Bool?
+    /// Secant only: whether Retina (HiDPI) display scaling multiplies window points by backingScaleFactor.
+    /// `nil` means on (default); absent from the JSON when `nil`.
+    public var retinaDisplay: Bool?
 
     public init(
         schemaVersion: Int = 2,
@@ -172,7 +175,8 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         sharedFolders: [SharedFolderDefinition] = [],
         serialConsole: Bool = false,
         display: DisplayDefinition? = nil,
-        virtioGPU3D: Bool? = nil
+        virtioGPU3D: Bool? = nil,
+        retinaDisplay: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.name = name
@@ -186,11 +190,12 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         self.serialConsole = serialConsole
         self.display = display
         self.virtioGPU3D = virtioGPU3D
+        self.retinaDisplay = retinaDisplay
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, name, guest, backend, cpuCount, memoryMiB
-        case disks, network, sharedFolders, serialConsole, display, virtioGPU3D
+        case disks, network, sharedFolders, serialConsole, display, virtioGPU3D, retinaDisplay
     }
 
     public init(from decoder: any Decoder) throws {
@@ -217,6 +222,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         serialConsole = try container.decodeIfPresent(Bool.self, forKey: .serialConsole) ?? false
         display = try container.decodeIfPresent(DisplayDefinition.self, forKey: .display)
         virtioGPU3D = try container.decodeIfPresent(Bool.self, forKey: .virtioGPU3D)
+        retinaDisplay = try container.decodeIfPresent(Bool.self, forKey: .retinaDisplay)
     }
 
     /// Writes every key, except that v1 documents never carry a backend.
@@ -236,6 +242,7 @@ public struct VMDefinition: Codable, Equatable, Sendable {
         try container.encode(serialConsole, forKey: .serialConsole)
         try container.encodeIfPresent(display, forKey: .display)
         try container.encodeIfPresent(virtioGPU3D, forKey: .virtioGPU3D)
+        try container.encodeIfPresent(retinaDisplay, forKey: .retinaDisplay)
     }
 
     /// Decodes a document and validates it in one step.

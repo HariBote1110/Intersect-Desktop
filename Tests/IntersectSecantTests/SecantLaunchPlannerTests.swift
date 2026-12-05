@@ -65,6 +65,7 @@ private func referenceConfiguration(for bundle: VMBundle) -> SecantMachineConfig
     expected.nvmePath = bundle.url.appendingPathComponent("disks/system.img").path
     expected.nvmeReadOnly = false
     expected.usbInput = true
+    expected.audio = true
     expected.usbNet = true
     expected.virtioGPUSize = SecantDisplaySize(width: 1920, height: 1080)
     expected.gpuBootFramebuffer = true

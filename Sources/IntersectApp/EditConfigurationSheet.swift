@@ -17,7 +17,7 @@ struct EditConfigurationSheet: View {
     let item: VMItem
     let limits: VMDraftLimits
     /// Saves the change; returns false when the model refuses it.
-    let onSave: (Int, Int, Int, (width: Int, height: Int)?, Bool?) -> Bool
+    let onSave: (Int, Int, Int, (width: Int, height: Int)?, Bool?, Bool?) -> Bool
     let onDismiss: () -> Void
 
     @State private var cpuCount: Int
@@ -25,12 +25,13 @@ struct EditConfigurationSheet: View {
     @State private var diskGiB: Int
     @State private var resolution: DisplayDefinition
     @State private var virtioGPU3D: Bool
+    @State private var retinaDisplay: Bool
     @State private var saveFailed = false
 
     init(
         item: VMItem,
         limits: VMDraftLimits,
-        onSave: @escaping (Int, Int, Int, (width: Int, height: Int)?, Bool?) -> Bool,
+        onSave: @escaping (Int, Int, Int, (width: Int, height: Int)?, Bool?, Bool?) -> Bool,
         onDismiss: @escaping () -> Void
     ) {
         self.item = item
@@ -42,6 +43,7 @@ struct EditConfigurationSheet: View {
         _diskGiB = State(initialValue: item.diskSizeGiB)
         _resolution = State(initialValue: item.display ?? DisplayDefinition.defaultFrame)
         _virtioGPU3D = State(initialValue: item.virtioGPU3D)
+        _retinaDisplay = State(initialValue: item.retinaDisplay)
     }
 
     /// The presets, plus the current size when it is not one of them, so the picker can show it.
@@ -94,6 +96,13 @@ struct EditConfigurationSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Retina (HiDPI) Scaling", isOn: $retinaDisplay)
+                    Text("Matches the Mac display's native Retina pixel density when resizing the window.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
                     Toggle("3D Graphics", isOn: $virtioGPU3D)
                     Text("Needs virtio-gpu graphics and the 3D renderer libraries in the app.")
                         .font(.caption)
@@ -126,7 +135,8 @@ struct EditConfigurationSheet: View {
             ? (width: resolution.width, height: resolution.height)
             : nil
         let gpu3D: Bool? = item.backend == .intersect ? virtioGPU3D : nil
-        if onSave(cpuCount, memoryMiB, diskGiB, display, gpu3D) {
+        let retina: Bool? = item.backend == .intersect ? retinaDisplay : nil
+        if onSave(cpuCount, memoryMiB, diskGiB, display, gpu3D, retina) {
             onDismiss()
         } else {
             saveFailed = true
@@ -149,7 +159,7 @@ struct EditConfigurationSheet: View {
             display: DisplayDefinition(width: 2560, height: 1440)
         ),
         limits: VMDraftLimits(cpu: 1...8, memoryMiB: 1024...16384, diskGiB: 16...2048),
-        onSave: { _, _, _, _, _ in true },
+        onSave: { _, _, _, _, _, _ in true },
         onDismiss: {}
     )
 }

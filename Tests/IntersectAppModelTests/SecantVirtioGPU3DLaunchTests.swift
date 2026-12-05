@@ -71,5 +71,6 @@ struct SecantVirtioGPU3DLaunchTests {
 
         let request = try #require(recorder.requests.first)
         #expect(request.graphics == VMLaunchRequest(name: "win11").graphics)
+        #expect(request.clipboard == true)
     }
 }

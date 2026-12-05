@@ -18,7 +18,7 @@ struct DetailContent: View {
     let onRestoreSnapshot: (String) -> Void
     let onDeleteSnapshot: (String) -> Void
     /// Saves a stopped VM's configuration; returns false when the change is refused.
-    let onUpdateConfiguration: (Int, Int, Int, (width: Int, height: Int)?, Bool?) -> Bool
+    let onUpdateConfiguration: (Int, Int, Int, (width: Int, height: Int)?, Bool?, Bool?) -> Bool
 
     @State private var isEditingConfiguration = false
 
@@ -161,7 +161,8 @@ private struct ConfigurationSection: View {
             LabeledContent("Disk", value: "\(item.diskSizeGiB) GiB")
             if item.backend == .intersect {
                 let display = item.display ?? DisplayDefinition.defaultFrame
-                LabeledContent("Display", value: "\(display.width) × \(display.height)")
+                let scaleLabel = item.retinaDisplay ? "Retina" : "1x"
+                LabeledContent("Display", value: "\(display.width) × \(display.height) (\(scaleLabel))")
             }
             LabeledContent("Network", value: "NAT")
             LabeledContent("Backend", value: item.backend.displayName)
@@ -305,7 +306,7 @@ private let previewSnapshots = [
         onCreateSnapshot: {},
         onRestoreSnapshot: { _ in },
         onDeleteSnapshot: { _ in },
-        onUpdateConfiguration: { _, _, _, _, _ in true }
+        onUpdateConfiguration: { _, _, _, _, _, _ in true }
     )
     .frame(width: 500, height: 500)
 }
@@ -325,7 +326,7 @@ private let previewSnapshots = [
         onCreateSnapshot: {},
         onRestoreSnapshot: { _ in },
         onDeleteSnapshot: { _ in },
-        onUpdateConfiguration: { _, _, _, _, _ in true }
+        onUpdateConfiguration: { _, _, _, _, _, _ in true }
     )
     .frame(width: 500, height: 500)
 }

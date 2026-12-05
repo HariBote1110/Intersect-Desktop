@@ -125,6 +125,7 @@ public enum SecantLaunchPlanner {
         configuration.usbCDROMPath = options.installMedia.first?.path
         configuration.usbAnswerMediaPath = options.answerMedia?.path
         configuration.usbInput = true
+        configuration.audio = true
 
         // Exhaustive over NetworkMode, so a new mode fails to compile here.
         switch definition.network.mode {
@@ -155,6 +156,7 @@ public enum SecantLaunchPlanner {
             }
         }
         configuration.displaySize = frameSize
+        configuration.retinaDisplay = definition.retinaDisplay ?? true
         configuration.clipboard = options.clipboard
 
         if let folder = folders.first {

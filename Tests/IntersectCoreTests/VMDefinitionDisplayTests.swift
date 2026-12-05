@@ -74,6 +74,21 @@ struct VMDefinitionDisplayCodingTests {
         #expect(decoded == original)
         #expect(decoded.display == DisplayDefinition(width: 1600, height: 900))
     }
+
+    @Test("retinaDisplay omits the key when nil and round-trips true/false")
+    func retinaDisplayRoundTrips() throws {
+        var def = makeDefinition(display: nil)
+        #expect(try jsonObject(of: def)["retinaDisplay"] == nil)
+
+        def.retinaDisplay = false
+        let encodedFalse = try def.encoded()
+        #expect(try jsonObject(of: def)["retinaDisplay"] as? Bool == false)
+        #expect(try VMDefinition.decode(from: encodedFalse).retinaDisplay == false)
+
+        def.retinaDisplay = true
+        let encodedTrue = try def.encoded()
+        #expect(try VMDefinition.decode(from: encodedTrue).retinaDisplay == true)
+    }
 }
 
 // MARK: - Validation

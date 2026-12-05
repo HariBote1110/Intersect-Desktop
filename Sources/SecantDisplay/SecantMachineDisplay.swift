@@ -50,6 +50,27 @@ public final class SecantMachineDisplay: @unchecked Sendable {
         let sizeRequest: ((Int, Int) -> Void)? = machine.virtioGPUBackend.map { gpu in
             { width, height in gpu.requestDisplaySize(width: width, height: height) }
         }
+        let fileDrop: (([URL]) -> Void)? = clipboard.map { bridge in
+            { urls in bridge.sendFiles(urls) }
+        }
+        let machine = self.machine
+        let usbMenuHandler: USBMenuHandler? = (devices.usbController != nil) ? USBMenuHandler(
+            listHostDevices: { HostUSBDeviceDiscovery.listDevices() },
+            attachedLocationIDs: { Set(machine.attachedUSBDevices.map(\.info.locationID)) },
+            toggleDevice: { info in
+                if machine.attachedUSBDevices.contains(where: { $0.info.locationID == info.locationID }) {
+                    machine.detachUSBDevice(locationID: info.locationID)
+                    return .success(false)
+                } else {
+                    do {
+                        _ = try machine.attachUSBDevice(locationID: info.locationID)
+                        return .success(true)
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+        ) : nil
         window = DisplayWindowController.open(
             captureSource: { gate.capture(into: $0) },
             keyboard: devices.usbKeyboard,
@@ -61,6 +82,9 @@ public final class SecantMachineDisplay: @unchecked Sendable {
             cursorOverlay: gate.cursorOverlay,
             scanoutTexture: { gate.scanoutTexture() },
             onDisplaySizeRequest: sizeRequest,
+            retinaScaling: machine.configuration.retinaDisplay,
+            onFileDrop: fileDrop,
+            usbMenuHandler: usbMenuHandler,
             // Closing the window does not stop the VM: forget the window so the next show opens a new one.
             onStop: { [weak self] in self?.window = nil }
         )

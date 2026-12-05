@@ -269,10 +269,29 @@ final class DisplayView: NSView {
     /// When set, the window title is this name followed by the frame size, not the default.
     var titlePrefix: String?
 
-    /// Asked for the size the view settles on after a change: the view's bounds in points,
+    /// Asked for the size the view settles on after a change: the view's pixel size
+    /// (points multiplied by `backingScaleFactor` when `retinaScalingEnabled` is true),
     /// once no further change has come for 300 ms (see `DisplaySizeDebouncer`). Nil keeps the
     /// guest's size as it is.
     var onDisplaySizeRequest: ((_ width: Int, _ height: Int) -> Void)?
+
+    /// When true, display size requests multiply view points by the window's
+    /// `backingScaleFactor` so Retina displays get crisp native-pixel guest rendering.
+    var retinaScalingEnabled: Bool = true
+
+    /// Called when the user drops local files or folders onto the display view.
+    var onFileDrop: (([URL]) -> Void)?
+
+    /// Computes the pixel dimensions to request from the guest for the given view bounds.
+    static func requestedPixelSize(boundsSize: NSSize,
+                                   backingScaleFactor: CGFloat,
+                                   retinaEnabled: Bool) -> (width: Int, height: Int) {
+        let scale = retinaEnabled ? max(CGFloat(1.0), backingScaleFactor) : CGFloat(1.0)
+        return (
+            width: Int((boundsSize.width * scale).rounded()),
+            height: Int((boundsSize.height * scale).rounded())
+        )
+    }
 
     /// Passes settled sizes to `onDisplaySizeRequest`. Only used once size requests are enabled.
     private lazy var sizeDebouncer = DisplaySizeDebouncer { [weak self] width, height in
@@ -356,6 +375,13 @@ final class DisplayView: NSView {
         cursorLayer.isHidden = true
         cursorLayer.magnificationFilter = .nearest
         layer?.addSublayer(cursorLayer)
+        // Visual highlight shown while dragging files from macOS over the VM window.
+        dropOverlayLayer.isHidden = true
+        dropOverlayLayer.borderWidth = 4
+        dropOverlayLayer.borderColor = NSColor.controlAccentColor.cgColor
+        dropOverlayLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
+        layer?.addSublayer(dropOverlayLayer)
+        registerForDraggedTypes([.fileURL])
     }
 
     /// Holds the guest image. Its frame is set by `layoutImageLayer()`. Its actions
@@ -369,6 +395,9 @@ final class DisplayView: NSView {
     /// a moved cursor jumps to its new place rather than sliding.
     private let cursorLayer = DisplayImageLayer.make()
 
+    /// Highlight border displayed while a file drag hovers over the view.
+    private let dropOverlayLayer = DisplayImageLayer.make()
+
     /// Places the image layer on the aspect-fit rectangle of the current frame size.
     /// Implicit animations are off, so a resize does not slide the image. The cursor
     /// overlay follows the new rectangle.
@@ -376,10 +405,13 @@ final class DisplayView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let rect = imageRectInView() ?? .zero
+        let scale = window?.backingScaleFactor ?? imageLayer.contentsScale
         imageLayer.frame = rect
-        imageLayer.contentsScale = window?.backingScaleFactor ?? imageLayer.contentsScale
+        imageLayer.contentsScale = scale
         presenter.layer.frame = rect
-        presenter.layer.contentsScale = window?.backingScaleFactor ?? presenter.layer.contentsScale
+        presenter.layer.contentsScale = scale
+        dropOverlayLayer.frame = bounds
+        dropOverlayLayer.contentsScale = scale
         CATransaction.commit()
         presentCursor()
     }
@@ -571,8 +603,66 @@ final class DisplayView: NSView {
         layoutImageLayer()
         window?.invalidateCursorRects(for: self)
         if sizeRequestsEnabled, bounds.size != previousSize {
-            sizeDebouncer.sizeChanged(width: Int(bounds.width.rounded()), height: Int(bounds.height.rounded()))
+            requestCurrentDisplaySize()
         }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layoutImageLayer()
+        if sizeRequestsEnabled {
+            requestCurrentDisplaySize()
+        }
+    }
+
+    private func requestCurrentDisplaySize() {
+        let requested = Self.requestedPixelSize(
+            boundsSize: bounds.size,
+            backingScaleFactor: window?.backingScaleFactor ?? 1.0,
+            retinaEnabled: retinaScalingEnabled
+        )
+        sizeDebouncer.sizeChanged(width: requested.width, height: requested.height)
+    }
+
+    // MARK: - Drag and Drop (Host -> Guest)
+
+    private func fileURLs(from draggingInfo: NSDraggingInfo) -> [URL] {
+        let classes: [AnyClass] = [NSURL.self]
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let urls = draggingInfo.draggingPasteboard.readObjects(forClasses: classes, options: options) as? [URL] else {
+            return []
+        }
+        return urls
+    }
+
+    private func setDropOverlayVisible(_ visible: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dropOverlayLayer.isHidden = !visible
+        CATransaction.commit()
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard onFileDrop != nil, !fileURLs(from: sender).isEmpty else { return [] }
+        setDropOverlayVisible(true)
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        setDropOverlayVisible(false)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onFileDrop != nil && !fileURLs(from: sender).isEmpty
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        setDropOverlayVisible(false)
+        guard let onFileDrop else { return false }
+        let urls = fileURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        onFileDrop(urls)
+        return true
     }
 
     // MARK: - Pointer
@@ -781,6 +871,94 @@ final class DisplayView: NSView {
     }
 }
 
+/// Callbacks bridging the display window's USB titlebar menu to the VM's xHCI controller.
+public struct USBMenuHandler: Sendable {
+    public var listHostDevices: @Sendable () -> [USBPassthroughDeviceInfo]
+    public var attachedLocationIDs: @Sendable () -> Set<UInt32>
+    public var toggleDevice: @Sendable (_ info: USBPassthroughDeviceInfo) -> Result<Bool, Error>
+
+    public init(
+        listHostDevices: @escaping @Sendable () -> [USBPassthroughDeviceInfo],
+        attachedLocationIDs: @escaping @Sendable () -> Set<UInt32>,
+        toggleDevice: @escaping @Sendable (_ info: USBPassthroughDeviceInfo) -> Result<Bool, Error>
+    ) {
+        self.listHostDevices = listHostDevices
+        self.attachedLocationIDs = attachedLocationIDs
+        self.toggleDevice = toggleDevice
+    }
+}
+
+/// Titlebar accessory button that lets the user attach/detach host USB devices to the VM.
+@MainActor
+private final class USBTitlebarAccessoryController: NSTitlebarAccessoryViewController, NSMenuDelegate {
+    private let handler: USBMenuHandler
+    private let button = NSButton(title: "USB", target: nil, action: nil)
+    private let usbMenu = NSMenu()
+    private var devicesByTag: [Int: USBPassthroughDeviceInfo] = [:]
+
+    init(handler: USBMenuHandler) {
+        self.handler = handler
+        super.init(nibName: nil, bundle: nil)
+        layoutAttribute = .right
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func loadView() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 64, height: 24))
+        button.bezelStyle = .accessoryBarAction
+        button.image = NSImage(systemSymbolName: "cable.connector", accessibilityDescription: "USB Devices")
+        button.imagePosition = .imageLeading
+        button.font = .systemFont(ofSize: 11)
+        button.target = self
+        button.action = #selector(openMenu(_:))
+        button.frame = NSRect(x: 4, y: 2, width: 56, height: 20)
+        container.addSubview(button)
+        usbMenu.delegate = self
+        view = container
+    }
+
+    @objc private func openMenu(_ sender: NSButton) {
+        rebuildMenu()
+        usbMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
+
+    private func rebuildMenu() {
+        usbMenu.removeAllItems()
+        devicesByTag.removeAll()
+        let hostDevices = handler.listHostDevices()
+        let attached = handler.attachedLocationIDs()
+
+        if hostDevices.isEmpty {
+            let empty = NSMenuItem(title: "No external USB devices", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            usbMenu.addItem(empty)
+            return
+        }
+
+        for (index, device) in hostDevices.enumerated() {
+            let title = String(format: "%@ (%04X:%04X)", device.displayName, device.vendorID, device.productID)
+            let item = NSMenuItem(title: title, action: #selector(toggleUSBDevice(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = attached.contains(device.locationID) ? .on : .off
+            devicesByTag[index] = device
+            usbMenu.addItem(item)
+        }
+    }
+
+    @objc private func toggleUSBDevice(_ sender: NSMenuItem) {
+        guard let device = devicesByTag[sender.tag] else { return }
+        if case .failure(let error) = handler.toggleDevice(device) {
+            let alert = NSAlert()
+            alert.messageText = "USB Passthrough Error"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            alert.runModal()
+        }
+    }
+}
+
 /// The display window: a plain titled window holding one `DisplayView`. Closing
 /// it, or Cmd+Q, asks the VMM to stop through `onStop`.
 @MainActor
@@ -822,6 +1000,9 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
                             cursorOverlay: CursorOverlaySource? = nil,
                             scanoutTexture: (@Sendable () -> GPUScanoutTextureSlot.Snapshot?)? = nil,
                             onDisplaySizeRequest: ((_ width: Int, _ height: Int) -> Void)? = nil,
+                            retinaScaling: Bool = true,
+                            onFileDrop: (([URL]) -> Void)? = nil,
+                            usbMenuHandler: USBMenuHandler? = nil,
                             onStop: @escaping () -> Void) -> DisplayWindowController {
         let probe = BGRXFrame()
         _ = captureSource(probe)
@@ -853,6 +1034,8 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
         view.cursorOverlay = cursorOverlay
         view.scanoutTexture = scanoutTexture
         view.onDisplaySizeRequest = onDisplaySizeRequest
+        view.retinaScalingEnabled = retinaScaling
+        view.onFileDrop = onFileDrop
         view.titlePrefix = title
         window.title = view.frameWindowTitle(width: width, height: height)
 
@@ -860,6 +1043,9 @@ public final class DisplayWindowController: NSObject, NSWindowDelegate {
         current = controller
         window.delegate = controller
         window.contentView = view
+        if let usbMenuHandler {
+            window.addTitlebarAccessoryViewController(USBTitlebarAccessoryController(handler: usbMenuHandler))
+        }
         if installsMenu {
             installMenu(target: controller)
         }

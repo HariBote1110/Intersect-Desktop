@@ -21,10 +21,12 @@ public struct VMItem: Identifiable, Equatable, Sendable {
     public var display: DisplayDefinition?
     /// Whether the stored Secant configuration runs the virtio-gpu device in 3D.
     public var virtioGPU3D: Bool
+    /// Whether Retina (HiDPI) scaling is enabled for a Secant VM.
+    public var retinaDisplay: Bool
 
     public init(name: String, guest: GuestOS, backend: VMBackend, cpuCount: Int, memoryMiB: Int,
                 diskSizeGiB: Int, state: VMSessionState, canStart: Bool, display: DisplayDefinition? = nil,
-                virtioGPU3D: Bool = false) {
+                virtioGPU3D: Bool = false, retinaDisplay: Bool = true) {
         self.name = name
         self.guest = guest
         self.backend = backend
@@ -35,6 +37,7 @@ public struct VMItem: Identifiable, Equatable, Sendable {
         self.canStart = canStart
         self.display = display
         self.virtioGPU3D = virtioGPU3D
+        self.retinaDisplay = retinaDisplay
     }
 }
 
@@ -284,6 +287,7 @@ public final class LibraryModel {
         diskGiB: Int,
         display: (width: Int, height: Int)?,
         virtioGPU3D: Bool? = nil,
+        retinaDisplay: Bool? = nil,
         limits: VMDraftLimits = .host()
     ) -> Bool {
         guard let item = items.first(where: { $0.name == id }) else { return false }
@@ -324,6 +328,9 @@ public final class LibraryModel {
                 }
                 if let virtioGPU3D {
                     definition.virtioGPU3D = virtioGPU3D
+                }
+                if let retinaDisplay {
+                    definition.retinaDisplay = retinaDisplay
                 }
             }
         } catch let refusal as ConfigurationRefusal {
@@ -369,6 +376,9 @@ public final class LibraryModel {
         // process, and any other runs in a helper process (I4).
         let usesHelper = item.backend == .intersect && hasInProcessSecantSession(except: id)
         var request = VMLaunchRequest(name: id, installMedia: installMedia, answerMedia: answerMedia)
+        if item.backend == .intersect {
+            request.clipboard = true
+        }
         // A Secant VM whose definition turns 3D on needs the virtio-gpu display; others keep the default.
         if item.virtioGPU3D {
             request.graphics = .virtioGPU
@@ -529,7 +539,8 @@ public final class LibraryModel {
             state: state,
             canStart: Self.canStart(backend: definition.backend, state: state),
             display: definition.display,
-            virtioGPU3D: definition.virtioGPU3D ?? false
+            virtioGPU3D: definition.virtioGPU3D ?? false,
+            retinaDisplay: definition.retinaDisplay ?? true
         )
     }
 
