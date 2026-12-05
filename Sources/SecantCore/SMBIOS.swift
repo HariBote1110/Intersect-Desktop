@@ -1,3 +1,6 @@
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 
 /// The platform details the SMBIOS tables describe.
@@ -10,12 +13,41 @@ public struct SMBIOSPlatform: Sendable, Equatable {
     public var ramSize: UInt64
     /// Identifier reported by the System Information structure.
     public var uuid: UUID
+    /// Processor Version string in Type 4 (shown as the CPU name in Windows Task Manager).
+    public var processorVersion: String
 
-    public init(cpuCount: Int, ramBase: UInt64, ramSize: UInt64, uuid: UUID) {
+    public init(
+        cpuCount: Int,
+        ramBase: UInt64,
+        ramSize: UInt64,
+        uuid: UUID,
+        processorVersion: String = "Intersect CPU"
+    ) {
         self.cpuCount = cpuCount
         self.ramBase = ramBase
         self.ramSize = ramSize
         self.uuid = uuid
+        self.processorVersion = processorVersion
+    }
+
+    /// Reads the host Mac's SoC name (e.g. "Apple M4") via `machdep.cpu.brand_string`,
+    /// falling back to `"Intersect CPU"` when unavailable.
+    public static func hostProcessorVersion() -> String {
+        #if canImport(Darwin)
+        var size = 0
+        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 1 else {
+            return "Intersect CPU"
+        }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0 else {
+            return "Intersect CPU"
+        }
+        let brand = String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return brand.isEmpty ? "Intersect CPU" : brand
+        #else
+        return "Intersect CPU"
+        #endif
     }
 }
 
@@ -45,7 +77,10 @@ public func buildSMBIOS(_ platform: SMBIOSPlatform) -> SMBIOSFiles {
         systemInformation(handle: handles.system, uuid: platform.uuid),
         baseboardInformation(handle: handles.baseboard, chassis: handles.chassis),
         chassisInformation(handle: handles.chassis),
-        processorInformation(handle: handles.processor, cpuCount: platform.cpuCount),
+        processorInformation(
+            handle: handles.processor,
+            cpuCount: platform.cpuCount,
+            processorVersion: platform.processorVersion),
         physicalMemoryArray(handle: handles.memoryArray, ramSize: platform.ramSize),
         memoryDevice(
             handle: handles.memoryDevice, array: handles.memoryArray, ramSize: platform.ramSize),
@@ -278,7 +313,9 @@ private func chassisInformation(handle: UInt16) -> Structure {
 
 // MARK: - Type 4: Processor Information
 
-private func processorInformation(handle: UInt16, cpuCount: Int) -> Structure {
+private func processorInformation(
+    handle: UInt16, cpuCount: Int, processorVersion: String
+) -> Structure {
     // A processor with no cores makes no sense, and the widest field holds
     // 0xFFFE; both ends are clamped.
     let cores = min(max(cpuCount, 1), 0xFFFE)
@@ -292,7 +329,7 @@ private func processorInformation(handle: UInt16, cpuCount: Int) -> Structure {
     structure.put8(0xFE, at: 0x06)                      // family in the 16 bit field
     structure.putString("Arm", at: 0x07)                // manufacturer
     structure.put64(0, at: 0x08)                        // processor ID
-    structure.putString("ARMv8-A", at: 0x10)
+    structure.putString(processorVersion, at: 0x10)
     structure.put8(0x00, at: 0x11)                      // voltage unknown
     structure.put16(0, at: 0x12)                        // external clock
     structure.put16(0, at: 0x14)                        // maximum speed

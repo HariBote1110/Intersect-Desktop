@@ -248,6 +248,27 @@ struct SMBIOSTests {
 
     // MARK: - Type 4
 
+    @Test("Type 4 carries the requested processor version string")
+    func processorStrings() throws {
+        let files = buildSMBIOS(
+            SMBIOSPlatform(
+                cpuCount: 2,
+                ramBase: 0x4000_0000,
+                ramSize: 0x1_0000_0000,
+                uuid: Self.uuid,
+                processorVersion: "Apple M4"))
+        let processor = try #require(try structures(of: files).first { $0.type == 4 })
+        #expect(processor.string(at: 0x04) == "CPU0")
+        #expect(processor.string(at: 0x07) == "Arm")
+        #expect(processor.string(at: 0x10) == "Apple M4")
+    }
+
+    @Test("hostProcessorVersion reads a non-empty brand string on macOS")
+    func hostProcessorVersionReadsBrand() {
+        let brand = SMBIOSPlatform.hostProcessorVersion()
+        #expect(!brand.isEmpty)
+    }
+
     @Test("Type 4 reports one enabled processor with the requested cores and threads")
     func processorCounts() throws {
         let files = build(cpuCount: 4)
