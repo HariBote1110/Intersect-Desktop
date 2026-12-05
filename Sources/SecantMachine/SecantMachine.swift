@@ -76,7 +76,7 @@ public final class SecantMachine: @unchecked Sendable {
     package let mmioStatistics = MMIOStatistics()
     /// Serialises the whole data-abort path: the device models are not reentrant
     /// and, with more than one vCPU, two threads can fault on the same device.
-    package let dataAbortLock = Mutex()
+    package let dataAbortLock = RWLock()
 
     // MARK: Host hooks (S7)
     //

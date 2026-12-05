@@ -519,4 +519,47 @@ struct VirtQueueTests {
             _ = try harness.queue.popAvailable()
         }
     }
+
+    @Test("EVENT_IDX suppresses interrupts until used.idx crosses used_event and publishes avail_event")
+    func eventIndexInterruptsAndAvailEvent() throws {
+        let queueSize: UInt16 = 8
+        let region = MemoryRegion()
+        let queue = VirtQueue(
+            memory: region.memory,
+            size: queueSize,
+            descriptorTable: Layout.descriptorTable,
+            availableRing: Layout.availableRing,
+            usedRing: Layout.usedRing,
+            eventIndex: true
+        )
+        let driver = Driver(memory: region.memory, size: queueSize)
+
+        // used_event sits right after available.ring[queueSize].
+        let usedEventAddr = Layout.availableRing + 4 + UInt64(queueSize) * 2
+        // avail_event sits right after used.ring[queueSize].
+        let availEventAddr = Layout.usedRing + 4 + UInt64(queueSize) * 8
+
+        // Draining an empty queue publishes avail_event = 0.
+        #expect(try queue.popAvailable() == nil)
+        #expect(region.memory.read16(availEventAddr) == 0)
+
+        // Publish one chain, consume it, then drain: avail_event advances to 1.
+        driver.writeDescriptor(index: 0, address: Layout.buffers, length: 16, flags: 0, next: 0)
+        driver.publish(head: 0, index: 0)
+        #expect(try queue.popAvailable()?.head == 0)
+        #expect(try queue.popAvailable() == nil)
+        #expect(region.memory.read16(availEventAddr) == 1)
+
+        // Driver asks to be interrupted only when used.idx passes 1 (i.e. 2nd completion).
+        region.memory.write16(usedEventAddr, 1)
+        try queue.pushUsed(head: 0, writtenLength: 16)
+        #expect(queue.shouldInterrupt() == false)
+
+        // Second completion crosses used_event = 1 -> interrupt fires.
+        try queue.pushUsed(head: 1, writtenLength: 16)
+        #expect(queue.shouldInterrupt() == true)
+
+        // With no further completions, shouldInterrupt stays false.
+        #expect(queue.shouldInterrupt() == false)
+    }
 }

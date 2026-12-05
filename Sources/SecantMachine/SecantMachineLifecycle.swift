@@ -312,7 +312,7 @@ extension SecantMachine {
                 log("[v4e] warm reset #\(resetCount)")
 
                 do {
-                    try dataAbortLock.withLock {
+                    try dataAbortLock.withWriteLock {
                         try performWarmReset(devices: devices, images: bootImages)
                     }
                 } catch {

@@ -60,9 +60,19 @@ public final class VirtioBlockBackend: VirtioDeviceBackend, @unchecked Sendable 
     /// Capacity in sectors, taken from the size of the open file.
     private let capacity: UInt64
 
+    /// Optional dedicated I/O worker thread so block syscalls never run under `dataAbortLock`.
+    private let workerPool: NVMeWorkerPool?
+    private let asyncCondition = NSCondition()
+    private var usedRingSignal: ((Int) -> Void)?
+    private var asyncScheduled = false
+    private var asyncRunning = false
+    private var asyncPendingQueue: VirtQueue?
+    private var asyncGeneration: UInt64 = 0
+
     /// Creates a backend for an already open file. Read-only disks are opened by
-    /// the caller with `O_RDONLY`.
-    public init(fileDescriptor: Int32, readOnly: Bool, memory: GuestMemory) throws {
+    /// the caller with `O_RDONLY`. Pass `asynchronous: true` to offload `pread`/
+    /// `pwrite`/`fsync` onto a dedicated `.userInitiated` worker thread.
+    public init(fileDescriptor: Int32, readOnly: Bool, memory: GuestMemory, asynchronous: Bool = false) throws {
         var status = stat()
         guard fstat(fileDescriptor, &status) == 0, status.st_size >= 0 else {
             throw StartError.fileStatusFailed
@@ -71,6 +81,7 @@ public final class VirtioBlockBackend: VirtioDeviceBackend, @unchecked Sendable 
         self.readOnly = readOnly
         self.memory = memory
         self.capacity = UInt64(status.st_size) / Self.sectorSize
+        self.workerPool = asynchronous ? NVMeWorkerPool(threadCount: 1) : nil
     }
 
     // MARK: - VirtioDeviceBackend
@@ -106,10 +117,38 @@ public final class VirtioBlockBackend: VirtioDeviceBackend, @unchecked Sendable 
         _ = value
     }
 
+    public func connectUsedRingSignal(_ signal: @escaping (Int) -> Void) {
+        asyncCondition.lock()
+        usedRingSignal = signal
+        asyncCondition.unlock()
+    }
+
     /// Serves every available chain on the queue and reports it in the used ring.
-    /// Returns true when at least one chain was placed in the used ring.
+    /// Returns true when at least one chain was placed in the used ring synchronously.
+    /// When `asynchronous` is enabled, enqueues the drain onto the worker thread and
+    /// returns false immediately so `dataAbortLock` is not held during disk I/O.
     public func processQueue(index: Int, queue: VirtQueue) -> Bool {
         guard index == 0 else { return false }
+        guard let workerPool else {
+            return processQueueSynchronously(queue)
+        }
+        asyncCondition.lock()
+        asyncPendingQueue = queue
+        let shouldSubmit = !asyncScheduled
+        let generation = asyncGeneration
+        if shouldSubmit {
+            asyncScheduled = true
+        }
+        asyncCondition.unlock()
+        if shouldSubmit {
+            workerPool.submit { [weak self] in
+                self?.drainAsync(generation: generation)
+            }
+        }
+        return false
+    }
+
+    private func processQueueSynchronously(_ queue: VirtQueue) -> Bool {
         var served = false
         while true {
             let chain: DescriptorChain
@@ -132,9 +171,35 @@ public final class VirtioBlockBackend: VirtioDeviceBackend, @unchecked Sendable 
         return served
     }
 
+    private func drainAsync(generation: UInt64) {
+        while true {
+            asyncCondition.lock()
+            guard generation == asyncGeneration, let queue = asyncPendingQueue else {
+                asyncScheduled = false
+                asyncRunning = false
+                asyncCondition.broadcast()
+                asyncCondition.unlock()
+                return
+            }
+            asyncPendingQueue = nil
+            asyncRunning = true
+            let signal = usedRingSignal
+            asyncCondition.unlock()
+
+            if processQueueSynchronously(queue) {
+                signal?(0)
+            }
+        }
+    }
+
     public func reset() {
-        // The backend holds no request state: every chain is served immediately
-        // and the rings live in the transport.
+        asyncCondition.lock()
+        asyncGeneration &+= 1
+        asyncPendingQueue = nil
+        while asyncRunning {
+            asyncCondition.wait()
+        }
+        asyncCondition.unlock()
     }
 
     // MARK: - Request handling

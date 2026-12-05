@@ -18,6 +18,33 @@ package final class Mutex: @unchecked Sendable {
     }
 }
 
+/// A reader-writer lock (`pthread_rwlock_t`). Concurrent vCPU MMIO exits and
+/// background USB/xHCI callbacks acquire the shared read lock so independent
+/// devices run in parallel; warm reset acquires the exclusive write lock.
+package final class RWLock: @unchecked Sendable {
+    private var raw = pthread_rwlock_t()
+
+    package init() {
+        pthread_rwlock_init(&raw, nil)
+    }
+
+    deinit {
+        pthread_rwlock_destroy(&raw)
+    }
+
+    package func withReadLock<T>(_ body: () throws -> T) rethrows -> T {
+        pthread_rwlock_rdlock(&raw)
+        defer { pthread_rwlock_unlock(&raw) }
+        return try body()
+    }
+
+    package func withWriteLock<T>(_ body: () throws -> T) rethrows -> T {
+        pthread_rwlock_wrlock(&raw)
+        defer { pthread_rwlock_unlock(&raw) }
+        return try body()
+    }
+}
+
 /// A condition variable paired with the `Mutex` it is waited on. Used to park
 /// vCPUs that PSCI has turned off, and to wake them when CPU_ON arrives.
 package final class Condition: @unchecked Sendable {

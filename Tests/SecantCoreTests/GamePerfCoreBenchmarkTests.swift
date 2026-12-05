@@ -654,5 +654,169 @@ struct GamePerfCoreBenchmark {
             _ = pool
         }
     }
+
+    @Test("VirtioFS 1 MiB read vCPU doorbell hold time (sync vs async worker)")
+    func virtioFSAsyncDoorbellHoldTime() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secant-perf-fs-async-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fileURL = tmpDir.appendingPathComponent("asset.bin")
+        try Data(repeating: 0x5A, count: 4 * 1024 * 1024).write(to: fileURL)
+
+        let ram = LargeRAM(size: 4 * 1024 * 1024)
+        let queue = SimpleQueue(ram: ram, descriptorOffset: 0x1000, availableOffset: 0x2000, usedOffset: 0x3000)
+        let fs = try VirtioFS(shareRoot: tmpDir.path, readOnly: true, memory: ram.memory, asynchronous: true)
+
+        let done = DispatchSemaphore(value: 0)
+        fs.connectUsedRingSignal { _ in
+            done.signal()
+        }
+
+        let reqOffset = 0x1_0000
+        let respOffset = 0x10_0000
+
+        func fuseCallAsync(opcode: UInt32, nodeID: UInt64, body: [UInt8], respCap: Int) -> (doorbellNS: UInt64, resp: [UInt8]) {
+            let totalLen = UInt32(40 + body.count)
+            var req: [UInt8] = []
+            req.reserveCapacity(Int(totalLen))
+            req += Self.w32(totalLen) + Self.w32(opcode) + Self.w64(1) + Self.w64(nodeID)
+            req += Self.w32(0) + Self.w32(0) + Self.w32(0) + Self.w32(0) + body
+            ram.write(req, at: reqOffset)
+            queue.submit([
+                VirtQueueBuffer(address: ram.address(reqOffset), length: totalLen, deviceWritable: false),
+                VirtQueueBuffer(address: ram.address(respOffset), length: UInt32(respCap), deviceWritable: true),
+            ])
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            _ = fs.processQueue(index: 1, queue: queue.queue)
+            let doorbellNS = DispatchTime.now().uptimeNanoseconds &- t0
+            #expect(done.wait(timeout: .now() + 5) == .success)
+            return (doorbellNS, ram.read(at: respOffset, count: min(respCap, 64)))
+        }
+
+        _ = fuseCallAsync(opcode: 26, nodeID: 0, body: Self.w32(7) + Self.w32(31) + Self.w32(131072) + Self.w32(1 << 22), respCap: 128)
+        let lookup = fuseCallAsync(opcode: 1, nodeID: 1, body: Array("asset.bin".utf8) + [0], respCap: 256).resp
+        let nodeID = (0..<8).reduce(UInt64(0)) { $0 | UInt64(lookup[16 + $1]) << (8 * UInt64($1)) }
+        let openResp = fuseCallAsync(opcode: 14, nodeID: nodeID, body: Self.w32(0) + Self.w32(0), respCap: 64).resp
+        let fh = (0..<8).reduce(UInt64(0)) { $0 | UInt64(openResp[16 + $1]) << (8 * UInt64($1)) }
+
+        let readSize: UInt32 = 1 << 20
+        for _ in 0..<5 {
+            let body = Self.w64(fh) + Self.w64(0) + Self.w32(readSize) + Self.w32(0) + Self.w64(0) + Self.w32(0) + Self.w32(0)
+            _ = fuseCallAsync(opcode: 15, nodeID: nodeID, body: body, respCap: 16 + Int(readSize))
+        }
+
+        var doorbellSamples: [UInt64] = []
+        doorbellSamples.reserveCapacity(100)
+        for i in 0..<100 {
+            let offset = UInt64((i % 4) * Int(readSize))
+            let body = Self.w64(fh) + Self.w64(offset) + Self.w32(readSize) + Self.w32(0) + Self.w64(0) + Self.w32(0) + Self.w32(0)
+            let result = fuseCallAsync(opcode: 15, nodeID: nodeID, body: body, respCap: 16 + Int(readSize))
+            doorbellSamples.append(result.doorbellNS)
+        }
+        Self.report("VirtioFS async vCPU doorbell 1 MiB x100", nanos: doorbellSamples)
+        fs.reset()
+        #expect(doorbellSamples.count == 100)
+    }
+
+    @Test("VirtioBlock 128 KiB read vCPU doorbell hold time (sync vs async worker)")
+    func virtioBlockAsyncDoorbellHoldTime() throws {
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secant-perf-blk-\(UUID().uuidString).img")
+        try Data(repeating: 0x3C, count: 4 * 1024 * 1024).write(to: tmpFile)
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+        let fd = open(tmpFile.path, O_RDONLY)
+        #expect(fd >= 0)
+        defer { if fd >= 0 { close(fd) } }
+
+        let ram = LargeRAM(size: 1 * 1024 * 1024)
+        let reqOffset = 0x1_0000
+        let dataOffset = 0x2_0000
+        let statusOffset = 0x5_0000
+        let readBytes = 128 * 1024
+
+        // Sync baseline
+        do {
+            let queue = SimpleQueue(ram: ram, descriptorOffset: 0x1000, availableOffset: 0x2000, usedOffset: 0x3000)
+            let blk = try VirtioBlockBackend(fileDescriptor: fd, readOnly: true, memory: ram.memory, asynchronous: false)
+            var samples: [UInt64] = []
+            samples.reserveCapacity(100)
+            for i in 0..<105 {
+                let sector = UInt64((i % 16) * (readBytes / 512))
+                ram.write(Self.w32(0) + Self.w32(0) + Self.w64(sector), at: reqOffset)
+                queue.submit([
+                    VirtQueueBuffer(address: ram.address(reqOffset), length: 16, deviceWritable: false),
+                    VirtQueueBuffer(address: ram.address(dataOffset), length: UInt32(readBytes), deviceWritable: true),
+                    VirtQueueBuffer(address: ram.address(statusOffset), length: 1, deviceWritable: true),
+                ])
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                _ = blk.processQueue(index: 0, queue: queue.queue)
+                let dt = DispatchTime.now().uptimeNanoseconds &- t0
+                if i >= 5 { samples.append(dt) }
+            }
+            Self.report("VirtioBlock sync vCPU 128 KiB x100", nanos: samples)
+        }
+
+        // Async worker
+        do {
+            let queue = SimpleQueue(ram: ram, descriptorOffset: 0x1000, availableOffset: 0x2000, usedOffset: 0x3000)
+            let blk = try VirtioBlockBackend(fileDescriptor: fd, readOnly: true, memory: ram.memory, asynchronous: true)
+            let done = DispatchSemaphore(value: 0)
+            blk.connectUsedRingSignal { _ in done.signal() }
+
+            var samples: [UInt64] = []
+            samples.reserveCapacity(100)
+            for i in 0..<105 {
+                let sector = UInt64((i % 16) * (readBytes / 512))
+                ram.write(Self.w32(0) + Self.w32(0) + Self.w64(sector), at: reqOffset)
+                queue.submit([
+                    VirtQueueBuffer(address: ram.address(reqOffset), length: 16, deviceWritable: false),
+                    VirtQueueBuffer(address: ram.address(dataOffset), length: UInt32(readBytes), deviceWritable: true),
+                    VirtQueueBuffer(address: ram.address(statusOffset), length: 1, deviceWritable: true),
+                ])
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                _ = blk.processQueue(index: 0, queue: queue.queue)
+                let dt = DispatchTime.now().uptimeNanoseconds &- t0
+                #expect(done.wait(timeout: .now() + 5) == .success)
+                if i >= 5 { samples.append(dt) }
+            }
+            Self.report("VirtioBlock async vCPU 128 KiB x100", nanos: samples)
+            blk.reset()
+        }
+    }
+
+    @Test("VirtQueue EVENT_IDX interrupt suppression on 32-entry batch")
+    func virtQueueEventIdxInterruptReduction() throws {
+        let ram = LargeRAM(size: 0x1_0000)
+        let queueSize: UInt16 = 256
+        let desc = ram.address(0x0000)
+        let avail = ram.address(0x2000)
+        let used = ram.address(0x4000)
+        let usedEventAddr = avail + 4 + UInt64(queueSize) * 2
+
+        let legacyQueue = VirtQueue(memory: ram.memory, size: queueSize, descriptorTable: desc,
+                                    availableRing: avail, usedRing: used, eventIndex: false)
+        var legacyInterrupts = 0
+        for i in 0..<32 {
+            try legacyQueue.pushUsed(head: UInt16(i), writtenLength: 64)
+            if legacyQueue.shouldInterrupt() { legacyInterrupts += 1 }
+        }
+
+        // Reset used.idx to 0 and test EVENT_IDX with batching (driver wants interrupt at entry 31).
+        ram.memory.write16(used + 2, 0)
+        ram.memory.write16(usedEventAddr, 31)
+        let eventIdxQueue = VirtQueue(memory: ram.memory, size: queueSize, descriptorTable: desc,
+                                      availableRing: avail, usedRing: used, eventIndex: true)
+        var eventIdxInterrupts = 0
+        for i in 0..<32 {
+            try eventIdxQueue.pushUsed(head: UInt16(i), writtenLength: 64)
+            if eventIdxQueue.shouldInterrupt() { eventIdxInterrupts += 1 }
+        }
+        print("[perf] VirtQueue 32-cmd batch interrupts: legacy=\(legacyInterrupts) -> EVENT_IDX=\(eventIdxInterrupts)")
+        #expect(legacyInterrupts == 32)
+        #expect(eventIdxInterrupts == 1)
+    }
 }
 #endif

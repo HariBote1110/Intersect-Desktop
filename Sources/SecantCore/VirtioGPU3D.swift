@@ -548,12 +548,17 @@ final class GPU3DWorker: @unchecked Sendable {
         let failure = count < 0 ? errno : 0
         lastWaitNanoseconds = DispatchTime.now().uptimeNanoseconds &- started
         if count >= 0 {
-            registered = list.filter { $0 >= 0 }
+            registered.removeAll(keepingCapacity: true)
+            for fd in list where fd >= 0 {
+                registered.append(fd)
+            }
         } else {
             // A failed call may have applied some changes: keep every descriptor that may still be
             // registered, so the next wait deletes the dropped ones (a delete it no longer needs
             // comes back as ENOENT, which is ignored).
-            registered = Array(Set(registered + list.filter { $0 >= 0 }))
+            for fd in list where fd >= 0 && !registered.contains(fd) {
+                registered.append(fd)
+            }
         }
 
         // Without EV_RECEIPT, a change that fails comes back as an event flagged EV_ERROR. A
@@ -722,12 +727,18 @@ extension VirtioGPU {
     /// Runs on the GPU thread.
     func pendingFenceDescriptors() -> [Int32] {
         guard let backend else { return [] }
-        var contexts: [UInt32?] = []
-        for fence in pendingFences where !contexts.contains(where: { $0 == fence.context }) {
-            contexts.append(fence.context)
+        pendingFenceContextsScratch.removeAll(keepingCapacity: true)
+        for fence in pendingFences where !pendingFenceContextsScratch.contains(where: { $0 == fence.context }) {
+            pendingFenceContextsScratch.append(fence.context)
         }
-        watchedDescriptors = contexts.map { (context: $0, descriptor: backend.fenceDescriptor(context: $0)) }
-        return watchedDescriptors.map(\.descriptor)
+        watchedDescriptors.removeAll(keepingCapacity: true)
+        pendingFenceDescriptorsScratch.removeAll(keepingCapacity: true)
+        for context in pendingFenceContextsScratch {
+            let descriptor = backend.fenceDescriptor(context: context)
+            watchedDescriptors.append((context: context, descriptor: descriptor))
+            pendingFenceDescriptorsScratch.append(descriptor)
+        }
+        return pendingFenceDescriptorsScratch
     }
 
     /// Serves every available chain of the control queue. Replies that are ready go to the
@@ -805,12 +816,14 @@ extension VirtioGPU {
     private func completeRetirements() -> [PendingFence] {
         retirementLock.lock()
         let incoming = retirements
-        retirements.removeAll()
+        retirements.removeAll(keepingCapacity: true)
         retirementLock.unlock()
         guard !incoming.isEmpty, !pendingFences.isEmpty else { return [] }
 
         var used = false
-        var completed: [PendingFence] = []
+        retiredDurationsScratch.removeAll(keepingCapacity: true)
+        retiredFencesScratch.removeAll(keepingCapacity: true)
+        let tracer = commandTrace
         for retirement in incoming {
             // Compacts in place: the fences that stay keep their order, and so do the completions.
             var kept = 0
@@ -822,23 +835,27 @@ extension VirtioGPU {
                     continue
                 }
                 let retiredNanoseconds = DispatchTime.now().uptimeNanoseconds
-                lock.lock()
-                fencesRetired += 1
-                fenceLatency.record(nanoseconds: retiredNanoseconds &- fence.createdNanoseconds)
-                let tracer = self.tracer
-                lock.unlock()
+                retiredDurationsScratch.append(retiredNanoseconds &- fence.createdNanoseconds)
                 tracer?.fence(created: false, context: fence.context, ringIndex: fence.ringIndex,
                               fenceID: fence.fenceID)
                 complete(chain: fence.chain, queue: fence.queue, reply: fence.reply)
                 used = true
-                completed.append(fence)
+                retiredFencesScratch.append(fence)
             }
             pendingFences.removeLast(pendingFences.count - kept)
+        }
+        if !retiredDurationsScratch.isEmpty {
+            lock.lock()
+            fencesRetired += retiredDurationsScratch.count
+            for duration in retiredDurationsScratch {
+                fenceLatency.record(nanoseconds: duration)
+            }
+            lock.unlock()
         }
         if used {
             signalUsedRing()
         }
-        return completed
+        return retiredFencesScratch
     }
 
     /// Writes a reply into the chain's device-writable buffers and places the chain in

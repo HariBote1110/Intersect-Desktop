@@ -157,6 +157,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
     }
 
     /// `VIRTIO_F_VERSION_1`; the transport always offers it.
+    private static let eventIndexFeature: UInt64 = 1 << 29
     private static let version1Feature: UInt64 = 1 << 32
 
     /// Configuration types of `struct virtio_pci_cap` (virtio 1.2, 4.1.4).
@@ -636,7 +637,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
 
     /// The 32-bit device feature word chosen by `device_feature_select`.
     private func offeredFeatureWordLocked() -> UInt64 {
-        let offered = backend.deviceFeatures | Self.version1Feature
+        let offered = backend.deviceFeatures | Self.version1Feature | Self.eventIndexFeature
         guard deviceFeatureSelect < 2 else { return 0 }
         return UInt64(UInt32(truncatingIfNeeded: offered >> (32 * UInt64(deviceFeatureSelect))))
     }
@@ -661,7 +662,7 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
 
         case Common.driverFeature:
             trace?.driverFeatureWrite(select: driverFeatureSelect, value: value & 0xFFFF_FFFF)
-            let offered = backend.deviceFeatures | Self.version1Feature
+            let offered = backend.deviceFeatures | Self.version1Feature | Self.eventIndexFeature
             guard driverFeatureSelect < 2 else { return Effects() }
             let shift = 32 * UInt64(driverFeatureSelect)
             let mask = UInt64(0xFFFF_FFFF) << shift
@@ -837,7 +838,8 @@ public final class VirtioPCIDevice: PCIDevice, @unchecked Sendable {
                     size: queue.size,
                     descriptorTable: queue.descriptorAddress,
                     availableRing: queue.driverAddress,
-                    usedRing: queue.deviceAddress
+                    usedRing: queue.deviceAddress,
+                    eventIndex: driverFeatures & Self.eventIndexFeature != 0
                 )
                 trace?.queueEnable(
                     queue: index,

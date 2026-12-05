@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// The hardware cursor as the guest last set it.
 public struct GPUCursorSnapshot: Sendable {
@@ -228,6 +229,8 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     var fenceLatency = FenceLatency()
     /// See `commandTrace`. Guarded by `lock`.
     var tracer: GPUCommandTrace?
+    /// Lock-free mirror of `tracer != nil` so the GPU hot path skips taking `lock` when tracing is off.
+    let hasCommandTrace = Atomic<Bool>(false)
     /// `events_read`: bits raised by the device and cleared by the driver. Guarded by `lock`.
     var eventsRead: UInt32 = 0
     /// Raises the configuration interrupt; set by the transport. Called with `lock` released.
@@ -261,6 +264,11 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// The context and descriptor of each entry the last `pendingFenceDescriptors` returned, in
     /// the same order. GPU thread only.
     var watchedDescriptors: [(context: UInt32?, descriptor: Int32)] = []
+    /// Scratch buffers reused on the GPU thread to avoid per-wait and per-retirement allocations.
+    var pendingFenceContextsScratch: [UInt32?] = []
+    var pendingFenceDescriptorsScratch: [Int32] = []
+    var retiredDurationsScratch: [UInt64] = []
+    var retiredFencesScratch: [PendingFence] = []
     /// Guards `controlQueue` and `usedRingSignal`, which the vCPU and the GPU thread share.
     let threadLock = NSLock()
     /// The control queue as the transport last handed it over. Guarded by `threadLock`.
@@ -758,14 +766,16 @@ public final class VirtioGPU: VirtioDeviceBackend, @unchecked Sendable {
     /// before the guest runs.
     public var commandTrace: GPUCommandTrace? {
         get {
+            guard hasCommandTrace.load(ordering: .relaxed) else { return nil }
             lock.lock()
             defer { lock.unlock() }
             return tracer
         }
         set {
             lock.lock()
-            defer { lock.unlock() }
             tracer = newValue
+            hasCommandTrace.store(newValue != nil, ordering: .relaxed)
+            lock.unlock()
         }
     }
 

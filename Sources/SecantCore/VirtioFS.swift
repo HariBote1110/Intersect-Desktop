@@ -155,6 +155,14 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
     private let readOnly: Bool
     private let rootFD: Int32
     private let lock = NSLock()
+    /// Optional dedicated I/O worker thread so FUSE syscalls never run under `dataAbortLock`.
+    private let workerPool: NVMeWorkerPool?
+    private let asyncCondition = NSCondition()
+    private var usedRingSignal: ((Int) -> Void)?
+    private var asyncScheduled = false
+    private var asyncRunning = false
+    private var asyncPendingQueues: [VirtQueue?] = [nil, nil]
+    private var asyncGeneration: UInt64 = 0
 
     /// Path of each node, relative to the share root. Node 1 is the root.
     private var paths: [UInt64: String] = [VirtioFS.rootNode: ""]
@@ -176,7 +184,9 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
 
     /// Opens the share directory. The directory itself may be reached through a
     /// symlink chosen by the user; only the guest's paths are confined.
-    public init(shareRoot: String, readOnly: Bool, memory: GuestMemory) throws {
+    /// Pass `asynchronous: true` to offload FUSE syscalls onto a dedicated `.userInitiated`
+    /// worker thread so they do not hold `dataAbortLock`.
+    public init(shareRoot: String, readOnly: Bool, memory: GuestMemory, asynchronous: Bool = false) throws {
         let fd = Darwin.open(shareRoot, O_RDONLY | O_DIRECTORY)
         guard fd >= 0 else {
             throw StartError.shareUnavailable(errno)
@@ -184,6 +194,7 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
         rootFD = fd
         self.readOnly = readOnly
         self.memory = memory
+        self.workerPool = asynchronous ? NVMeWorkerPool(threadCount: 1) : nil
     }
 
     deinit {
@@ -227,10 +238,38 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
         _ = value
     }
 
+    public func connectUsedRingSignal(_ signal: @escaping (Int) -> Void) {
+        asyncCondition.lock()
+        usedRingSignal = signal
+        asyncCondition.unlock()
+    }
+
     /// Serves every available chain on the queue. Returns true when at least one
-    /// chain was placed on the used ring.
+    /// chain was placed on the used ring synchronously. When `asynchronous` is
+    /// enabled, enqueues the drain onto the worker thread and returns false
+    /// immediately so `dataAbortLock` is not held during FUSE I/O.
     public func processQueue(index: Int, queue: VirtQueue) -> Bool {
         guard index == 0 || index == 1 else { return false }
+        guard let workerPool else {
+            return processQueueSynchronously(queue)
+        }
+        asyncCondition.lock()
+        asyncPendingQueues[index] = queue
+        let shouldSubmit = !asyncScheduled
+        let generation = asyncGeneration
+        if shouldSubmit {
+            asyncScheduled = true
+        }
+        asyncCondition.unlock()
+        if shouldSubmit {
+            workerPool.submit { [weak self] in
+                self?.drainAsync(generation: generation)
+            }
+        }
+        return false
+    }
+
+    private func processQueueSynchronously(_ queue: VirtQueue) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
@@ -255,8 +294,51 @@ public final class VirtioFS: VirtioDeviceBackend, @unchecked Sendable {
         return served
     }
 
+    private func drainAsync(generation: UInt64) {
+        while true {
+            asyncCondition.lock()
+            guard generation == asyncGeneration else {
+                asyncScheduled = false
+                asyncRunning = false
+                asyncCondition.broadcast()
+                asyncCondition.unlock()
+                return
+            }
+            let queue0 = asyncPendingQueues[0]
+            let queue1 = asyncPendingQueues[1]
+            asyncPendingQueues[0] = nil
+            asyncPendingQueues[1] = nil
+            if queue0 == nil && queue1 == nil {
+                asyncScheduled = false
+                asyncRunning = false
+                asyncCondition.broadcast()
+                asyncCondition.unlock()
+                return
+            }
+            asyncRunning = true
+            let signal = usedRingSignal
+            asyncCondition.unlock()
+
+            if let queue0, processQueueSynchronously(queue0) {
+                signal?(0)
+            }
+            if let queue1, processQueueSynchronously(queue1) {
+                signal?(1)
+            }
+        }
+    }
+
     /// Forgets every node and closes every handle, as a device reset does.
     public func reset() {
+        asyncCondition.lock()
+        asyncGeneration &+= 1
+        asyncPendingQueues[0] = nil
+        asyncPendingQueues[1] = nil
+        while asyncRunning {
+            asyncCondition.wait()
+        }
+        asyncCondition.unlock()
+
         lock.lock()
         defer { lock.unlock() }
         dropAllStateLocked()

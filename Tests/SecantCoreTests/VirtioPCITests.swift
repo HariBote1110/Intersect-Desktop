@@ -541,7 +541,7 @@ struct VirtioPCITests {
         let device = harness.device
 
         device.barWrite(bar: 0, offset: Harness.Common.deviceFeatureSelect, size: 4, value: 0)
-        #expect(device.barRead(bar: 0, offset: Harness.Common.deviceFeature, size: 4) == 1 << 9)
+        #expect(device.barRead(bar: 0, offset: Harness.Common.deviceFeature, size: 4) == (1 << 9) | (1 << 29))
 
         device.barWrite(bar: 0, offset: Harness.Common.deviceFeatureSelect, size: 4, value: 1)
         let high = device.barRead(bar: 0, offset: Harness.Common.deviceFeature, size: 4)
@@ -575,7 +575,7 @@ struct VirtioPCITests {
         device.barWrite(bar: 0, offset: Harness.Common.driverFeatureSelect, size: 4, value: 0)
         device.barWrite(bar: 0, offset: Harness.Common.driverFeature, size: 4, value: 0xFFFF_FFFF)
         let accepted = device.barRead(bar: 0, offset: Harness.Common.driverFeature, size: 4)
-        #expect(accepted == 1 << 9)
+        #expect(accepted == (1 << 9) | (1 << 29))
     }
 
     @Test("FEATURES_OK is withheld when VIRTIO_F_VERSION_1 is not acknowledged")
@@ -1295,6 +1295,8 @@ struct VirtioPCIInterruptOrderTests {
 
         // Thread B completes a used buffer: the state goes high again.
         let raised = DispatchSemaphore(value: 0)
+        harness.owner.memory.write16(Harness.availableRing + 4 + 16 * 2, 1)
+        harness.owner.memory.write16(Harness.usedRing + 2, 2)
         Thread {
             device.usedRingUpdated(index: 0)
             raised.signal()

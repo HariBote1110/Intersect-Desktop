@@ -12,6 +12,7 @@ public final class SecantNetwork: @unchecked Sendable {
 
     private let lock = NSLock()
     private var queuedFrames: [[UInt8]] = []
+    private var wakePending = false
     private var stopped = false
 
     private var wakeReadFD: Int32 = -1
@@ -101,10 +102,14 @@ public final class SecantNetwork: @unchecked Sendable {
             return
         }
         queuedFrames.append(frame)
+        let shouldWake = !wakePending
+        if shouldWake {
+            wakePending = true
+        }
         let writeFD = wakeWriteFD
         lock.unlock()
 
-        if writeFD >= 0 {
+        if shouldWake && writeFD >= 0 {
             var byte: UInt8 = 1
             _ = Darwin.write(writeFD, &byte, 1)
         }
@@ -154,6 +159,8 @@ public final class SecantNetwork: @unchecked Sendable {
         var tcpFlows: [TCPConnectionKey: TCPFlowState] = [:]
         var fdToTCPKey: [Int32: TCPConnectionKey] = [:]
         let pendingOutbound = PendingOutbound()
+        var tcpKeysToFlush: [TCPConnectionKey] = []
+        var pollFDs: [pollfd] = []
 
         icmpFD = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
         if icmpFD >= 0 {
@@ -181,8 +188,12 @@ public final class SecantNetwork: @unchecked Sendable {
                     drainOutbound(pendingOutbound, core: core, icmpFD: icmpFD, udpFlows: &udpFlows,
                                   fdToUDPKey: &fdToUDPKey, outstandingEchoes: &outstandingEchoes,
                                   tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
-                    for key in Array(tcpFlows.keys) {
-                        flushTCPOutgoing(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+                    if !tcpFlows.isEmpty {
+                        tcpKeysToFlush.removeAll(keepingCapacity: true)
+                        tcpKeysToFlush.append(contentsOf: tcpFlows.keys)
+                        for key in tcpKeysToFlush {
+                            flushTCPOutgoing(key: key, core: core, tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
+                        }
                     }
                 }
             }
@@ -198,7 +209,7 @@ public final class SecantNetwork: @unchecked Sendable {
                           fdToUDPKey: &fdToUDPKey, outstandingEchoes: &outstandingEchoes,
                           tcpFlows: &tcpFlows, fdToTCPKey: &fdToTCPKey)
 
-            var pollFDs: [pollfd] = []
+            pollFDs.removeAll(keepingCapacity: true)
             pollFDs.append(pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0))
             for (fd, key) in fdToUDPKey {
                 _ = key
@@ -317,6 +328,11 @@ public final class SecantNetwork: @unchecked Sendable {
 
     private func dequeueFrames() -> [[UInt8]] {
         lock.lock()
+        wakePending = false
+        if queuedFrames.isEmpty {
+            lock.unlock()
+            return []
+        }
         let frames = queuedFrames
         queuedFrames.removeAll(keepingCapacity: true)
         lock.unlock()

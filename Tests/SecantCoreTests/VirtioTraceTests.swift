@@ -149,7 +149,7 @@ struct VirtioTraceTests {
             device.barWrite(bar: 0, offset: Common.deviceStatus, size: 1, value: status)
         }
         device.barWrite(bar: 0, offset: Common.deviceFeatureSelect, size: 4, value: 0)
-        #expect(device.barRead(bar: 0, offset: Common.deviceFeature, size: 4) == 0x200)
+        #expect(device.barRead(bar: 0, offset: Common.deviceFeature, size: 4) == 0x2000_0200)
         device.barWrite(bar: 0, offset: Common.deviceFeatureSelect, size: 4, value: 1)
         #expect(device.barRead(bar: 0, offset: Common.deviceFeature, size: 4) == 0x1)
 
@@ -182,7 +182,7 @@ struct VirtioTraceTests {
             "device_status 0x00 (none) -> 0x01 (ACK)",
             "device_status 0x01 (ACK) -> 0x03 (ACK|DRIVER)",
             "device_feature_select 0",
-            "device_feature read select 0 value 0x00000200",
+            "device_feature read select 0 value 0x20000200",
             "device_feature_select 1",
             "device_feature read select 1 value 0x00000001",
             "driver_feature_select 0",

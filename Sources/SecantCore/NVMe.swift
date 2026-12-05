@@ -36,11 +36,13 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
     private static let maximumQueueEntries = 256
     private static let maximumIOQueues = 15
     private static let msixVectorCount = 16
-    private static let maximumDataTransfer: UInt64 = 512 * 1024
+    private static let maximumDataTransfer: UInt64 = 2 * 1024 * 1024
     /// Vectors accepted by one `preadv` or `pwritev` call (IOV_MAX on Darwin).
     private static let maximumIOVectors = 1024
-    /// Zero bytes for Write Zeroes, one largest command long.
-    private static let zeroBlock = [UInt8](repeating: 0, count: Int(maximumDataTransfer))
+    /// Chunk size for Write Zeroes, kept at 512 KiB to bound static memory use.
+    private static let zeroChunkSize = 512 * 1024
+    /// Zero bytes written in chunks by Write Zeroes.
+    private static let zeroBlock = [UInt8](repeating: 0, count: zeroChunkSize)
     private static let maximumEventRequests = 4
 
     private enum Region {
@@ -1234,8 +1236,8 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         }
     }
 
-    /// Writes `length` zero bytes at `offset` in the backing file. The largest
-    /// command is 512 KiB, so one `pwrite` of the zero block covers it.
+    /// Writes `length` zero bytes at `offset` in the backing file in chunks of
+    /// `zeroBlock.count` bytes.
     private func fillZeroes(at offset: Int64, length: Int) -> Bool {
         let block = NVMeController.zeroBlock
         let chunkSize = block.count
@@ -1596,7 +1598,7 @@ public final class NVMeController: PCIDevice, @unchecked Sendable {
         padWithSpaces(&bytes, at: 0x04, length: 20)
         padWithSpaces(&bytes, at: 0x18, length: 40)
         padWithSpaces(&bytes, at: 0x40, length: 8)
-        bytes[0x4D] = 7                                      // MDTS: 512 KiB
+        bytes[0x4D] = 9                                      // MDTS: 2 MiB
         store32(&bytes, at: 0x50, 0x0001_0400)               // VER
         bytes[0x200] = 0x66                                  // SQES: 64 bytes
         bytes[0x201] = 0x44                                  // CQES: 16 bytes

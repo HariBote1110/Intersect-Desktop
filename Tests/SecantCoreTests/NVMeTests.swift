@@ -9,12 +9,13 @@ private let blockSize = 512
 /// pairs, a PRP list, the identify buffer and several data pages.
 private final class GuestRAM {
     let base: UInt64 = 0x4000_0000
-    let size = 0x20_0000
+    let size: Int
 
     let pointer: UnsafeMutableRawPointer
     let memory: GuestMemory
 
-    init() {
+    init(size: Int = 0x20_0000) {
+        self.size = size
         let allocated = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 4096)
         allocated.initializeMemory(as: UInt8.self, repeating: 0, count: size)
         pointer = allocated
@@ -236,9 +237,10 @@ private final class NVMeHarness {
 
     init(
         content: [UInt8], readOnly: Bool = false, serial: String = "intersect-nvme",
+        ramSize: Int = 0x20_0000,
         ioExecutor: NVMeController.IOExecutor? = nil
     ) throws {
-        ram = GuestRAM()
+        ram = GuestRAM(size: ramSize)
         disk = try TempDisk(content: content, readOnly: readOnly)
         lines = LineRecorder()
         msi = MSIRecorder()
@@ -731,7 +733,7 @@ struct NVMeTests {
         #expect(string(from: bytes[4..<24]) == "test-serial")
         #expect(string(from: bytes[0x18..<0x40]) == "Intersect NVMe")
         #expect(string(from: bytes[0x40..<0x48]) == "0.1")
-        #expect(bytes[0x4D] == 7)
+        #expect(bytes[0x4D] == 9)
 
         func word(_ offset: Int) -> UInt32 {
             UInt32(bytes[offset])
@@ -1181,9 +1183,9 @@ struct NVMeTests {
 struct NVMeDataPathTests {
     /// A ready controller with one I/O queue pair, plus the queue cursor.
     private func ready(
-        content: [UInt8], readOnly: Bool = false, entries: Int = 8
+        content: [UInt8], readOnly: Bool = false, entries: Int = 8, ramSize: Int = 0x20_0000
     ) throws -> (NVMeHarness, QueueDriver) {
-        let harness = try NVMeHarness(content: content, readOnly: readOnly)
+        let harness = try NVMeHarness(content: content, readOnly: readOnly, ramSize: ramSize)
         harness.bringUp()
         let queues = harness.createIOQueues(entries: entries)
         #expect(queues.completion.succeeded)
@@ -1511,6 +1513,138 @@ struct NVMeDataPathTests {
         #expect(completion.succeeded)
         #expect(harness.controller.backingFileCallCount - before == 1)
         #expect(gather(harness.ram, buffer) == Array(content[(16 * blockSize)..<(16 * blockSize + length)]))
+    }
+
+    @Test("A 2 MiB aligned write and read across 512 scattered pages each complete in one system call")
+    func writeAndReadTwoMiBAligned() throws {
+        let length = 2 * 1024 * 1024
+        let blockCount = UInt16(length / blockSize)
+        let (harness, base) = try ready(
+            content: [UInt8](repeating: 0, count: length + blockSize * 4),
+            ramSize: 0x60_0000
+        )
+        var queue = base
+
+        let data = makePattern(count: length, seed: 53)
+        let buffer = scatter(harness.ram, pageBase: 0x10_0000, firstOffset: 0, length: length)
+        #expect(buffer.runs.count == 512)
+        fill(harness.ram, buffer, with: data)
+
+        let beforeWrite = harness.controller.backingFileCallCount
+        let writeCompletion = harness.submitIO(
+            harness.writeBlocks(
+                commandID: 1, block: 2, count: blockCount, prp1: buffer.prp1, prp2: buffer.prp2
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(writeCompletion.succeeded)
+        #expect(harness.controller.backingFileCallCount - beforeWrite == 1)
+        #expect(Array(harness.disk.contents()[(2 * blockSize)..<(2 * blockSize + length)]) == data)
+
+        // Clear the scattered pages, then read the 2 MiB back.
+        fill(harness.ram, buffer, with: [UInt8](repeating: 0, count: length))
+        let beforeRead = harness.controller.backingFileCallCount
+        let readCompletion = harness.submitIO(
+            harness.readBlocks(
+                commandID: 2, block: 2, count: blockCount, prp1: buffer.prp1, prp2: buffer.prp2
+            ),
+            queue: &queue, completionIndex: 1
+        )
+        #expect(readCompletion.succeeded)
+        #expect(harness.controller.backingFileCallCount - beforeRead == 1)
+        #expect(gather(harness.ram, buffer) == data)
+    }
+
+    @Test("A 2 MiB unaligned write and read across 513 scattered pages each complete in one system call")
+    func writeAndReadTwoMiBUnaligned() throws {
+        let length = 2 * 1024 * 1024
+        let blockCount = UInt16(length / blockSize)
+        let (harness, base) = try ready(
+            content: [UInt8](repeating: 0, count: length + blockSize * 4),
+            ramSize: 0x60_0000
+        )
+        var queue = base
+
+        // Non-page-aligned PRP1 spans 513 pages (1 in PRP1 + 512 entries in the
+        // PRP list, with the final 512th entry used as a data page pointer).
+        let data = makePattern(count: length, seed: 71)
+        let buffer = scatter(harness.ram, pageBase: 0x10_0000, firstOffset: 0x200, length: length)
+        #expect(buffer.runs.count == 513)
+        fill(harness.ram, buffer, with: data)
+
+        let beforeWrite = harness.controller.backingFileCallCount
+        let writeCompletion = harness.submitIO(
+            harness.writeBlocks(
+                commandID: 1, block: 1, count: blockCount, prp1: buffer.prp1, prp2: buffer.prp2
+            ),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(writeCompletion.succeeded)
+        #expect(harness.controller.backingFileCallCount - beforeWrite == 1)
+        #expect(Array(harness.disk.contents()[blockSize..<(blockSize + length)]) == data)
+
+        fill(harness.ram, buffer, with: [UInt8](repeating: 0, count: length))
+        let beforeRead = harness.controller.backingFileCallCount
+        let readCompletion = harness.submitIO(
+            harness.readBlocks(
+                commandID: 2, block: 1, count: blockCount, prp1: buffer.prp1, prp2: buffer.prp2
+            ),
+            queue: &queue, completionIndex: 1
+        )
+        #expect(readCompletion.succeeded)
+        #expect(harness.controller.backingFileCallCount - beforeRead == 1)
+        #expect(gather(harness.ram, buffer) == data)
+    }
+
+    @Test("Transfers larger than the 2 MiB MDTS limit fail with Invalid Field")
+    func transferAboveMaximumDataTransferRejected() throws {
+        let length = 2 * 1024 * 1024 + blockSize
+        let blockCount = UInt16(length / blockSize) // 4097 blocks
+        let (harness, base) = try ready(content: [UInt8](repeating: 0, count: length))
+        var queue = base
+
+        let prp1 = harness.ram.address(NVMeHarness.Layout.pageA)
+        let prp2 = harness.ram.address(NVMeHarness.Layout.prpList)
+
+        let readOver = harness.submitIO(
+            harness.readBlocks(commandID: 1, block: 0, count: blockCount, prp1: prp1, prp2: prp2),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(readOver.status == 0x002)
+
+        let writeOver = harness.submitIO(
+            harness.writeBlocks(commandID: 2, block: 0, count: blockCount, prp1: prp1, prp2: prp2),
+            queue: &queue, completionIndex: 1
+        )
+        #expect(writeOver.status == 0x002)
+
+        let zeroesOver = harness.submitIO(
+            harness.writeZeroes(commandID: 3, block: 0, count: blockCount),
+            queue: &queue, completionIndex: 2
+        )
+        #expect(zeroesOver.status == 0x002)
+    }
+
+    @Test("A 2 MiB Write Zeroes succeeds in 512 KiB chunks without touching neighbouring blocks")
+    func writeZeroesTwoMiBUsesChunks() throws {
+        let length = 2 * 1024 * 1024
+        let blockCount = UInt16(length / blockSize)
+        let original = makePattern(count: length + blockSize * 2, seed: 31)
+        let (harness, base) = try ready(content: original)
+        var queue = base
+
+        let before = harness.controller.backingFileCallCount
+        let completion = harness.submitIO(
+            harness.writeZeroes(commandID: 1, block: 1, count: blockCount),
+            queue: &queue, completionIndex: 0
+        )
+        #expect(completion.succeeded)
+        #expect(harness.controller.backingFileCallCount - before == 4)
+
+        let stored = harness.disk.contents()
+        #expect(Array(stored[0..<blockSize]) == Array(original[0..<blockSize]))
+        #expect(Array(stored[blockSize..<(blockSize + length)]) == [UInt8](repeating: 0, count: length))
+        #expect(Array(stored[(blockSize + length)...]) == Array(original[(blockSize + length)...]))
     }
 
     @Test("Write to a read-only disk fails with Write to Read Only Range")

@@ -594,11 +594,11 @@ struct NVMeConcurrencyStressTests {
     }
 
     /// Identify Controller reports the largest transfer as 2^MDTS pages.
-    @Test func identifyReportsMaximumTransferOf512KiB() throws {
+    @Test func identifyReportsMaximumTransferOf2MiB() throws {
         let harness = try StressHarness(shape: singleQueueShape(pagesPerTransfer: 32))
         try harness.bringUp()
         let mdts = try harness.identifyMDTS()
-        #expect(mdts == 7, "MDTS is \(mdts), expected 7 (512 KiB)")
+        #expect(mdts == 9, "MDTS is \(mdts), expected 9 (2 MiB)")
     }
 
     /// A 512 KiB transfer on scattered pages, through a PRP list, round trips.
@@ -607,9 +607,9 @@ struct NVMeConcurrencyStressTests {
         #expect(failures.isEmpty, "\(failures.prefix(5).joined(separator: "; "))")
     }
 
-    /// Above 512 KiB the controller still refuses the transfer.
-    @Test func transferAbove512KiBIsRejected() throws {
-        let shape = singleQueueShape(pagesPerTransfer: 160, expectedStatus: 0x0002)
+    /// Above 2 MiB the controller still refuses the transfer.
+    @Test func transferAbove2MiBIsRejected() throws {
+        let shape = singleQueueShape(pagesPerTransfer: 520, expectedStatus: 0x0002)
         let failures = try runStress(shape)
         #expect(failures.isEmpty, "\(failures.prefix(5).joined(separator: "; "))")
     }

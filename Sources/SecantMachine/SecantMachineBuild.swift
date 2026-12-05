@@ -846,8 +846,8 @@ extension SecantMachine {
             // asynchronous, so a vCPU that holds the lock can still make
             // one without deadlocking on itself.
             bot.notificationExecutor = { body in
-                DispatchQueue.global().async {
-                    self.dataAbortLock.withLock { body() }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.dataAbortLock.withReadLock { body() }
                 }
             }
             controller.attach(bot, port: port)
@@ -891,8 +891,8 @@ extension SecantMachine {
             // A re-read that a reset overtook finds the endpoint or slot gone and
             // does nothing.
             controller.retryScheduler = { body in
-                DispatchQueue.global().asyncAfter(deadline: .now() + .microseconds(200)) {
-                    self.dataAbortLock.withLock { body() }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .microseconds(200)) {
+                    self.dataAbortLock.withReadLock { body() }
                 }
             }
             pciBridge.attach(controller, slot: 3)
@@ -944,8 +944,8 @@ extension SecantMachine {
                 // a poll never touches the controller while a warm reset is putting
                 // it back.
                 device.notificationExecutor = { body in
-                    DispatchQueue.global().async {
-                        self.dataAbortLock.withLock { body() }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        self.dataAbortLock.withReadLock { body() }
                     }
                 }
                 controller.attach(device, port: port)
@@ -997,7 +997,8 @@ extension SecantMachine {
             do {
                 let backend = try VirtioBlockBackend(fileDescriptor: diskDescriptor,
                                                      readOnly: configuration.diskReadOnly,
-                                                     memory: memory)
+                                                     memory: memory,
+                                                     asynchronous: true)
                 let device = VirtioPCIDevice(backend: backend, memory: memory, trace: virtioTracer(slot: 1))
                 device.connectMSI(virtioMSISink)
                 pciBridge.attach(device, slot: 1)
@@ -1113,7 +1114,7 @@ extension SecantMachine {
         // virtio-fs (V4f): a host directory on PCI slot 5.
         if let sharePath = configuration.sharePath {
             do {
-                let backend = try VirtioFS(shareRoot: sharePath, readOnly: configuration.shareReadOnly, memory: memory)
+                let backend = try VirtioFS(shareRoot: sharePath, readOnly: configuration.shareReadOnly, memory: memory, asynchronous: true)
                 let device = VirtioPCIDevice(backend: backend, memory: memory, trace: virtioTracer(slot: 5))
                 device.connectMSI(virtioMSISink)
                 pciBridge.attach(device, slot: 5)

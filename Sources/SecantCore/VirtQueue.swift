@@ -71,9 +71,23 @@ public final class VirtQueue: @unchecked Sendable {
     private let descriptorTable: UInt64
     private let availableRing: UInt64
     private let usedRing: UInt64
+    /// Whether `VIRTIO_F_EVENT_IDX` was negotiated for this queue.
+    private let eventIndex: Bool
 
     /// `available.idx` value the device will consume next.
     private var lastAvailableIndex: UInt16 = 0
+    /// `used.idx` value as of the last `shouldInterrupt()` check (for `VIRTIO_F_EVENT_IDX`).
+    private var lastSignalledUsedIndex: UInt16 = 0
+
+    /// Address of `used.avail_event` (device-written le16 after `used.ring[size]`).
+    private var availableEventAddress: UInt64 {
+        usedRing + UInt64(Self.usedRingOffset) + UInt64(size) * UInt64(Self.usedElementSize)
+    }
+
+    /// Address of `available.used_event` (driver-written le16 after `available.ring[size]`).
+    private var usedEventAddress: UInt64 {
+        availableRing + UInt64(Self.availableRingOffset) + UInt64(size) * 2
+    }
 
     /// Creates a queue view onto guest RAM.
     /// - Parameters:
@@ -82,12 +96,21 @@ public final class VirtQueue: @unchecked Sendable {
     ///   - descriptorTable: guest address of the descriptor table.
     ///   - availableRing: guest address of the available ring (`queue_driver`).
     ///   - usedRing: guest address of the used ring (`queue_device`).
-    public init(memory: GuestMemory, size: UInt16, descriptorTable: UInt64, availableRing: UInt64, usedRing: UInt64) {
+    ///   - eventIndex: whether `VIRTIO_F_EVENT_IDX` was negotiated by the driver.
+    public init(
+        memory: GuestMemory,
+        size: UInt16,
+        descriptorTable: UInt64,
+        availableRing: UInt64,
+        usedRing: UInt64,
+        eventIndex: Bool = false
+    ) {
         self.memory = memory
         self.size = size
         self.descriptorTable = descriptorTable
         self.availableRing = availableRing
         self.usedRing = usedRing
+        self.eventIndex = eventIndex
     }
 
     // MARK: - Driver side input
@@ -99,7 +122,17 @@ public final class VirtQueue: @unchecked Sendable {
     /// malformed chain stays pending and the caller can stop the queue.
     public func popAvailable() throws -> DescriptorChain? {
         let published = try require16(availableRing + UInt64(Self.availableIndexOffset))
-        guard published != lastAvailableIndex else { return nil }
+        if published == lastAvailableIndex {
+            if eventIndex {
+                _ = memory.write16(availableEventAddress, lastAvailableIndex)
+                let rechecked = try require16(availableRing + UInt64(Self.availableIndexOffset))
+                if rechecked == lastAvailableIndex {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+        }
 
         let slot = UInt64(lastAvailableIndex) % UInt64(size)
         let ringEntry = availableRing + UInt64(Self.availableRingOffset) + slot * 2
@@ -133,9 +166,21 @@ public final class VirtQueue: @unchecked Sendable {
 
     /// Whether the driver still wants an interrupt after the device used a buffer.
     ///
-    /// Returns `false` when `available.flags` carries `VIRTQ_AVAIL_F_NO_INTERRUPT`.
-    /// `VIRTIO_F_EVENT_IDX` is not offered in V2, so `used_event` is ignored.
+    /// When `VIRTIO_F_EVENT_IDX` was negotiated, applies the virtio 1.2 §2.7.7.2
+    /// `vring_need_event(used_event, new, old)` rule; otherwise checks
+    /// `VIRTQ_AVAIL_F_NO_INTERRUPT` in `available.flags`.
     public func shouldInterrupt() -> Bool {
+        if eventIndex {
+            guard let newUsed = memory.read16(usedRing + UInt64(Self.usedIndexOffset)) else {
+                return true
+            }
+            let oldUsed = lastSignalledUsedIndex
+            lastSignalledUsedIndex = newUsed
+            guard let usedEvent = memory.read16(usedEventAddress) else {
+                return true
+            }
+            return (newUsed &- usedEvent &- 1) < (newUsed &- oldUsed)
+        }
         guard let flags = memory.read16(availableRing + UInt64(Self.availableFlagsOffset)) else {
             return true
         }
@@ -147,6 +192,7 @@ public final class VirtQueue: @unchecked Sendable {
     /// Follows `next` from `head` and collects the buffers until the chain ends.
     private func walkChain(head: UInt16) throws -> DescriptorChain {
         var buffers: [VirtQueueBuffer] = []
+        buffers.reserveCapacity(4)
         var index = head
         var visited = 0
 

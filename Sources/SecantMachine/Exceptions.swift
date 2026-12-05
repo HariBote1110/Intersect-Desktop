@@ -41,14 +41,8 @@ package func handleException(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
 package func handleDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
                              physicalAddress: UInt64, devices: Devices) throws -> RunOutcome {
     control.countDataAbort(index)
-
-    // The device models are not reentrant and, with several vCPUs, two threads
-    // can fault on the same device at once. One lock around the whole path is
-    // the simplest correct answer; performance can come later.
-    return try dataAbortLock.withLock {
-        try applyDataAbort(index, vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
-                       devices: devices)
-    }
+    return try applyDataAbort(index, vcpu, syndrome: syndrome, physicalAddress: physicalAddress,
+                              devices: devices)
 }
 
 package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
@@ -64,6 +58,7 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     defer {
         // A defer cannot throw. A failed register access stops the run: the failure is
         // recorded and the exit is requested, so this vCPU does not re-enter the guest.
+        // Kept outside `dataAbortLock` because HV_REG_PC is strictly per-vCPU.
         do {
             let pc = try readRegister(vcpu, HV_REG_PC)
             try writeRegister(vcpu, HV_REG_PC, pc &+ 4)
@@ -75,28 +70,41 @@ package func applyDataAbort(_ index: Int, _ vcpu: hv_vcpu_t, syndrome: UInt64,
     guard isValid == 1 else {
         // No syndrome: decode the instruction at the PC and perform its access.
         // A failure is logged and the instruction skipped, as before.
-        try emulateWithoutSyndrome(vcpu, faultAddress: address, isWrite: isWrite == 1, devices: devices)
-        return .keepRunning
+        return try dataAbortLock.withReadLock {
+            try emulateWithoutSyndrome(vcpu, faultAddress: address, isWrite: isWrite == 1, devices: devices)
+            return .keepRunning
+        }
     }
 
     let valueMask: UInt64 = width >= 8 ? ~0 : (UInt64(1) << (8 * width)) - 1
 
-    func storeResult(_ value: UInt64) throws {
-        guard isWrite == 0, transferRegister != 31 else { return }
+    // Read the source register before taking `dataAbortLock` so per-vCPU HVF traps
+    // do not extend the lock hold time.
+    let writeValue: UInt64
+    if isWrite == 1 {
+        if transferRegister == 31 {
+            writeValue = 0  // XZR as the transfer register: writing zero
+        } else {
+            writeValue = try readRegister(vcpu, try generalRegister(transferRegister)) & valueMask
+        }
+    } else {
+        writeValue = 0
+    }
+
+    var readResult: UInt64?
+    let outcome = try dataAbortLock.withReadLock {
+        try accessDevice(address, width: width, isWrite: isWrite == 1, validSyndrome: true,
+                         transferRegister: transferRegister, devices: devices,
+                         transferValue: { writeValue },
+                         storeResult: { readResult = $0 })
+    }
+
+    if isWrite == 0, let value = readResult, transferRegister != 31 {
         let registerValue = is64Bit == 1 ? value : (value & 0xffff_ffff)
         try writeRegister(vcpu, try generalRegister(transferRegister), registerValue)
     }
 
-    func transferValue() throws -> UInt64 {
-        if transferRegister == 31 {
-            return 0  // XZR as the transfer register: writing zero
-        }
-        return try readRegister(vcpu, try generalRegister(transferRegister)) & valueMask
-    }
-
-    return try accessDevice(address, width: width, isWrite: isWrite == 1, validSyndrome: true,
-                            transferRegister: transferRegister, devices: devices,
-                            transferValue: transferValue, storeResult: storeResult)
+    return outcome
 }
 
 /// The device dispatch shared by ISV=1 aborts and the ISV=0 emulation: one access of

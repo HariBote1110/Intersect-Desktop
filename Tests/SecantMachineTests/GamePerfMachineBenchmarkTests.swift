@@ -83,8 +83,43 @@ struct GamePerfMachineBenchmark {
         let p99 = Double(sorted[(sorted.count * 99) / 100]) / 1_000.0
         let maxUs = Double(sorted.last ?? 0) / 1_000.0
         print(String(format: "[perf] %-42@ wait p50=%6.2f us  p99=%6.2f us  max=%7.2f us  total=%7.2f ms",
-                     "dataAbortLock 4x2us MMIO" as NSString, p50, p99, maxUs, Double(elapsed) / 1_000_000.0))
+                     "dataAbortLock(Mutex) 4x2us MMIO" as NSString, p50, p99, maxUs, Double(elapsed) / 1_000_000.0))
         #expect(!sorted.isEmpty)
+
+        // Compare against the new RWLock shared read path used by normal MMIO exits.
+        let rwLock = RWLock()
+        var rwSamples: [UInt64] = []
+        rwSamples.reserveCapacity(threads * iterations)
+        let rwT0 = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<threads {
+            group.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                var localWaits: [UInt64] = []
+                localWaits.reserveCapacity(iterations)
+                for _ in 0..<iterations {
+                    let w0 = DispatchTime.now().uptimeNanoseconds
+                    rwLock.withReadLock {
+                        let w1 = DispatchTime.now().uptimeNanoseconds
+                        localWaits.append(w1 &- w0)
+                        let end = w1 &+ 2_000
+                        while DispatchTime.now().uptimeNanoseconds < end {}
+                    }
+                }
+                resultsLock.lock()
+                rwSamples.append(contentsOf: localWaits)
+                resultsLock.unlock()
+                group.leave()
+            }
+        }
+        group.wait()
+        let rwElapsed = DispatchTime.now().uptimeNanoseconds &- rwT0
+        let rwSorted = rwSamples.sorted()
+        let rwP50 = Double(rwSorted[rwSorted.count / 2]) / 1_000.0
+        let rwP99 = Double(rwSorted[(rwSorted.count * 99) / 100]) / 1_000.0
+        let rwMax = Double(rwSorted.last ?? 0) / 1_000.0
+        print(String(format: "[perf] %-42@ wait p50=%6.2f us  p99=%6.2f us  max=%7.2f us  total=%7.2f ms",
+                     "dataAbortLock(RWLock) 4x2us MMIO" as NSString, rwP50, rwP99, rwMax, Double(rwElapsed) / 1_000_000.0))
+        #expect(!rwSorted.isEmpty)
     }
 
     @Test("startThread default QoS class check")
