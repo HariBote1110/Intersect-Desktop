@@ -41,6 +41,7 @@ extension SecantMachine {
             try attachNVMe()
             try attachUSBDevices()
             try attachVirtioDevices()
+            attachAudio()
             assembleDevices()
         } catch {
             releaseResources()
@@ -717,12 +718,18 @@ extension SecantMachine {
         // SMBIOS. The UUID is fresh on every boot, which is what a real machine
         // does when it is not keeping one in NVRAM.
         let uuid = UUID()
+        let processorVersion = SMBIOSPlatform.hostProcessorVersion()
         let smbios = buildSMBIOS(SMBIOSPlatform(
-            cpuCount: configuration.cpuCount, ramBase: ramBase, ramSize: ramSize, uuid: uuid))
+            cpuCount: configuration.cpuCount,
+            ramBase: ramBase,
+            ramSize: ramSize,
+            uuid: uuid,
+            processorVersion: processorVersion))
         device.addFile("etc/smbios/smbios-anchor", contents: smbios.anchor)
         device.addFile("etc/smbios/smbios-tables", contents: smbios.tables)
         log("[v2] fw_cfg: etc/smbios/smbios-anchor \(smbios.anchor.count) bytes,"
-              + " etc/smbios/smbios-tables \(smbios.tables.count) bytes (UUID \(uuid.uuidString))")
+              + " etc/smbios/smbios-tables \(smbios.tables.count) bytes"
+              + " (CPU \(processorVersion), UUID \(uuid.uuidString))")
 
         // V4b ramfb. The record is writable, so QemuRamfbDxe can publish the
         // frame buffer it chose; a change reconfigures the model at once.
@@ -1133,6 +1140,19 @@ extension SecantMachine {
         }
     }
 
+    // MARK: Phase: Intel HDA audio (PCI slot 7)
+
+    private func attachAudio() {
+        guard configuration.audio else { return }
+        let logFn: @Sendable (String) -> Void = { [weak self] line in self?.log(line) }
+        let backend = HostAudioBackend(log: logFn)
+        let controller = IntelHDAController(memory: memory, backend: backend, log: logFn)
+        pciBridge.attach(controller, slot: 7)
+        hdaController = controller
+        let spi = pcieSPIForSlotPin(base: pcieINTxSPIBase, slot: 7, pin: 1)
+        log("[v2] intel-hda: PCI slot 7, INTx pin A -> SPI \(spi) (INTID \(32 + spi)), speaker + mic")
+    }
+
     // MARK: Phase: the Devices bundle
 
     private func assembleDevices() {
@@ -1148,6 +1168,7 @@ extension SecantMachine {
                           virtioFSPCI: virtioFSPCIDevice,
                           bootFramebuffer: bootFramebuffer,
                           genericEventDevice: genericEventDevice,
-                          tpm: tpmDevice)
+                          tpm: tpmDevice,
+                          hda: hdaController)
     }
 }

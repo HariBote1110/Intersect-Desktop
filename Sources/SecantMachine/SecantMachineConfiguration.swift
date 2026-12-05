@@ -105,6 +105,8 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
     public var usbInput = false
     /// `--usb-net`: attach a USB CDC-NCM network adapter, NATed by SecantNAT.
     public var usbNet = false
+    /// `--audio`: attach an Intel HDA PCI audio controller (speaker output + mic input) on PCI slot 7.
+    public var audio = false
     /// `--virtio-gpu [WxH]`: attach a virtio-gpu 2D device on PCI slot 4, with this
     /// preferred size (default 1920x1080).
     public var virtioGPUSize: SecantDisplaySize?
@@ -124,6 +126,8 @@ public struct SecantMachineConfiguration: Equatable, Sendable {
     /// `--display-size WxH`: the initial ramfb frame size, handed to the firmware
     /// through fw_cfg (`opt/org.secant/ramfb-resolution`).
     public var displaySize: SecantDisplaySize?
+    /// Whether Retina (HiDPI) scaling multiplies display resize requests by `backingScaleFactor`.
+    public var retinaDisplay = true
     /// `--clipboard`: a virtio console on PCI slot 6 whose port shares the text
     /// clipboard with a guest agent.
     public var clipboard = false

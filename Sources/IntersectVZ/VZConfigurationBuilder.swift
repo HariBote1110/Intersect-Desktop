@@ -55,6 +55,7 @@ public enum VZConfigurationBuilder {
         configuration.directorySharingDevices = makeDirectorySharingDevices(for: definition)
         configuration.consoleDevices = [makeConsoleDevice()]
         configuration.graphicsDevices = [makeGraphicsDevice()]
+        configuration.audioDevices = [makeAudioDevice()]
         configuration.keyboards = [VZUSBKeyboardConfiguration()]
         configuration.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
         configuration.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
@@ -205,6 +206,18 @@ public enum VZConfigurationBuilder {
         let scanout = VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1920, heightInPixels: 1080)
         let device = VZVirtioGraphicsDeviceConfiguration()
         device.scanouts = [scanout]
+        return device
+    }
+
+    private static func makeAudioDevice() -> VZAudioDeviceConfiguration {
+        let outputStream = VZVirtioSoundDeviceOutputStreamConfiguration()
+        outputStream.sink = VZHostAudioOutputStreamSink()
+
+        let inputStream = VZVirtioSoundDeviceInputStreamConfiguration()
+        inputStream.source = VZHostAudioInputStreamSource()
+
+        let device = VZVirtioSoundDeviceConfiguration()
+        device.streams = [outputStream, inputStream]
         return device
     }
 }

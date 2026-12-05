@@ -358,6 +358,7 @@ extension SecantMachine {
         // The frame buffer lives in guest RAM, so the last frame is written before RAM
         // is unmapped below.
         _ = screenshot.writeFrame(reason: "exit")
+        detachAllUSBDevices()
         releaseResources()
 
         if let summary = screenshot.summary() {
@@ -435,6 +436,8 @@ extension SecantMachine {
         }
         usbNetwork?.stop()
         usbNetwork = nil
+        hdaController?.stop()
+        hdaController = nil
 
         if virtualMachineCreated {
             hv_vm_destroy()

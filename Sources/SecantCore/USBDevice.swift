@@ -5,7 +5,7 @@
 
 /// USB device speed as reported in the xHCI slot context and PORTSC (not the
 /// raw USB encoding yet; the controller maps it).
-public enum USBSpeed: UInt8, Sendable {
+public enum USBSpeed: UInt8, Codable, Sendable {
     case fullSpeed = 1
     case lowSpeed = 2
     case highSpeed = 3

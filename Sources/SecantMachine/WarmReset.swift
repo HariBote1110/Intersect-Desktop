@@ -107,6 +107,7 @@ package func performWarmReset(devices: Devices, images: BootImages) throws {
 
         case .pciHost:
             devices.pci.reset()
+            devices.hda?.reset()
 
         case .virtioBlock:
             devices.virtioPCI?.reset()

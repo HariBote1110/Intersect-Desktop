@@ -197,4 +197,90 @@ public final class SecantMachine: @unchecked Sendable {
     package var virtioGPUPCIDevice: VirtioPCIDevice?
     package var virtioConsolePCIDevice: VirtioPCIDevice?
     package var virtioFSPCIDevice: VirtioPCIDevice?
+    package var hdaController: IntelHDAController?
+
+    // MARK: USB Passthrough
+
+    private let usbPassthroughLock = NSLock()
+    /// Passthrough USB devices currently attached to xHCI root ports 6...8, keyed by root port.
+    private var passthroughUSBByPort: [Int: USBPassthroughDevice] = [:]
+
+    /// Root ports reserved for dynamic host USB passthrough (ports 1...5 are built-in devices).
+    public static let usbPassthroughPorts: ClosedRange<Int> = 6...XHCIController.portCount
+
+    /// Returns currently attached host USB passthrough devices, sorted by port.
+    public var attachedUSBDevices: [(port: Int, info: USBPassthroughDeviceInfo)] {
+        usbPassthroughLock.withLock {
+            passthroughUSBByPort
+                .map { (port: $0.key, info: $0.value.info) }
+                .sorted { $0.port < $1.port }
+        }
+    }
+
+    /// Opens a host USB device by locationID and attaches it to a free xHCI root port.
+    @discardableResult
+    public func attachUSBDevice(locationID: UInt32) throws -> Int {
+        let transport = try IOKitUSBTransport(locationID: locationID)
+        let device = USBPassthroughDevice(transport: transport)
+        guard let port = attachUSBDevice(device) else {
+            device.close()
+            throw SecantMachineError.failed("no free xHCI root port available for USB passthrough")
+        }
+        return port
+    }
+
+    /// Attaches an already-constructed `USBPassthroughDevice` to a free xHCI root port (6...8).
+    /// Returns the assigned port number, or nil if no xHCI controller or free port exists.
+    @discardableResult
+    public func attachUSBDevice(_ device: USBPassthroughDevice) -> Int? {
+        guard let xhci = devices?.usbController ?? usbController else { return nil }
+        let port: Int? = usbPassthroughLock.withLock {
+            // Avoid double-attaching the same locationID.
+            if let existing = passthroughUSBByPort.first(where: { $0.value.info.locationID == device.info.locationID }) {
+                return existing.key
+            }
+            guard let freePort = Self.usbPassthroughPorts.first(where: { passthroughUSBByPort[$0] == nil }) else {
+                return nil
+            }
+            passthroughUSBByPort[freePort] = device
+            return freePort
+        }
+        guard let assignedPort = port else { return nil }
+        xhci.attach(device, port: assignedPort)
+        log("[usb] attached \(device.info.displayName) (0x\(String(device.info.locationID, radix: 16))) to port \(assignedPort)")
+        return assignedPort
+    }
+
+    /// Detaches the passthrough USB device on `port` and returns it to macOS.
+    public func detachUSBDevice(port: Int) {
+        let removed = usbPassthroughLock.withLock { passthroughUSBByPort.removeValue(forKey: port) }
+        guard let device = removed else { return }
+        (devices?.usbController ?? usbController)?.detach(port: port)
+        device.close()
+        log("[usb] detached \(device.info.displayName) from port \(port)")
+    }
+
+    /// Detaches the passthrough USB device matching `locationID`, if attached.
+    public func detachUSBDevice(locationID: UInt32) {
+        let port = usbPassthroughLock.withLock {
+            passthroughUSBByPort.first(where: { $0.value.info.locationID == locationID })?.key
+        }
+        if let port {
+            detachUSBDevice(port: port)
+        }
+    }
+
+    /// Detaches and closes every passthrough USB device (called during teardown).
+    public func detachAllUSBDevices() {
+        let all = usbPassthroughLock.withLock { () -> [(Int, USBPassthroughDevice)] in
+            let pairs = Array(passthroughUSBByPort)
+            passthroughUSBByPort.removeAll()
+            return pairs
+        }
+        let xhci = devices?.usbController ?? usbController
+        for (port, device) in all {
+            xhci?.detach(port: port)
+            device.close()
+        }
+    }
 }
